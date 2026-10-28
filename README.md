@@ -58,3 +58,24 @@ The [Django migration inventory](docs/migration/inventory.csv) maps the current 
 - No IAM session migration or authorization parity is claimed; no Admin/Client app should call this probe. Django remains the exclusive owner of the legacy table and its migrations.
 
 The automated pilot tests use isolated SQLite fixtures, not production data. Final PR acceptance still requires local CI, actual PostgreSQL parity, and review of the security and cutover gates.
+
+## PostgreSQL shadow-read verification
+
+Phase 3 adds a JSON response comparator, strict public-field validation, isolated Postgres role-permission integration test and a GitHub Actions PostgreSQL test service.
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src/
+uv run pytest -q
+```
+
+The optional PostgreSQL test only runs when `UVSE_PILOT_TEST_ADMIN_URL` explicitly points to a **localhost** database named `uvse_pilot_test`. In CI, that database is disposable and created by the PostgreSQL service. Local unit/route tests use disposable fixtures and require no external database. The pilot cannot be enabled in a production environment.
+
+For a real Django/FastAPI comparison, use an anonymized Django database copy and capture only authorized JSON responses, then compare without printing their contents:
+
+```bash
+uv run python scripts/compare_support_categories.py django_categories.json fastapi_categories.json
+```
+
+See [the Support pilot runbook](docs/migration/support-category-pilot.md). No public route, migration ownership or authorization cutover is approved yet.
