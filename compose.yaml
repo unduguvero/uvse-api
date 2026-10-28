@@ -1,0 +1,31 @@
+# Local disposable resources only; not a production topology.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: uvse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: uvse
+    ports:
+      - "127.0.0.1:5543:5432"
+    volumes:
+      - uvse_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uvse -d uvse"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "127.0.0.1:6381:6379"
+    volumes:
+      - uvse_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  uvse_pg_data:
+  uvse_redis_data:
