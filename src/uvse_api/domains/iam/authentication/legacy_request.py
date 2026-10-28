@@ -41,7 +41,8 @@ class LegacyDjangoRequestAdapter:
                 if claims.audience not in {Audience.CLIENT, Audience.ADMIN, Audience.WEB}:
                     return None
                 expected = claims.audience
-            assert expected is not None
+            if expected is None:
+                return None
             return self._authenticator.authenticate_token(
                 token.strip(),
                 expected_audience=expected,

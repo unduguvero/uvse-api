@@ -44,8 +44,6 @@ class DjangoAccessTokenDecoder:
             if not isinstance(payload["exp"], int) or isinstance(payload["exp"], bool):
                 raise ValueError("Invalid expiry")
             user_id = UUID(str(payload["user_id"]))
-            if user_id.version is None:
-                raise ValueError("Invalid user UUID")
             return LegacyAccessClaims(
                 user_id=user_id,
                 jti=jti,

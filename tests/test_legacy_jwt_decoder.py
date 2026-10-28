@@ -101,7 +101,7 @@ def test_unsigned_token_is_not_accepted() -> None:
 def test_tampered_payload_is_rejected() -> None:
     token = issue_token()
     header, encoded_body, signature = token.split(".")
-    tampered_body = encoded_body[:-1] + ("a" if encoded_body[-1] != "a" else "b")
+    tampered_body = ("a" if encoded_body[0] != "a" else "b") + encoded_body[1:]
     with pytest.raises(LegacyAccessDenied):
         decoder().decode(".".join((header, tampered_body, signature)))
 
