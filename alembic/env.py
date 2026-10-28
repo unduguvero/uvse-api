@@ -1,12 +1,24 @@
-"""Alembic is only for tables formally handed over to UVSE API."""
+"""Alembic only sees and compares formally owned FastAPI tables."""
 
 from alembic import context
 from sqlalchemy import create_engine, pool
 
 from uvse_api.core.config import get_settings
 from uvse_api.infrastructure.database.base import Base
+from uvse_api.infrastructure.database.ownership import (
+    owned_table_names,
+    table_name_in_scope,
+    validate_owned_metadata,
+)
 
 target_metadata = Base.metadata
+approved_tables = owned_table_names()
+validate_owned_metadata(target_metadata, approved_tables)
+
+
+def include_name(name: str | None, type_: str, parent_names: object) -> bool:
+    del parent_names
+    return table_name_in_scope(name, type_, approved_tables)
 
 
 def database_url() -> str:
@@ -20,6 +32,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=database_url(),
         target_metadata=target_metadata,
+        include_name=include_name,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
@@ -32,7 +45,12 @@ def run_migrations_online() -> None:
     engine = create_engine(database_url(), poolclass=pool.NullPool)
     try:
         with engine.connect() as connection:
-            context.configure(connection=connection, target_metadata=target_metadata)
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                include_name=include_name,
+                compare_type=True,
+            )
             with context.begin_transaction():
                 context.run_migrations()
     finally:

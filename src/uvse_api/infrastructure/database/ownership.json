@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "new_table_prefix": "uvse_",
+  "fastapi_owned_tables": [],
+  "legacy_handoffs": [],
+  "notes": "No Django table is owned by uvse-api. Existing Django tables require approved, audited migration handover."
+}
