@@ -1,5 +1,6 @@
 """SELECT-only Django UserSession evidence; no ORM mapping or migration ownership."""
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import Engine, text
@@ -52,12 +53,17 @@ class DjangoReadOnlySessionReader:
             return None
         row = rows[0]
         try:
+            expiry = row["expires_at"]
+            if isinstance(expiry, str):
+                expiry = datetime.fromisoformat(expiry)
+            if not isinstance(expiry, datetime):
+                return None
             return LegacySessionEvidence(
                 session_id=UUID(str(row["session_id"])),
                 user_id=UUID(str(row["user_id"])),
                 jti=str(row["jti"]),
                 audience=Audience(row["audience"]),
-                expires_at=row["expires_at"],
+                expires_at=expiry,
                 status=row["status"],
                 is_suspicious=bool(row["is_suspicious"]),
                 user_is_active=bool(row["user_is_active"]),
