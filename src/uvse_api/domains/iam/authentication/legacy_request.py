@@ -12,6 +12,7 @@ from uvse_api.domains.iam.authentication.legacy_policy import (
 from uvse_api.domains.iam.authentication.legacy_routes import (
     legacy_audience_for_path,
     legacy_deletion_route,
+    legacy_mfa_setup_route,
 )
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 
@@ -33,19 +34,19 @@ class LegacyDjangoRequestAdapter:
         expected = legacy_audience_for_path(path)
         if expected is None and not deletion_route:
             return None
-        if deletion_route:
-            # Only the three explicit legacy paths can select from these
-            # accepted audiences, and the selection uses verified claims.
-            claims = self._authenticator.decode_access(token.strip())
-            if claims.audience not in {Audience.CLIENT, Audience.ADMIN, Audience.WEB}:
-                return None
-            expected = claims.audience
-        assert expected is not None
         try:
+            if deletion_route:
+                # Select only from verified claims and three specific Django paths.
+                claims = self._authenticator.decode_access(token.strip())
+                if claims.audience not in {Audience.CLIENT, Audience.ADMIN, Audience.WEB}:
+                    return None
+                expected = claims.audience
+            assert expected is not None
             return self._authenticator.authenticate_token(
                 token.strip(),
                 expected_audience=expected,
                 deletion_exception=deletion_route,
+                require_mfa=not legacy_mfa_setup_route(path),
             )
         except LegacyAccessDenied:
             return None

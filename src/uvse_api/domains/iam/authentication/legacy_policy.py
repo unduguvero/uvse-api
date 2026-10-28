@@ -70,6 +70,7 @@ def verify_legacy_access(
     eligible: bool,
     now: datetime | None = None,
     deletion_exception: bool = False,
+    require_mfa: bool = True,
 ) -> AuthenticatedActor:
     """Enforce token/session/audience/MFA rules from Django (read-only)."""
     timestamp = _aware_utc(now if now is not None else datetime.now(UTC))
@@ -94,7 +95,8 @@ def verify_legacy_access(
     if not (deletion_exception and session.account_deletion_requested) and not eligible:
         raise LegacyAccessDenied("Eligibility denied")
     if (
-        expected_audience in {Audience.CLIENT, Audience.ADMIN}
+        require_mfa
+        and expected_audience in {Audience.CLIENT, Audience.ADMIN}
         and not session.mfa_setup_complete
     ):
         raise LegacyAccessDenied("MFA incomplete")
@@ -130,6 +132,7 @@ class LegacyDjangoAuthenticator:
         *,
         expected_audience: Audience,
         deletion_exception: bool = False,
+        require_mfa: bool = True,
     ) -> AuthenticatedActor:
         claims = self._decoder.decode(raw_token)
         if claims.audience != expected_audience:
@@ -142,4 +145,5 @@ class LegacyDjangoAuthenticator:
             expected_audience=expected_audience,
             eligible=eligible,
             deletion_exception=deletion_exception,
+            require_mfa=require_mfa,
         )

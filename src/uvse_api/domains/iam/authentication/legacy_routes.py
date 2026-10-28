@@ -52,3 +52,14 @@ def legacy_audience_for_path(path: str) -> Audience | None:
 
 def legacy_deletion_route(path: str) -> bool:
     return path.rstrip("/") in _DELETION_ROUTES
+
+
+_MFA_SETUP_ROUTES = (
+    "/api/client/onboarding/security/",
+    "/api/admin/onboarding/security/",
+)
+
+
+def legacy_mfa_setup_route(path: str) -> bool:
+    """Django SecurityOnboardingJWTAuth exempts incomplete setup, not eligibility."""
+    return any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in _MFA_SETUP_ROUTES)
