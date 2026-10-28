@@ -96,7 +96,6 @@ def verify_legacy_access(
     if (
         expected_audience in {Audience.CLIENT, Audience.ADMIN}
         and not session.mfa_setup_complete
-        and not deletion_exception
     ):
         raise LegacyAccessDenied("MFA incomplete")
 
@@ -120,6 +119,10 @@ class LegacyDjangoAuthenticator:
         self._decoder = decoder
         self._sessions = sessions
         self._eligibility = eligibility if eligibility is not None else DenyAllEligibility()
+
+    def decode_access(self, raw_token: str) -> LegacyAccessClaims:
+        """Decode only through the injected cryptographically verified adapter."""
+        return self._decoder.decode(raw_token)
 
     def authenticate_token(
         self,
