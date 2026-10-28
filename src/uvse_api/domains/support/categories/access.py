@@ -12,7 +12,7 @@ def require_pilot_access(
     x_uvse_migration_key: Annotated[str | None, Header(alias="X-UVSE-Migration-Key")] = None,
 ) -> None:
     settings = get_settings()
-    if not settings.support_pilot_enabled:
+    if settings.environment not in {"local", "test"} or not settings.support_pilot_enabled:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     key = settings.support_pilot_key
     if key is None or len(key) < 32 or not settings.legacy_read_only_database_url:

@@ -118,3 +118,21 @@ def test_credentials_are_required_and_query_parity(
 def test_probe_excluded_from_openapi() -> None:
     schema = TestClient(create_app()).get("/openapi.json").json()
     assert PATH not in schema["paths"]
+
+
+def test_pilot_never_runs_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        access,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            environment="production",
+            support_pilot_enabled=True,
+            support_pilot_key=KEY,
+            legacy_read_only_database_url="sqlite+pysqlite://",
+        ),
+    )
+    response = TestClient(create_app()).get(
+        PATH, headers={"X-UVSE-Migration-Key": KEY}
+    )
+    assert response.status_code == 404

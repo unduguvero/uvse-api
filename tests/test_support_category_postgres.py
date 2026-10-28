@@ -3,6 +3,7 @@
 import os
 from collections.abc import Iterator
 from secrets import token_hex
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -61,19 +62,19 @@ def legacy_postgres_reader() -> Iterator[Engine]:
                 ),
                 [
                     {
-                        "id": "00000000-0000-0000-0000-000000000001",
+                        "id": UUID("00000000-0000-0000-0000-000000000001"),
                         "name": "Technical",
                         "description": "Technical support",
                         "active": True,
                     },
                     {
-                        "id": "00000000-0000-0000-0000-000000000002",
+                        "id": UUID("00000000-0000-0000-0000-000000000002"),
                         "name": "Billing",
                         "description": "",
                         "active": True,
                     },
                     {
-                        "id": "00000000-0000-0000-0000-000000000003",
+                        "id": UUID("00000000-0000-0000-0000-000000000003"),
                         "name": "Hidden",
                         "description": "",
                         "active": False,
