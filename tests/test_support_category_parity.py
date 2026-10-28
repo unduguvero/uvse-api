@@ -32,10 +32,18 @@ def test_empty_lists_are_equivalent() -> None:
 
 def test_mismatch_is_detected_without_exposing_category_data() -> None:
     left = [
-        {"id": "00000000-0000-0000-0000-000000000001", "name": "Billing", "description": ""}
+        {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Billing",
+            "description": "",
+        }
     ]
     right = [
-        {"id": "00000000-0000-0000-0000-000000000001", "name": "Billing", "description": "Sensitive"}
+        {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Billing",
+            "description": "Sensitive",
+        }
     ]
     match, reason = compare_captured_responses(left, right)
     assert not match
