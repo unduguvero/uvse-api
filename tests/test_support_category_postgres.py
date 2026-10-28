@@ -45,9 +45,7 @@ def legacy_postgres_reader() -> Iterator[Engine]:
             if already_exists is not None:
                 pytest.fail("Test table already exists; refusing to replace it")
 
-            connection.exec_driver_sql(
-                f'CREATE ROLE "{role}" LOGIN PASSWORD \'{password}\''
-            )
+            connection.exec_driver_sql(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
             role_created = True
             connection.exec_driver_sql(
                 "CREATE TABLE public.helpdesk_ticketcategory ("

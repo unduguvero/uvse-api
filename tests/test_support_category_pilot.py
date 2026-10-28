@@ -132,7 +132,5 @@ def test_pilot_never_runs_in_production(monkeypatch: pytest.MonkeyPatch) -> None
             legacy_read_only_database_url="sqlite+pysqlite://",
         ),
     )
-    response = TestClient(create_app()).get(
-        PATH, headers={"X-UVSE-Migration-Key": KEY}
-    )
+    response = TestClient(create_app()).get(PATH, headers={"X-UVSE-Migration-Key": KEY})
     assert response.status_code == 404
