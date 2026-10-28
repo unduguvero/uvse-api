@@ -39,11 +39,14 @@ class DjangoReadOnlySessionReader:
     def lookup(self, user_id: UUID, jti: str) -> LegacySessionEvidence | None:
         if not jti or len(jti) > 100:
             return None
+        bound_user_id: UUID | str = (
+            user_id if self._engine.dialect.name == "postgresql" else str(user_id)
+        )
         with self._engine.connect() as connection:
             if connection.dialect.name == "postgresql":
                 connection.exec_driver_sql("SET TRANSACTION READ ONLY")
             rows = connection.execute(
-                _LOOKUP, {"user_id": user_id, "jti": jti}
+                _LOOKUP, {"user_id": bound_user_id, "jti": jti}
             ).mappings().all()
         if len(rows) != 1:
             return None
