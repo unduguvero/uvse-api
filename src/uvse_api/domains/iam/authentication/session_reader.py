@@ -59,7 +59,7 @@ class DjangoReadOnlySessionReader:
             if not isinstance(expiry, datetime):
                 return None
             # Django USE_TZ stores UTC-naive timestamps in SQLite test databases.
-            if connection.dialect.name == "sqlite" and expiry.tzinfo is None:
+            if self._engine.dialect.name == "sqlite" and expiry.tzinfo is None:
                 expiry = expiry.replace(tzinfo=UTC)
             return LegacySessionEvidence(
                 session_id=UUID(str(row["session_id"])),
