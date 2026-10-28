@@ -1,6 +1,6 @@
 """SELECT-only Django UserSession evidence; no ORM mapping or migration ownership."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import Engine, text
@@ -58,6 +58,9 @@ class DjangoReadOnlySessionReader:
                 expiry = datetime.fromisoformat(expiry)
             if not isinstance(expiry, datetime):
                 return None
+            # Django USE_TZ stores UTC-naive timestamps in SQLite test databases.
+            if connection.dialect.name == "sqlite" and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=UTC)
             return LegacySessionEvidence(
                 session_id=UUID(str(row["session_id"])),
                 user_id=UUID(str(row["user_id"])),
