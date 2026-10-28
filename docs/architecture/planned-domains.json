@@ -1,0 +1,406 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repo": "miannilisso/undugufcms",
+    "ref": "f7a75894be4cee5af13aa905bd059ba791878ff3"
+  },
+  "target_repo": "miannilisso/uvse-api",
+  "purpose": "Design and scaffolding input only; never import this file as application enablement",
+  "policy": {
+    "all_new_features_default": "planned",
+    "activate_requires": [
+      "business owner sign-off",
+      "database/schema ownership agreement",
+      "contract parity",
+      "auth/audience and scope policy tests",
+      "unit and integration tests",
+      "migration and rollback rehearsal"
+    ],
+    "django_owns_legacy_tables_until_handover": true
+  },
+  "domains": [
+    {
+      "slug": "iam",
+      "label": "Identity and access management",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "identities",
+          "status": "planned"
+        },
+        {
+          "id": "profiles",
+          "status": "planned"
+        },
+        {
+          "id": "authentication",
+          "status": "planned"
+        },
+        {
+          "id": "sessions",
+          "status": "planned"
+        },
+        {
+          "id": "audiences",
+          "status": "planned"
+        },
+        {
+          "id": "devices",
+          "status": "planned"
+        },
+        {
+          "id": "mfa",
+          "status": "planned"
+        },
+        {
+          "id": "credentials",
+          "status": "planned"
+        },
+        {
+          "id": "roles",
+          "status": "planned"
+        },
+        {
+          "id": "policies",
+          "status": "planned"
+        },
+        {
+          "id": "grants",
+          "status": "planned"
+        },
+        {
+          "id": "invitations",
+          "status": "planned"
+        },
+        {
+          "id": "onboarding",
+          "status": "planned"
+        },
+        {
+          "id": "account_lifecycle",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "organizations",
+      "label": "Organization and membership",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "foundation",
+          "status": "planned"
+        },
+        {
+          "id": "branches",
+          "status": "planned"
+        },
+        {
+          "id": "cbos",
+          "status": "planned"
+        },
+        {
+          "id": "groups",
+          "status": "planned"
+        },
+        {
+          "id": "memberships",
+          "status": "planned"
+        },
+        {
+          "id": "approvals",
+          "status": "planned"
+        },
+        {
+          "id": "leadership",
+          "status": "planned"
+        },
+        {
+          "id": "placement",
+          "status": "planned"
+        },
+        {
+          "id": "contributions",
+          "status": "planned"
+        },
+        {
+          "id": "referrals",
+          "status": "planned"
+        },
+        {
+          "id": "documents",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "finance",
+      "label": "Finance and accounting",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "wallets",
+          "status": "planned"
+        },
+        {
+          "id": "wallet_security",
+          "status": "planned"
+        },
+        {
+          "id": "ledger",
+          "status": "planned"
+        },
+        {
+          "id": "transactions",
+          "status": "planned"
+        },
+        {
+          "id": "transfers",
+          "status": "planned"
+        },
+        {
+          "id": "deposits",
+          "status": "planned"
+        },
+        {
+          "id": "registration_fees",
+          "status": "planned"
+        },
+        {
+          "id": "payment_intents",
+          "status": "planned"
+        },
+        {
+          "id": "withdrawals",
+          "status": "planned"
+        },
+        {
+          "id": "reversals",
+          "status": "planned"
+        },
+        {
+          "id": "savings",
+          "status": "planned"
+        },
+        {
+          "id": "fixed_deposits",
+          "status": "planned"
+        },
+        {
+          "id": "shares",
+          "status": "planned"
+        },
+        {
+          "id": "loans",
+          "status": "planned"
+        },
+        {
+          "id": "loan_repayments",
+          "status": "planned"
+        },
+        {
+          "id": "merry_go_round",
+          "status": "planned"
+        },
+        {
+          "id": "reconciliation",
+          "status": "planned"
+        },
+        {
+          "id": "reports",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "notifications",
+      "label": "Notifications and delivery",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "inbox",
+          "status": "planned"
+        },
+        {
+          "id": "preferences",
+          "status": "planned"
+        },
+        {
+          "id": "templates",
+          "status": "planned"
+        },
+        {
+          "id": "recipients",
+          "status": "planned"
+        },
+        {
+          "id": "installations",
+          "status": "planned"
+        },
+        {
+          "id": "delivery",
+          "status": "planned"
+        },
+        {
+          "id": "subscriptions",
+          "status": "planned"
+        },
+        {
+          "id": "broadcasts",
+          "status": "planned"
+        },
+        {
+          "id": "realtime",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "communications",
+      "label": "Announcements and messaging",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "announcements",
+          "status": "planned"
+        },
+        {
+          "id": "meetings",
+          "status": "planned"
+        },
+        {
+          "id": "messages",
+          "status": "planned"
+        },
+        {
+          "id": "attachments",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "support",
+      "label": "Support and case management",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "categories",
+          "status": "internal_read_only_pilot"
+        },
+        {
+          "id": "tickets",
+          "status": "planned"
+        },
+        {
+          "id": "replies",
+          "status": "planned"
+        },
+        {
+          "id": "assignments",
+          "status": "planned"
+        },
+        {
+          "id": "sla",
+          "status": "planned"
+        },
+        {
+          "id": "escalations",
+          "status": "planned"
+        },
+        {
+          "id": "templates",
+          "status": "planned"
+        },
+        {
+          "id": "feedback",
+          "status": "planned"
+        },
+        {
+          "id": "reporting",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "analytics",
+      "label": "Analytics and reporting",
+      "registry_status": "planned",
+      "features": [
+        {
+          "id": "dashboards",
+          "status": "planned"
+        },
+        {
+          "id": "registrations",
+          "status": "planned"
+        },
+        {
+          "id": "security_activity",
+          "status": "planned"
+        },
+        {
+          "id": "organization_metrics",
+          "status": "planned"
+        },
+        {
+          "id": "finance_metrics",
+          "status": "planned"
+        },
+        {
+          "id": "support_metrics",
+          "status": "planned"
+        },
+        {
+          "id": "exports",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "compliance",
+      "label": "Legal, consent and privacy",
+      "registry_status": "proposed_addition",
+      "features": [
+        {
+          "id": "legal_documents",
+          "status": "planned"
+        },
+        {
+          "id": "consent",
+          "status": "planned"
+        },
+        {
+          "id": "certificates",
+          "status": "planned"
+        },
+        {
+          "id": "retention",
+          "status": "planned"
+        },
+        {
+          "id": "privacy",
+          "status": "planned"
+        }
+      ]
+    },
+    {
+      "slug": "audit",
+      "label": "Auditable business and security evidence",
+      "registry_status": "proposed_addition",
+      "features": [
+        {
+          "id": "records",
+          "status": "planned"
+        },
+        {
+          "id": "exports",
+          "status": "planned"
+        },
+        {
+          "id": "verification",
+          "status": "planned"
+        }
+      ]
+    }
+  ]
+}

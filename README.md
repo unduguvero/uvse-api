@@ -79,3 +79,7 @@ uv run python scripts/compare_support_categories.py django_categories.json fasta
 ```
 
 See [the Support pilot runbook](docs/migration/support-category-pilot.md). No public route, migration ownership or authorization cutover is approved yet.
+
+## Complete module and submodule architecture
+
+Before implementing additional IAM/Finance/Support code, use the [complete target directory and file map](docs/architecture/target-file-map.md), the [Django-to-domain ownership table](docs/architecture/legacy-to-domain-map.md), and the [design-only JSON feature catalog](docs/architecture/planned-domains.json). These are *planned* modules; they do not enable routes, create Alembic tables or claim migrated features. The existing guarded Support pilot remains a separate internal read-only adapter.
