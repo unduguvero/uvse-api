@@ -1,10 +1,18 @@
 """Fail-closed principal resolution; real session validation is not implemented."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
+from typing import Protocol
 
 from fastapi import HTTPException, Request, status
 
-from uvse_api.domains.iam.contracts import AuthenticationBackend, AuthenticatedActor
+from uvse_api.domains.iam.contracts import AuthenticatedActor
+
+
+class AuthenticationBackend(Protocol):
+    """Transport adapter; must validate token and authoritative session state."""
+
+    def authenticate(self, request: Request) -> AuthenticatedActor | None: ...
 
 
 def get_authenticator(request: Request) -> AuthenticationBackend:
@@ -22,7 +30,7 @@ def get_authenticator(request: Request) -> AuthenticationBackend:
 
 def require_actor(request: Request) -> AuthenticatedActor:
     actor = get_authenticator(request).authenticate(request)
-    if actor is None or actor.expires_at <= datetime.now(timezone.utc):
+    if actor is None or actor.expires_at <= datetime.now(UTC):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",

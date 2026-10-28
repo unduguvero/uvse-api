@@ -6,7 +6,7 @@ Preview a feature without creating anything:
 
 ```sh
 uv run python scripts/scaffold_feature.py iam identities
-uv run python scripts/scaffold_feature.py finance wallets --layers schemas,service,repositories
+uv run python scripts/scaffold_feature.py finance wallets --layers schemas,service,repository
 ```
 
 The `--layers` options are: `router,schemas,models,service,repository,contracts,policies,events,handlers,tasks,workflows,rules,validators,exceptions`. Use `repository` (singular), not `repositories`.

@@ -19,7 +19,11 @@ def _import_target(node: ast.ImportFrom, module_name: str) -> str:
 def check_imports(source: str, *, module_name: str) -> list[str]:
     """Check source without executing it; cross-domain calls use contracts only."""
     parts = module_name.split(".")
-    current_domain = parts[2] if len(parts) > 3 and parts[:2] == ["uvse_api", "domains"] else None
+    current_domain = (
+        parts[2]
+        if len(parts) > 3 and parts[:2] == ["uvse_api", "domains"]
+        else None
+    )
     errors: list[str] = []
     for node in ast.walk(ast.parse(source)):
         imported: list[str] = []

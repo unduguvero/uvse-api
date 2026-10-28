@@ -10,8 +10,6 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from fastapi import Request
-
 
 class Audience(StrEnum):
     CLIENT = "client"
@@ -40,14 +38,6 @@ class ResourceScope:
     resource_id: UUID | None = None
     organization_id: UUID | None = None
     tenant_id: UUID | None = None
-
-
-class AuthenticationBackend(Protocol):
-    """Must verify token, session, audience, MFA and current eligibility."""
-
-    def authenticate(self, request: Request) -> AuthenticatedActor | None:
-        """Return a verified actor or None. Never trust app-supplied role headers."""
-        ...
 
 
 class AuthorizationBackend(Protocol):

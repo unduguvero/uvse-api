@@ -1,11 +1,11 @@
 """The new contracts must never authorize a request by default."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from uvse_api.api.dependencies.actor import require_actor
@@ -27,7 +27,7 @@ def actor(audience: Audience, *, expired: bool = False) -> AuthenticatedActor:
         user_id=_USER_ID,
         session_id=_SESSION_ID,
         audience=audience,
-        expires_at=datetime.now(timezone.utc) + offset,
+        expires_at=datetime.now(UTC) + offset,
     )
 
 
@@ -55,9 +55,7 @@ def app_with_contract_routes() -> FastAPI:
 
     @app.get("/admin")
     def admin_route(
-        principal: Annotated[
-            AuthenticatedActor, Depends(require_audience(Audience.ADMIN))
-        ],
+        principal: Annotated[AuthenticatedActor, Depends(require_audience(Audience.ADMIN))],
     ) -> dict[str, str]:
         return {"audience": principal.audience.value}
 
@@ -91,7 +89,9 @@ def test_missing_identity_is_denied() -> None:
 
 def test_expired_identity_is_denied() -> None:
     app = app_with_contract_routes()
-    app.state.authentication_backend = FakeAuthenticator(actor(Audience.ADMIN, expired=True))
+    app.state.authentication_backend = FakeAuthenticator(
+        actor(Audience.ADMIN, expired=True)
+    )
     assert TestClient(app).get("/admin").status_code == 401
 
 
