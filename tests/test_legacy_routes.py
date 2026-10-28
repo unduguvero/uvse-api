@@ -5,6 +5,7 @@ import pytest
 from uvse_api.domains.iam.authentication.legacy_routes import (
     legacy_audience_for_path,
     legacy_deletion_route,
+    legacy_mfa_setup_route,
 )
 from uvse_api.domains.iam.contracts import Audience
 
@@ -45,3 +46,11 @@ def test_only_explicit_deletion_paths_receive_exception() -> None:
     assert legacy_deletion_route("/api/v1/users/me/deletion/")
     assert legacy_deletion_route("/api/v1/users/me/deletion/cancel")
     assert not legacy_deletion_route("/api/v1/users/other")
+
+
+def test_only_dedicated_security_setup_routes_exempt_mfa() -> None:
+    assert legacy_mfa_setup_route("/api/client/onboarding/security/setup")
+    assert legacy_mfa_setup_route("/api/admin/onboarding/security/setup")
+    assert not legacy_mfa_setup_route("/api/client/onboarding/status")
+    assert not legacy_mfa_setup_route("/api/admin/workspaces/current")
+    assert not legacy_mfa_setup_route("/api/v1/users/me/deletion")

@@ -157,3 +157,18 @@ def test_time_naive_session_is_denied() -> None:
 def test_refreshed_jti_must_match_current_session() -> None:
     with pytest.raises(LegacyAccessDenied):
         validate(token=replace(claims(), jti="stale-jti"))
+
+
+def test_only_mfa_setup_operation_may_exempt_incomplete_setup() -> None:
+    incomplete = replace(evidence(), mfa_setup_complete=False)
+    with pytest.raises(LegacyAccessDenied, match="MFA"):
+        validate(incomplete)
+    actor = verify_legacy_access(
+        claims(),
+        incomplete,
+        expected_audience=Audience.CLIENT,
+        eligible=True,
+        now=NOW,
+        require_mfa=False,
+    )
+    assert actor.user_id == USER
