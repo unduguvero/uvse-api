@@ -63,3 +63,21 @@ def test_legacy_handoffs_require_explicit_approval_reference() -> None:
 
 def test_non_table_types_remain_in_scope_for_owned_tables() -> None:
     assert table_name_in_scope("id", "column", frozenset())
+
+
+def test_valid_legacy_handover_needs_approval_metadata() -> None:
+    approved = owned_table_names(
+        {
+            "schema_version": 1,
+            "new_table_prefix": "uvse_",
+            "fastapi_owned_tables": [],
+            "legacy_handoffs": [
+                {
+                    "table": "helpdesk_ticketcategory",
+                    "source_commit": "f7a75894be4cee5af13aa905bd059ba791878ff3",
+                    "approval_ref": "UVSE-MIG-EXAMPLE-001",
+                }
+            ],
+        }
+    )
+    assert approved == frozenset({"helpdesk_ticketcategory"})

@@ -77,7 +77,7 @@ def app_with_contract_routes() -> FastAPI:
 
 def test_default_has_no_authentication_provider() -> None:
     client = TestClient(app_with_contract_routes())
-    assert client.get("/admin").status_code == 503
+    assert client.get("/admin", headers={"X-Role": "super-admin", "X-Audience": "admin"}).status_code == 503
     assert client.get("/support").status_code == 503
 
 

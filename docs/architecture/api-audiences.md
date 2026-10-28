@@ -10,7 +10,7 @@ The authoritative Django policy is still `users/authentication.py`, `users/audie
 
 - `Audience`: `client`, `admin`, `web`, `onboarding`.
 - `AuthenticatedActor`: trusted user UUID, active session UUID, fixed audience, timezone-aware expiry.
-- `AuthenticationBackend`: server-side implementation protocol, **not** JWT parsing logic. A future implementation must verify signature, algorithm/key rotation, active session/JTI, account state, audience eligibility, MFA/device challenges, token revocation and session expiry.
+- `api/dependencies/actor.py:AuthenticationBackend`: transport-side implementation protocol, **not** JWT parsing logic. A future implementation must verify signature, algorithm/key rotation, active session/JTI, account state, audience eligibility, MFA/device challenges, token revocation and session expiry.
 - `ResourceScope`: trusted resource/organization/tenant identifiers resolved from persistence, not request headers.
 - `AuthorizationBackend`: server-side action/resource policy decision against current grants and assignments.
 

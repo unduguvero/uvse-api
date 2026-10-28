@@ -28,7 +28,11 @@ def owned_table_names(manifest: dict[str, Any] | None = None) -> frozenset[str]:
     approved: set[str] = set()
     valid_name = re.compile(r"^[a-z][a-z0-9_]*$")
     for name in new_tables:
-        if not isinstance(name, str) or not name.startswith(prefix) or not valid_name.fullmatch(name):
+        if (
+            not isinstance(name, str)
+            or not name.startswith(prefix)
+            or not valid_name.fullmatch(name)
+        ):
             raise RuntimeError("New table does not use the uvse_ prefix")
         if name in approved:
             raise RuntimeError("Duplicate owned table")
