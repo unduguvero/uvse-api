@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from uvse_api.api.health import router as health_router
 from uvse_api.api.router import api_router
+from uvse_api.domains.support.categories.router import router as support_pilot_router
 
 
 def create_app() -> FastAPI:
@@ -14,6 +15,8 @@ def create_app() -> FastAPI:
     )
     app.include_router(health_router)
     app.include_router(api_router)
+    # Internal parity probe only, not a public business or auth route.
+    app.include_router(support_pilot_router, include_in_schema=False)
     return app
 
 
