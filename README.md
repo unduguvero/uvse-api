@@ -47,3 +47,14 @@ The first local `uv sync` will produce `uv.lock`; commit a reviewed lockfile bef
 - Mobile apps live in their dedicated client/admin workspace.
 
 The migration starts with low-risk read-only capability parity. Existing API contracts, authorization boundaries, and financial/audit records must be retained.
+
+## Phase 2 — Support category shadow-read pilot
+
+The [Django migration inventory](docs/migration/inventory.csv) maps the current repository's major business capabilities to target domains. The [Support category pilot](docs/migration/support-category-pilot.md) is a safe first read-only implementation exercise.
+
+- Source: `undugufcms/helpdesk/api/user.py`, Django JWT-protected `GET /api/helpdesk/categories`.
+- Internal FastAPI probe: `GET /internal/migration/support/categories` (hidden from OpenAPI).
+- **Disabled by default.** To test manually, use an anonymized **copy** of the Django database, a SELECT-only database role, a 32+ character internal key, and `SUPPORT_PILOT_ENABLED=true`. See the runbook for security and comparison instructions.
+- No IAM session migration or authorization parity is claimed; no Admin/Client app should call this probe. Django remains the exclusive owner of the legacy table and its migrations.
+
+The automated pilot tests use isolated SQLite fixtures, not production data. Final PR acceptance still requires local CI, actual PostgreSQL parity, and review of the security and cutover gates.
