@@ -1,46 +1,35 @@
-# Undugu FCMS: Django → UVSE API migration blueprint
+# Undugu FCMS: Django to FastAPI migration blueprint
 
-**Current owner:** [undugufcms](https://github.com/miannilisso/undugufcms) (Django Ninja, Django REST Framework, Django ORM).
-**Destination:** UVSE API (FastAPI, SQLAlchemy, Alembic). **Web applications:** [uvse-web](https://github.com/miannilisso/uvse-web). **Mobile:** dedicated Admin/Client workspace.
+**Legacy:** [undugufcms](https://github.com/miannilisso/undugufcms) (Django).
+**Target:** [uvse-api](https://github.com/miannilisso/uvse-api) (FastAPI).
+**Web:** [uvse-web](https://github.com/miannilisso/uvse-web) (Admin/Client/Studio). Mobile apps remain separate.
 
-This is a **migration plan**, not evidence that any protected route or financial workflow has been migrated.
+Migration plan; not evidence of production parity or completed authentication/finance cutover.
 
-## Source-to-target mapping
+## Inventory
 
-| Django modules | FastAPI domain | Migration gate |
-| --- | --- | --- |
-| users/models.py, users/api.py, users/audiences.py | iam | Critical: identity, hashes, token audience binding, sessions, MFA, scope |
-| organization/models.py, organization/services/membership.py | organizations | High: Foundation singleton, approval history and active CBO membership |
-| communications/onboarding_invitations.py | iam/onboarding | High: digest-bound invitations, expiry, verification, safe retries |
-| wallets/models.py, wallets/services/ledger.py | finance/wallets, finance/ledger | Critical: idempotency, locking, immutable evidence and exact money |
-| wallets/services/registration.py | finance/payments | Critical: verified KES 600 Daraja settlement, fee and referral allocations |
-| wallets/providers/daraja.py | integrations/daraja | Critical: callback and independent query verification, late event recovery |
-| finance/api/loans.py, finance/api/savings.py, finance/api/mgr.py | finance/loans, savings, merry_go_round | Critical: business policies and settlement |
-| communications/models.py, core/notification_email.py | notifications and communications | High: delivery failures, content privacy and onboarding boundary |
-| helpdesk | support | Medium: staff scoping and escalation |
-| analytics | analytics | Start read-only, enforce auth parity |
-| api/api.py, api/mobile_contract.py | api and contract tests | Preserve route, schema, error and audience compatibility |
+See [inventory.csv](inventory.csv) for a 27-capability source-to-target map. Business domains are IAM, Organizations, Finance, Notifications, Communications, Support and Analytics.
 
-## Product rules that cannot be lost
+## Core invariants
 
-- Exactly one Foundation, hierarchy: Foundation → Branch → CBO → optional Group → Member.
-- Membership approval, CBO affiliation and optional Group placement with immutable lifecycle history.
-- A person can be both a personal Member and an authorized staff operator; Admin context switching does not grant permissions.
-- Client access requires approved active member eligibility. Invitation continuation is not a logged-in Client session.
-- Admin, Client, Web and restricted Onboarding credentials must have server-enforced audience and scope.
-- Provider evidence, KES 600 registration allocation, conditional KES 100 referral credit and MGR policy must reconcile exactly. Do not infer correctness from endpoint success alone.
+- Foundation → Branch → CBO → optional Group → Member; one Foundation, scoped and auditable membership approvals, history of CBO membership lifecycle.
+- The same identity may be an eligible Member and a scoped staff operator; Admin/Client/Web/Onboarding are server-authorized audiences, not user-controlled role flags.
+- Maintain finance posting invariants, provider-signed or independently verified events, exact money values, idempotency, recovery and reconciliation. Do not implement anonymous example finance CRUD.
+- Preserve user legal/consent records and audited permission changes across releases.
 
-## Strangler cutover (one capability at a time)
+## Progressive cutover
 
-1. Pin and inventory the current Django commit, routes, schemas, permissions, models, constraints, signals, tasks and tests.
-2. Write parity tests for normal, denied and failure cases; prepare anonymized restored PostgreSQL data.
-3. Implement a matching FastAPI read capability first, with explicit domain ownership and API contract checks.
-4. Keep Django the **sole writer and schema migration owner** of its tables during coexistence.
-5. Cut over a gateway route only after parity, least-privilege, load and rollback gates pass.
-6. Transfer table/operation write ownership to FastAPI once, then baseline SQLAlchemy mappings and Alembic migrations for that owned schema. No competing ORM migrations.
-7. For IAM and money movement, prove session cutover, idempotency, locks, ledger reconciliation, retries, late callbacks and redacted audit evidence before enabling writes.
-8. Rehearse rollback and operational monitoring; retire corresponding Django capability only after exit criteria are met.
+1. Freeze Django commit and collect models, route schemas, auth policies, database constraints, signals, tasks and test baselines for each operation.
+2. Reproduce data shape and denial semantics with synthetic unit tests before testing anonymized Django database snapshots.
+3. Keep Django the sole writer and migration owner of existing tables; FastAPI reads through explicit least-privilege connection until handover.
+4. Validate contract, resource-scope policy, PostgreSQL parity, rollback and operational evidence before routing a single endpoint.
+5. Transfer write/schema ownership exactly once and only after rehearsed migrations. Never let Django migrations and Alembic compete for a legacy table.
+6. Leave sensitive authentication, lending, ledger and payment operations to later phases with additional acceptance gates.
 
-**Pilot:** choose a low-risk, read-only support or analytics endpoint with real resource-scope authorization. Do not start by converting financial settlement or authentication into unprotected demo operations.
+## First pilot
 
-The older Django architecture and implementation audit include historical test counts and partial checkpoints; rerun all current gates at the migration source SHA. Neither a prior green test suite nor compiling FastAPI scaffolding proves production cutover readiness.
+[Support ticket categories](support-category-pilot.md) has an internal disabled-by-default FastAPI read-only adapter, a fixture-backed test suite, an opt-in PostgreSQL ACL test and a JSON comparison command. No Django auth/session compatibility or production traffic cutover is claimed. This pilot is a **shadow-read foundation only**.
+
+## Release gates
+
+All Django and FastAPI tests, schema and error-contract parity, strict cross-domain import rules, no overbroad permissions, provider callback replay tests, financial reconciliation, backup/restore and rollback must be separately verified. Historical Django test counts in legacy documentation are not current release evidence.

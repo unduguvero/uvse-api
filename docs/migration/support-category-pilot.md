@@ -1,47 +1,71 @@
-# Support ticket categories — first read-only parity pilot
+# Phase 3 — Support category read-only parity pilot
 
-Legacy reference: `undugufcms/main` commit `f7a75894be4cee5af13aa905bd059ba791878ff3`.
+**Legacy source revision:** `undugufcms/main` at `f7a75894be4cee5af13aa905bd059ba791878ff3` (checked 2026-10-28).
 
-| Behavior | Django | FastAPI pilot |
-| --- | --- | --- |
-| Route | GET /api/helpdesk/categories | GET /internal/migration/support/categories |
-| Authentication | Django JWTAuth; Web audience in current routing | **Internal migration secret only**; NOT equivalent |
-| Persistence | Django ORM | SQLAlchemy Core SELECT over same owned Django table |
-| Model | TicketCategory (UUID id, unique name, description, active flag) | No new SQLAlchemy table mapping |
-| Response | Array of id, name, description | Same fields, UUID JSON strings |
-| Filtering | is_active=True | is_active = true |
-| Order | name ascending | name ascending |
-| Schema owner | Django migrations | Django migrations (unchanged) |
+## Exact legacy contract
 
-Source paths: `helpdesk/api/user.py`, `helpdesk/api/__init__.py`, `helpdesk/models.py`, `helpdesk/schemas.py`, `api/api.py`, `users/audiences.py`.
+- Django: `GET /api/helpdesk/categories` with `users.permissions.JWTAuth`, session and `web` audience validation. It returns only active `TicketCategory` rows ordered by `name`.
+- Response fields: UUID `id`, `name`, `description`. Categories are owned by Django migrations in `helpdesk_ticketcategory`.
+- FastAPI pilot: `GET /internal/migration/support/categories`; this uses the **same table on a disposable copy**, but is NOT a Django JWT/session authorization replacement.
 
-## Safe use only
+The new route is disabled by default, requires a server-to-server secret and a dedicated read-only database URL, and is omitted from OpenAPI. It is not wired into web/mobile apps.
 
-The pilot is **disabled by default**, hidden from OpenAPI, and not connected to Admin/Client web or Android apps. It is designed only for trusted server-to-server comparison on a disposable, anonymized, **read-only legacy database copy**.
+## Security requirements
 
-Set `SUPPORT_PILOT_ENABLED=true`, a random 32+ character `SUPPORT_PILOT_KEY`, and `LEGACY_READ_ONLY_DATABASE_URL` using a **separate SELECT-only PostgreSQL user**. The server also executes `SET TRANSACTION READ ONLY` on PostgreSQL connections. Never send the key to a browser or mobile app, or expose the probe on a public interface.
+Set `SUPPORT_PILOT_ENABLED=true` only for private shadow-read testing. Provide a random 32+ character `SUPPORT_PILOT_KEY`, and `LEGACY_READ_ONLY_DATABASE_URL` with a PostgreSQL account that has SELECT permission **only** on `public.helpdesk_ticketcategory`. Do not use production/writable Django credentials. The query connection also invokes `SET TRANSACTION READ ONLY` in PostgreSQL.
 
-For a disposable copy, provision least-privilege access as the DB owner (replace placeholders):
+Example SQL, for an anonymized local copy, run by the database owner (replace placeholders):
 
 ```sql
-CREATE ROLE uvse_pilot_reader LOGIN PASSWORD '<unique-random-dev-password>';
-GRANT CONNECT ON DATABASE legacy_copy TO uvse_pilot_reader;
-GRANT USAGE ON SCHEMA public TO uvse_pilot_reader;
-GRANT SELECT ON TABLE public.helpdesk_ticketcategory TO uvse_pilot_reader;
+CREATE ROLE uvse_shadow_reader LOGIN PASSWORD '<random-development-only-password>';
+GRANT CONNECT ON DATABASE legacy_copy TO uvse_shadow_reader;
+GRANT USAGE ON SCHEMA public TO uvse_shadow_reader;
+GRANT SELECT ON public.helpdesk_ticketcategory TO uvse_shadow_reader;
 ```
 
-Confirm no other permissions have been granted. Do not reuse writable Django credentials.
+Confirm no other grants exist. Do not expose this internal probe to an external network, browser, Android app or normal Next.js BFF.
 
-Run `uv run pytest -q` for the fixture-backed route/authorization checks and `uv run mypy src/`, `uv run ruff check .`, and `uv run ruff format --check .`.
+## Automated verification
 
-Then, only in a private development environment, invoke the internal route with `X-UVSE-Migration-Key` and compare its JSON against the legacy Django JWT-authenticated response for the **same** fixture records.
+```bash
+uv sync --group dev
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src/
+uv run pytest -q
+```
 
-## What remains before public cutover
+Most tests use SQLite fixtures and run without external services. The isolated PostgreSQL test skips unless `UVSE_PILOT_TEST_ADMIN_URL` is provided explicitly. That test refuses any target except `postgresql` on localhost and a database named `uvse_pilot_test`. It creates a temporary table, one SELECT-only role, verifies its privileges and HTTP response, and cleans up.
 
-- Implement actual Django-equivalent JWT/session/audience and member/staff eligibility checks (or a correctly scoped gateway that enforces them).
-- Verify error semantics and route-level OpenAPI parity, not only successful JSON.
-- Test PostgreSQL read-only role and actual Django test database results.
-- Record review/acceptance and gateway rollback procedure.
-- Only then route GET /api/helpdesk/categories from Django to FastAPI.
+CI provisions a **disposable PostgreSQL 17 service** at local port 5544 with an isolated `uvse_pilot_test` database. GitHub Actions may still fail before jobs start because of repository/platform configuration; a successful job run has not yet been observed.
 
-**Status: internal read-only implementation committed; end-user Support endpoint NOT migrated.**
+For a manual local PostgreSQL integration run, create an **empty, disposable** database named `uvse_pilot_test` using a development PostgreSQL superuser. Then:
+
+```bash
+UVSE_PILOT_TEST_ADMIN_URL='postgresql+psycopg://<test-admin>:<test-password>@127.0.0.1:<port>/uvse_pilot_test' uv run pytest -q tests/test_support_category_postgres.py
+```
+
+Never run this test against the Django production database.
+
+## Real Django vs FastAPI response comparison
+
+1. Use a **disposable anonymized Django database copy** with known categories. Start the Django backend against that copy.
+2. With a legitimate Django **Web-audience** test session, save only the JSON body from the legacy `GET /api/helpdesk/categories` response into a locally ignored file `django_categories.json`.
+3. Run FastAPI with the internal pilot enabled, a SELECT-only connection to that exact same copy and a private migration key. Save its JSON response as `fastapi_categories.json`.
+4. Compare normalized records (UUID case differences ignored; order and all exposed fields must match):
+
+```bash
+uv run python scripts/compare_support_categories.py django_categories.json fastapi_categories.json
+```
+
+The script exits 0 for parity, 1 for content differences, 2 for invalid input and reports only counts/index positions, not category contents. Do not commit the captured files, access tokens or migration key.
+
+## Still required before traffic cutover
+
+- Authoritative IAM contract for token validation, Web/Client/Admin audiences and exact resource scope.
+- Denial tests for anonymous, expired, revoked and wrong-audience sessions using real Django-equivalent policy semantics.
+- Contract tests for HTTP errors and Swagger/OpenAPI representation.
+- Successful comparison against **the same restored Django PostgreSQL data**, not merely synthetic fixtures.
+- Separate formal approval of schema/writer ownership and gateway rollback.
+
+**Status:** internal read-only adapter and tests committed; no user-facing route or migrated Support auth yet.

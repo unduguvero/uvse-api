@@ -11,3 +11,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+
+# Manually captured Django/FastAPI response snapshots (may contain data).
+django_categories.json
+fastapi_categories.json

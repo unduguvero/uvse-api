@@ -5,16 +5,40 @@ on:
     branches: [main, "feat/**"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: uvse_test_admin
+          POSTGRES_PASSWORD: temporary-ci-only
+          POSTGRES_DB: uvse_pilot_test
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd "pg_isready -U uvse_test_admin -d uvse_pilot_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy src/
-      - run: uv run pytest -q
+      - name: Install
+        run: uv sync --group dev
+      - name: Lint
+        run: uv run ruff check .
+      - name: Format
+        run: uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy src/
+      - name: Unit and PostgreSQL isolation tests
+        run: uv run pytest -q
+        env:
+          UVSE_PILOT_TEST_ADMIN_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_pilot_test
