@@ -21,7 +21,7 @@ This is a **source-derived mapping** and a **proposed target decomposition**, no
 | `organization/api/contributions.py`, `models.py:CboContribution` | `domains/organizations/contributions` | Obligation record; settled wallet movement is Finance-owned |
 | `organization/services/referrals.py`, `models.py` | `domains/organizations/referrals` | Referral eligibility; Finance owns commission posting |
 | `wallets/models.py:Wallet`, `api/profile.py`, `services/provisioning.py` | `domains/finance/wallets` | Owner/purpose policy and wallet provisioning |
-| `wallets/models.py:WalletPIN`, `WalletSecurityState`, `WalletPinRecovery` | `domains/finance/wallet_security` | Finance owns wallet approval/security; IAM handles user step-up |
+| `users/models.py:WalletPIN`, `wallets/models.py:WalletSecurityState`, `WalletPinRecovery` | `domains/finance/wallet_security` | Finance owns wallet approval/security; IAM handles user step-up |
 | `wallets/models.py:WalletMovement`, `services/ledger.py` | `domains/finance/ledger` | No unbalanced or partially committed movements |
 | `wallets/models.py:Transaction`, `api/profile.py` | `domains/finance/transactions`, `transfers` | Idempotent intent, balance and authorization |
 | `wallets/services/top_up.py`, `registration.py` | `domains/finance/deposits`, `registration_fees` | M-Pesa payment allocation and membership activation contract |
