@@ -98,3 +98,29 @@ uv run pytest -q
 ```
 
 Scaffold generation never activates routes, registers background jobs, or creates a database migration. Check the draft PR and green local verification before integration. GitHub Actions is currently reporting startup failures before jobs execute; CI is not yet confirmed green.
+
+## IAM legacy-session compatibility checkpoint
+
+The first IAM migration checkpoint now includes a **disabled** Django session/audience
+verification layer. It does **not** implement a production token decoder, current
+membership/leadership eligibility lookup, login, token refresh or session writes.
+
+- `domains/iam/authentication/legacy_policy.py`: exact JTI + session, audience,
+  active state, MFA and account-deletion guards.
+- `domains/iam/authentication/legacy_routes.py`: frozen legacy audience map,
+  including specific MFA setup/deletion exceptions.
+- `domains/iam/authentication/session_reader.py`: read-only Django session lookup
+  with ambiguous/missing JTI denial.
+- `domains/iam/authentication/legacy_request.py`: HTTP bridge for legacy routes,
+  not registered in the application.
+- [IAM migration checkpoint and remaining gates](docs/migration/iam-session-adapter.md).
+
+```bash
+uv run pytest -q tests/test_legacy_auth_policy.py tests/test_legacy_routes.py
+uv run pytest -q tests/test_legacy_session_reader.py tests/test_legacy_request_adapter.py
+uv run python scripts/check_architecture.py
+```
+
+Use the tests as parity specifications, **not** evidence of completed production
+authentication. Django owns the session lifecycle and current eligibility until
+an explicitly tested migration and traffic cutover.
