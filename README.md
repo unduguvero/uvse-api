@@ -83,3 +83,18 @@ See [the Support pilot runbook](docs/migration/support-category-pilot.md). No pu
 ## Complete module and submodule architecture
 
 Before implementing additional IAM/Finance/Support code, use the [complete target directory and file map](docs/architecture/target-file-map.md), the [Django-to-domain ownership table](docs/architecture/legacy-to-domain-map.md), and the [design-only JSON feature catalog](docs/architecture/planned-domains.json). These are *planned* modules; they do not enable routes, create Alembic tables or claim migrated features. The existing guarded Support pilot remains a separate internal read-only adapter.
+
+## Architecture foundations — safety contracts and feature scaffolder
+
+- [Server-declared audiences and fail-closed authorization contracts](docs/architecture/api-audiences.md). These are typed interfaces; **no operational IAM provider exists**.
+- [Alembic table-ownership manifest and transfer gate](docs/migration/schema-ownership.md). The initial manifest owns zero Django tables.
+- [Preview-first module generator](docs/architecture/scaffolding.md) and static cross-domain import checker.
+
+```bash
+uv run python scripts/check_architecture.py
+uv run python scripts/scaffold_feature.py iam identities --layers schemas,service,policies
+# Only after reviewing the preview, explicitly add --write.
+uv run pytest -q
+```
+
+Scaffold generation never activates routes, registers background jobs, or creates a database migration. Check the draft PR and green local verification before integration. GitHub Actions is currently reporting startup failures before jobs execute; CI is not yet confirmed green.

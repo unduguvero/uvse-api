@@ -1,7 +1,6 @@
 """Fail-closed principal resolution; real session validation is not implemented."""
 
 from datetime import UTC, datetime
-
 from typing import Protocol
 
 from fastapi import HTTPException, Request, status

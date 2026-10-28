@@ -1,6 +1,7 @@
 """Explicit table ownership gate for Alembic autogeneration."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,9 @@ def owned_table_names(manifest: dict[str, Any] | None = None) -> frozenset[str]:
         raise RuntimeError("New tables must use the uvse_ prefix")
 
     approved: set[str] = set()
+    valid_name = re.compile(r"^[a-z][a-z0-9_]*$")
     for name in new_tables:
-        if not isinstance(name, str) or not name.startswith(prefix):
+        if not isinstance(name, str) or not name.startswith(prefix) or not valid_name.fullmatch(name):
             raise RuntimeError("New table does not use the uvse_ prefix")
         if name in approved:
             raise RuntimeError("Duplicate owned table")
@@ -43,6 +45,8 @@ def owned_table_names(manifest: dict[str, Any] | None = None) -> frozenset[str]:
             for value in (name, source_sha, approval_ref)
         ):
             raise RuntimeError("Legacy handoff missing approved source and review reference")
+        if not valid_name.fullmatch(name):
+            raise RuntimeError("Legacy handoff table name must be a safe identifier")
         if name in approved:
             raise RuntimeError("Duplicate owned table")
         approved.add(name)

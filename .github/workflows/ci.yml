@@ -38,6 +38,8 @@ jobs:
         run: uv run ruff format --check .
       - name: Type check
         run: uv run mypy src/
+      - name: Domain import boundaries
+        run: uv run python scripts/check_architecture.py
       - name: Unit and PostgreSQL isolation tests
         run: uv run pytest -q
         env:
