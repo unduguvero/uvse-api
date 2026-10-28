@@ -33,3 +33,7 @@ See [inventory.csv](inventory.csv) for a 27-capability source-to-target map. Bus
 ## Release gates
 
 All Django and FastAPI tests, schema and error-contract parity, strict cross-domain import rules, no overbroad permissions, provider callback replay tests, financial reconciliation, backup/restore and rollback must be separately verified. Historical Django test counts in legacy documentation are not current release evidence.
+
+## IAM shadow authentication checkpoint
+
+The [read-only IAM session adapter](iam-session-adapter.md) now contains policy and route-audience parity checks, a SELECT-only Django session reader, an injectable (and **not installed**) authenticated HTTP adapter, and denial tests for revoked, suspicious, expired, missing or mismatched sessions. The production key verifier and Django-equivalent audience eligibility implementation are **not complete**, and Django still owns refresh rotation, expiry state and activity writes. These tests do not authorize a login or client cutover.
