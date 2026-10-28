@@ -62,4 +62,7 @@ _MFA_SETUP_ROUTES = (
 
 def legacy_mfa_setup_route(path: str) -> bool:
     """Django SecurityOnboardingJWTAuth exempts incomplete setup, not eligibility."""
-    return any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in _MFA_SETUP_ROUTES)
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for prefix in _MFA_SETUP_ROUTES
+    )
