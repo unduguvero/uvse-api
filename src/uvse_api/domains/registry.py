@@ -1,4 +1,4 @@
-"""Explicit module registry. Only approved migrated modules can register routes."""
+"""Explicit module registry. Only implemented and verified modules register routes."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -35,6 +35,5 @@ def register_domain_routers(api_router: APIRouter) -> None:
 
 def domain_catalog() -> list[dict[str, str]]:
     return [
-        {"slug": domain.slug, "label": domain.label, "status": domain.status}
-        for domain in DOMAINS
+        {"slug": domain.slug, "label": domain.label, "status": domain.status} for domain in DOMAINS
     ]

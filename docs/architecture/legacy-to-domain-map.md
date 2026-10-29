@@ -1,3 +1,5 @@
+> **SUPERSEDED — HISTORICAL SOURCE INVENTORY ONLY (2026-10-29).** The table below records the former Django-derived decomposition. Its audiences, pilot, handover and gateway recommendations are not active policy. Use [current domain owners](domains.md), [the independent target map](target-file-map.md) and [ADR 001](decisions-independent-platform.md). No listed Django component supplies runtime authority or data to the new platform.
+
 # Legacy Django ownership → UVSE API feature locations
 
 This is a **source-derived mapping** and a **proposed target decomposition**, not a claim that the target features already exist. Audited against `undugufcms/main` on 2026-10-28. See `docs/migration/inventory.csv` for the concise 27-capability map.

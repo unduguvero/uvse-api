@@ -1,4 +1,4 @@
-"""Versioned API composition; no Django business routes are activated."""
+"""Versioned independent API composition; business capabilities are explicit."""
 
 from fastapi import APIRouter
 

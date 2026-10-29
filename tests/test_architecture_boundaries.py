@@ -12,17 +12,13 @@ def test_contract_dependency_is_allowed() -> None:
 
 def test_private_repository_import_is_rejected() -> None:
     source = "from uvse_api.domains.iam.identities.repository import get_user"
-    violations = check_imports(
-        source, module_name="uvse_api.domains.finance.wallets.service"
-    )
+    violations = check_imports(source, module_name="uvse_api.domains.finance.wallets.service")
     assert any("cross-domain" in item for item in violations)
 
 
 def test_relative_private_import_is_rejected() -> None:
     source = "from ...iam.identities.repository import get_user"
-    violations = check_imports(
-        source, module_name="uvse_api.domains.finance.wallets.service"
-    )
+    violations = check_imports(source, module_name="uvse_api.domains.finance.wallets.service")
     assert any("cross-domain" in item for item in violations)
 
 

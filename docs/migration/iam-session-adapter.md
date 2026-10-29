@@ -1,3 +1,5 @@
+> **SUPERSEDED — HISTORICAL REFERENCE ONLY (2026-10-29).** The adapters, probes, tests and configuration described below have been removed from the independent FastAPI runtime. Do not execute these instructions or reintroduce shared keys, legacy tables, gateways or compatibility paths. Use [ADR 001](../architecture/decisions-independent-platform.md) and [the independent implementation sequence](blueprint.md). All implementation/status claims below describe the historical baseline only.
+
 # IAM migration — read-only legacy session verification checkpoint
 
 **Source of truth:** `miannilisso/undugufcms` at commit `f7a75894be4cee5af13aa905bd059ba791878ff3`, particularly `users/authentication.py`, `users/permissions.py`, `users/auth_policy.py`, `users/audiences.py`, `users/token_views.py`, `users/models.py` and `users/test_session_authentication.py`.

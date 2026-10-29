@@ -1,1 +1,1 @@
-"""Staged legacy IAM compatibility code; no routes are enabled."""
+"""Planned independent authentication feature; no provider or routes are enabled."""

@@ -14,7 +14,12 @@ from uuid import UUID
 class Audience(StrEnum):
     CLIENT = "client"
     ADMIN = "admin"
-    WEB = "web"
+
+
+class SessionPurpose(StrEnum):
+    """A continuation session is restricted independently of application audience."""
+
+    BUSINESS = "business"
     ONBOARDING = "onboarding"
 
 
@@ -24,6 +29,7 @@ class AuthenticatedActor:
     session_id: UUID
     audience: Audience
     expires_at: datetime
+    purpose: SessionPurpose = SessionPurpose.BUSINESS
 
     def __post_init__(self) -> None:
         if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
@@ -43,8 +49,6 @@ class ResourceScope:
 class AuthorizationBackend(Protocol):
     """Must evaluate action and actual scope against authoritative assignments."""
 
-    def authorize(
-        self, actor: AuthenticatedActor, action: str, resource: ResourceScope
-    ) -> bool:
+    def authorize(self, actor: AuthenticatedActor, action: str, resource: ResourceScope) -> bool:
         """Return False unless current grants and constraints permit the action."""
         ...

@@ -1,3 +1,5 @@
+> **SUPERSEDED — HISTORICAL REFERENCE ONLY (2026-10-29).** The adapters, probes, tests and configuration described below have been removed from the independent FastAPI runtime. Do not execute these instructions or reintroduce shared keys, legacy tables, gateways or compatibility paths. Use [ADR 001](../architecture/decisions-independent-platform.md) and [the independent implementation sequence](blueprint.md). All implementation/status claims below describe the historical baseline only.
+
 # Phase 3 — Support category read-only parity pilot
 
 **Legacy source revision:** `undugufcms/main` at `f7a75894be4cee5af13aa905bd059ba791878ff3` (checked 2026-10-28).

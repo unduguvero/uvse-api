@@ -1,7 +1,7 @@
 [project]
 name = "uvse-api"
 version = "0.1.0"
-description = "Modular FastAPI migration target for Undugu Vero Social Ecosystem"
+description = "Independent modular FastAPI backend for Undugu Vero Social Ecosystem"
 requires-python = ">=3.13"
 dependencies = [
   "fastapi>=0.128.2,<1",
@@ -12,7 +12,6 @@ dependencies = [
   "alembic>=1.13,<2",
   "redis>=5,<9",
   "celery[redis]>=5.6,<6",
-  "PyJWT>=2.10,<3",
 ]
 
 [dependency-groups]

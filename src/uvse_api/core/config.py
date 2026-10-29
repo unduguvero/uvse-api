@@ -13,10 +13,6 @@ class Settings(BaseSettings):
     database_url: str | None = None
     redis_url: str = "redis://127.0.0.1:6379/0"
 
-    support_pilot_enabled: bool = False
-    support_pilot_key: str | None = None
-    legacy_read_only_database_url: str | None = None
-
 
 @lru_cache
 def get_settings() -> Settings:

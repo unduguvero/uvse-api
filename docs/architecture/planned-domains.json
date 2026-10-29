@@ -1,22 +1,30 @@
 {
   "schema_version": 1,
   "source": {
-    "repo": "miannilisso/undugufcms",
-    "ref": "f7a75894be4cee5af13aa905bd059ba791878ff3"
+    "policy": "decisions-independent-platform.md",
+    "historical_reference_only": "miannilisso/undugufcms@f7a75894be4cee5af13aa905bd059ba791878ff3"
   },
   "target_repo": "miannilisso/uvse-api",
-  "purpose": "Design and scaffolding input only; never import this file as application enablement",
+  "purpose": "Independent FastAPI ownership and scaffolding plan; not runtime activation or evidence of implemented journeys",
   "policy": {
     "all_new_features_default": "planned",
     "activate_requires": [
-      "business owner sign-off",
-      "database/schema ownership agreement",
-      "contract parity",
-      "auth/audience and scope policy tests",
-      "unit and integration tests",
-      "migration and rollback rehearsal"
+      "authoritative FastAPI-owned implementation",
+      "audience/purpose and current resource-scope policy",
+      "owned migration and disposable PostgreSQL verification",
+      "meaningful contract, denial, concurrency and failure tests",
+      "operational and consumer journey verification"
     ],
-    "django_owns_legacy_tables_until_handover": true
+    "django_runtime_dependency_allowed": false,
+    "legacy_handoffs_allowed": false,
+    "product_audiences": [
+      "client",
+      "admin"
+    ],
+    "kyc_policy": "optional_informational_never_access_or_activation_gate",
+    "wallet_pin_required_for_onboarding": true,
+    "final_confirmation_requires_exact_state_version": true,
+    "wallet_pin_owner": "iam.wallet_pin; one authoritative writer; no Finance wallet/transaction dependency"
   },
   "domains": [
     {
@@ -73,6 +81,11 @@
           "status": "planned"
         },
         {
+          "id": "wallet_pin",
+          "status": "planned",
+          "policy": "standalone mandatory onboarding security capability; sole PIN writer; six-digit default, hashing, verification, attempts/lockout, protected change and recovery"
+        },
+        {
           "id": "onboarding",
           "status": "planned"
         },
@@ -80,7 +93,8 @@
           "id": "account_lifecycle",
           "status": "planned"
         }
-      ]
+      ],
+      "contract_status": "actor/audience/purpose and pure onboarding readiness/summary/confirmation contracts; operational journeys remain planned"
     },
     {
       "slug": "organizations",
@@ -140,10 +154,6 @@
       "features": [
         {
           "id": "wallets",
-          "status": "planned"
-        },
-        {
-          "id": "wallet_security",
           "status": "planned"
         },
         {
@@ -210,7 +220,8 @@
           "id": "reports",
           "status": "planned"
         }
-      ]
+      ],
+      "ownership_note": "Wallet/ledger/payment operations deferred; consume IAM wallet_pin public contract; no duplicate PIN store or writer"
     },
     {
       "slug": "notifications",
@@ -253,7 +264,8 @@
           "id": "realtime",
           "status": "planned"
         }
-      ]
+      ],
+      "foundation_status": "Phase 1 transactional outbox enqueue, concurrent leases, acknowledgement, retry/backoff and dead-letter primitives; actual provider dispatcher/receipts/inbox remain planned"
     },
     {
       "slug": "communications",
@@ -285,7 +297,7 @@
       "features": [
         {
           "id": "categories",
-          "status": "internal_read_only_pilot"
+          "status": "planned"
         },
         {
           "id": "tickets",
@@ -358,8 +370,8 @@
     },
     {
       "slug": "compliance",
-      "label": "Legal, consent and privacy",
-      "registry_status": "proposed_addition",
+      "label": "Legal, consent, optional KYC and privacy",
+      "registry_status": "planned",
       "features": [
         {
           "id": "legal_documents",
@@ -368,6 +380,11 @@
         {
           "id": "consent",
           "status": "planned"
+        },
+        {
+          "id": "kyc",
+          "status": "planned",
+          "policy": "optional informational; private assets and authorized review; never a readiness or permission gate"
         },
         {
           "id": "certificates",
@@ -386,7 +403,7 @@
     {
       "slug": "audit",
       "label": "Auditable business and security evidence",
-      "registry_status": "proposed_addition",
+      "registry_status": "planned",
       "features": [
         {
           "id": "records",
@@ -400,7 +417,8 @@
           "id": "verification",
           "status": "planned"
         }
-      ]
+      ],
+      "foundation_status": "Phase 1 persistence foundation; inspection/export/verification features remain planned"
     }
   ]
 }

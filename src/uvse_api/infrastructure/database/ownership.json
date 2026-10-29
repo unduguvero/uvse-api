@@ -1,7 +1,6 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "new_table_prefix": "uvse_",
-  "fastapi_owned_tables": [],
-  "legacy_handoffs": [],
-  "notes": "No Django table is owned by uvse-api. Existing Django tables require approved, audited migration handover."
+  "fastapi_owned_tables": ["uvse_audit_record", "uvse_outbox", "uvse_idempotency_record"],
+  "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

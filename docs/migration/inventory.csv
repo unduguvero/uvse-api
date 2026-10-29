@@ -1,29 +1,29 @@
-domain,feature,legacy_source,target_domain,priority,notes
-iam,users/profiles,users/models.py;users/api.py,iam/users,critical,custom user model and profile permissions
-iam,authentication,users/authentication.py;users/token_views.py,iam/authentication,critical,JWT audience and active session validation
-iam,sessions/devices,users/models.py;users/iam_security.py,iam/sessions,critical,MFA device trust and revocation
-iam,roles/policies,users/permissions.py;users/auth_policy.py,iam/policies,critical,admin-client-web-onboarding audience
-iam,onboarding,communications/onboarding_invitations.py;communications/onboarding_lifecycle.py,iam/onboarding,high,hashed invite and approval transitions
-organizations,foundation,organization/models.py;organization/services/foundation.py,organizations/foundation,high,exactly one Foundation
-organizations,branches/cbos,organization/api/branches.py;organization/api/cbos.py,organizations/structure,high,scoped management
-organizations,membership,organization/services/membership.py;organization/models.py,organizations/memberships,critical,active CBO membership and Group optional
-organizations,leadership,organization/api/roles.py;organization/models.py,organizations/leadership,critical,assigned scoped authority and audit
-finance,wallets,wallets/models.py;wallets/api/profile.py,finance/wallets,critical,scope-sensitive balances and PIN checks
-finance,ledger,wallets/services/ledger.py;wallets/models.py,finance/ledger,critical,atomic movements exact amount and immutability
-finance,payments/registration,wallets/services/registration.py;wallets/providers/daraja.py,finance/payments,critical,provider evidence settlement and referral
-finance,withdrawals,wallets/services/withdrawals.py;wallets/api/withdrawals.py,finance/withdrawals,critical,reservations retries and provider callbacks
-finance,merry-go-round,finance/api/mgr.py;finance/services/mgr.py,finance/merry_go_round,critical,50-25-25 allocation and eligibility
-finance,savings/fixed deposits,finance/api/savings.py;finance/services/fixed_deposits.py,finance/savings,high,interest and account lifecycle
-finance,loans,finance/api/loans.py;finance/services/loans.py,finance/loans,critical,repayment installments and approval
-notifications,inbox/preferences,communications/models.py;communications/api.py,notifications/inbox,medium,privacy audience and recipient isolation
-notifications,email/delivery,core/notification_email.py;core/email_backends.py,notifications/delivery,high,fail-closed sensitive message delivery
-communications,announcements,communications/models.py;communications/api.py,communications/announcements,medium,read receipts and organizational scope
-communications,meetings/messages,communications/models.py;communications/api.py,communications/messaging,medium,recipient and membership checks
-support,categories,helpdesk/models.py;helpdesk/api/user.py,support/categories,low,first internal read-only parity pilot
-support,tickets,helpdesk/models.py;helpdesk/api/user.py,support/tickets,high,submitter and assignee scope
-support,admin/escalations,helpdesk/api/admin.py;helpdesk/escalation.py,support/escalations,high,SLA escalation and audit
-analytics,dashboard,analytics/api.py;analytics/schemas.py,analytics/dashboard,medium,super-admin or foundation admin only
-analytics,recent logins,analytics/api.py;users/models.py,analytics/security,high,sensitive login/IP history
-platform,api-contract,api/api.py;api/mobile_contract.py,api/contracts,high,route and OpenAPI compatibility
-platform,background workers,core/celery.py;helpdesk/management/commands/process_helpdesk_tasks.py,infrastructure/workers,medium,Celery retries and scheduled processing
-platform,consent/legal,users/consent.py;users/legal_documents.py,iam/consent,critical,Sanity legal signing asset encryption and evidence
+document_status,domain,feature,legacy_source,target_domain,priority,notes
+superseded_reference_only,iam,users/profiles,users/models.py;users/api.py,iam/users,critical,custom user model and profile permissions
+superseded_reference_only,iam,authentication,users/authentication.py;users/token_views.py,iam/authentication,critical,JWT audience and active session validation
+superseded_reference_only,iam,sessions/devices,users/models.py;users/iam_security.py,iam/sessions,critical,MFA device trust and revocation
+superseded_reference_only,iam,roles/policies,users/permissions.py;users/auth_policy.py,iam/policies,critical,admin-client-web-onboarding audience
+superseded_reference_only,iam,onboarding,communications/onboarding_invitations.py;communications/onboarding_lifecycle.py,iam/onboarding,high,hashed invite and approval transitions
+superseded_reference_only,organizations,foundation,organization/models.py;organization/services/foundation.py,organizations/foundation,high,exactly one Foundation
+superseded_reference_only,organizations,branches/cbos,organization/api/branches.py;organization/api/cbos.py,organizations/structure,high,scoped management
+superseded_reference_only,organizations,membership,organization/services/membership.py;organization/models.py,organizations/memberships,critical,active CBO membership and Group optional
+superseded_reference_only,organizations,leadership,organization/api/roles.py;organization/models.py,organizations/leadership,critical,assigned scoped authority and audit
+superseded_reference_only,finance,wallets,wallets/models.py;wallets/api/profile.py,finance/wallets,critical,scope-sensitive balances and PIN checks
+superseded_reference_only,finance,ledger,wallets/services/ledger.py;wallets/models.py,finance/ledger,critical,atomic movements exact amount and immutability
+superseded_reference_only,finance,payments/registration,wallets/services/registration.py;wallets/providers/daraja.py,finance/payments,critical,provider evidence settlement and referral
+superseded_reference_only,finance,withdrawals,wallets/services/withdrawals.py;wallets/api/withdrawals.py,finance/withdrawals,critical,reservations retries and provider callbacks
+superseded_reference_only,finance,merry-go-round,finance/api/mgr.py;finance/services/mgr.py,finance/merry_go_round,critical,50-25-25 allocation and eligibility
+superseded_reference_only,finance,savings/fixed deposits,finance/api/savings.py;finance/services/fixed_deposits.py,finance/savings,high,interest and account lifecycle
+superseded_reference_only,finance,loans,finance/api/loans.py;finance/services/loans.py,finance/loans,critical,repayment installments and approval
+superseded_reference_only,notifications,inbox/preferences,communications/models.py;communications/api.py,notifications/inbox,medium,privacy audience and recipient isolation
+superseded_reference_only,notifications,email/delivery,core/notification_email.py;core/email_backends.py,notifications/delivery,high,fail-closed sensitive message delivery
+superseded_reference_only,communications,announcements,communications/models.py;communications/api.py,communications/announcements,medium,read receipts and organizational scope
+superseded_reference_only,communications,meetings/messages,communications/models.py;communications/api.py,communications/messaging,medium,recipient and membership checks
+superseded_reference_only,support,categories,helpdesk/models.py;helpdesk/api/user.py,support/categories,low,first internal read-only parity pilot
+superseded_reference_only,support,tickets,helpdesk/models.py;helpdesk/api/user.py,support/tickets,high,submitter and assignee scope
+superseded_reference_only,support,admin/escalations,helpdesk/api/admin.py;helpdesk/escalation.py,support/escalations,high,SLA escalation and audit
+superseded_reference_only,analytics,dashboard,analytics/api.py;analytics/schemas.py,analytics/dashboard,medium,super-admin or foundation admin only
+superseded_reference_only,analytics,recent logins,analytics/api.py;users/models.py,analytics/security,high,sensitive login/IP history
+superseded_reference_only,platform,api-contract,api/api.py;api/mobile_contract.py,api/contracts,high,route and OpenAPI compatibility
+superseded_reference_only,platform,background workers,core/celery.py;helpdesk/management/commands/process_helpdesk_tasks.py,infrastructure/workers,medium,Celery retries and scheduled processing
+superseded_reference_only,platform,consent/legal,users/consent.py;users/legal_documents.py,iam/consent,critical,Sanity legal signing asset encryption and evidence

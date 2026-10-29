@@ -68,14 +68,11 @@ def test_unknown_or_unsafe_feature_rejected(
 def test_duplicate_layers_rejected(tmp_path: Path, catalog: Path) -> None:
     with pytest.raises(ValueError, match="unique"):
         plan_feature(
-            "finance", "wallets", ("service", "service"),
-            repo_root=tmp_path, catalog_path=catalog
+            "finance", "wallets", ("service", "service"), repo_root=tmp_path, catalog_path=catalog
         )
 
 
-def test_manual_file_collision_is_not_overwritten(
-    tmp_path: Path, catalog: Path
-) -> None:
+def test_manual_file_collision_is_not_overwritten(tmp_path: Path, catalog: Path) -> None:
     files = plan_feature("finance", "loans", repo_root=tmp_path, catalog_path=catalog)
     target = next(path for path in files if path.name == "schemas.py")
     target.parent.mkdir(parents=True)
