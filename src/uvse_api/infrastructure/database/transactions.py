@@ -1,6 +1,6 @@
 """One caller-owned transaction for command state, audit, outbox and deduplication."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 from sqlalchemy import Engine
@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 
 @contextmanager
-def unit_of_work(engine: Engine) -> Iterator[Session]:
+def unit_of_work(engine: Engine) -> Generator[Session]:
     with Session(engine, expire_on_commit=False) as session, session.begin():
         yield session
 

@@ -98,19 +98,20 @@ def claim_events(
             event.last_error_code = "attempts_exhausted"
             continue
         expires_at = _clock(session, now) + timedelta(seconds=lease_seconds)
+        lease_token = uuid4()
         event.status = "leased"
         event.attempts += 1
-        event.lease_token = uuid4()
+        event.lease_token = lease_token
         event.leased_until = expires_at
         leases.append(
             EventLease(
                 event.id,
-                event.lease_token,
+                lease_token,
                 event.event_type,
                 event.resource_type,
                 event.resource_id,
                 event.attempts,
-                event.leased_until,
+                expires_at,
             )
         )
     session.flush()

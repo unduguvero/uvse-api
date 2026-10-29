@@ -32,15 +32,17 @@ jobs:
           python-version: "3.13"
       - name: Install
         run: uv sync --locked --group dev
-      - name: Lint
+      - name: Ruff including explicit UP052 preview
         run: uv run ruff check .
       - name: Format
         run: uv run ruff format --check .
-      - name: Type check
+      - name: Strict mypy
         run: uv run mypy src/
+      - name: Pyright and deprecated API diagnostics
+        run: uv run pyright
       - name: Domain import boundaries
         run: uv run python scripts/check_architecture.py
-      - name: Unit and PostgreSQL foundation tests
+      - name: Warning-strict unit, policy and PostgreSQL tests
         run: uv run pytest -q
         env:
           UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test

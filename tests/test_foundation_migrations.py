@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from conftest import checked_test_url, migrate, migration_config
+from psycopg import Error
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
 
@@ -136,4 +137,5 @@ def test_outbox_rejects_missing_audit_and_invalid_lifecycle(pg_engine: Engine) -
                         "token": lease_token,
                     },
                 )
+        assert isinstance(failure.value.orig, Error)
         assert failure.value.orig.sqlstate == sqlstate

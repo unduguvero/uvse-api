@@ -7,13 +7,14 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from pydantic import JsonValue
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 NOW = datetime(2026, 10, 29, 12, tzinfo=UTC)
 
 
-def effect(session: Session) -> dict[str, str]:
+def effect(session: Session) -> dict[str, JsonValue]:
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -85,7 +86,7 @@ def test_idempotent_command_replays_and_conflicting_payload_is_rejected(pg_engin
 
     principal = uuid4()
 
-    def run(payload: dict[str, str]) -> StoredResult:
+    def run(payload: dict[str, JsonValue]) -> StoredResult:
         with Session(pg_engine) as session, session.begin():
             return execute_once(
                 session,
@@ -283,7 +284,7 @@ def test_reclaimed_lease_uses_database_attempts_instead_of_cached_model(pg_engin
     with Session(pg_engine, expire_on_commit=False) as cached:
         with cached.begin():
             result = effect(cached)
-            remembered = cached.query(OutboxEvent).one()
+            remembered = cached.scalars(select(OutboxEvent)).one()
             assert remembered.attempts == 0
         with Session(pg_engine) as worker, worker.begin():
             claim_events(worker, now=NOW, lease_seconds=1)

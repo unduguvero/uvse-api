@@ -38,13 +38,14 @@ def test_old_pilot_environment_cannot_restore_probe(
         get_settings.cache_clear()
 
 
-def test_obsolete_settings_are_ignored() -> None:
+def test_obsolete_settings_are_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)  # No .env file; retain the public typed Settings constructor.
     obsolete = {
         "support_pilot_enabled": True,
         "support_pilot_key": "obsolete-key",
         "legacy_read_only_database_url": "sqlite+pysqlite://",
     }
-    settings = Settings(_env_file=None, **obsolete)
+    settings = Settings(**obsolete)
     assert obsolete.keys().isdisjoint(settings.model_dump())
 
 

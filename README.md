@@ -56,9 +56,17 @@ The current HTTP surface is:
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src/
+uv run pyright
 uv run python scripts/check_architecture.py
 uv run pytest -q
 ```
+
+The [development policy](AGENTS.md#python-modernization-and-deprecation-policy)
+keeps Python 3.13 typing, Pydantic v2 and SQLAlchemy 2.x conventions current.
+Ruff enables only explicitly selected preview rules (currently UP052), Pyright
+reports deprecated APIs as errors, and pytest treats deprecation/future warnings
+as errors. Strict mypy remains enabled. Sync the locked dev environment before
+using the repository's VS Code settings so editor and CI tools agree.
 
 Unit and runtime tests run without external services. PostgreSQL integration
 tests require `UVSE_TEST_DATABASE_URL` pointing to a disposable **localhost**
