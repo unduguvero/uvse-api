@@ -42,6 +42,14 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_audit_record",
         "uvse_outbox",
         "uvse_idempotency_record",
+        "uvse_identity",
+        "uvse_password_credential",
+        "uvse_platform_grant",
+        "uvse_bootstrap_reservation",
+        "uvse_organization",
+        "uvse_admin_assignment",
+        "uvse_membership",
+        "uvse_session",
     }
     with pg_engine.begin() as connection:
         config = migration_config()
@@ -58,6 +66,60 @@ def test_deliberate_migration_downgrade_and_upgrade(pg_engine: Engine) -> None:
     assert set(inspect(pg_engine).get_table_names()) == {"alembic_version"}
     migrate(pg_engine)
     assert "uvse_audit_record" in inspect(pg_engine).get_table_names()
+
+
+@pytest.mark.postgres
+def test_upgrade_from_foundation_preserves_existing_evidence_and_replays(pg_engine: Engine) -> None:
+    audit_id, event_id, replay_id, resource_id = (uuid4() for _ in range(4))
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0001_foundation")
+        connection.execute(
+            text(
+                "INSERT INTO uvse_audit_record "
+                "(id,actor_type,action,resource_type,request_id,outcome,details) "
+                "VALUES (:id,'system','foundation.seeded','identity',:request,'success','{}')"
+            ),
+            {"id": audit_id, "request": uuid4()},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_outbox (id,audit_record_id,event_type,resource_type,resource_id) "
+                "VALUES (:id,:audit,'foundation.seeded','identity',:resource)"
+            ),
+            {"id": event_id, "audit": audit_id, "resource": resource_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_idempotency_record "
+                "(id,principal_id,operation,key_digest,fingerprint,status_code,response) "
+                "VALUES (:id,:principal,'foundation.command',:digest,:fingerprint,200,'{\"state\":\"preserved\"}')"
+            ),
+            {
+                "id": replay_id,
+                "principal": resource_id,
+                "digest": "a" * 64,
+                "fingerprint": "b" * 64,
+            },
+        )
+        command.upgrade(config, "head")
+        command.check(config)
+        assert (
+            connection.scalar(
+                text("SELECT action FROM uvse_audit_record WHERE id=:id"), {"id": audit_id}
+            )
+            == "foundation.seeded"
+        )
+        assert (
+            connection.scalar(
+                text("SELECT audit_record_id FROM uvse_outbox WHERE id=:id"), {"id": event_id}
+            )
+            == audit_id
+        )
+        assert connection.scalar(
+            text("SELECT response FROM uvse_idempotency_record WHERE id=:id"), {"id": replay_id}
+        ) == {"state": "preserved"}
 
 
 @pytest.mark.postgres

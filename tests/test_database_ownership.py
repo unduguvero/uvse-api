@@ -10,9 +10,21 @@ from uvse_api.infrastructure.database.ownership import (
 )
 
 
-def test_default_manifest_owns_only_independent_foundation_tables() -> None:
+def test_default_manifest_owns_only_independent_owned_tables() -> None:
     assert owned_table_names() == frozenset(
-        {"uvse_audit_record", "uvse_outbox", "uvse_idempotency_record"}
+        {
+            "uvse_audit_record",
+            "uvse_outbox",
+            "uvse_idempotency_record",
+            "uvse_identity",
+            "uvse_password_credential",
+            "uvse_platform_grant",
+            "uvse_bootstrap_reservation",
+            "uvse_organization",
+            "uvse_admin_assignment",
+            "uvse_membership",
+            "uvse_session",
+        }
     )
     assert not table_name_in_scope("helpdesk_ticketcategory", "table", frozenset())
     assert not table_name_in_scope("users_customuser", "table", frozenset())

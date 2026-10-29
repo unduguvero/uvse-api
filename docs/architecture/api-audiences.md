@@ -1,6 +1,6 @@
 # Product audiences and restricted session purpose
 
-**Phase 1 status:** typed contracts and deny-by-default dependencies. No operational IAM provider or user-facing onboarding/login business routes are installed. [ADR 001](decisions-independent-platform.md) replaces earlier Django audience policy.
+**Phase 2 status:** typed contracts, deny-by-default dependencies, persisted restricted session primitives and a database-backed selected-authority policy. No HTTP IAM provider or user-facing onboarding/login business routes are installed. [ADR 001](decisions-independent-platform.md) replaces earlier Django audience policy. See [organization and identity foundations](organization-identity.md).
 
 | Application | Product audience | Platform |
 | --- | --- | --- |
@@ -19,4 +19,6 @@
 
 Do not trust `X-Role`, `X-Audience`, app names, client-supplied workspace IDs or frontend routes. Admin scope must be revalidated for each action; a selected workspace is a preference, not a grant. No KYC state is a permission input. Returning sessions require current mandatory security/readiness checks and live assignment eligibility.
 
-The old Web/Onboarding audience values are intentionally removed. Existing Django-derived mobile/web consumers require replacement contracts; no compatibility decoder, proxy, shared signing key or legacy audience fallback is permitted. Production token/session lifecycle, refresh rotation/reuse detection, TOTP login, secure web BFF cookies/CSRF and route-level policies remain later-phase work.
+The internal Phase 2 provider resolves selected assignment, membership or platform grant from the persisted session and rechecks identity security version, lifecycle, expiry, actor binding, live hierarchy and permission. Restricted onboarding proofs are random opaque secrets; only SHA-256 digests are stored. There is no production business-session issuer or fabricated MFA evidence. The application factory does not install these internal providers before the real journey/transport policies exist.
+
+The old Web/Onboarding audience values are intentionally removed. Existing Django-derived mobile/web consumers require replacement contracts; no compatibility decoder, proxy, shared signing key or legacy audience fallback is permitted. Complete production session lifecycle, refresh rotation/reuse detection, TOTP login, secure web BFF cookies/CSRF and route-level policies remain later-phase work.

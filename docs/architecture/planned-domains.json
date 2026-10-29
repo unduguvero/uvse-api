@@ -94,7 +94,7 @@
           "status": "planned"
         }
       ],
-      "contract_status": "actor/audience/purpose and pure onboarding readiness/summary/confirmation contracts; operational journeys remain planned"
+      "contract_status": "Phase 2 identity/credential/bootstrap/restricted-session persistence and selected-authority policy tested internally; HTTP providers and full journeys remain planned"
     },
     {
       "slug": "organizations",
@@ -145,7 +145,8 @@
           "id": "documents",
           "status": "planned"
         }
-      ]
+      ],
+      "contract_status": "Phase 2 typed hierarchy, pending membership/admin-assignment provisioning, revocation and live scope authority tested internally; HTTP routes and activation remain planned"
     },
     {
       "slug": "finance",

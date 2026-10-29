@@ -2,10 +2,10 @@
 
 One independently deployable FastAPI backend owns the new UVSE platform. [ADR 001](decisions-independent-platform.md) governs architecture and product policy; historical Django source may inform business concepts but supplies no runtime authority or database access.
 
-| Domain | Ownership | Phase 1 boundary |
+| Domain | Ownership | Implemented boundary |
 | --- | --- | --- |
-| IAM | identities, credentials, sessions, audience/purpose, permissions, invitations, onboarding, email verification, TOTP, recovery and standalone Wallet PIN | Typed actor/authorization and canonical onboarding policy contracts; no operational provider or journey |
-| Organizations | Foundation → Branch → CBO → optional Group → Member; memberships, role/scope assignments and leadership lifecycle | Planned |
+| IAM | identities, credentials, sessions, audience/purpose, permissions, invitations, onboarding, email verification, TOTP, recovery and standalone Wallet PIN | Canonical contracts plus identity/Argon2id/session persistence, pending one-time bootstrap and selected-authority policy; no installed HTTP provider or complete journey |
+| Organizations | Foundation → Branch → CBO → optional Group → Member; memberships, role/scope assignments and leadership lifecycle | Typed hierarchy, pending provisioning/revocation, scoped authority and PostgreSQL constraints; public routes/activation remain planned |
 | Finance | wallets, exact-value ledger, payments and reconciliation | Planned and deferred; no ownership or implementation dependency for mandatory Wallet PIN |
 | Compliance | effective legal publication, immutable consent evidence, privacy/retention, optional KYC metadata, private document access and reviewer decisions | Planned; KYC is informational, never an access gate |
 | Audit | immutable business/security event evidence, redaction, scoped inspection/export | Phase 1 persistence foundation; inspection/export operations planned |

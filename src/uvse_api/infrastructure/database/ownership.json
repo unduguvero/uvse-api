@@ -1,6 +1,18 @@
 {
   "schema_version": 2,
   "new_table_prefix": "uvse_",
-  "fastapi_owned_tables": ["uvse_audit_record", "uvse_outbox", "uvse_idempotency_record"],
+  "fastapi_owned_tables": [
+    "uvse_audit_record",
+    "uvse_outbox",
+    "uvse_idempotency_record",
+    "uvse_identity",
+    "uvse_password_credential",
+    "uvse_platform_grant",
+    "uvse_bootstrap_reservation",
+    "uvse_organization",
+    "uvse_admin_assignment",
+    "uvse_membership",
+    "uvse_session"
+  ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

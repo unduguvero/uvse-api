@@ -2,15 +2,15 @@
 
 Independent FastAPI backend foundation for **Undugu Vero Social Ecosystem**.
 
-Phase 1 establishes API-owned persistence, typed authorization contracts, and a
-planned domain structure. The service uses its own database, configuration, and
+Phases 1–2 establish API-owned persistence, typed authorization contracts, and
+organization/identity/security foundations. The service uses its own database, configuration, and
 migrations. Historical Django code is reference material only; the runtime has
 no Django token decoder, session reader, database adapter, or support parity probe.
 
-IAM, Organizations, Finance, Notifications, Communications, Support, and Analytics
-remain planned domains. Login, onboarding, membership, payments, and other
-business operations are not implemented yet. Domain catalog entries describe
-architecture, not available product features.
+IAM and Organizations have tested internal persistence/services; their public
+routes and complete journeys remain planned. Finance, delivery providers,
+Communications, Support and Analytics are not operational. Domain catalog status
+describes HTTP activation, not the existence of internal models.
 
 ## Foundation
 
@@ -18,6 +18,8 @@ architecture, not available product features.
 - SQLAlchemy 2.x sessions and Alembic migrations over API-owned metadata.
 - `uvse_audit_record`, `uvse_outbox`, and `uvse_idempotency_record` as persistence foundations.
 - Server-declared audience contracts and fail-closed authorization interfaces.
+- Typed organization hierarchy, separate memberships/admin assignments/platform grants,
+  Argon2id credentials, permanent first-admin reservation and opaque session storage.
 - Redis and Celery bootstrap, health endpoints, domain import checks, and CI.
 
 The outbox provides durable storage and claim leasing for future dispatchers;
@@ -26,6 +28,9 @@ future work.
 
 See [foundation storage operations](docs/operations/foundation-storage.md) for
 transaction ownership, replay limits, lease fencing, audit privileges and test isolation.
+See [organization/identity architecture](docs/architecture/organization-identity.md)
+and the [first-admin runbook](docs/operations/first-admin-bootstrap.md) for the
+Phase 2 boundary. Bootstrap creates pending records and grants no business access.
 
 ## Local development
 
@@ -39,7 +44,7 @@ uv run uvicorn uvse_api.main:app --reload --reload-dir src/uvse_api
 ```
 
 `DATABASE_URL` must point to this API's database. The example uses local PostgreSQL
-on port 5543 and Redis on port 6381. Alembic owns the foundation tables declared
+on port 5543 and Redis on port 6381. Alembic owns the reviewed tables declared
 in the [schema ownership manifest](src/uvse_api/infrastructure/database/ownership.json).
 Run migrations and autogeneration only against an API-owned database.
 
@@ -98,7 +103,7 @@ The [feature scaffolder](docs/architecture/scaffolding.md) previews files withou
 activating routes, registering jobs, or creating migrations:
 
 ```bash
-uv run python scripts/scaffold_feature.py iam identities --layers schemas,service,policies
+uv run python scripts/scaffold_feature.py notifications templates --layers schemas,service,policies
 # Review the preview before adding --write.
 ```
 

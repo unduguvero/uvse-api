@@ -14,9 +14,27 @@ Alembic revision `0001_foundation` introduces only:
 | `uvse_outbox` | durable asynchronous effect references | Transactional enqueue, leases/concurrent claiming, acknowledgement, retry/backoff and dead-letter primitives; provider dispatch/receipts/inbox remain later work |
 | `uvse_idempotency_record` | command retry/conflict evidence | Command owner supplies identity/action/key and authoritative outcome |
 
-These records do not implement identities, consent, invitations, profiles, sessions, PINs or onboarding activation. Foundation source/migration availability and actual database verification are reported separately in the increment's verification evidence. Email workers/providers, delivery callbacks and inbox/audit APIs are not implied by creating tables.
+These three Phase 1 records do not themselves implement identities or journeys. Phase 2 adds the owned tables below. Consent, invitations, profiles, PINs and onboarding activation remain later work. Email workers/providers, delivery callbacks and inbox/audit APIs are not implied by creating tables.
 
 Audit has PostgreSQL append-only enforcement for UPDATE, DELETE and TRUNCATE. A privileged schema owner can change/drop DDL and therefore override triggers; runtime credentials must not possess schema-owner authority. This mechanism is not external tamper-proof storage.
+
+## Phase 2 schema
+
+Revision `0002_organization_identity` adds `uvse_identity`, `uvse_password_credential`,
+`uvse_platform_grant`, `uvse_bootstrap_reservation`, `uvse_organization`,
+`uvse_admin_assignment`, `uvse_membership` and `uvse_session`. It preserves existing
+foundation data; tests check seeded 0001→head upgrade and metadata drift.
+
+Hierarchy/role-kind and optional Group→CBO relations use explicit composite FKs
+and CHECK constraints. Session authority bindings use composite user/authority FKs.
+Partial unique indexes deduplicate current assignments/memberships; membership
+NULL-group deduplication uses [NULLS NOT DISTINCT, introduced in PostgreSQL 15](https://www.postgresql.org/docs/release/15.0/). Local tests use 16.2;
+CI is configured for 17.
+
+Bootstrap reservation has a singleton key and UPDATE/DELETE/TRUNCATE rejection
+triggers, so revocation cannot reopen bootstrap. Downgrade deliberately removes
+Phase 2 state and those protections only on disposable test databases; it is not
+a production recovery procedure. See [bootstrap operations](../operations/first-admin-bootstrap.md).
 
 Audit and outbox data must exclude passwords, PINs/hashes, verification codes, TOTP seeds, recovery codes, invitation proofs, refresh/access tokens and KYC documents. Outbox payloads contain references; a future authorized delivery worker resolves the resources safely rather than retaining sensitive content in arbitrary payloads.
 

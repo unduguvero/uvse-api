@@ -6,6 +6,13 @@
 
 Phase 1 establishes an independent backend foundation: removal of Django runtime adapters/probes, Client/Admin audience and separate restricted-purpose contracts, canonical onboarding readiness/summary/confirmation policy, owned PostgreSQL audit/outbox/idempotency schema, migrations and focused architecture/database tests. It does not expose working signup/login/onboarding, deliver email or replace mobile/web transport. Record exact executed verification and remaining gaps in the local implementation progress artifact.
 
+Phase 2 implements organization hierarchy, separate memberships/administrator
+assignments, pending one-time platform bootstrap, identity/credential lifecycle,
+restricted session storage/revocation and a live selected-authority provider.
+These are internal foundations: HTTP providers/business issuers, activation,
+invitations, verification, real MFA/PIN and consumer integration remain unavailable.
+See [organization/identity architecture](../architecture/organization-identity.md).
+
 The original `_local/docs/audits/uvse-user-journeys-audit.md` remains unchanged. Its KYC restrictions, PIN deferral and quarantine advice are superseded. Historical source maps and pilot/signature/session documents are explicitly reference-only.
 
 ## Ordered delivery

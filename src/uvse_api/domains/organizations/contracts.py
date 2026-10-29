@@ -1,0 +1,85 @@
+"""Public organization authority; consumers never import its persistence models."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+
+class OrganizationKind(StrEnum):
+    FOUNDATION = "foundation"
+    BRANCH = "branch"
+    CBO = "cbo"
+    GROUP = "group"
+
+
+class ScopedRole(StrEnum):
+    FOUNDATION_ADMIN = "foundation_admin"
+    BRANCH_ADMIN = "branch_admin"
+    CBO_ADMIN = "cbo_admin"
+    GROUP_LEADER = "group_leader"
+
+
+@dataclass(frozen=True, slots=True)
+class OrganizationScope:
+    organization_id: UUID
+    foundation_id: UUID
+    ancestry: tuple[UUID, ...]
+    kind: OrganizationKind
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentSnapshot:
+    id: UUID
+    user_id: UUID
+    role: ScopedRole
+    scope: OrganizationScope
+
+
+@dataclass(frozen=True, slots=True)
+class MembershipSnapshot:
+    id: UUID
+    user_id: UUID
+    cbo_id: UUID
+    group_id: UUID | None
+    scope: OrganizationScope
+
+
+class OrganizationAuthority(Protocol):
+    def scope(self, organization_id: UUID) -> OrganizationScope | None: ...
+
+    def assignment(
+        self, assignment_id: UUID, user_id: UUID, *, now: datetime
+    ) -> AssignmentSnapshot | None: ...
+
+    def membership(
+        self, membership_id: UUID, user_id: UUID, *, now: datetime
+    ) -> MembershipSnapshot | None: ...
+
+
+_SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
+_MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
+_ADMIN_OPERATIONS = (
+    _SCOPED_READ
+    | _MEMBER_MANAGEMENT
+    | frozenset({"organizations.create", "audit.read", "kyc.review"})
+)
+
+
+def _delegation(roles: tuple[ScopedRole, ...]) -> frozenset[str]:
+    return frozenset(
+        f"assignments.{operation}.{role}" for role in roles for operation in ("grant", "revoke")
+    )
+
+
+ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
+    ScopedRole.FOUNDATION_ADMIN: _ADMIN_OPERATIONS | _delegation(tuple(ScopedRole)),
+    ScopedRole.BRANCH_ADMIN: _ADMIN_OPERATIONS
+    | _delegation((ScopedRole.CBO_ADMIN, ScopedRole.GROUP_LEADER)),
+    ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS | _delegation((ScopedRole.GROUP_LEADER,)),
+    ScopedRole.GROUP_LEADER: _SCOPED_READ | _MEMBER_MANAGEMENT,
+}
+PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values()) | frozenset(
+    {"platform.grants.manage"}
+)

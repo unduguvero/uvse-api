@@ -1,0 +1,457 @@
+"""Live hierarchy authority and authorized pending-only mutations.
+
+The caller owns commit/rollback and may compose these commands with idempotency.
+There is intentionally no assignment or membership activation operation here.
+"""
+
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.iam.contracts import (
+    Audience,
+    AuthenticatedActor,
+    AuthorizationBackend,
+    ResourceScope,
+    SessionPurpose,
+)
+from uvse_api.domains.organizations.contracts import (
+    AssignmentSnapshot,
+    MembershipSnapshot,
+    OrganizationKind,
+    OrganizationScope,
+    ScopedRole,
+)
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.outbox.service import enqueue
+
+_PARENT_KINDS: dict[OrganizationKind, OrganizationKind | None] = {
+    OrganizationKind.FOUNDATION: None,
+    OrganizationKind.BRANCH: OrganizationKind.FOUNDATION,
+    OrganizationKind.CBO: OrganizationKind.BRANCH,
+    OrganizationKind.GROUP: OrganizationKind.CBO,
+}
+_ROLE_KINDS = {
+    ScopedRole.FOUNDATION_ADMIN: OrganizationKind.FOUNDATION,
+    ScopedRole.BRANCH_ADMIN: OrganizationKind.BRANCH,
+    ScopedRole.CBO_ADMIN: OrganizationKind.CBO,
+    ScopedRole.GROUP_LEADER: OrganizationKind.GROUP,
+}
+
+
+class OrganizationDenied(PermissionError):
+    """Current actor cannot operate on the resolved resource scope."""
+
+
+class OrganizationInvalid(ValueError):
+    """Invalid or unavailable hierarchy/resource; no mutation was performed."""
+
+
+def _aware(now: datetime) -> datetime:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("A timezone-aware clock is required")
+    return now
+
+
+def _clock(session: Session) -> datetime:
+    clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    return clock
+
+
+def _scope(
+    session: Session, organization_id: UUID, *, lock: bool = False
+) -> OrganizationScope | None:
+    ancestry: list[UUID] = []
+    expected_kind: OrganizationKind | None = None
+    own_kind: OrganizationKind | None = None
+    current_id: UUID | None = organization_id
+    while current_id is not None and len(ancestry) < 4:
+        statement = (
+            select(Organization)
+            .where(Organization.id == current_id)
+            .execution_options(populate_existing=True)
+        )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        row = session.scalar(statement)
+        if row is None or row.state != "active" or row.id in ancestry:
+            return None
+        kind = OrganizationKind(row.kind)
+        if expected_kind is not None and kind != expected_kind:
+            return None
+        if own_kind is None:
+            own_kind = kind
+        ancestry.append(row.id)
+        expected_kind = _PARENT_KINDS[kind]
+        if kind is OrganizationKind.FOUNDATION:
+            if row.parent_id is not None or own_kind is None:
+                return None
+            return OrganizationScope(organization_id, row.id, tuple(ancestry), own_kind)
+        if row.parent_id is None:
+            return None
+        current_id = row.parent_id
+    return None
+
+
+class SqlOrganizationAuthority:
+    """Read current database state, including each ancestor; never trust cached ORM rows."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def scope(self, organization_id: UUID) -> OrganizationScope | None:
+        return _scope(self.session, organization_id)
+
+    def assignment(
+        self, assignment_id: UUID, user_id: UUID, *, now: datetime
+    ) -> AssignmentSnapshot | None:
+        clock = _aware(now)
+        row = self.session.scalar(
+            select(AdminAssignment)
+            .where(
+                AdminAssignment.id == assignment_id,
+                AdminAssignment.user_id == user_id,
+                AdminAssignment.state == "active",
+                AdminAssignment.starts_at <= clock,
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > clock),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            return None
+        scope = self.scope(row.organization_id)
+        role = ScopedRole(row.role)
+        if scope is None or scope.kind != _ROLE_KINDS[role]:
+            return None
+        return AssignmentSnapshot(row.id, row.user_id, role, scope)
+
+    def membership(
+        self, membership_id: UUID, user_id: UUID, *, now: datetime
+    ) -> MembershipSnapshot | None:
+        clock = _aware(now)
+        row = self.session.scalar(
+            select(Membership)
+            .where(
+                Membership.id == membership_id,
+                Membership.user_id == user_id,
+                Membership.state == "active",
+                Membership.starts_at <= clock,
+                or_(Membership.expires_at.is_(None), Membership.expires_at > clock),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            return None
+        scope = self.scope(row.group_id or row.cbo_id)
+        if scope is None or row.cbo_id not in scope.ancestry:
+            return None
+        return MembershipSnapshot(row.id, row.user_id, row.cbo_id, row.group_id, scope)
+
+
+def _authorize(
+    session: Session,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    action: str,
+    scope: OrganizationScope | None,
+) -> None:
+    if (
+        actor.audience != Audience.ADMIN
+        or actor.purpose != SessionPurpose.BUSINESS
+        or actor.expires_at <= _clock(session)
+    ):
+        raise OrganizationDenied("Current Admin business session required")
+    resource = ResourceScope(
+        resource_type="organization",
+        resource_id=scope.organization_id if scope else None,
+        organization_id=scope.organization_id if scope else None,
+        tenant_id=scope.foundation_id if scope else None,
+    )
+    if not authorizer.authorize(actor, action, resource):
+        raise OrganizationDenied("Permission denied")
+
+
+def _required_scope(session: Session, organization_id: UUID) -> OrganizationScope:
+    scope = _scope(session, organization_id, lock=True)
+    if scope is None:
+        raise OrganizationInvalid("Organization scope is unavailable")
+    return scope
+
+
+def _effects(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    request_id: UUID,
+    action: str,
+    event_type: str,
+    resource_type: str,
+    resource_id: UUID,
+    scope_id: UUID,
+    state: str,
+    version: int = 1,
+) -> None:
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor.user_id,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        scope_id=scope_id,
+        request_id=request_id,
+        outcome="success",
+        details={"state": state, "version": version},
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=event_type,
+        resource_type=resource_type,
+        resource_id=resource_id,
+    )
+
+
+def create_organization(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    kind: OrganizationKind,
+    name: str,
+    parent_id: UUID | None = None,
+) -> Organization:
+    require_transaction(session)
+    name = name.strip()
+    if not name or len(name) > 160:
+        raise OrganizationInvalid("Organization name must contain 1 to 160 characters")
+    parent_kind = _PARENT_KINDS[kind]
+    scope: OrganizationScope | None = None
+    if parent_kind is None:
+        if parent_id is not None:
+            raise OrganizationInvalid("Foundation cannot have a parent")
+    else:
+        if parent_id is None:
+            raise OrganizationInvalid("Parent organization required")
+        scope = _required_scope(session, parent_id)
+        if scope.kind != parent_kind:
+            raise OrganizationInvalid("Incorrect parent organization kind")
+    _authorize(session, actor, authorizer, "organizations.create", scope)
+    row = Organization(
+        kind=kind.value,
+        name=name,
+        parent_id=parent_id,
+        parent_kind=parent_kind.value if parent_kind else None,
+    )
+    session.add(row)
+    session.flush()
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action="organizations.create",
+        event_type="organization.created",
+        resource_type="organization",
+        resource_id=row.id,
+        scope_id=row.id,
+        state=row.state,
+    )
+    return row
+
+
+def _validity(starts_at: datetime | None, expires_at: datetime | None) -> None:
+    if starts_at is not None:
+        _aware(starts_at)
+    if expires_at is not None:
+        _aware(expires_at)
+    if starts_at is not None and expires_at is not None and expires_at <= starts_at:
+        raise OrganizationInvalid("Expiry must follow assignment start")
+
+
+def provision_assignment(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    user_id: UUID,
+    organization_id: UUID,
+    role: ScopedRole,
+    starts_at: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> AdminAssignment:
+    require_transaction(session)
+    scope = _required_scope(session, organization_id)
+    if scope.kind != _ROLE_KINDS[role]:
+        raise OrganizationInvalid("Role does not match organization kind")
+    _authorize(session, actor, authorizer, f"assignments.grant.{role}", scope)
+    start = starts_at if starts_at is not None else _clock(session)
+    _validity(start, expires_at)
+    row = AdminAssignment(
+        user_id=user_id,
+        organization_id=organization_id,
+        scope_kind=scope.kind.value,
+        role=role.value,
+        state="pending",
+        starts_at=start,
+        expires_at=expires_at,
+    )
+    # INSERT can wait on a target identity FK or a concurrent unique row.
+    # Revalidate afterward; a caught denial must not commit the inserted row.
+    with session.begin_nested():
+        session.add(row)
+        session.flush()
+        _authorize(session, actor, authorizer, f"assignments.grant.{role}", scope)
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action=f"assignments.grant.{role}",
+            event_type="assignment.provisioned",
+            resource_type="admin_assignment",
+            resource_id=row.id,
+            scope_id=organization_id,
+            state="pending",
+        )
+    return row
+
+
+def provision_membership(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    user_id: UUID,
+    cbo_id: UUID,
+    group_id: UUID | None = None,
+    starts_at: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> Membership:
+    require_transaction(session)
+    scope = _required_scope(session, group_id or cbo_id)
+    if group_id is None:
+        if scope.kind is not OrganizationKind.CBO:
+            raise OrganizationInvalid("Membership requires a CBO")
+    elif (
+        scope.kind is not OrganizationKind.GROUP
+        or len(scope.ancestry) < 2
+        or scope.ancestry[1] != cbo_id
+    ):
+        raise OrganizationInvalid("Membership Group must belong to its CBO")
+    _authorize(session, actor, authorizer, "memberships.manage", scope)
+    start = starts_at if starts_at is not None else _clock(session)
+    _validity(start, expires_at)
+    row = Membership(
+        user_id=user_id,
+        cbo_id=cbo_id,
+        group_id=group_id,
+        group_parent_id=cbo_id if group_id else None,
+        state="pending",
+        starts_at=start,
+        expires_at=expires_at,
+    )
+    # INSERT can wait on a target identity FK or a concurrent unique row.
+    # Revalidate afterward; a caught denial must not commit the inserted row.
+    with session.begin_nested():
+        session.add(row)
+        session.flush()
+        _authorize(session, actor, authorizer, "memberships.manage", scope)
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="memberships.manage",
+            event_type="membership.provisioned",
+            resource_type="membership",
+            resource_id=row.id,
+            scope_id=scope.organization_id,
+            state="pending",
+        )
+    return row
+
+
+def revoke_assignment(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    assignment_id: UUID,
+) -> AdminAssignment:
+    require_transaction(session)
+    row = session.scalar(
+        select(AdminAssignment)
+        .where(AdminAssignment.id == assignment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise OrganizationInvalid("Assignment unavailable")
+    scope = _required_scope(session, row.organization_id)
+    action = f"assignments.revoke.{row.role}"
+    _authorize(session, actor, authorizer, action, scope)
+    if row.state != "revoked":
+        clock = _clock(session)  # Sample before changing state: queries may autoflush.
+        row.state = "revoked"
+        row.revoked_at = clock
+        row.version += 1
+        session.flush()
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action=action,
+            event_type="assignment.revoked",
+            resource_type="admin_assignment",
+            resource_id=row.id,
+            scope_id=scope.organization_id,
+            state="revoked",
+            version=row.version,
+        )
+    return row
+
+
+def revoke_membership(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    membership_id: UUID,
+) -> Membership:
+    require_transaction(session)
+    row = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise OrganizationInvalid("Membership unavailable")
+    scope = _required_scope(session, row.group_id or row.cbo_id)
+    _authorize(session, actor, authorizer, "memberships.manage", scope)
+    if row.state != "revoked":
+        clock = _clock(session)  # Sample before changing state: queries may autoflush.
+        row.state = "revoked"
+        row.revoked_at = clock
+        row.version += 1
+        session.flush()
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="memberships.manage",
+            event_type="membership.revoked",
+            resource_type="membership",
+            resource_id=row.id,
+            scope_id=scope.organization_id,
+            state="revoked",
+            version=row.version,
+        )
+    return row

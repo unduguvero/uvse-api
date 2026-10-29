@@ -3,7 +3,7 @@
 `docs/architecture/planned-domains.json` is design/scaffolding input. `src/uvse_api/domains/registry.py` controls actual runtime route activation. Neither entry nor generated skeleton means a capability works.
 
 ```sh
-uv run python scripts/scaffold_feature.py iam identities
+uv run python scripts/scaffold_feature.py notifications templates
 uv run python scripts/scaffold_feature.py finance wallets --layers schemas,service,repository
 ```
 
@@ -12,7 +12,7 @@ Available layers: `router,schemas,models,service,repository,contracts,policies,e
 After reviewing the preview, write selected new skeletons explicitly:
 
 ```sh
-uv run python scripts/scaffold_feature.py iam identities --layers schemas,service,policies --write
+uv run python scripts/scaffold_feature.py notifications templates --layers schemas,service,policies --write
 ```
 
 The generator validates catalog membership and safe identifiers, refuses existing features/overwrites, and creates only selected files plus package/README files. It does not activate routes, claim tables, register tasks or configure providers. All new persistence and contracts must follow [ADR 001](decisions-independent-platform.md); Django handovers, compatibility routes and gateway fallbacks are prohibited.

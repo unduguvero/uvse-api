@@ -35,8 +35,9 @@ src/uvse_api/
       policies/                  # current action/resource authority
       grants/                    # separate privileged platform grants
     organizations/
-      foundation/ branches/ cbos/ groups/
-      memberships/ leadership/   # explicit assignment lifecycle and live scope
+      contracts.py               # public scopes/snapshots, roles and permissions
+      models.py                  # typed hierarchy, memberships and admin assignments
+      service.py                 # current scope, pending provision and revocation
     compliance/
       legal_documents/ consent/  # effective publication and immutable acceptance
       kyc/                       # private assets, metadata and informational review
