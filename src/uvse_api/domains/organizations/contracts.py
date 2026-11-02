@@ -27,6 +27,7 @@ class OrganizationScope:
     foundation_id: UUID
     ancestry: tuple[UUID, ...]
     kind: OrganizationKind
+    name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,10 +48,10 @@ class MembershipSnapshot:
 
 
 class OrganizationAuthority(Protocol):
-    def scope(self, organization_id: UUID) -> OrganizationScope | None: ...
+    def scope(self, organization_id: UUID, *, lock: bool = False) -> OrganizationScope | None: ...
 
     def assignment(
-        self, assignment_id: UUID, user_id: UUID, *, now: datetime
+        self, assignment_id: UUID, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> AssignmentSnapshot | None: ...
 
     def membership(
@@ -83,3 +84,36 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
 PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values()) | frozenset(
     {"platform.grants.manage"}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementSnapshot:
+    id: UUID
+    placement_type: str
+    organization_id: UUID
+
+
+class InvitationPlacementAuthority(Protocol):
+    """A trusted proof-bound invitation provider, never client-constructed authority."""
+
+    def authorize_placement(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> bool: ...
+
+
+class OrganizationEnrollment(Protocol):
+    def enroll(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: InvitationPlacementAuthority,
+        request_id: UUID,
+    ) -> PlacementSnapshot: ...

@@ -30,7 +30,7 @@
     {
       "slug": "iam",
       "label": "Identity and access management",
-      "registry_status": "planned",
+      "registry_status": "partial",
       "features": [
         {
           "id": "identities",
@@ -94,7 +94,7 @@
           "status": "planned"
         }
       ],
-      "contract_status": "Phase 2 identity/credential/bootstrap/restricted-session persistence and selected-authority policy tested internally; HTTP providers and full journeys remain planned"
+      "contract_status": "Phase 3 invitation/signup/consent/email-verification and restricted continuation HTTP implemented; profile/MFA/PIN/activation/business login remain planned"
     },
     {
       "slug": "organizations",
@@ -227,7 +227,7 @@
     {
       "slug": "notifications",
       "label": "Notifications and delivery",
-      "registry_status": "planned",
+      "registry_status": "partial",
       "features": [
         {
           "id": "inbox",
@@ -266,7 +266,8 @@
           "status": "planned"
         }
       ],
-      "foundation_status": "Phase 1 transactional outbox enqueue, concurrent leases, acknowledgement, retry/backoff and dead-letter primitives; actual provider dispatcher/receipts/inbox remain planned"
+      "foundation_status": "Phase 1 transactional outbox enqueue, concurrent leases, acknowledgement, retry/backoff and dead-letter primitives; actual provider dispatcher/receipts/inbox remain planned",
+      "contract_status": "Phase 3 encrypted email queue, fenced worker/local sink/TLS SMTP acceptance; final receipts/inbox/preferences planned"
     },
     {
       "slug": "communications",
@@ -372,7 +373,7 @@
     {
       "slug": "compliance",
       "label": "Legal, consent, optional KYC and privacy",
-      "registry_status": "planned",
+      "registry_status": "partial",
       "features": [
         {
           "id": "legal_documents",
@@ -399,7 +400,8 @@
           "id": "privacy",
           "status": "planned"
         }
-      ]
+      ],
+      "contract_status": "Phase 3 approved legal publication, immutable exact current consent; optional KYC/private document review planned"
     },
     {
       "slug": "audit",

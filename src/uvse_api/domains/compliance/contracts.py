@@ -1,0 +1,62 @@
+"""Public legal snapshots and transaction-bound consent policy."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+
+class LegalDocumentType(StrEnum):
+    PRIVACY_POLICY = "privacy_policy"
+    TERMS_OF_SERVICE = "terms_of_service"
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedLegalDocument:
+    id: UUID
+    document_type: LegalDocumentType
+    version: str
+    content_hash: str
+    title: str
+    content: str
+    published_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedLegalReference:
+    document_id: UUID
+    document_type: LegalDocumentType
+    version: str
+    content_hash: str
+    accepted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentSnapshot:
+    id: UUID
+    user_id: UUID
+    document_id: UUID
+    document_type: LegalDocumentType
+    version: str
+    content_hash: str
+    accepted_at: datetime
+
+
+class LegalPolicy(Protocol):
+    def current_documents(self) -> tuple[PublishedLegalDocument, ...]: ...
+
+    def record_consents(
+        self, user_id: UUID, acceptances: tuple[AcceptedLegalReference, ...], request_id: UUID
+    ) -> tuple[ConsentSnapshot, ...]: ...
+
+    def has_current_consent(self, user_id: UUID) -> bool: ...
+
+
+def get_legal_policy(session: Session) -> LegalPolicy:
+    """Bind the public provider to the caller's existing transaction/session."""
+    from uvse_api.domains.compliance.service import SqlLegalPolicy
+
+    return SqlLegalPolicy(session)

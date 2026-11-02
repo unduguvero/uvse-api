@@ -3,6 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +13,8 @@ class Settings(BaseSettings):
     environment: Literal["local", "test", "staging", "production"] = "local"
     database_url: str | None = None
     redis_url: str = "redis://127.0.0.1:6379/0"
+    proof_encryption_key: SecretStr | None = None
+    proof_integrity_key: SecretStr | None = None
 
 
 @lru_cache

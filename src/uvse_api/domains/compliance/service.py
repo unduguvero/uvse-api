@@ -1,0 +1,277 @@
+"""Serialized publication and immutable explicit consent in the caller's transaction.
+
+Only trusted registration/continuation code may supply the consent subject.
+This policy does not authenticate a user or activate an identity or grant.
+"""
+
+import hashlib
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.compliance.contracts import (
+    AcceptedLegalReference,
+    ConsentSnapshot,
+    LegalDocumentType,
+    PublishedLegalDocument,
+)
+from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
+from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.outbox.service import enqueue
+from uvse_api.infrastructure.safe_data import identifier
+
+_MAX_CONTENT_BYTES = 1048576
+
+
+def _publication_lock(session: Session, *, shared: bool) -> None:
+    statement = (
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended(:key, 0))"
+        if shared
+        else "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"
+    )
+    session.execute(text(statement), {"key": "uvse.legal.current"})
+
+
+def _clock(session: Session) -> datetime:
+    clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    return clock
+
+
+def _document(row: LegalDocument) -> PublishedLegalDocument:
+    return PublishedLegalDocument(
+        row.id,
+        LegalDocumentType(row.document_type),
+        row.version,
+        row.content_hash,
+        row.title,
+        row.content,
+        row.published_at,
+    )
+
+
+def _consent(row: ConsentEvidence) -> ConsentSnapshot:
+    return ConsentSnapshot(
+        row.id,
+        row.user_id,
+        row.document_id,
+        LegalDocumentType(row.document_type),
+        row.version,
+        row.content_hash,
+        row.accepted_at,
+    )
+
+
+def _current_rows(session: Session) -> tuple[LegalDocument, ...]:
+    rows = tuple(
+        session.scalars(
+            select(LegalDocument)
+            .join(
+                CurrentLegal,
+                (CurrentLegal.document_id == LegalDocument.id)
+                & (CurrentLegal.document_type == LegalDocument.document_type),
+            )
+            .order_by(LegalDocument.document_type)
+            .execution_options(populate_existing=True)
+        )
+    )
+    if len(rows) != 2 or {row.document_type for row in rows} != set(LegalDocumentType):
+        raise ValueError("legal_unavailable")
+    return rows
+
+
+def publish_document(
+    session: Session,
+    *,
+    document_type: LegalDocumentType,
+    version: str,
+    title: str,
+    content: str,
+    operator_id: UUID,
+    reason_code: str,
+    request_id: UUID,
+) -> PublishedLegalDocument:
+    """Trusted operator publication of supplied approved text; never an HTTP user command.
+
+    Identical current publications are safe retries. Reusing a historical version
+    cannot silently move the effective pointer back after a later publication.
+    """
+    require_transaction(session)
+    document_type = LegalDocumentType(document_type)
+    if not isinstance(operator_id, UUID):
+        raise ValueError("operator_required")
+    identifier(reason_code, limit=64)
+    version, title = version.strip(), title.strip()
+    try:
+        content_bytes = content.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("invalid_legal_document") from None
+    if (
+        not 1 <= len(version) <= 64
+        or not 1 <= len(title) <= 200
+        or not content.strip()
+        or len(content_bytes) > _MAX_CONTENT_BYTES
+    ):
+        raise ValueError("invalid_legal_document")
+    content_hash = hashlib.sha256(content_bytes).hexdigest()
+    _publication_lock(session, shared=False)
+    existing = session.scalar(
+        select(LegalDocument)
+        .where(LegalDocument.document_type == document_type, LegalDocument.version == version)
+        .execution_options(populate_existing=True)
+    )
+    pointer = session.get(CurrentLegal, document_type.value, populate_existing=True)
+    if existing is not None:
+        if (
+            existing.content_hash == content_hash
+            and existing.content == content
+            and existing.title == title
+            and pointer is not None
+            and pointer.document_id == existing.id
+        ):
+            return _document(existing)
+        raise ValueError("legal_version_conflict")
+    published_at = _clock(session)
+    with session.begin_nested():
+        row = LegalDocument(
+            document_type=document_type.value,
+            version=version,
+            content_hash=content_hash,
+            title=title,
+            content=content,
+            published_at=published_at,
+            operator_id=operator_id,
+            reason_code=reason_code,
+            request_id=request_id,
+        )
+        session.add(row)
+        session.flush()
+        if pointer is None:
+            session.add(CurrentLegal(document_type=document_type.value, document_id=row.id))
+        else:
+            pointer.document_id = row.id
+        session.flush()
+        audit = append_audit(
+            session,
+            actor_type="operator",
+            actor_id=operator_id,
+            action="legal.published",
+            resource_type="legal_document",
+            resource_id=row.id,
+            request_id=request_id,
+            outcome="success",
+            details={"state": "published", "reason_code": reason_code},
+        )
+        enqueue(
+            session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="legal_document",
+            resource_id=row.id,
+        )
+    return _document(row)
+
+
+class SqlLegalPolicy:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def current_documents(self) -> tuple[PublishedLegalDocument, ...]:
+        _publication_lock(self.session, shared=True)
+        return tuple(_document(row) for row in _current_rows(self.session))
+
+    def has_current_consent(self, user_id: UUID) -> bool:
+        _publication_lock(self.session, shared=True)
+        try:
+            document_ids = {row.id for row in _current_rows(self.session)}
+        except ValueError:
+            return False
+        accepted_ids = set(
+            self.session.scalars(
+                select(ConsentEvidence.document_id).where(
+                    ConsentEvidence.user_id == user_id,
+                    ConsentEvidence.document_id.in_(document_ids),
+                )
+            )
+        )
+        return accepted_ids == document_ids
+
+    def record_consents(
+        self, user_id: UUID, acceptances: tuple[AcceptedLegalReference, ...], request_id: UUID
+    ) -> tuple[ConsentSnapshot, ...]:
+        """Record exact explicit current references; repeated acceptance preserves evidence.
+
+        The calling IAM service must prove this subject and recheck any expiring
+        authentication/registration authority after waits before committing its command.
+        """
+        session = self.session
+        require_transaction(session)
+        if (
+            len(acceptances) != 2
+            or {ref.document_type for ref in acceptances} != set(LegalDocumentType)
+            or any(ref.accepted is not True for ref in acceptances)
+        ):
+            raise ValueError("consent_required")
+        _publication_lock(session, shared=True)
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"uvse.legal.consent:{user_id}"},
+        )
+        documents = _current_rows(session)
+        references = {ref.document_type: ref for ref in acceptances}
+        for document in documents:
+            reference = references[LegalDocumentType(document.document_type)]
+            if (
+                reference.document_id != document.id
+                or reference.version != document.version
+                or reference.content_hash != document.content_hash
+            ):
+                raise ValueError("legal_outdated")
+        accepted_at = _clock(session)
+        snapshots: list[ConsentSnapshot] = []
+        with session.begin_nested():
+            for document in documents:
+                existing = session.scalar(
+                    select(ConsentEvidence)
+                    .where(
+                        ConsentEvidence.user_id == user_id,
+                        ConsentEvidence.document_id == document.id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if existing is not None:
+                    snapshots.append(_consent(existing))
+                    continue
+                row = ConsentEvidence(
+                    user_id=user_id,
+                    document_id=document.id,
+                    document_type=document.document_type,
+                    version=document.version,
+                    content_hash=document.content_hash,
+                    accepted_at=accepted_at,
+                    request_id=request_id,
+                )
+                session.add(row)
+                session.flush()
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=user_id,
+                    action="legal.consent_recorded",
+                    resource_type="consent_evidence",
+                    resource_id=row.id,
+                    request_id=request_id,
+                    outcome="success",
+                    details={"state": "accepted"},
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="consent_evidence",
+                    resource_id=row.id,
+                )
+                snapshots.append(_consent(row))
+        return tuple(snapshots)

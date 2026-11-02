@@ -1,7 +1,8 @@
 # First administrator bootstrap
 
-Status: Phase 2 operator provisioning is implemented. Completing the initial
-administrator's verification/security/onboarding journey requires Phases 3–4.
+Status: pending operator provisioning plus Phase 3 legal publication, restricted
+credentials resume, consent and email verification are implemented. Profile/security
+and final activation still require Phase 4.
 There is no public bootstrap endpoint, automatic active administrator, default
 password, business-session issuer or Django authentication dependency.
 
@@ -38,9 +39,9 @@ activate eligible pending grants atomically from real evidence; never edit rows
 to simulate completion. Until that journey lands, provisioned identities cannot
 enter an administrator workspace.
 
-Phase 3 must supply a proved credentials-based restricted continuation for this
+Phase 3 supplies a credentials-based restricted continuation for this
 precreated identity and an attributed operator publication path for the initial
-approved legal versions. Otherwise requiring an active administrator to publish
+approved legal versions. See the [signup runbook](invitation-signup.md). Otherwise requiring an active administrator to publish
 the documents needed by the first administrator would create a bootstrap cycle.
 No legal content is invented or published by this Phase 2 command.
 

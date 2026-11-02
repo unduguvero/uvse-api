@@ -6,9 +6,9 @@
 
 | Location | Responsibility | Boundary |
 | --- | --- | --- |
-| `api/health.py`, `api/platform.py`, `api/router.py`, `main.py` | health, planned-domain catalog and explicit composition | No operational IAM or onboarding routes |
+| `api/health.py`, `api/platform.py`, `api/router.py`, `main.py` | health, planned-domain catalog and explicit composition | Phase 3 signup routes composed explicitly; no business issuance |
 | `api/dependencies/actor.py`, `audience.py`, `authorize.py` | fail-closed trusted actor, business audience/purpose and permission boundaries | No installed operational identity/authorization provider |
-| `domains/iam/contracts.py` | Client/Admin audience, separate session purpose, actor/scope/provider contracts | No token/session lifecycle |
+| `domains/iam/contracts.py` | Client/Admin audience, separate session purpose, actor/scope/provider contracts | Restricted opaque continuation and live policy implemented; business login/refresh deferred |
 | `domains/iam/onboarding/contracts.py` | canonical readiness, safe summary and exact-version confirmation validation | Pure policy; no persistence or activation |
 | `infrastructure/database/` | independent SQLAlchemy metadata, session/ownership controls and foundation records | Only explicitly owned `uvse_` tables |
 | `alembic/versions/0001_foundation.py` | audit, outbox and idempotency schema foundation | Requires verified upgrade/downgrade before deployment |
@@ -65,3 +65,12 @@ IAM owns the standalone mandatory PIN lifecycle in `iam.wallet_pin`, independent
 - Unavailable features stay unavailable. No fabricated finance/home responses or fallback calls.
 
 Later roadmap domains include Finance transactions, Communications, Support and Analytics. Do not generate unrelated empty feature trees while implementing the required journeys. See [domain owners](domains.md), [planned catalog](planned-domains.json), [scaffolder](scaffolding.md) and [execution sequence](../migration/blueprint.md).
+
+## Implemented Phase 3 paths
+
+`api/journeys/{contracts,router,application,transport}.py`, `iam/invitations/`,
+`iam/registration/models.py`, `iam/verification/`, flat `compliance/{contracts,models,service,publish_file}.py`,
+`notifications/delivery/`, `integrations/email/` and `infrastructure/security/` now exist.
+`0003_invitation_signup` registers eight additional owned tables. The planned tree
+above remains a roadmap for later modules, not evidence of those implementations.
+See [actual state/contracts](invitation-signup.md) and [operator procedures](../operations/invitation-signup.md).

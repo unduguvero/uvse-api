@@ -2,15 +2,16 @@
 
 Independent FastAPI backend foundation for **Undugu Vero Social Ecosystem**.
 
-Phases 1–2 establish API-owned persistence, typed authorization contracts, and
-organization/identity/security foundations. The service uses its own database, configuration, and
+Phases 1–3 establish API-owned persistence, organization/identity foundations,
+invitation-only registration, exact legal consent, restricted continuation and
+server-proved email verification with durable delivery. The service uses its own database, configuration, and
 migrations. Historical Django code is reference material only; the runtime has
 no Django token decoder, session reader, database adapter, or support parity probe.
 
-IAM and Organizations have tested internal persistence/services; their public
-routes and complete journeys remain planned. Finance, delivery providers,
-Communications, Support and Analytics are not operational. Domain catalog status
-describes HTTP activation, not the existence of internal models.
+The new signup HTTP surface is implemented for Client and Admin. Profile/KYC,
+TOTP/recovery/PIN, activation, business login/refresh and workspaces remain later
+phases. Finance, Communications, Support and Analytics are unavailable. The domain
+catalog distinguishes partial signup capabilities from deferred domains.
 
 ## Foundation
 
@@ -22,9 +23,10 @@ describes HTTP activation, not the existence of internal models.
   Argon2id credentials, permanent first-admin reservation and opaque session storage.
 - Redis and Celery bootstrap, health endpoints, domain import checks, and CI.
 
-The outbox provides durable storage and claim leasing for future dispatchers;
-notification providers, notification inboxes, and invitation workflows remain
-future work.
+The mail dispatcher claims only email events, encrypts recoverable proofs and
+distinguishes local delivery from SMTP provider acceptance. Notification inboxes
+and final-delivery receipts remain future work. See [signup architecture](docs/architecture/invitation-signup.md)
+and the [publication/email runbook](docs/operations/invitation-signup.md).
 
 See [foundation storage operations](docs/operations/foundation-storage.md) for
 transaction ownership, replay limits, lease fencing, audit privileges and test isolation.
@@ -53,6 +55,9 @@ The current HTTP surface is:
 - `GET /health/live` — process liveness.
 - `GET /health/ready` — PostgreSQL and Redis connectivity; HTTP 503 when unavailable.
 - `GET /api/v1/platform/domains` — planned domain catalog.
+- Invitation resolve/register, restricted resume/state/consent/email verification/logout,
+  current legal documents and scoped Admin invitation lifecycle/history routes under `/api/v1`.
+  See [exact contracts and restrictions](docs/architecture/invitation-signup.md#http-contracts).
 - `GET /docs`, `GET /redoc`, and `GET /openapi.json` — API documentation.
 
 ## Verification

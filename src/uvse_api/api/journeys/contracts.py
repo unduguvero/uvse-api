@@ -1,0 +1,174 @@
+"""FastAPI-owned audience-parity DTOs; secrets are input-only except issued bearer."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
+
+from uvse_api.domains.compliance.contracts import AcceptedLegalReference, LegalDocumentType
+from uvse_api.domains.iam.contracts import Audience
+
+Proof = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
+class Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+
+class LegalDocumentView(Contract):
+    id: UUID
+    document_type: LegalDocumentType
+    version: str
+    content_hash: str
+    title: str
+    content: str
+    published_at: datetime
+
+
+class CurrentLegalResponse(Contract):
+    documents: list[LegalDocumentView]
+
+
+class LegalAcceptance(Contract):
+    document_id: UUID
+    document_type: LegalDocumentType
+    version: Annotated[str, Field(min_length=1, max_length=64)]
+    content_hash: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    accepted: StrictBool
+
+    def reference(self) -> AcceptedLegalReference:
+        return AcceptedLegalReference(
+            self.document_id, self.document_type, self.version, self.content_hash, self.accepted
+        )
+
+
+class ConsentRequest(Contract):
+    legal_acceptances: Annotated[list[LegalAcceptance], Field(min_length=2, max_length=2)]
+
+
+class ResolveInvitationRequest(Contract):
+    proof: Proof
+    audience: Audience
+
+
+class InvitationView(Contract):
+    id: UUID
+    audience: Audience
+    target_role: str
+    masked_email: str
+    scope_name: str
+    expires_at: datetime
+    revision: int
+
+
+class RegisterRequest(ConsentRequest):
+    invitation_proof: Proof
+    audience: Audience
+    password: Annotated[SecretStr, Field(min_length=15, max_length=128)]
+
+
+class ResumeRequest(Contract):
+    email: Annotated[str, Field(min_length=3, max_length=320)]
+    password: Annotated[SecretStr, Field(min_length=1, max_length=1024)]
+    audience: Audience
+
+
+class ContinuationResponse(Contract):
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    session_id: UUID
+    user_id: UUID
+    audience: Audience
+    purpose: Literal["onboarding"] = "onboarding"
+    expires_at: datetime
+    next_action: Literal["accept_legal", "verify_email", "complete_profile"]
+
+
+class ChallengeResponse(Contract):
+    challenge_id: UUID
+    expires_at: datetime
+    retry_after_seconds: int
+    attempts_remaining: int
+
+
+class Phase3Capabilities(Contract):
+    profile: Literal[False] = False
+    kyc: Literal[False] = False
+    totp: Literal[False] = False
+    wallet_pin: Literal[False] = False
+    complete: Literal[False] = False
+
+
+class OnboardingStateResponse(Contract):
+    user_id: UUID
+    audience: Audience
+    purpose: Literal["onboarding"] = "onboarding"
+    email_verified: bool
+    legal_current: bool
+    next_action: Literal["accept_legal", "verify_email", "complete_profile"]
+    verification: ChallengeResponse | None
+    capabilities: Phase3Capabilities = Field(default_factory=Phase3Capabilities)
+
+
+class ConfirmEmailRequest(Contract):
+    challenge_id: UUID
+    code: Annotated[str, Field(pattern=r"^[0-9]{6}$")]
+
+
+class LogoutRequest(Contract):
+    audience: Audience
+
+
+class CreateInvitationRequest(Contract):
+    recipient_email: Annotated[str, Field(min_length=3, max_length=320)]
+    target_role: Literal["member", "foundation_admin", "branch_admin", "cbo_admin", "group_leader"]
+    organization_id: UUID
+    expires_in_hours: Annotated[int, Field(ge=1, le=168)] = 72
+
+
+class DeliveryView(Contract):
+    id: UUID
+    state: str
+    attempts: int
+    valid_until: datetime
+    completed_at: datetime | None
+    last_error_code: str | None
+
+
+class InvitationHistoryEvent(Contract):
+    id: UUID
+    action: str
+    occurred_at: datetime
+    request_id: UUID
+    outcome: str
+
+
+class InvitationHistoryResponse(Contract):
+    events: list[InvitationHistoryEvent]
+
+
+class AdminInvitationView(Contract):
+    id: UUID
+    audience: Audience
+    target_role: str
+    recipient_email: str
+    organization_id: UUID
+    revision: int
+    state: str
+    expires_at: datetime
+    delivery: DeliveryView | None = None
+
+
+class InvitationListResponse(Contract):
+    invitations: list[AdminInvitationView]
+
+
+class ErrorDetail(Contract):
+    code: str
+    message: str
+    request_id: UUID
+
+
+class ErrorResponse(Contract):
+    error: ErrorDetail

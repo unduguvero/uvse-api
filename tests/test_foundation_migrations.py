@@ -50,6 +50,14 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_admin_assignment",
         "uvse_membership",
         "uvse_session",
+        "uvse_legal_document",
+        "uvse_current_legal",
+        "uvse_consent_evidence",
+        "uvse_invitation",
+        "uvse_registration_receipt",
+        "uvse_email_verification_challenge",
+        "uvse_email_delivery",
+        "uvse_rate_limit_bucket",
     }
     with pg_engine.begin() as connection:
         config = migration_config()

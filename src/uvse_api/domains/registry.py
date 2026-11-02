@@ -10,15 +10,16 @@ from fastapi import APIRouter
 class DomainModule:
     slug: str
     label: str
-    status: Literal["planned", "active"] = "planned"
+    status: Literal["planned", "partial", "active"] = "planned"
     router: APIRouter | None = None
 
 
 DOMAINS: tuple[DomainModule, ...] = (
-    DomainModule("iam", "Identity and access management"),
+    DomainModule("iam", "Identity and access management", status="partial"),
+    DomainModule("compliance", "Legal consent and optional KYC", status="partial"),
     DomainModule("organizations", "Organizations and membership"),
     DomainModule("finance", "Finance and ledger"),
-    DomainModule("notifications", "Notifications and delivery"),
+    DomainModule("notifications", "Notifications and delivery", status="partial"),
     DomainModule("communications", "Announcements, meetings and messages"),
     DomainModule("support", "Support and case management"),
     DomainModule("analytics", "Analytics and reporting"),

@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool
 
+from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.iam.contracts import Audience
 
 type StateVersion = Annotated[int, Field(strict=True, gt=0)]
@@ -177,11 +178,6 @@ class AccountSummary(_Contract):
     scope_id: UUID
     assignment_id: UUID
     invitation_id: UUID
-
-
-class LegalDocumentType(StrEnum):
-    PRIVACY_POLICY = "privacy_policy"
-    TERMS_OF_SERVICE = "terms_of_service"
 
 
 class LegalAcceptanceSummary(_Contract):

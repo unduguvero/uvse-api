@@ -20,9 +20,11 @@ from uvse_api.domains.iam.contracts import (
 )
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
+    InvitationPlacementAuthority,
     MembershipSnapshot,
     OrganizationKind,
     OrganizationScope,
+    PlacementSnapshot,
     ScopedRole,
 )
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
@@ -68,6 +70,7 @@ def _scope(
     ancestry: list[UUID] = []
     expected_kind: OrganizationKind | None = None
     own_kind: OrganizationKind | None = None
+    own_name = ""
     current_id: UUID | None = organization_id
     while current_id is not None and len(ancestry) < 4:
         statement = (
@@ -85,12 +88,13 @@ def _scope(
             return None
         if own_kind is None:
             own_kind = kind
+            own_name = row.name
         ancestry.append(row.id)
         expected_kind = _PARENT_KINDS[kind]
         if kind is OrganizationKind.FOUNDATION:
             if row.parent_id is not None or own_kind is None:
                 return None
-            return OrganizationScope(organization_id, row.id, tuple(ancestry), own_kind)
+            return OrganizationScope(organization_id, row.id, tuple(ancestry), own_kind, own_name)
         if row.parent_id is None:
             return None
         current_id = row.parent_id
@@ -103,14 +107,14 @@ class SqlOrganizationAuthority:
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def scope(self, organization_id: UUID) -> OrganizationScope | None:
-        return _scope(self.session, organization_id)
+    def scope(self, organization_id: UUID, *, lock: bool = False) -> OrganizationScope | None:
+        return _scope(self.session, organization_id, lock=lock)
 
     def assignment(
-        self, assignment_id: UUID, user_id: UUID, *, now: datetime
+        self, assignment_id: UUID, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> AssignmentSnapshot | None:
         clock = _aware(now)
-        row = self.session.scalar(
+        statement = (
             select(AdminAssignment)
             .where(
                 AdminAssignment.id == assignment_id,
@@ -121,9 +125,12 @@ class SqlOrganizationAuthority:
             )
             .execution_options(populate_existing=True)
         )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        row = self.session.scalar(statement)
         if row is None:
             return None
-        scope = self.scope(row.organization_id)
+        scope = self.scope(row.organization_id, lock=lock)
         role = ScopedRole(row.role)
         if scope is None or scope.kind != _ROLE_KINDS[role]:
             return None
@@ -455,3 +462,95 @@ def revoke_membership(
             version=row.version,
         )
     return row
+
+
+class SqlOrganizationEnrollment:
+    """Write pending placement using an exact proof-bound invitation capability.
+
+    This has no business-session shortcut. Only the invitation provider can
+    validate the recipient and current issuer authority. Caller owns the full
+    registration transaction, including identity, consent, evidence and mail.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def enroll(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: InvitationPlacementAuthority,
+        request_id: UUID,
+    ) -> PlacementSnapshot:
+        require_transaction(self.session)
+
+        def authorize() -> None:
+            if not authority.authorize_placement(
+                invitation_id=invitation_id,
+                user_id=user_id,
+                organization_id=organization_id,
+                target_role=target_role,
+            ):
+                raise OrganizationDenied("Invitation placement denied")
+
+        authorize()
+        scope = _required_scope(self.session, organization_id)
+        clock = _clock(self.session)
+        row: AdminAssignment | Membership
+        if target_role == "member":
+            if scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}:
+                raise OrganizationInvalid("Membership requires CBO or Group")
+            group_id = organization_id if scope.kind is OrganizationKind.GROUP else None
+            cbo_id = scope.ancestry[1] if group_id is not None else organization_id
+            row = Membership(
+                user_id=user_id,
+                cbo_id=cbo_id,
+                group_id=group_id,
+                group_parent_id=cbo_id if group_id is not None else None,
+                state="pending",
+                starts_at=clock,
+            )
+            placement_type = "membership"
+        else:
+            try:
+                role = ScopedRole(target_role)
+            except ValueError:
+                raise OrganizationInvalid("Unsupported invited role") from None
+            if scope.kind != _ROLE_KINDS[role]:
+                raise OrganizationInvalid("Role does not match organization kind")
+            row = AdminAssignment(
+                user_id=user_id,
+                organization_id=organization_id,
+                scope_kind=scope.kind.value,
+                role=role.value,
+                state="pending",
+                starts_at=clock,
+            )
+            placement_type = "admin_assignment"
+        with self.session.begin_nested():
+            self.session.add(row)
+            self.session.flush()
+            authorize()  # Insertion may wait on a FK or uniqueness conflict.
+            audit = append_audit(
+                self.session,
+                actor_type="user",
+                actor_id=user_id,
+                action="invitation.placement_created",
+                resource_type=placement_type,
+                resource_id=row.id,
+                scope_id=organization_id,
+                request_id=request_id,
+                outcome="success",
+                details={"state": "pending"},
+            )
+            enqueue(
+                self.session,
+                audit=audit,
+                event_type="invitation.placement_created",
+                resource_type=placement_type,
+                resource_id=row.id,
+            )
+        return PlacementSnapshot(row.id, placement_type, organization_id)

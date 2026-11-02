@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session, object_session
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -71,18 +71,22 @@ def claim_events(
     limit: int = 25,
     lease_seconds: int = 60,
     max_attempts: int = 5,
+    event_type: str | None = None,
 ) -> list[EventLease]:
     require_transaction(session)
     if not 1 <= limit <= 100 or not 1 <= lease_seconds <= 3600 or not 1 <= max_attempts <= 100:
         raise ValueError("Invalid outbox claim bounds")
     clock = _clock(session, now)
+    if event_type is not None:
+        identifier(event_type)
     rows = session.scalars(
         select(OutboxEvent)
         .where(
+            OutboxEvent.event_type == event_type if event_type is not None else true(),
             or_(
                 and_(OutboxEvent.status == "pending", OutboxEvent.available_at <= clock),
                 and_(OutboxEvent.status == "leased", OutboxEvent.leased_until <= clock),
-            )
+            ),
         )
         .order_by(OutboxEvent.available_at, OutboxEvent.id)
         .limit(limit)
