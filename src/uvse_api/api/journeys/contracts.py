@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
 
 from uvse_api.domains.compliance.contracts import AcceptedLegalReference, LegalDocumentType
 from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.onboarding.contracts import OnboardingGates
+from uvse_api.domains.iam.profiles.contracts import ProfileValues
 
 Proof = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
@@ -82,7 +84,7 @@ class ContinuationResponse(Contract):
     audience: Audience
     purpose: Literal["onboarding"] = "onboarding"
     expires_at: datetime
-    next_action: Literal["accept_legal", "verify_email", "complete_profile"]
+    next_action: Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]
 
 
 class ChallengeResponse(Contract):
@@ -92,8 +94,8 @@ class ChallengeResponse(Contract):
     attempts_remaining: int
 
 
-class Phase3Capabilities(Contract):
-    profile: Literal[False] = False
+class OnboardingCapabilities(Contract):
+    profile: bool = True
     kyc: Literal[False] = False
     totp: Literal[False] = False
     wallet_pin: Literal[False] = False
@@ -106,9 +108,13 @@ class OnboardingStateResponse(Contract):
     purpose: Literal["onboarding"] = "onboarding"
     email_verified: bool
     legal_current: bool
-    next_action: Literal["accept_legal", "verify_email", "complete_profile"]
+    next_action: Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]
     verification: ChallengeResponse | None
-    capabilities: Phase3Capabilities = Field(default_factory=Phase3Capabilities)
+    state_version: int
+    gates: OnboardingGates
+    allowed_actions: list[str]
+    profile: "ProfileView | None" = None
+    capabilities: OnboardingCapabilities = Field(default_factory=OnboardingCapabilities)
 
 
 class ConfirmEmailRequest(Contract):
@@ -172,3 +178,17 @@ class ErrorDetail(Contract):
 
 class ErrorResponse(Contract):
     error: ErrorDetail
+
+
+class ProfileWriteRequest(ProfileValues):
+    expected_revision: Annotated[int, Field(strict=True, ge=0)]
+
+
+class ProfileView(Contract):
+    first_name: str
+    middle_name: str | None
+    last_name: str
+    phone: str
+    revision: int
+    email: str
+    email_verified: bool

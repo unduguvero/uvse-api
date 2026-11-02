@@ -32,6 +32,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_email_verification_challenge",
             "uvse_email_delivery",
             "uvse_rate_limit_bucket",
+            "uvse_profile",
+            "uvse_onboarding_progress",
         }
     )
     assert not table_name_in_scope("helpdesk_ticketcategory", "table", frozenset())

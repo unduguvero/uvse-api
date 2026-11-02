@@ -182,21 +182,26 @@ class SqlLegalPolicy:
         _publication_lock(self.session, shared=True)
         return tuple(_document(row) for row in _current_rows(self.session))
 
-    def has_current_consent(self, user_id: UUID) -> bool:
+    def current_consents(self, user_id: UUID) -> tuple[ConsentSnapshot, ...]:
         _publication_lock(self.session, shared=True)
         try:
-            document_ids = {row.id for row in _current_rows(self.session)}
+            documents = _current_rows(self.session)
         except ValueError:
-            return False
-        accepted_ids = set(
-            self.session.scalars(
-                select(ConsentEvidence.document_id).where(
+            return ()
+        return tuple(
+            _consent(row)
+            for row in self.session.scalars(
+                select(ConsentEvidence)
+                .where(
                     ConsentEvidence.user_id == user_id,
-                    ConsentEvidence.document_id.in_(document_ids),
+                    ConsentEvidence.document_id.in_([doc.id for doc in documents]),
                 )
+                .order_by(ConsentEvidence.document_type)
             )
         )
-        return accepted_ids == document_ids
+
+    def has_current_consent(self, user_id: UUID) -> bool:
+        return len(self.current_consents(user_id)) == 2
 
     def record_consents(
         self, user_id: UUID, acceptances: tuple[AcceptedLegalReference, ...], request_id: UUID

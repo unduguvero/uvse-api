@@ -21,6 +21,8 @@ from uvse_api.api.journeys.contracts import (
     InvitationView,
     LogoutRequest,
     OnboardingStateResponse,
+    ProfileView,
+    ProfileWriteRequest,
     RegisterRequest,
     ResolveInvitationRequest,
     ResumeRequest,
@@ -223,3 +225,25 @@ def invitation_history(
             request, session, lambda: Workflow(session, request).invitation_history(invitation_id)
         ),
     )
+
+
+@router.get("/onboarding/{audience}/profile", response_model=ProfileView | None)
+def get_profile(audience: Audience, request: Request) -> ProfileView | None | JSONResponse:
+    return execute(
+        request,
+        lambda session: command(
+            request, session, lambda: Workflow(session, request).get_profile(audience)
+        ),
+    )
+
+
+@router.put("/onboarding/{audience}/profile", response_model=ProfileView)
+def put_profile(
+    audience: Audience, body: ProfileWriteRequest, request: Request
+) -> ProfileView | JSONResponse:
+    def run(workflow: Workflow) -> ProfileView | JSONResponse:
+        actor = workflow.actor(audience)
+        workflow.budget("profile", str(actor.user_id), limit=30)
+        return command(request, workflow.session, lambda: workflow.put_profile(audience, body))
+
+    return execute(request, lambda session: run(Workflow(session, request)))

@@ -84,6 +84,8 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "legal_outdated": 409,
             "consent_required": 422,
             "invalid_email": 422,
+            "profile_invalid": 422,
+            "profile_revision_conflict": 409,
             "invalid_password": 422,
             "identity_exists": 409,
             "invitation_unavailable": 404,

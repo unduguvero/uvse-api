@@ -54,6 +54,8 @@ class LegalPolicy(Protocol):
 
     def has_current_consent(self, user_id: UUID) -> bool: ...
 
+    def current_consents(self, user_id: UUID) -> tuple[ConsentSnapshot, ...]: ...
+
 
 def get_legal_policy(session: Session) -> LegalPolicy:
     """Bind the public provider to the caller's existing transaction/session."""

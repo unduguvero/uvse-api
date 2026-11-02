@@ -27,6 +27,8 @@ from uvse_api.api.journeys.contracts import (
     InvitationView,
     LegalDocumentView,
     OnboardingStateResponse,
+    ProfileView,
+    ProfileWriteRequest,
     RegisterRequest,
     ResolveInvitationRequest,
     ResumeRequest,
@@ -46,7 +48,9 @@ from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGra
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.identities.service import create_identity, normalize_email
 from uvse_api.domains.iam.invitations.models import Invitation
+from uvse_api.domains.iam.onboarding.service import read_onboarding_state
 from uvse_api.domains.iam.policies.service import PersistedAuthorizationBackend
+from uvse_api.domains.iam.profiles.service import read_profile, save_profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.service import (
     _clock,
@@ -179,12 +183,17 @@ class Workflow:
 
     def _next_action(
         self, identity: Identity
-    ) -> Literal["accept_legal", "verify_email", "complete_profile"]:
+    ) -> Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]:
         if not self.legal.has_current_consent(identity.id):
             return "accept_legal"
-        return "verify_email" if identity.email_verified_at is None else "complete_profile"
+        if identity.email_verified_at is None or identity.email_verified_at > _clock(self.session):
+            return "verify_email"
+        return (
+            "verify_totp" if read_profile(self.session, user_id=identity.id) else "complete_profile"
+        )
 
     def register(self, body: RegisterRequest, key: str) -> ContinuationResponse:
+        self._hold_legal_publication()
         key_digest = hashlib.sha256(key.encode()).hexdigest()
         self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -277,6 +286,7 @@ class Workflow:
         return self._continuation(identity.id, body.audience)
 
     def resume(self, body: ResumeRequest) -> ContinuationResponse:
+        self._hold_legal_publication()
         user_id = verify_identity_password(
             self.session, email=body.email, password=body.password.get_secret_value()
         )
@@ -317,6 +327,7 @@ class Workflow:
 
     def state(self, audience: Audience) -> OnboardingStateResponse:
         actor = self.actor(audience)
+        evidence = read_onboarding_state(self.session, actor=actor)
         identity = self.session.get(Identity, actor.user_id, populate_existing=True)
         if identity is None:
             raise JourneyError("authentication_required", 401)
@@ -324,13 +335,70 @@ class Workflow:
         response = OnboardingStateResponse(
             user_id=actor.user_id,
             audience=audience,
-            email_verified=identity.email_verified_at is not None,
+            email_verified=evidence.gates.email_verified,
             legal_current=self.legal.has_current_consent(actor.user_id),
             next_action=self._next_action(identity),
             verification=ChallengeResponse.model_validate(challenge) if challenge else None,
+            state_version=evidence.state_version,
+            gates=evidence.gates,
+            allowed_actions=["accept_legal"]
+            if not self.legal.has_current_consent(actor.user_id)
+            else (
+                ["verify_email"]
+                if not evidence.gates.email_verified
+                else (["edit_profile"] if evidence.gates.profile_complete else ["complete_profile"])
+            ),
+            profile=self._profile_view(actor.user_id),
         )
         self.actor(audience)  # Revalidate expiration/security state after provider waits.
         return response
+
+    def _hold_legal_publication(self) -> None:
+        # Obtain this shared lock before identity locks in every setup command.
+        # Missing initial documents still permit restricted bootstrap resume.
+        try:
+            self.legal.current_documents()
+        except ValueError as error:
+            if str(error) != "legal_unavailable":
+                raise
+
+    def _profile_view(self, user_id: UUID) -> ProfileView | None:
+        profile = read_profile(self.session, user_id=user_id)
+        identity = self.session.get(Identity, user_id, populate_existing=True)
+        if profile is None or identity is None:
+            return None
+        return ProfileView(
+            first_name=profile.first_name,
+            middle_name=profile.middle_name,
+            last_name=profile.last_name,
+            phone=profile.phone,
+            revision=profile.revision,
+            email=identity.email,
+            email_verified=identity.email_verified_at is not None
+            and identity.email_verified_at <= _clock(self.session),
+        )
+
+    def get_profile(self, audience: Audience) -> ProfileView | None:
+        self.state(audience)  # Locks/revalidates the actual restricted subject.
+        return self._profile_view(self.actor(audience).user_id)
+
+    def put_profile(self, audience: Audience, body: ProfileWriteRequest) -> ProfileView:
+        actor = self.actor(audience)
+        save_profile(
+            self.session,
+            actor=actor,
+            first_name=body.first_name,
+            middle_name=body.middle_name,
+            last_name=body.last_name,
+            phone=body.phone,
+            expected_revision=body.expected_revision,
+            request_id=self.request_id,
+        )
+        self.state(audience)  # Synchronize the revision in the same transaction.
+        result = self._profile_view(actor.user_id)
+        if result is None:
+            raise JourneyError("profile_unavailable", 409)
+        return result
 
     def consent(self, audience: Audience, body: ConsentRequest) -> OnboardingStateResponse:
         actor = self.actor(audience)
@@ -340,6 +408,7 @@ class Workflow:
         return self.state(audience)
 
     def issue_verification(self, audience: Audience) -> ChallengeResponse:
+        self._hold_legal_publication()
         actor = self.actor(audience)
         snapshot = self.verification.issue(
             user_id=actor.user_id, audience=audience, request_id=self.request_id
@@ -350,6 +419,7 @@ class Workflow:
     def confirm_verification(
         self, audience: Audience, body: ConfirmEmailRequest
     ) -> OnboardingStateResponse | JSONResponse:
+        self._hold_legal_publication()
         actor = self.actor(audience)
         valid = self.verification.confirm(
             user_id=actor.user_id,

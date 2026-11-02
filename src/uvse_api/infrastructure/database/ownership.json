@@ -20,7 +20,9 @@
     "uvse_registration_receipt",
     "uvse_email_verification_challenge",
     "uvse_email_delivery",
-    "uvse_rate_limit_bucket"
+    "uvse_rate_limit_bucket",
+    "uvse_profile",
+    "uvse_onboarding_progress"
   ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

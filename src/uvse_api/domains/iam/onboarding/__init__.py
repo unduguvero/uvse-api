@@ -1,1 +1,1 @@
-"""Canonical onboarding policy contracts; persistence and routes are not implemented."""
+"""Onboarding policy and persisted contact/legal/profile evidence revisions."""

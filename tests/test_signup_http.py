@@ -187,7 +187,8 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
     headers = {"Authorization": f"Bearer {first['access_token']}"}
     state = setup.client.get(f"/api/v1/onboarding/{audience}/state", headers=headers)
     assert state.status_code == 200, state.text
-    assert set(state.json()["capabilities"].values()) == {False}
+    assert state.json()["capabilities"]["profile"]
+    assert not state.json()["capabilities"]["complete"]
     challenge = state.json()["verification"]
     code = private_secret(pg_engine, setup.crypto, challenge["challenge_id"])
     wrong = "000000" if code != "000000" else "999999"
@@ -211,7 +212,8 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
     assert (
         confirmed.json()["email_verified"] and confirmed.json()["next_action"] == "complete_profile"
     )
-    assert not any(confirmed.json()["capabilities"].values())
+    assert confirmed.json()["capabilities"]["profile"]
+    assert not confirmed.json()["capabilities"]["complete"]
     other = "admin" if audience == "client" else "client"
     assert setup.client.get(f"/api/v1/onboarding/{other}/state", headers=headers).status_code == 401
     assert setup.client.get(
@@ -559,3 +561,81 @@ def test_new_evidence_tables_reject_update_delete_and_truncate(
             with pytest.raises(DBAPIError, match="append-only"):
                 with pg_engine.begin() as connection:
                     connection.execute(text(statement))
+
+
+def test_profile_http_uses_own_subject_and_monotonic_evidence_version(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _, proof = invite(setup, pg_engine)
+    created = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, "client"),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert created.status_code == 201
+    headers = {"Authorization": f"Bearer {created.json()['access_token']}"}
+    state = setup.client.get("/api/v1/onboarding/client/state", headers=headers).json()
+    first_version = state["state_version"]
+    values = {
+        "first_name": "Amina",
+        "middle_name": None,
+        "last_name": "Member",
+        "phone": "+254712345678",
+        "expected_revision": 0,
+    }
+    assert (
+        setup.client.put(
+            "/api/v1/onboarding/client/profile", headers=headers, json=values
+        ).status_code
+        == 403
+    )
+    challenge = state["verification"]
+    code = private_secret(pg_engine, setup.crypto, challenge["challenge_id"])
+    assert (
+        setup.client.post(
+            "/api/v1/onboarding/client/email-verification/confirm",
+            headers=headers,
+            json={"challenge_id": challenge["challenge_id"], "code": code},
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.put(
+            "/api/v1/onboarding/client/profile",
+            headers=headers,
+            json={**values, "email": "forged@example.com"},
+        ).status_code
+        == 422
+    )
+    assert (
+        setup.client.put(
+            "/api/v1/onboarding/admin/profile", headers=headers, json=values
+        ).status_code
+        == 401
+    )
+    saved = setup.client.put("/api/v1/onboarding/client/profile", headers=headers, json=values)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["revision"] == 1 and saved.json()["email"] == "new@example.com"
+    resumed = setup.client.get("/api/v1/onboarding/client/profile", headers=headers)
+    assert resumed.status_code == 200 and resumed.json() == saved.json()
+    current = setup.client.get("/api/v1/onboarding/client/state", headers=headers).json()
+    assert current["state_version"] > first_version and current["gates"]["profile_complete"]
+    assert current["next_action"] == "verify_totp" and not current["capabilities"]["totp"]
+    assert current["capabilities"]["profile"] and "edit_profile" in current["allowed_actions"]
+    assert (
+        setup.client.get("/api/v1/onboarding/client/state", headers=headers).json()["state_version"]
+        == current["state_version"]
+    )
+    assert (
+        setup.client.put(
+            "/api/v1/onboarding/client/profile",
+            headers=headers,
+            json={**values, "last_name": "Different", "expected_revision": 0},
+        ).status_code
+        == 409
+    )
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, UUID(created.json()["user_id"]))
+        assert (
+            identity is not None and identity.status == "pending" and identity.activated_at is None
+        )
