@@ -2,7 +2,8 @@
 
 **Phase 4 status:** real Client/Admin signup, profile/private optional KYC,
 authenticator/recovery/PIN and exact confirmation now issue an initial scoped business
-session. Returning login/refresh and workspace switching remain Phase 5. See
+session. Phase 5 adds returning password/TOTP login and exact current workspace
+selection; refresh and switching remain deferred. See
 [complete onboarding](complete-onboarding.md).
 
 | Application | Product audience | Platform |
@@ -26,4 +27,4 @@ Do not trust `X-Role`, `X-Audience`, app names, client-supplied workspace IDs or
 The internal Phase 2 provider resolves selected assignment, membership or platform grant from the persisted session and rechecks identity security version, lifecycle, expiry, actor binding, live hierarchy and permission. Restricted onboarding proofs are random opaque secrets; only SHA-256 digests are stored. The initial issuer requires immutable completion and actual session-bound MFA evidence;
 it cannot issue a business session from credentials alone. The Phase 3 journey application composes these persisted providers per transaction; generic future business-route dependencies still fail closed without their own installation.
 
-The old Web/Onboarding audience values are intentionally removed. Mobile uses the replacement contract in Phase 3; the existing web consumer still requires migration; no compatibility decoder, proxy, shared signing key or legacy audience fallback is permitted. Complete production session lifecycle, refresh rotation/reuse detection, TOTP login, secure web BFF cookies/CSRF and route-level policies remain later-phase work.
+The old Web/Onboarding audience values are intentionally removed. Mobile uses the replacement contract in Phase 3; the existing web consumer still requires migration; no compatibility decoder, proxy, shared signing key or legacy audience fallback is permitted. Returning password/TOTP login is described in [returning login](returning-login.md). Refresh rotation/reuse detection, secure web BFF cookies/CSRF and the remaining session lifecycle remain later-phase work.

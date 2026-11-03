@@ -128,7 +128,10 @@ class CompletionWorkflow(Workflow):
             raise JourneyError("session_purpose_denied", 403)
         return actor
 
-    def session_view(self, actor: AuthenticatedActor) -> BusinessSessionView:
+    def session_view(
+        self, actor: AuthenticatedActor, *, token: str | None = None
+    ) -> BusinessSessionView:
+        self.require_current_legal(actor.user_id)
         self.session.scalar(
             select(Identity)
             .where(Identity.id == actor.user_id)
@@ -209,7 +212,11 @@ class CompletionWorkflow(Workflow):
         else:
             raise PermissionError("business_session_denied")
         # Actual expiry/security version is sampled after every scope/grant wait.
-        resolved = resolve_token(self.session, self.bearer(), expected_audience=actor.audience)
+        resolved = resolve_token(
+            self.session,
+            token if token is not None else self.bearer(),
+            expected_audience=actor.audience,
+        )
         if resolved is None or resolved != actor:
             raise PermissionError("business_session_denied")
         return BusinessSessionView(

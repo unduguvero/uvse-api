@@ -150,6 +150,8 @@ class Workflow:
             return "invalid-email"
 
     def actor(self, audience: Audience, *, business: bool = False) -> AuthenticatedActor:
+        if business:
+            self.hold_business_legal()
         value = self.request.headers.get("authorization", "")
         scheme, _, token = value.partition(" ")
         actor = (
@@ -162,11 +164,25 @@ class Workflow:
         expected = SessionPurpose.BUSINESS if business else SessionPurpose.ONBOARDING
         if actor.purpose != expected:
             raise JourneyError("session_purpose_denied", 403)
+        if business:
+            self.require_current_legal(actor.user_id)
         if not business:
             identity = self.session.get(Identity, actor.user_id, populate_existing=True)
             if identity is None or identity.status != "pending":
                 raise JourneyError("onboarding_unavailable", 403)
         return actor
+
+    def hold_business_legal(self) -> None:
+        """Take the publication lock before any resource or identity locks."""
+        try:
+            self.legal.current_documents()
+        except ValueError:
+            raise JourneyError("legal_unavailable", 503) from None
+
+    def require_current_legal(self, user_id: UUID) -> None:
+        self.hold_business_legal()
+        if not self.legal.has_current_consent(user_id):
+            raise JourneyError("legal_acceptance_required", 403)
 
     def current_legal(self) -> CurrentLegalResponse:
         return CurrentLegalResponse(

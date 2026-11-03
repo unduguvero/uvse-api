@@ -1,13 +1,14 @@
-"""The versioned signup surface is independent and never exposes business issuance."""
+"""Restricted signup and returning proof contracts stay separate from business issuance."""
 
 from fastapi.testclient import TestClient
 
 from uvse_api.main import create_app
 
 
-def test_phase3_exports_signup_contracts_without_business_token_issuance() -> None:
+def test_signup_exports_restricted_setup_and_separate_returning_proofs() -> None:
     with TestClient(create_app()) as client:
-        paths = client.get("/openapi.json").json()["paths"]
+        schema = client.get("/openapi.json").json()
+    paths = schema["paths"]
     assert {
         "/api/v1/legal/current",
         "/api/v1/invitations/resolve",
@@ -19,7 +20,24 @@ def test_phase3_exports_signup_contracts_without_business_token_issuance() -> No
         "/api/v1/onboarding/{audience}/email-verification/confirm",
         "/api/v1/admin/invitations",
     } <= paths.keys()
-    assert "/api/v1/auth/login" not in paths
+    assert {
+        "/api/v1/auth/login",
+        "/api/v1/auth/login/totp",
+        "/api/v1/auth/login/contexts",
+        "/api/v1/auth/login/complete",
+    } <= paths.keys()
+    models = schema["components"]["schemas"]
+    assert models["ContinuationResponse"]["properties"]["purpose"]["const"] == "onboarding"
+    for name, purpose in (
+        ("LoginChallengeResponse", "login_totp"),
+        ("LoginProofResponse", "login_selection"),
+    ):
+        properties = models[name]["properties"]
+        assert properties["purpose"]["const"] == purpose
+        assert "access_token" not in properties and "refresh_token" not in properties
+    business = models["AuthenticatedSessionResponse"]["properties"]
+    assert business["purpose"]["const"] == "business" and "access_token" in business
+    assert "receipt_id" not in business and "refresh_token" not in business
     assert "/api/v1/auth/refresh" not in paths
 
 

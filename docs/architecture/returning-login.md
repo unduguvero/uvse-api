@@ -1,0 +1,69 @@
+# Returning password/TOTP login
+
+Client and Admin returning login is implemented by the independent FastAPI API.
+The ordinary bearer resolver accepts only actual sessions. A password challenge
+and its rotated proved secret grant no business access. Native consumers, refresh
+rotation, workspace switching, password/factor repair and web BFF transport are
+later increments.
+
+| POST path under `/api/v1` | Body | Result |
+| --- | --- | --- |
+| `/auth/login` | email, password, audience | challenge ID/token, `login_totp`, required factor `totp`, original expiry |
+| `/auth/login/totp` | audience, challenge_token, six ASCII digits in code | rotated proof_token, `login_selection`, original expiry, preview |
+| `/auth/login/contexts` | audience, proof_token, optional UUID cursor and limit (default 50, max 100) | own current context page and readiness preview |
+| `/auth/login/complete` | audience, proof_token, context `{kind,id}`, optional exact legal_acceptances | real `AuthenticatedSessionResponse`, sharing `BusinessSessionView`, plus access_token/token_type |
+
+All bodies reject extra fields. Context kind is exactly `membership`,
+`admin_assignment` or `platform_grant`; clients cannot supply role, capabilities,
+organization or tenant authority. Safe choices include server role, organization
+ID/name/kind and capabilities. Proofs belong in redacted bodies, never URLs.
+TOTP codes come from the configured authenticator, not email. Error/validation
+responses contain safe codes and a server-generated request ID and use no-store.
+Password subjects use the credential normalizer. Password, TOTP, discovery and
+completion have separate peer-first budgets: subject 10 and peer 100 per 900s.
+Expected denial counters/budgets and generic redacted denial audit/outbox commit.
+
+Preview reports user/audience, actual proof deadline, missing mandatory gates,
+allowed actions, current legal content when consent needs renewal, the current
+page and explicit next cursor. A preference comes only from the latest persisted
+same-user/audience business selection ordered by created time and UUID. That
+selection is resolved against current authority; expired/revoked preference never
+hides alternatives. A valid preference or a known single eligible choice may be
+selected automatically in the preview. Completion always supplies an explicit
+reference and re-resolves it. No unscoped business session exists.
+
+Organizations owns the separate public current-context directory. It reads only
+the proved user's active assignments/memberships, scans past invalid ancestry,
+and locks the exact row and active ancestry for selection. IAM owns platform
+grants and checks audience, ownership, lifecycle and actual time after waits.
+Consumers use public contracts and never import private Organizations models.
+
+Returning eligibility requires current active/activated identity, verified email,
+required profile, the actual verified factor, current acknowledged recovery
+bundle, configured PIN, current exact legal consent, and historical completed
+setup by user with completed_at no later than the actual clock. Old receipt
+security version/audience and original inviter authority are not current login
+authority. KYC status, PIN lockout and remaining recovery-code count are not gates.
+Fresh proof after a security-version change is required.
+
+The caller owns the transaction. Current legal publication is locked before
+identity/challenge/factor or placement locks. Exact current acceptances, proof
+consumption, selected authority, session, same-session MFA proof, audit/outbox and
+encrypted-recipient `sessions.signed_in` notice share one savepoint/transaction.
+The notice is generic static text with no secret payload. Session TTL is exactly
+900 seconds from its actual creation clock; only the opaque bearer digest is
+persisted. The same-session MFA proof retains the original real login verified_at,
+factor revision and security binding. Clock/authority/eligibility fences run after
+mandatory effects, including the proof consumer's final consumption audit/outbox.
+An outer issuance savepoint also covers that final fence. A caught denial followed by an outer commit cannot retain a
+partially consumed proof, consent command or session.
+
+Consumption is one-use and has no replay cache or idempotent bearer replay.
+A lost committed response requires fresh password/TOTP. A completion response has
+no invented receipt_id or refresh field.
+
+Existing business home/workspace, invitation, organization, KYC and security
+requests require renewed current legal acceptance through a request-level gate.
+That gate obtains the publication lock before mutation/resource locks, leaving
+resource authorization focused on current exact authority. Logout and proved
+login discovery/consent remain usable while consent is outdated.

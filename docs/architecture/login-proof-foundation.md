@@ -58,12 +58,11 @@ In particular, composition that reads/records legal consent must call
 identity → challenge → factor; acquiring publication for the first time inside
 the callback would invert the existing publication → identity order.
 
-This foundation is deliberately legal- and workspace-neutral. The next composition
-must independently validate current legal consent, activation/completion evidence,
+This foundation is deliberately legal- and workspace-neutral. The [returning-login composition](returning-login.md) independently validates current legal consent, activation/completion evidence,
 current audience-specific memberships/assignments/grants and scoped workspace
-eligibility before explicit session issuance. HTTP endpoints, transport budgets,
-public error policy, refresh rotation, workspace switching and mobile consumers
-remain unwired. Neither a challenge nor a proved secret resolves through ordinary
+eligibility before explicit session issuance. Its HTTP endpoints, transport budgets
+and public error policy are implemented. Refresh rotation, workspace switching and
+native returning-login consumers remain later increments. Neither a challenge nor a proved secret resolves through ordinary
 bearer-session lookup.
 
 Migration `0012_login_challenges` follows `0011_completion_recovery` and adds only
@@ -72,3 +71,8 @@ bind audience, status/timestamps, positive versions, digest syntax, five-guess
 bounds and the fixed 300-second deadline. Identity/factor ownership and current
 revision are revalidated in source under row locks. The migration supports the
 existing disposable-schema upgrade/downgrade and metadata-drift checks.
+
+`inspect(token=..., audience=...)` reads the current actual proved evidence under
+identity → challenge → factor locks, without rotating, consuming or extending its
+original deadline. Preview composition locks current legal publication first and
+inspects again after discovery/eligibility waits.

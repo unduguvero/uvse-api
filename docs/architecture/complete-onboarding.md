@@ -101,9 +101,9 @@ business bearer is retained server-side. Recovery purpose permits only the
 specific TOTP proof/recovery workflow, not onboarding, business routes, PIN
 replacement or long-lived recovery-code management.
 
-The initial business bearer lasts 15 minutes. Returning credentials+TOTP login,
-refresh rotation/reuse detection, workspace switching and general lost-factor
-recovery remain Phase 5/6. The bounded completion-recovery route is not a
+The initial business bearer lasts 15 minutes. [Returning credentials+TOTP login](returning-login.md)
+now issues a separate current-authority session. Refresh rotation/reuse detection,
+workspace switching and general lost-factor recovery remain later increments. The bounded completion-recovery route is not a
 returning-user login endpoint.
 
 ## Private KYC and notifications

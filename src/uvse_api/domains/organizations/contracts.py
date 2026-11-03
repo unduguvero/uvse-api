@@ -190,3 +190,32 @@ def get_organization_activation(session: Session) -> OrganizationActivation:
     from uvse_api.domains.organizations.service import SqlOrganizationActivation
 
     return SqlOrganizationActivation(session)
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentContext:
+    id: UUID
+    kind: str
+    user_id: UUID
+    role: str
+    scope: OrganizationScope
+
+
+@dataclass(frozen=True, slots=True)
+class ContextPage:
+    contexts: tuple[CurrentContext, ...]
+    next_cursor: UUID | None
+
+
+class OrganizationContextDirectory(Protocol):
+    def page(
+        self, *, user_id: UUID, kind: str, cursor: UUID | None = None, limit: int = 50
+    ) -> ContextPage: ...
+
+    def resolve(self, *, user_id: UUID, kind: str, context_id: UUID) -> CurrentContext | None: ...
+
+
+def get_organization_context_directory(session: Session) -> OrganizationContextDirectory:
+    from uvse_api.domains.organizations.contexts import SqlOrganizationContextDirectory
+
+    return SqlOrganizationContextDirectory(session)

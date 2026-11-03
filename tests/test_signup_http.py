@@ -119,6 +119,20 @@ def setup(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]
                 reason_code="test_fixture",
                 request_id=uuid4(),
             )
+        # Seed actual current consent for the fixture's existing business administrator.
+        from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            identity.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
     with TestClient(create_app()) as client:
         yield Setup(client, crypto, token, ids[2], ids[3], ids[0])
 
@@ -1255,6 +1269,20 @@ def kyc_reviewer(
                 created_at=clock,
                 expires_at=clock + timedelta(seconds=expires_in),
             )
+        )
+        # Existing review sessions must have real current legal evidence too.
+        from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            identity.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
         )
     return {"Authorization": f"Bearer {token}"}, assignment_id
 

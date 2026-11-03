@@ -17,7 +17,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Undugu Vero Social Ecosystem API",
         version="0.1.0",
-        description="Independent Client/Admin onboarding, private KYC, authenticator and Wallet PIN security, atomic activation and initial scoped sessions. Returning login and refresh remain planned.",
+        description="Independent Client/Admin onboarding, private KYC, authenticator and Wallet PIN security, atomic activation, returning password/TOTP login and current scoped sessions. Refresh rotation and workspace switching remain planned.",
     )
     app.add_middleware(RequestBodyLimitMiddleware)
     app.add_exception_handler(RequestValidationError, validation_error)

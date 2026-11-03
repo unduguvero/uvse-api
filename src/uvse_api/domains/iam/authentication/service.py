@@ -299,6 +299,27 @@ class LoginChallengeService:
             self._fence(challenge_id, binding, digest=digest, status="proved", verified_at=clock)
         return LoginProofIssued(challenge_id, binding[6], SecretStr(proof_secret))
 
+    def inspect(self, *, token: str, audience: Audience) -> ProvedLogin:
+        """Read current proved evidence under its existing locks and deadline."""
+        require_transaction(self.session)
+        audience = Audience(audience)
+        authority = self._lookup(token, audience, "proved")
+        if authority is None:
+            raise PermissionError("login_challenge_denied")
+        _, row, _ = authority
+        if row.verified_at is None:
+            raise PermissionError("login_challenge_denied")
+        return ProvedLogin(
+            row.id,
+            row.user_id,
+            audience,
+            row.security_version,
+            row.factor_id,
+            row.factor_revision,
+            row.verified_at,
+            row.expires_at,
+        )
+
     def consume[T](
         self,
         *,

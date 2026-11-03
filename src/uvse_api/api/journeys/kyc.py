@@ -209,6 +209,7 @@ class KycWorkflow(Workflow):
         return KycService(self.session, cipher, PersistedKycAccess(self))
 
     def kyc_actor(self, audience: Audience) -> AuthenticatedActor:
+        self.hold_business_legal()
         value = self.request.headers.get("authorization", "")
         scheme, _, token = value.partition(" ")
         actor = (
@@ -220,6 +221,8 @@ class KycWorkflow(Workflow):
             raise JourneyError("authentication_required", 401)
         if actor.purpose not in {SessionPurpose.ONBOARDING, SessionPurpose.BUSINESS}:
             raise JourneyError("session_purpose_denied", 403)
+        if actor.purpose == SessionPurpose.BUSINESS:
+            self.require_current_legal(actor.user_id)
         return actor
 
 
