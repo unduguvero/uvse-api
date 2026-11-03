@@ -31,8 +31,11 @@ class AuthenticatedActor:
     audience: Audience
     expires_at: datetime
     purpose: SessionPurpose = SessionPurpose.BUSINESS
+    credential_generation: int = 1
 
     def __post_init__(self) -> None:
+        if type(self.credential_generation) is not int or self.credential_generation < 1:
+            raise ValueError("credential_generation must be positive")
         if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
             raise ValueError("expires_at must be timezone aware")
 

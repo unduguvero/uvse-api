@@ -27,6 +27,7 @@ class EmailQueue(Protocol):
 
 
 SECURITY_NOTICE_TEXT: dict[str, str] = {
+    "sessions.refresh_reused": "A reused session credential was detected. That session was signed out.",
     "sessions.signed_in": "Your account was signed in to.",
     "sessions.recovered": "Your initial account session was replaced after completion recovery.",
     "mfa.verified": "Your authenticator was enabled.",

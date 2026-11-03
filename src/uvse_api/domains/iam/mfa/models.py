@@ -3,7 +3,16 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -12,6 +21,7 @@ from uvse_api.infrastructure.database.base import Base
 class MfaFactor(Base):
     __tablename__ = "uvse_mfa_factor"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_mfa_factor_owner"),
         CheckConstraint("state IN ('pending','verified','cancelled')", name="state"),
         CheckConstraint("(state = 'verified') = (verified_at IS NOT NULL)", name="verification"),
         CheckConstraint("(state = 'cancelled') = (sealed_secret IS NULL)", name="secret_state"),

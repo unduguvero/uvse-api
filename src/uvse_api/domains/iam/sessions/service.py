@@ -1,7 +1,7 @@
 """Restricted continuation sessions and authoritative revocation primitives.
 
-No business-session issuer exists here. Future login must consume real TOTP and
-activation evidence before it creates one. Bearer secrets are returned once and
+Business issuance stays in explicit proof-consuming issuers. This module resolves
+current credentials and restricted continuation sessions. Bearer secrets are returned once and
 must never enter generic idempotency, audit, notification or logging payloads.
 """
 
@@ -20,6 +20,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, SessionPurpose
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -61,6 +62,7 @@ def matches_actor(record: IdentitySession, actor: AuthenticatedActor) -> bool:
         and record.audience == actor.audience
         and record.purpose == actor.purpose
         and record.expires_at == actor.expires_at
+        and record.credential_generation == actor.credential_generation
     )
 
 
@@ -77,9 +79,32 @@ def live_session(
     if pair is None:
         return None
     record, identity = pair
-    if not _is_live(record, identity, _clock(session, now)):
+    if (
+        not _is_live(record, identity, _clock(session, now))
+        or not _family_live(session, record, now=now)
+        or not _is_live(record, identity, _clock(session, now))
+    ):
         return None
     return record, identity
+
+
+def _family_live(session: Session, record: IdentitySession, *, now: datetime | None = None) -> bool:
+    family = session.scalar(
+        select(RefreshFamily)
+        .where(RefreshFamily.session_id == record.id)
+        .execution_options(populate_existing=True)
+    )
+    clock = _clock(session, now)
+    return family is None or (
+        record.purpose == SessionPurpose.BUSINESS
+        and family.user_id == record.user_id
+        and family.audience == record.audience
+        and family.purpose == record.purpose
+        and family.security_version == record.security_version
+        and family.version == record.credential_generation
+        and family.revoked_at is None
+        and family.created_at <= clock < min(family.idle_expires_at, family.absolute_expires_at)
+    )
 
 
 def issue_onboarding_session(
@@ -157,7 +182,9 @@ def resolve_token(
     if pair is None:
         return None
     record, _identity = pair
-    if record.audience != expected_audience:
+    # The digest lookup above is only a hint. A refresh may rotate that same
+    # logical session before the authoritative read; never upgrade an old bearer.
+    if record.audience != expected_audience or record.token_digest != digest:
         return None
     return AuthenticatedActor(
         user_id=record.user_id,
@@ -165,6 +192,7 @@ def resolve_token(
         audience=Audience(record.audience),
         purpose=SessionPurpose(record.purpose),
         expires_at=record.expires_at,
+        credential_generation=record.credential_generation,
     )
 
 

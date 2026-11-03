@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -21,6 +22,15 @@ class IdentitySession(Base):
     __tablename__ = "uvse_session"
     __table_args__ = (
         UniqueConstraint("id", "user_id", name="uq_session_id_user"),
+        UniqueConstraint(
+            "id",
+            "user_id",
+            "audience",
+            "purpose",
+            "security_version",
+            name="uq_session_refresh_owner",
+        ),
+        CheckConstraint("credential_generation > 0", name="credential_generation"),
         CheckConstraint("audience IN ('client','admin')", name="audience"),
         CheckConstraint(
             "purpose IN ('onboarding','business','activation_recovery')", name="purpose"
@@ -59,6 +69,7 @@ class IdentitySession(Base):
     audience: Mapped[str] = mapped_column(String(16))
     purpose: Mapped[str] = mapped_column(String(32))
     security_version: Mapped[int]
+    credential_generation: Mapped[int] = mapped_column(BigInteger, default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

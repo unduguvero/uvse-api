@@ -19,6 +19,7 @@ from uvse_api.domains.iam.onboarding.models import OnboardingProgress
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily, RefreshToken
 from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
@@ -28,6 +29,8 @@ from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
 
 __all__ = [
+    "RefreshFamily",
+    "RefreshToken",
     "LoginChallenge",
     "CompletionRecoveryChallenge",
     "CompletionSessionIssuance",

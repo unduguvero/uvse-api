@@ -339,9 +339,9 @@ def test_actual_migration_backfills_only_one_proved_original_source(
     from alembic import command
 
     config = migration_config()
-    with pg_engine.begin() as connection:
-        config.attributes["connection"] = connection
-        command.downgrade(config, "0008_security_notices")
+    # Prepare preserved invitation/audit evidence with the current application
+    # before removing newer session columns. This tests the actual historical
+    # migration without requiring runtime support for an obsolete schema.
     administrator, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
         actor, invitation, placement, request_id = registered(session, administrator, ids[3])
@@ -386,6 +386,9 @@ def test_actual_migration_backfills_only_one_proved_original_source(
                     user_id=actor.user_id, cbo_id=ids[2], group_id=ids[3], group_parent_id=ids[2]
                 )
             )
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0008_security_notices")
     with pg_engine.begin() as connection:
         config.attributes["connection"] = connection
         command.upgrade(config, "head")

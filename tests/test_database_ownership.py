@@ -39,6 +39,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_completion_recovery_challenge",
             "uvse_completion_session_issuance",
             "uvse_login_challenge",
+            "uvse_refresh_family",
+            "uvse_refresh_token",
             "uvse_mfa_factor",
             "uvse_mfa_recovery_bundle",
             "uvse_mfa_recovery_code",
