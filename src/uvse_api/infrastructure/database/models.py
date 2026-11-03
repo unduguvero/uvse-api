@@ -3,6 +3,7 @@
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
+from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
@@ -27,6 +28,7 @@ from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
 
 __all__ = [
+    "LoginChallenge",
     "CompletionRecoveryChallenge",
     "CompletionSessionIssuance",
     "OnboardingCompletion",

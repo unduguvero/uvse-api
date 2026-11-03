@@ -34,7 +34,8 @@
     "uvse_onboarding_binding",
     "uvse_onboarding_completion",
     "uvse_completion_recovery_challenge",
-    "uvse_completion_session_issuance"
+    "uvse_completion_session_issuance",
+    "uvse_login_challenge"
   ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

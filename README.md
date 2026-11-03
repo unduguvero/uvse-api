@@ -15,6 +15,11 @@ refresh rotation and workspace switching remain Phase 5. Finance, Communications
 Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
 for exact contracts, recovery, key-retention limits and persistence ownership.
 
+Phase 5's [internal login-proof foundation](docs/architecture/login-proof-foundation.md)
+adds persisted password/TOTP challenges with rotated, one-use proof consumption.
+It has no public login endpoint or business-session issuer yet; transport budgets,
+current eligibility and selected-workspace issuance must be composed before exposure.
+
 ## Foundation
 
 - Python 3.13, uv with the repository lockfile, FastAPI, and Pydantic Settings.
