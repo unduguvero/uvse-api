@@ -60,6 +60,18 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_rate_limit_bucket",
         "uvse_profile",
         "uvse_onboarding_progress",
+        "uvse_onboarding_binding",
+        "uvse_onboarding_completion",
+        "uvse_completion_recovery_challenge",
+        "uvse_completion_session_issuance",
+        "uvse_mfa_factor",
+        "uvse_mfa_recovery_bundle",
+        "uvse_mfa_recovery_code",
+        "uvse_mfa_session_proof",
+        "uvse_wallet_pin",
+        "uvse_kyc_case",
+        "uvse_kyc_asset",
+        "uvse_kyc_review",
     }
     with pg_engine.begin() as connection:
         config = migration_config()

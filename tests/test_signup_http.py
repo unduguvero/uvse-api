@@ -16,7 +16,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from uvse_api.api.journeys import application, transport
+from uvse_api.api.journeys import application, security, transport
 from uvse_api.core.config import Settings
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
@@ -65,9 +65,12 @@ def setup(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]
         environment="test",
         proof_encryption_key=SecretStr(encryption),
         proof_integrity_key=SecretStr("i" * 64),
+        wallet_pin_peppers={"v1": SecretStr("p" * 64)},
+        private_asset_encryption_key=SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode()),
     )
     monkeypatch.setattr(transport, "get_engine", lambda: pg_engine)
     monkeypatch.setattr(application, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
     crypto = ProofProtector(encryption, "i" * 64)
     token = token_urlsafe(32)
     with Session(pg_engine) as session, session.begin():
@@ -188,7 +191,7 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
     state = setup.client.get(f"/api/v1/onboarding/{audience}/state", headers=headers)
     assert state.status_code == 200, state.text
     assert state.json()["capabilities"]["profile"]
-    assert not state.json()["capabilities"]["complete"]
+    assert state.json()["capabilities"]["complete"]
     challenge = state.json()["verification"]
     code = private_secret(pg_engine, setup.crypto, challenge["challenge_id"])
     wrong = "000000" if code != "000000" else "999999"
@@ -213,7 +216,7 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
         confirmed.json()["email_verified"] and confirmed.json()["next_action"] == "complete_profile"
     )
     assert confirmed.json()["capabilities"]["profile"]
-    assert not confirmed.json()["capabilities"]["complete"]
+    assert confirmed.json()["capabilities"]["complete"]
     other = "admin" if audience == "client" else "client"
     assert setup.client.get(f"/api/v1/onboarding/{other}/state", headers=headers).status_code == 401
     assert setup.client.get(
@@ -620,7 +623,7 @@ def test_profile_http_uses_own_subject_and_monotonic_evidence_version(
     assert resumed.status_code == 200 and resumed.json() == saved.json()
     current = setup.client.get("/api/v1/onboarding/client/state", headers=headers).json()
     assert current["state_version"] > first_version and current["gates"]["profile_complete"]
-    assert current["next_action"] == "verify_totp" and not current["capabilities"]["totp"]
+    assert current["next_action"] == "verify_totp" and current["capabilities"]["totp"]
     assert current["capabilities"]["profile"] and "edit_profile" in current["allowed_actions"]
     assert (
         setup.client.get("/api/v1/onboarding/client/state", headers=headers).json()["state_version"]
@@ -638,4 +641,747 @@ def test_profile_http_uses_own_subject_and_monotonic_evidence_version(
         identity = session.get(Identity, UUID(created.json()["user_id"]))
         assert (
             identity is not None and identity.status == "pending" and identity.activated_at is None
+        )
+
+
+def test_real_totp_recovery_pin_http_gate_and_persistent_denials(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    import pyotp
+
+    from uvse_api.domains.iam.mfa.models import MfaFactor
+
+    _, proof = invite(setup, pg_engine)
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, "client"),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    data = registered.json()
+    headers = {"Authorization": f"Bearer {data['access_token']}"}
+    base = "/api/v1/onboarding/client"
+    state = setup.client.get(base + "/state", headers=headers).json()
+    challenge = state["verification"]["challenge_id"]
+    code = private_secret(pg_engine, setup.crypto, challenge)
+    assert (
+        setup.client.post(
+            base + "/email-verification/confirm",
+            headers=headers,
+            json={"challenge_id": challenge, "code": code},
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.put(
+            base + "/profile",
+            headers=headers,
+            json={
+                "first_name": "Ada",
+                "last_name": "Member",
+                "phone": "+254712345678",
+                "middle_name": None,
+                "expected_revision": 0,
+            },
+        ).status_code
+        == 200
+    )
+    enrollment = setup.client.post(base + "/totp/enrollment", headers=headers)
+    assert enrollment.status_code == 201, enrollment.text
+    issued = enrollment.json()
+    assert issued["secret"] in issued["otpauth_uri"]
+    assert enrollment.headers["cache-control"] == "no-store"
+    for _ in range(2):
+        denied = setup.client.post(
+            base + "/totp/confirm",
+            headers=headers,
+            json={"enrollment_id": issued["enrollment_id"], "code": "wrong!"},
+        )
+        assert denied.status_code == 422
+    # Valid syntax but wrong proof must persist attempts across HTTP transactions.
+    otp = pyotp.TOTP(issued["secret"])
+    correct = otp.now()
+    wrong = next(f"{n:06d}" for n in range(10) if f"{n:06d}" != correct)
+    denied = setup.client.post(
+        base + "/totp/confirm",
+        headers=headers,
+        json={"enrollment_id": issued["enrollment_id"], "code": wrong},
+    )
+    assert denied.status_code == 422, denied.text
+    with Session(pg_engine) as session:
+        factor = session.scalar(select(MfaFactor).where(MfaFactor.user_id == UUID(data["user_id"])))
+        assert factor and factor.attempts == 1
+    confirmed = setup.client.post(
+        base + "/totp/confirm",
+        headers=headers,
+        json={"enrollment_id": issued["enrollment_id"], "code": correct},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    bundle = confirmed.json()
+    assert len(bundle["codes"]) == 10
+    state = setup.client.get(base + "/state", headers=headers).json()
+    assert state["gates"]["totp_verified"] and not state["gates"]["recovery_codes_acknowledged"]
+    assert issued["secret"] not in json.dumps(state) and bundle["codes"][0] not in json.dumps(state)
+    blocked = setup.client.post(
+        base + "/wallet-pin", headers=headers, json={"pin": "123456", "confirmation": "123456"}
+    )
+    assert blocked.status_code in {403, 409}
+    rejected = setup.client.post(
+        base + "/recovery/acknowledge",
+        headers=headers,
+        json={"bundle_id": bundle["bundle_id"], "acknowledged": False},
+    )
+    assert rejected.status_code == 422
+    acknowledged = setup.client.post(
+        base + "/recovery/acknowledge",
+        headers=headers,
+        json={"bundle_id": bundle["bundle_id"], "acknowledged": True},
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    assert acknowledged.json()["state_version"] > state["state_version"]
+    configured = setup.client.post(
+        base + "/wallet-pin", headers=headers, json={"pin": "123456", "confirmation": "123456"}
+    )
+    assert configured.status_code == 200, configured.text
+    state = setup.client.get(base + "/state", headers=headers).json()
+    assert state["gates"]["wallet_pin_configured"] and state["gates"]["recovery_codes_acknowledged"]
+    assert state["capabilities"]["complete"]
+    # Restricted credentials cannot reach the active-business reset endpoint.
+    assert (
+        setup.client.post(
+            "/api/v1/security/client/wallet-pin/reset",
+            headers=headers,
+            json={
+                "password": "correct private password 123",
+                "new_pin": "654321",
+                "confirmation": "654321",
+            },
+        ).status_code
+        == 403
+    )
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, UUID(data["user_id"]))
+        assert identity and identity.status == "pending"
+        notices = list(
+            session.scalars(
+                select(EmailDelivery).where(EmailDelivery.template == "security_notice")
+            )
+        )
+        assert len(notices) == 2
+
+
+def test_sensitive_request_body_is_bounded_before_validation(setup: Setup) -> None:
+    response = setup.client.post(
+        "/api/v1/auth/onboarding/resume",
+        content=b"x" * 65537,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "request_too_large"
+
+
+def test_original_issuer_revocation_blocks_continuation_state(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _, proof = invite(setup, pg_engine)
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, "client"),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    with Session(pg_engine) as session, session.begin():
+        grant = session.scalars(select(PlatformGrant)).one()
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        grant.status = "revoked"
+        grant.revoked_at = clock
+    response = setup.client.get(
+        "/api/v1/onboarding/client/state",
+        headers={"Authorization": f"Bearer {registered.json()['access_token']}"},
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_optional_private_kyc_http_owner_review_and_revision(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    _, proof = invite(setup, pg_engine)
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, "client"),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    registered = registered.json()
+    headers = {"Authorization": f"Bearer {registered['access_token']}"}
+    base = "/api/v1/onboarding/client"
+    state = setup.client.get(base + "/state", headers=headers).json()
+    challenge = state["verification"]["challenge_id"]
+    verified = setup.client.post(
+        base + "/email-verification/confirm",
+        headers=headers,
+        json={
+            "challenge_id": challenge,
+            "code": private_secret(pg_engine, setup.crypto, challenge),
+        },
+    )
+    assert verified.status_code == 200, verified.text
+    skipped = setup.client.post(base + "/kyc/skip", headers=headers, json={"expected_revision": 0})
+    assert skipped.status_code == 200, skipped.text
+    assert skipped.json()["status"] == "skipped"
+    image = BytesIO()
+    Image.new("RGB", (10, 10), "red").save(image, format="PNG")
+    uploaded = setup.client.put(
+        base + "/kyc/documents/passport?expected_revision=1",
+        headers={**headers, "Content-Type": "image/png"},
+        content=image.getvalue(),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    result = uploaded.json()
+    asset_id = result["documents"][0]["id"]
+    assert result["status"] == "pending_verification" and result["revision"] == 2
+    assert "ciphertext" not in uploaded.text and "url" not in uploaded.text
+    downloaded = setup.client.get("/api/v1/kyc/client/documents/" + asset_id, headers=headers)
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    assert downloaded.headers["cache-control"] == "no-store"
+    assert Image.open(BytesIO(downloaded.content)).size == (10, 10)
+    assert (
+        setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=headers).status_code
+        == 401
+    )
+    reviewed = setup.client.post(
+        "/api/v1/admin/kyc/" + registered["user_id"] + "/review",
+        headers=setup.admin_headers,
+        json={"decision": "verified", "expected_revision": 2, "reason_code": "documents_match"},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    updated = setup.client.get(base + "/state", headers=headers).json()
+    assert updated["kyc_status"] == "verified" and updated["state_version"] > state["state_version"]
+    assert not updated["gates"]["wallet_pin_configured"]
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, UUID(registered["user_id"]))
+        assert identity and identity.status == "pending"
+
+
+def ready_for_completion(
+    setup: Setup, pg_engine: Engine, *, audience: str = "client", role: str = "member"
+) -> tuple[dict[str, str], str, str]:
+    import pyotp
+
+    _, proof = invite(setup, pg_engine, role=role, audience=audience)
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, audience),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    data = registered.json()
+    headers = {"Authorization": f"Bearer {data['access_token']}"}
+    base = f"/api/v1/onboarding/{audience}"
+    state = setup.client.get(base + "/state", headers=headers).json()
+    challenge = state["verification"]["challenge_id"]
+    assert (
+        setup.client.post(
+            base + "/email-verification/confirm",
+            headers=headers,
+            json={
+                "challenge_id": challenge,
+                "code": private_secret(pg_engine, setup.crypto, challenge),
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.put(
+            base + "/profile",
+            headers=headers,
+            json={
+                "first_name": "Amina",
+                "last_name": "User",
+                "middle_name": None,
+                "phone": "+254712345678",
+                "expected_revision": 0,
+            },
+        ).status_code
+        == 200
+    )
+    enrollment = setup.client.post(base + "/totp/enrollment", headers=headers)
+    assert enrollment.status_code == 201, enrollment.text
+    issued = enrollment.json()
+    secret = issued["secret"]
+    confirmed = setup.client.post(
+        base + "/totp/confirm",
+        headers=headers,
+        json={"enrollment_id": issued["enrollment_id"], "code": pyotp.TOTP(secret).now()},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert (
+        setup.client.post(
+            base + "/recovery/acknowledge",
+            headers=headers,
+            json={"bundle_id": confirmed.json()["bundle_id"], "acknowledged": True},
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.post(
+            base + "/wallet-pin", headers=headers, json={"pin": "123456", "confirmation": "123456"}
+        ).status_code
+        == 200
+    )
+    return headers, data["user_id"], secret
+
+
+@pytest.mark.parametrize(
+    ("audience", "role"), [("client", "member"), ("admin", "foundation_admin")]
+)
+def test_exact_summary_activation_issues_actual_scoped_session(
+    setup: Setup, pg_engine: Engine, audience: str, role: str
+) -> None:
+    from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompletion
+    from uvse_api.domains.iam.onboarding.completion_recovery_models import CompletionSessionIssuance
+
+    headers, user_id, secret = ready_for_completion(setup, pg_engine, audience=audience, role=role)
+    base = f"/api/v1/onboarding/{audience}"
+    summary = setup.client.get(base + "/summary", headers=headers)
+    assert summary.status_code == 200, summary.text
+    assert (
+        secret not in summary.text
+        and "password" not in summary.text
+        and '"123456"' not in summary.text
+    )
+    data = summary.json()
+    key = token_urlsafe(24)
+    stale = setup.client.post(
+        base + "/confirm",
+        headers={**headers, "Idempotency-Key": key},
+        json={"state_version": data["state_version"] + 1, "confirmed": True},
+    )
+    assert stale.status_code == 409
+    response = setup.client.post(
+        base + "/confirm",
+        headers={**headers, "Idempotency-Key": key},
+        json={"state_version": data["state_version"], "confirmed": True},
+    )
+    assert response.status_code == 200, response.text
+    business = response.json()
+    assert (
+        business["purpose"] == "business"
+        and business["audience"] == audience
+        and business["user_id"] == user_id
+    )
+    assert business["role"] == role and business["organization_id"] == str(
+        setup.cbo_id if audience == "client" else setup.foundation_id
+    )
+    assert setup.client.get(base + "/state", headers=headers).status_code == 401
+    current = setup.client.get(
+        "/api/v1/auth/session",
+        headers={"Authorization": f"Bearer {business['access_token']}"},
+        params={"audience": audience},
+    )
+    assert current.status_code == 200, current.text
+    assert current.json()["role"] == role and "access_token" not in current.json()
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, UUID(user_id))
+        assert identity and identity.status == "active"
+        receipt = session.scalars(
+            select(OnboardingCompletion).where(OnboardingCompletion.user_id == UUID(user_id))
+        ).one()
+        issued = session.scalars(
+            select(CompletionSessionIssuance).where(
+                CompletionSessionIssuance.completion_id == receipt.id
+            )
+        ).one()
+        assert str(issued.session_id) == business["session_id"]
+        assert business["access_token"] not in repr(receipt.__dict__) and business[
+            "access_token"
+        ] not in repr(issued.__dict__)
+
+
+def test_lost_confirmation_response_recovers_with_new_totp_and_revokes_lost_session(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    import pyotp
+
+    from uvse_api.domains.iam.mfa.models import MfaFactor
+    from uvse_api.domains.iam.onboarding.completion_recovery_models import CompletionSessionIssuance
+
+    headers, user_id, secret = ready_for_completion(setup, pg_engine)
+    summary = setup.client.get("/api/v1/onboarding/client/summary", headers=headers).json()
+    key = token_urlsafe(24)
+    completed = setup.client.post(
+        "/api/v1/onboarding/client/confirm",
+        headers={**headers, "Idempotency-Key": key},
+        json={"state_version": summary["state_version"], "confirmed": True},
+    )
+    assert completed.status_code == 200, completed.text
+    lost = completed.json()
+    started = setup.client.post(
+        "/api/v1/auth/onboarding/completion-recovery",
+        headers={**headers, "Idempotency-Key": key},
+        json={"audience": "client", "password": "correct private password 123"},
+    )
+    assert started.status_code == 200, started.text
+    challenge = started.json()
+    recovery_headers = {"Authorization": f"Bearer {challenge['access_token']}"}
+    assert challenge["purpose"] == "activation_recovery"
+    assert (
+        setup.client.get(
+            "/api/v1/auth/session?audience=client", headers=recovery_headers
+        ).status_code
+        == 403
+    )
+    assert (
+        setup.client.get("/api/v1/onboarding/client/state", headers=recovery_headers).status_code
+        == 403
+    )
+    with Session(pg_engine) as session:
+        factor = session.scalars(select(MfaFactor).where(MfaFactor.user_id == UUID(user_id))).one()
+        old_code = pyotp.TOTP(secret).at(factor.last_counter * 30)
+        new_code = pyotp.TOTP(secret).at((factor.last_counter + 1) * 30)
+    proof = {"audience": "client", "challenge_id": challenge["challenge_id"], "code": old_code}
+    denied = setup.client.post(
+        "/api/v1/auth/onboarding/completion-recovery/confirm", headers=recovery_headers, json=proof
+    )
+    assert denied.status_code == 422, denied.text
+    proof["code"] = new_code
+    response = setup.client.post(
+        "/api/v1/auth/onboarding/completion-recovery/confirm", headers=recovery_headers, json=proof
+    )
+    assert response.status_code == 200, response.text
+    recovered = response.json()
+    assert recovered["access_token"] != lost["access_token"] and recovered["purpose"] == "business"
+    assert (
+        setup.client.get(
+            "/api/v1/auth/session?audience=client",
+            headers={"Authorization": f"Bearer {lost['access_token']}"},
+        ).status_code
+        == 401
+    )
+    assert (
+        setup.client.get(
+            "/api/v1/auth/session?audience=client",
+            headers={"Authorization": f"Bearer {recovered['access_token']}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.post(
+            "/api/v1/auth/onboarding/completion-recovery/confirm",
+            headers=recovery_headers,
+            json=proof,
+        ).status_code
+        == 401
+    )
+    with Session(pg_engine) as session:
+        assert (
+            len(
+                list(
+                    session.scalars(
+                        select(CompletionSessionIssuance).where(
+                            CompletionSessionIssuance.user_id == UUID(user_id)
+                        )
+                    )
+                )
+            )
+            == 2
+        )
+
+
+def test_http_late_initial_issuer_failure_rolls_back_activation_and_effects(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompletion
+    from uvse_api.domains.iam.sessions.initial import InitialSessionIssuer
+
+    headers, user_id, _ = ready_for_completion(setup, pg_engine)
+    summary = setup.client.get("/api/v1/onboarding/client/summary", headers=headers).json()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("test issuer unavailable")
+
+    monkeypatch.setattr(InitialSessionIssuer, "issue", fail)
+    response = setup.client.post(
+        "/api/v1/onboarding/client/confirm",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"state_version": summary["state_version"], "confirmed": True},
+    )
+    assert response.status_code == 503, response.text
+    assert setup.client.get("/api/v1/onboarding/client/state", headers=headers).status_code == 200
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, UUID(user_id))
+        assert identity and identity.status == "pending"
+        placement = session.scalars(
+            select(Membership).where(Membership.user_id == UUID(user_id))
+        ).one()
+        assert placement.state == "pending"
+        assert (
+            session.scalar(
+                select(OnboardingCompletion).where(OnboardingCompletion.user_id == UUID(user_id))
+            )
+            is None
+        )
+        notices = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_id == UUID(user_id),
+                    EmailDelivery.template == "security_notice",
+                )
+            )
+        )
+        assert len(notices) == 2
+
+
+def test_onboarding_recovery_regeneration_rechecks_proof_after_email_queue_wait(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import text
+
+    from uvse_api.domains.iam.mfa.models import MfaSessionProof, RecoveryBundle
+    from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
+
+    headers, user_id, _ = ready_for_completion(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == UUID(user_id))
+        ).one()
+        proof.verified_at = session.execute(
+            select(func.clock_timestamp())
+        ).scalar_one() - timedelta(seconds=298.5)
+        before = len(
+            list(
+                session.scalars(
+                    select(RecoveryBundle).where(RecoveryBundle.user_id == UUID(user_id))
+                )
+            )
+        )
+    original = SqlEmailQueue.enqueue_notice
+    called = []
+
+    def delay(queue, **kwargs):
+        result = original(queue, **kwargs)
+        if kwargs["notice_kind"] == "mfa.recovery_generated":
+            called.append(True)
+            queue.session.execute(text("SELECT pg_sleep(2)"))
+        return result
+
+    monkeypatch.setattr(SqlEmailQueue, "enqueue_notice", delay)
+    response = setup.client.post("/api/v1/onboarding/client/recovery/regenerate", headers=headers)
+    assert called == [True]
+    assert response.status_code == 403, response.text
+    with Session(pg_engine) as session:
+        assert (
+            len(
+                list(
+                    session.scalars(
+                        select(RecoveryBundle).where(RecoveryBundle.user_id == UUID(user_id))
+                    )
+                )
+            )
+            == before
+        )
+
+
+def kyc_http_subject(setup: Setup, pg_engine: Engine) -> tuple[str, str]:
+    from io import BytesIO
+
+    from PIL import Image
+
+    headers, user_id, _ = ready_for_completion(setup, pg_engine)
+    image = BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(image, format="PNG")
+    uploaded = setup.client.put(
+        "/api/v1/onboarding/client/kyc/documents/passport?expected_revision=0",
+        headers={**headers, "Content-Type": "image/png"},
+        content=image.getvalue(),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    return user_id, uploaded.json()["documents"][0]["id"]
+
+
+def kyc_reviewer(
+    pg_engine: Engine, *, role: str, organization_id: UUID, kind: str, expires_in: float = 600
+) -> tuple[dict[str, str], UUID | None]:
+    """Trusted fixture of an existing real persisted selected Business authority."""
+    token = token_urlsafe(32)
+    with Session(pg_engine) as session, session.begin():
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        identity = Identity(
+            email=f"{uuid4()}@example.test", status="active", security_version=1, activated_at=clock
+        )
+        session.add(identity)
+        session.flush()
+        assignment_id = None
+        membership_id = None
+        if role == "member":
+            placement = Membership(
+                user_id=identity.id,
+                cbo_id=organization_id,
+                cbo_kind="cbo",
+                group_id=None,
+                group_parent_id=None,
+                state="active",
+                starts_at=clock,
+            )
+            session.add(placement)
+            session.flush()
+            membership_id = placement.id
+        else:
+            placement = AdminAssignment(
+                user_id=identity.id,
+                organization_id=organization_id,
+                scope_kind=kind,
+                role=role,
+                state="active",
+                starts_at=clock,
+            )
+            session.add(placement)
+            session.flush()
+            assignment_id = placement.id
+        session.add(
+            IdentitySession(
+                user_id=identity.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client" if role == "member" else "admin",
+                purpose="business",
+                security_version=1,
+                assignment_id=assignment_id,
+                membership_id=membership_id,
+                created_at=clock,
+                expires_at=clock + timedelta(seconds=expires_in),
+            )
+        )
+    return {"Authorization": f"Bearer {token}"}, assignment_id
+
+
+def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    subject_id, asset_id = kyc_http_subject(setup, pg_engine)
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    assert (
+        setup.client.get("/api/v1/auth/session?audience=client", headers=member).status_code == 200
+    )
+    assert (
+        setup.client.get("/api/v1/kyc/client/documents/" + asset_id, headers=member).status_code
+        == 403
+    )
+    leader, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    assert (
+        setup.client.get("/api/v1/auth/session?audience=admin", headers=leader).status_code == 200
+    )
+    with Session(pg_engine) as session, session.begin():
+        parent = None
+        for kind in ("foundation", "branch", "cbo"):
+            row = Organization(
+                kind=kind,
+                name="Other " + kind,
+                parent_id=parent.id if parent else None,
+                parent_kind=parent.kind if parent else None,
+            )
+            session.add(row)
+            session.flush()
+            parent = row
+        assert parent
+        outside_id = parent.id
+    outside, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=outside_id, kind="cbo")
+    for actor in (leader, outside):
+        assert (
+            setup.client.get("/api/v1/auth/session?audience=admin", headers=actor).status_code
+            == 200
+        )
+        assert (
+            setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=actor).status_code
+            == 403
+        )
+        assert setup.client.get("/api/v1/admin/kyc/" + subject_id, headers=actor).status_code == 403
+        denied = setup.client.post(
+            "/api/v1/admin/kyc/" + subject_id + "/review",
+            headers=actor,
+            json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+        )
+        assert denied.status_code == 403, denied.text
+    allowed, assignment_id = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=setup.foundation_id, kind="foundation"
+    )
+    assert (
+        setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed).status_code
+        == 200
+    )
+    reviewed = setup.client.post(
+        "/api/v1/admin/kyc/" + subject_id + "/review",
+        headers=allowed,
+        json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    with Session(pg_engine) as session, session.begin():
+        row = session.get(AdminAssignment, assignment_id)
+        assert row
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        row.state = "revoked"
+        row.revoked_at = clock
+        row.version += 1
+    assert (
+        setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed).status_code
+        == 403
+    )
+
+
+def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_review(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+
+    from uvse_api.domains.compliance.kyc.models import KycCase, KycReview
+
+    subject_id, _ = kyc_http_subject(setup, pg_engine)
+    actor, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        expires_in=0.8,
+    )
+    with Session(pg_engine) as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+        blocker.begin()
+        blocker.scalar(select(KycCase).where(KycCase.user_id == UUID(subject_id)).with_for_update())
+        future = pool.submit(
+            setup.client.post,
+            "/api/v1/admin/kyc/" + subject_id + "/review",
+            headers=actor,
+            json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+        )
+        try:
+            waited = False
+            for _ in range(100):
+                with pg_engine.connect() as connection:
+                    waited = bool(
+                        connection.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%uvse_kyc_case%'"
+                            )
+                        )
+                    )
+                if waited:
+                    break
+                time.sleep(0.01)
+            assert waited, "HTTP review did not reach an actual KYC row wait"
+            blocker.execute(text("SELECT pg_sleep(1)"))
+        finally:
+            blocker.commit()
+        response = future.result(timeout=10)
+        assert response.status_code == 403, response.text
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(KycReview).where(KycReview.user_id == UUID(subject_id))) is None
         )

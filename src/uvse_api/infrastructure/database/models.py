@@ -1,16 +1,25 @@
 """Explicit model registration for migrations; no connection or table creation."""
 
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
+from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof, RecoveryBundle, RecoveryCode
+from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompletion
+from uvse_api.domains.iam.onboarding.binding_models import OnboardingBinding
+from uvse_api.domains.iam.onboarding.completion_recovery_models import (
+    CompletionRecoveryChallenge,
+    CompletionSessionIssuance,
+)
 from uvse_api.domains.iam.onboarding.models import OnboardingProgress
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
@@ -18,6 +27,18 @@ from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
 
 __all__ = [
+    "CompletionRecoveryChallenge",
+    "CompletionSessionIssuance",
+    "OnboardingCompletion",
+    "OnboardingBinding",
+    "MfaFactor",
+    "MfaSessionProof",
+    "RecoveryBundle",
+    "RecoveryCode",
+    "WalletPin",
+    "KycAsset",
+    "KycCase",
+    "KycReview",
     "Profile",
     "OnboardingProgress",
     "AdminAssignment",

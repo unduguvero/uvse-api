@@ -2,16 +2,16 @@
 
 Only trusted backend code may assemble OnboardingState from authoritative records.
 Never deserialize request payloads into it. Gate flags are evidence conclusions,
-not user assertions. A future service must read, validate and write confirmation
+not user assertions. The activation service reads, validates and writes confirmation
 in one transaction, using the same version as the summary shown to the user.
 """
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.iam.contracts import Audience
@@ -76,7 +76,7 @@ class OnboardingGates(_Contract):
 
 @dataclass(frozen=True, slots=True)
 class OnboardingState:
-    """Internal evidence snapshot, scoped by the future service to one authenticated user.
+    """Internal evidence snapshot, scoped by the service to one authenticated user.
 
     Increment state_version on any summary-visible or readiness-relevant change,
     including effective legal publication and KYC updates. Confirmation must be
@@ -152,7 +152,7 @@ class FinalConfirmationRequest(_Contract):
 
 
 class ConfirmationRejected(ValueError):
-    """Domain rejection code, to be mapped by a future HTTP application service."""
+    """Domain rejection code mapped by the HTTP application service."""
 
 
 def validate_final_confirmation(state: OnboardingState, request: FinalConfirmationRequest) -> None:
@@ -172,16 +172,64 @@ class PersonalSummary(_Contract):
 
 
 class AccountSummary(_Contract):
+    source_type: Literal["invitation", "bootstrap"] = "invitation"
     audience: Audience
     invited_role: str
-    organization_name: str
-    scope_id: UUID
-    assignment_id: UUID
-    invitation_id: UUID
+    organization_name: str | None = None
+    scope_id: UUID | None = None
+    assignment_id: UUID | None = None
+    membership_id: UUID | None = None
+    platform_grant_id: UUID | None = None
+    invitation_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def exact_authority(self) -> Self:
+        if self.source_type == "bootstrap":
+            if (
+                self.audience != Audience.ADMIN
+                or self.invited_role != "platform_admin"
+                or self.platform_grant_id is None
+                or any(
+                    value is not None
+                    for value in (
+                        self.organization_name,
+                        self.scope_id,
+                        self.invitation_id,
+                        self.assignment_id,
+                        self.membership_id,
+                    )
+                )
+            ):
+                raise ValueError("Bootstrap summary requires exact platform authority")
+        elif (
+            not self.organization_name
+            or self.scope_id is None
+            or self.invitation_id is None
+            or self.platform_grant_id is not None
+            or (
+                self.audience == Audience.CLIENT
+                and (
+                    self.invited_role != "member"
+                    or self.membership_id is None
+                    or self.assignment_id is not None
+                )
+            )
+            or (
+                self.audience == Audience.ADMIN
+                and (
+                    self.invited_role
+                    not in {"foundation_admin", "branch_admin", "cbo_admin", "group_leader"}
+                    or self.assignment_id is None
+                    or self.membership_id is not None
+                )
+            )
+        ):
+            raise ValueError("Invitation summary requires exact audience placement")
+        return self
 
 
 class LegalAcceptanceSummary(_Contract):
-    """document_id addresses the accepted immutable snapshot via a future safe reader."""
+    """document_id identifies the accepted immutable legal snapshot."""
 
     document_type: LegalDocumentType
     document_id: UUID

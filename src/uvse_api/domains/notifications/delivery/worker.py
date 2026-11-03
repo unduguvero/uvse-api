@@ -11,6 +11,7 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.outbox.service import (
@@ -55,6 +56,22 @@ def _message(
     if row.sealed_payload is None:
         raise ValueError("Missing private delivery payload")
     payload = json.loads(protector.open(row.sealed_payload, f"email:{row.id}"))
+    if row.template == "security_notice":
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"recipient", "notice_kind"}
+            or not isinstance(payload["recipient"], str)
+            or not isinstance(payload["notice_kind"], str)
+            or payload["notice_kind"] not in SECURITY_NOTICE_TEXT
+        ):
+            raise ValueError("Invalid private notice payload")
+        return OutgoingEmail(
+            row.id,
+            payload["recipient"],
+            "Undugu account security update",
+            SECURITY_NOTICE_TEXT[payload["notice_kind"]]
+            + "\nIf you did not make this change, contact your administrator immediately.",
+        )
     if (
         not isinstance(payload, dict)
         or set(payload) != {"recipient", "secret"}

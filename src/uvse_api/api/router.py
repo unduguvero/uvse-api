@@ -2,11 +2,19 @@
 
 from fastapi import APIRouter
 
+from uvse_api.api.journeys.completion import router as completion_router
+from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.router import router as journeys_router
+from uvse_api.api.journeys.security import router as security_router
+from uvse_api.api.journeys.workspaces import router as workspace_router
 from uvse_api.api.platform import router as platform_router
 from uvse_api.domains.registry import register_domain_routers
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(platform_router)
 api_router.include_router(journeys_router)
+api_router.include_router(security_router)
+api_router.include_router(kyc_router)
+api_router.include_router(completion_router)
+api_router.include_router(workspace_router)
 register_domain_routers(api_router)

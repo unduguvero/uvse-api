@@ -6,6 +6,8 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from sqlalchemy.orm import Session
+
 
 class OrganizationKind(StrEnum):
     FOUNDATION = "foundation"
@@ -117,3 +119,74 @@ class OrganizationEnrollment(Protocol):
         authority: InvitationPlacementAuthority,
         request_id: UUID,
     ) -> PlacementSnapshot: ...
+
+
+@dataclass(frozen=True, slots=True)
+class EnrollmentPlacementSnapshot:
+    """Exact original placement evidence, never a substitute current grant."""
+
+    id: UUID
+    placement_type: str
+    user_id: UUID
+    target_role: str
+    scope: OrganizationScope
+    state: str
+    version: int
+    starts_at: datetime
+    expires_at: datetime | None
+
+
+class PlacementActivationAuthority(Protocol):
+    """Trusted IAM capability bound to a proved subject and immutable receipt."""
+
+    def authorize_activation(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> bool: ...
+
+
+class OrganizationActivation(Protocol):
+    def pending(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: PlacementActivationAuthority,
+    ) -> EnrollmentPlacementSnapshot: ...
+
+    def active(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> EnrollmentPlacementSnapshot: ...
+
+    def activate(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: PlacementActivationAuthority,
+        expected_version: int,
+        request_id: UUID,
+    ) -> EnrollmentPlacementSnapshot: ...
+
+
+def get_organization_activation(session: Session) -> OrganizationActivation:
+    from uvse_api.domains.organizations.service import SqlOrganizationActivation
+
+    return SqlOrganizationActivation(session)

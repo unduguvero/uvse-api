@@ -1,9 +1,10 @@
-"""Live hierarchy authority and authorized pending-only mutations.
+"""Live hierarchy authority, pending enrollment and exact capability activation.
 
 The caller owns commit/rollback and may compose these commands with idempotency.
-There is intentionally no assignment or membership activation operation here.
+Activation requires a separate proved IAM capability, never a business shortcut.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -20,10 +21,12 @@ from uvse_api.domains.iam.contracts import (
 )
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
+    EnrollmentPlacementSnapshot,
     InvitationPlacementAuthority,
     MembershipSnapshot,
     OrganizationKind,
     OrganizationScope,
+    PlacementActivationAuthority,
     PlacementSnapshot,
     ScopedRole,
 )
@@ -255,19 +258,22 @@ def create_organization(
         parent_id=parent_id,
         parent_kind=parent_kind.value if parent_kind else None,
     )
-    session.add(row)
-    session.flush()
-    _effects(
-        session,
-        actor=actor,
-        request_id=request_id,
-        action="organizations.create",
-        event_type="organization.created",
-        resource_type="organization",
-        resource_id=row.id,
-        scope_id=row.id,
-        state=row.state,
-    )
+    with session.begin_nested():
+        session.add(row)
+        session.flush()
+        _authorize(session, actor, authorizer, "organizations.create", scope)
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="organizations.create",
+            event_type="organization.created",
+            resource_type="organization",
+            resource_id=row.id,
+            scope_id=row.id,
+            state=row.state,
+        )
+        _authorize(session, actor, authorizer, "organizations.create", scope)
     return row
 
 
@@ -554,3 +560,239 @@ class SqlOrganizationEnrollment:
                 resource_id=row.id,
             )
         return PlacementSnapshot(row.id, placement_type, organization_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _ActivationTarget:
+    placement_id: UUID
+    placement_type: str
+    user_id: UUID
+    organization_id: UUID
+    target_role: str
+
+
+def _activation_authorize(
+    authority: PlacementActivationAuthority, target: _ActivationTarget
+) -> None:
+    if not authority.authorize_activation(
+        placement_id=target.placement_id,
+        placement_type=target.placement_type,
+        user_id=target.user_id,
+        organization_id=target.organization_id,
+        target_role=target.target_role,
+    ):
+        raise OrganizationDenied("placement_activation_denied")
+
+
+def _activation_scope(session: Session, organization_id: UUID) -> OrganizationScope:
+    before = _scope(session, organization_id)
+    if before is None:
+        raise OrganizationInvalid("placement_scope_unavailable")
+    # Root to leaf is stable for overlapping scopes. Refresh the full ancestry
+    # after all waits; a reparented/inactivated scope cannot reuse stale evidence.
+    for ancestor_id in reversed(before.ancestry):
+        session.scalar(
+            select(Organization)
+            .where(Organization.id == ancestor_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    after = _scope(session, organization_id)
+    if after is None or after.ancestry != before.ancestry or after.kind != before.kind:
+        raise OrganizationInvalid("placement_scope_unavailable")
+    return after
+
+
+class SqlOrganizationActivation:
+    """Activate only the original pending placement under a live IAM capability.
+
+    IAM owns identity/session locks and atomic account activation; this provider
+    owns hierarchy and placement locks. It never finds an equivalent replacement
+    assignment or treats KYC status as authority. Caller owns the outer transaction.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def _validate(
+        self,
+        row: AdminAssignment | Membership | None,
+        target: _ActivationTarget,
+        scope: OrganizationScope,
+        *,
+        state: str,
+    ) -> AdminAssignment | Membership:
+        clock = _clock(self.session)
+        if (
+            row is None
+            or row.id != target.placement_id
+            or row.user_id != target.user_id
+            or row.state != state
+            or row.revoked_at is not None
+            or row.starts_at > clock
+            or (row.expires_at is not None and row.expires_at <= clock)
+        ):
+            raise OrganizationInvalid("placement_unavailable")
+        if isinstance(row, Membership):
+            if (
+                target.target_role != "member"
+                or (row.group_id or row.cbo_id) != target.organization_id
+                or row.cbo_id not in scope.ancestry
+                or scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                or (row.group_id is not None and row.group_parent_id != row.cbo_id)
+            ):
+                raise OrganizationInvalid("placement_binding_mismatch")
+        else:
+            try:
+                role = ScopedRole(target.target_role)
+            except ValueError:
+                raise OrganizationInvalid("placement_binding_mismatch") from None
+            if (
+                row.role != role
+                or row.organization_id != target.organization_id
+                or row.scope_kind != scope.kind
+                or scope.kind != _ROLE_KINDS[role]
+            ):
+                raise OrganizationInvalid("placement_binding_mismatch")
+        return row
+
+    def _pending(
+        self, target: _ActivationTarget, authority: PlacementActivationAuthority
+    ) -> tuple[AdminAssignment | Membership, OrganizationScope]:
+        require_transaction(self.session)
+        if target.placement_type not in {"membership", "admin_assignment"}:
+            raise OrganizationInvalid("placement_kind_invalid")
+        _activation_authorize(authority, target)
+        scope = _activation_scope(self.session, target.organization_id)
+        row: AdminAssignment | Membership | None
+        if target.placement_type == "membership":
+            row = self.session.scalar(
+                select(Membership)
+                .where(Membership.id == target.placement_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        else:
+            row = self.session.scalar(
+                select(AdminAssignment)
+                .where(AdminAssignment.id == target.placement_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        _activation_authorize(authority, target)
+        return self._validate(row, target, scope, state="pending"), scope
+
+    @staticmethod
+    def _snapshot(
+        row: AdminAssignment | Membership, target: _ActivationTarget, scope: OrganizationScope
+    ) -> EnrollmentPlacementSnapshot:
+        return EnrollmentPlacementSnapshot(
+            row.id,
+            target.placement_type,
+            row.user_id,
+            target.target_role,
+            scope,
+            row.state,
+            row.version,
+            row.starts_at,
+            row.expires_at,
+        )
+
+    def pending(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: PlacementActivationAuthority,
+    ) -> EnrollmentPlacementSnapshot:
+        target = _ActivationTarget(
+            placement_id, placement_type, user_id, organization_id, target_role
+        )
+        row, scope = self._pending(target, authority)
+        return self._snapshot(row, target, scope)
+
+    def active(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> EnrollmentPlacementSnapshot:
+        """Trusted exact-record reader; the IAM caller separately proves authority."""
+        require_transaction(self.session)
+        if placement_type not in {"membership", "admin_assignment"}:
+            raise OrganizationInvalid("placement_kind_invalid")
+        target = _ActivationTarget(
+            placement_id, placement_type, user_id, organization_id, target_role
+        )
+        scope = _activation_scope(self.session, organization_id)
+        row: Membership | AdminAssignment | None
+        if placement_type == "membership":
+            row = self.session.scalar(
+                select(Membership)
+                .where(Membership.id == placement_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        else:
+            row = self.session.scalar(
+                select(AdminAssignment)
+                .where(AdminAssignment.id == placement_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        return self._snapshot(self._validate(row, target, scope, state="active"), target, scope)
+
+    def activate(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: PlacementActivationAuthority,
+        expected_version: int,
+        request_id: UUID,
+    ) -> EnrollmentPlacementSnapshot:
+        if type(expected_version) is not int or expected_version < 1:
+            raise OrganizationInvalid("placement_revision_conflict")
+        target = _ActivationTarget(
+            placement_id, placement_type, user_id, organization_id, target_role
+        )
+        row, scope = self._pending(target, authority)
+        if row.version != expected_version:
+            raise OrganizationInvalid("placement_revision_conflict")
+        with self.session.begin_nested():
+            row.state = "active"
+            row.version += 1
+            self.session.flush()
+            _activation_authorize(authority, target)
+            self._validate(row, target, scope, state="active")
+            audit = append_audit(
+                self.session,
+                actor_type="user",
+                actor_id=user_id,
+                action="onboarding.placement_activated",
+                resource_type=placement_type,
+                resource_id=row.id,
+                scope_id=organization_id,
+                request_id=request_id,
+                outcome="success",
+                details={"state": "active", "version": row.version},
+            )
+            enqueue(
+                self.session,
+                audit=audit,
+                event_type="onboarding.placement_activated",
+                resource_type=placement_type,
+                resource_id=row.id,
+            )
+            _activation_authorize(authority, target)
+            self._validate(row, target, scope, state="active")
+        return self._snapshot(row, target, scope)

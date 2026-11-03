@@ -156,10 +156,10 @@ def test_final_summary_uses_only_allowlisted_display_fields() -> None:
         ),
         account=AccountSummary(
             audience=Audience.CLIENT,
-            invited_role="Member",
+            invited_role="member",
             organization_name="Example CBO",
             scope_id=UUID(int=1),
-            assignment_id=UUID(int=2),
+            membership_id=UUID(int=2),
             invitation_id=UUID(int=3),
         ),
         legal_acceptances=(
@@ -216,7 +216,7 @@ def test_summary_does_not_accept_missing_or_duplicate_legal_document_evidence() 
             personal=PersonalSummary(full_name="Amina", email="a@example.test", phone="1"),
             account=AccountSummary(
                 audience=Audience.ADMIN,
-                invited_role="CBO Administrator",
+                invited_role="cbo_admin",
                 organization_name="Example CBO",
                 scope_id=UUID(int=1),
                 assignment_id=UUID(int=2),

@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
+from uvse_api.api.body_limits import RequestBodyLimitMiddleware
 from uvse_api.api.health import router as health_router
 from uvse_api.api.journeys.transport import http_error, validation_error
 from uvse_api.api.router import api_router
@@ -16,8 +17,9 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Undugu Vero Social Ecosystem API",
         version="0.1.0",
-        description="Independent invitation signup and restricted continuation; business login and activation remain planned.",
+        description="Independent Client/Admin onboarding, private KYC, authenticator and Wallet PIN security, atomic activation and initial scoped sessions. Returning login and refresh remain planned.",
     )
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(HTTPException, http_error)
 

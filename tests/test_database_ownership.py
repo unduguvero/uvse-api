@@ -34,6 +34,18 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_rate_limit_bucket",
             "uvse_profile",
             "uvse_onboarding_progress",
+            "uvse_onboarding_binding",
+            "uvse_onboarding_completion",
+            "uvse_completion_recovery_challenge",
+            "uvse_completion_session_issuance",
+            "uvse_mfa_factor",
+            "uvse_mfa_recovery_bundle",
+            "uvse_mfa_recovery_code",
+            "uvse_mfa_session_proof",
+            "uvse_wallet_pin",
+            "uvse_kyc_case",
+            "uvse_kyc_asset",
+            "uvse_kyc_review",
         }
     )
     assert not table_name_in_scope("helpdesk_ticketcategory", "table", frozenset())

@@ -22,7 +22,19 @@
     "uvse_email_delivery",
     "uvse_rate_limit_bucket",
     "uvse_profile",
-    "uvse_onboarding_progress"
+    "uvse_onboarding_progress",
+    "uvse_mfa_factor",
+    "uvse_mfa_recovery_bundle",
+    "uvse_mfa_recovery_code",
+    "uvse_mfa_session_proof",
+    "uvse_wallet_pin",
+    "uvse_kyc_case",
+    "uvse_kyc_asset",
+    "uvse_kyc_review",
+    "uvse_onboarding_binding",
+    "uvse_onboarding_completion",
+    "uvse_completion_recovery_challenge",
+    "uvse_completion_session_issuance"
   ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

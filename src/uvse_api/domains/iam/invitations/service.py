@@ -216,6 +216,10 @@ class InvitationService:
             and issuer_scope.foundation_id == scope.foundation_id
         )
 
+    def onboarding_issuer_allowed(self, invitation: Invitation) -> bool:
+        """Trusted setup orchestration rechecks the original persisted issuer authority."""
+        return self._issuer_allowed(invitation)
+
     def _admin_scope(
         self, actor: AuthenticatedActor, organization_id: UUID, target_role: str
     ) -> tuple[IdentitySession, OrganizationScope]:

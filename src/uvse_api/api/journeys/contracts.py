@@ -11,6 +11,16 @@ from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.onboarding.contracts import OnboardingGates
 from uvse_api.domains.iam.profiles.contracts import ProfileValues
 
+type NextAction = Literal[
+    "accept_legal",
+    "verify_email",
+    "complete_profile",
+    "verify_totp",
+    "acknowledge_recovery_codes",
+    "set_wallet_pin",
+    "review_summary",
+]
+
 Proof = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
 
@@ -84,7 +94,7 @@ class ContinuationResponse(Contract):
     audience: Audience
     purpose: Literal["onboarding"] = "onboarding"
     expires_at: datetime
-    next_action: Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]
+    next_action: NextAction
 
 
 class ChallengeResponse(Contract):
@@ -96,10 +106,10 @@ class ChallengeResponse(Contract):
 
 class OnboardingCapabilities(Contract):
     profile: bool = True
-    kyc: Literal[False] = False
-    totp: Literal[False] = False
-    wallet_pin: Literal[False] = False
-    complete: Literal[False] = False
+    kyc: bool = True
+    totp: bool = True
+    wallet_pin: bool = True
+    complete: bool = True
 
 
 class OnboardingStateResponse(Contract):
@@ -108,7 +118,11 @@ class OnboardingStateResponse(Contract):
     purpose: Literal["onboarding"] = "onboarding"
     email_verified: bool
     legal_current: bool
-    next_action: Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]
+    next_action: NextAction
+    mfa_recent: bool = False
+    mfa_proof_expires_at: datetime | None = None
+    kyc_status: str = "not_submitted"
+    kyc_revision: int = 0
     verification: ChallengeResponse | None
     state_version: int
     gates: OnboardingGates

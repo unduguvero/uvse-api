@@ -2,16 +2,18 @@
 
 Independent FastAPI backend foundation for **Undugu Vero Social Ecosystem**.
 
-Phases 1–3 establish API-owned persistence, organization/identity foundations,
+Phases 1–4 establish API-owned persistence, organization/identity foundations,
 invitation-only registration, exact legal consent, restricted continuation and
 server-proved email verification with durable delivery. The service uses its own database, configuration, and
 migrations. Historical Django code is reference material only; the runtime has
 no Django token decoder, session reader, database adapter, or support parity probe.
 
-The new signup HTTP surface is implemented for Client and Admin. Profile/KYC,
-TOTP/recovery/PIN, activation, business login/refresh and workspaces remain later
-phases. Finance, Communications, Support and Analytics are unavailable. The domain
-catalog distinguishes partial signup capabilities from deferred domains.
+The Client/Admin signup surface now includes persisted profile, optional private KYC,
+real TOTP/recovery acknowledgement, mandatory Wallet PIN, exact summary confirmation,
+atomic activation and the initial scoped business session/workspace. Returning login,
+refresh rotation and workspace switching remain Phase 5. Finance, Communications,
+Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
+for exact contracts, recovery, key-retention limits and persistence ownership.
 
 ## Foundation
 
@@ -31,8 +33,8 @@ and the [publication/email runbook](docs/operations/invitation-signup.md).
 See [foundation storage operations](docs/operations/foundation-storage.md) for
 transaction ownership, replay limits, lease fencing, audit privileges and test isolation.
 See [organization/identity architecture](docs/architecture/organization-identity.md)
-and the [first-admin runbook](docs/operations/first-admin-bootstrap.md) for the
-Phase 2 boundary. Bootstrap creates pending records and grants no business access.
+and the [first-admin runbook](docs/operations/first-admin-bootstrap.md) for operator provisioning and the implemented continuation. Bootstrap itself creates
+pending records; only completed, proved onboarding activates them.
 
 ## Local development
 
@@ -58,11 +60,15 @@ The current HTTP surface is:
 - Invitation resolve/register, restricted resume/state/consent/email verification/logout,
   current legal documents and scoped Admin invitation lifecycle/history routes under `/api/v1`.
   See [exact contracts and restrictions](docs/architecture/invitation-signup.md#http-contracts).
+- Profile, KYC/private downloads/scoped review, authenticator/recovery/PIN, summary/confirmation,
+  bounded completion recovery, current business session, initial Client/Admin workspaces and
+  authorized organization creation. OpenAPI is the authoritative DTO/route contract.
 - `GET /docs`, `GET /redoc`, and `GET /openapi.json` — API documentation.
 
 ## Verification
 
 ```bash
+uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src/
@@ -112,5 +118,5 @@ uv run python scripts/scaffold_feature.py notifications templates --layers schem
 # Review the preview before adding --write.
 ```
 
-Web and mobile clients remain in their separate repositories. Their integration
-with independent business endpoints is future work.
+Mobile reuses its existing UI/tokens and generated API contracts in a separate
+repository. Web Client/Admin parity remains Phase 7; no Django runtime is used.

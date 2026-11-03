@@ -12,6 +12,7 @@ from uvse_api.infrastructure.database.base import Base
 class RegistrationReceipt(Base):
     __tablename__ = "uvse_registration_receipt"
     __table_args__ = (
+        UniqueConstraint("invitation_id", "user_id", name="uq_registration_invitation_user"),
         UniqueConstraint("key_digest", name="uq_registration_key_digest"),
         CheckConstraint("key_digest ~ '^[0-9a-f]{64}$'", name="key_digest"),
         CheckConstraint("request_fingerprint ~ '^[0-9a-f]{64}$'", name="request_fingerprint"),

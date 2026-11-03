@@ -24,3 +24,28 @@ class EmailQueue(Protocol):
     ) -> UUID: ...
 
     def cancel_email(self, *, resource_type: str, resource_id: UUID, request_id: UUID) -> int: ...
+
+
+SECURITY_NOTICE_TEXT: dict[str, str] = {
+    "sessions.recovered": "Your initial account session was replaced after completion recovery.",
+    "mfa.verified": "Your authenticator was enabled.",
+    "mfa.recovery_generated": "New recovery codes were generated. Previous codes are invalid.",
+    "mfa.recovery_consumed": "A recovery code was used to verify your account.",
+    "wallet_pin.created": "Your Wallet PIN was configured.",
+    "wallet_pin.changed": "Your Wallet PIN was changed.",
+    "wallet_pin.reset": "Your Wallet PIN was reset.",
+    "onboarding.completed": "Your account setup is complete.",
+}
+
+
+class SecurityNoticeQueue(Protocol):
+    def enqueue_notice(
+        self,
+        *,
+        recipient: str,
+        notice_kind: str,
+        resource_type: str,
+        resource_id: UUID,
+        audience: Audience,
+        request_id: UUID,
+    ) -> UUID: ...

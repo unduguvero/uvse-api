@@ -1,4 +1,4 @@
-"""New first-party API. No business token issuer exists in this phase."""
+"""First-party invitation/signup transport; complete security/activation routes compose separately."""
 
 from typing import Annotated, Literal
 from uuid import UUID

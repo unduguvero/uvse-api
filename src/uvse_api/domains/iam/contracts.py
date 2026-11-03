@@ -21,6 +21,7 @@ class SessionPurpose(StrEnum):
 
     BUSINESS = "business"
     ONBOARDING = "onboarding"
+    ACTIVATION_RECOVERY = "activation_recovery"
 
 
 @dataclass(frozen=True, slots=True)

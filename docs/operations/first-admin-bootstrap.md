@@ -1,10 +1,8 @@
 # First administrator bootstrap
 
-Status: pending operator provisioning plus Phase 3 legal publication, restricted
-credentials resume, consent and email verification are implemented. Profile/security
-and final activation still require Phase 4.
-There is no public bootstrap endpoint, automatic active administrator, default
-password, business-session issuer or Django authentication dependency.
+Status: operator reservation, legal publication, restricted continuation and full
+Phase 4 profile/security/confirmation are implemented. There is no public bootstrap
+endpoint or default password. Reservation alone grants no business authority.
 
 ## Provision once
 
@@ -32,18 +30,30 @@ password, business-session issuer or Django authentication dependency.
 6. Retain the printed identifiers and correlate the `bootstrap.reserved` operator
    audit event with the request UUID. The command creates pending records only.
 
-Email verification, current legal acceptance, required profile, verified TOTP,
-recovery acknowledgement, Wallet PIN and exact-version final confirmation remain
-required. KYC does not block activation. The later activation orchestrator must
-activate eligible pending grants atomically from real evidence; never edit rows
-to simulate completion. Until that journey lands, provisioned identities cannot
-enter an administrator workspace.
+## Complete and establish the hierarchy
 
-Phase 3 supplies a credentials-based restricted continuation for this
-precreated identity and an attributed operator publication path for the initial
-approved legal versions. See the [signup runbook](invitation-signup.md). Otherwise requiring an active administrator to publish
-the documents needed by the first administrator would create a bootstrap cycle.
-No legal content is invented or published by this Phase 2 command.
+Publish approved current legal documents using the [signup runbook](invitation-signup.md)
+before onboarding; no legal text is invented by bootstrap. Configure persistent MFA,
+PIN and delivery keys and migrate through head. Retain the long-lived keys as described
+in [complete onboarding](../architecture/complete-onboarding.md#configuration-and-operational-boundaries).
+
+In Admin Mobile, resume setup with the created credentials, accept both current legal
+versions, request/confirm email verification, save profile, optionally skip KYC, enroll
+and verify the authenticator, save and acknowledge its recovery codes, configure the
+Wallet PIN, review the exact summary and explicitly confirm. The API activates the
+reserved platform grant and issues the initial Admin business session atomically.
+The summary truthfully has no organization/invitation yet.
+
+Use the authorized workspace's organization commands to create Foundation, then Branch,
+CBO and Group with their actual returned parent IDs. Invitations can then target real
+eligible scopes. Do not insert active grants, fake sessions or hierarchy rows manually.
+The equivalent API routes and bounded lost-confirmation recovery are in OpenAPI and
+the [Phase 4 architecture](../architecture/complete-onboarding.md).
+
+The first business session lasts 15 minutes. Returning login/refresh and general
+lost-factor recovery remain later phases; do not deploy this increment as a complete
+production account-access lifecycle. A lost confirmation response has a separate
+10-minute proof-bound recovery path, not a second bootstrap or cached bearer replay.
 
 ## One-time and failure behavior
 

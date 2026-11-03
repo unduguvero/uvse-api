@@ -8,6 +8,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from uvse_api.domains.compliance.kyc.contracts import KycSnapshot
+
 
 class LegalDocumentType(StrEnum):
     PRIVACY_POLICY = "privacy_policy"
@@ -62,3 +64,10 @@ def get_legal_policy(session: Session) -> LegalPolicy:
     from uvse_api.domains.compliance.service import SqlLegalPolicy
 
     return SqlLegalPolicy(session)
+
+
+def get_kyc_snapshot(session: Session, user_id: UUID, *, lock: bool = False) -> KycSnapshot:
+    """Trusted safe evidence reader; caller authenticates the subject first."""
+    from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+
+    return read_kyc_snapshot(session, user_id, lock=lock)

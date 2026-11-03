@@ -12,7 +12,9 @@ from uvse_api.infrastructure.database.base import Base
 class EmailDelivery(Base):
     __tablename__ = "uvse_email_delivery"
     __table_args__ = (
-        CheckConstraint("template IN ('invitation','verify_email')", name="template"),
+        CheckConstraint(
+            "template IN ('invitation','verify_email','security_notice')", name="template"
+        ),
         CheckConstraint("audience IN ('client','admin')", name="audience"),
         CheckConstraint(
             "state IN ('queued','provider_accepted','local_delivered','dead_letter','cancelled')",

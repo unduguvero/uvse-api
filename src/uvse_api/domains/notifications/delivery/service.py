@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from email_validator import EmailNotValidError, validate_email
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -109,6 +110,71 @@ class SqlEmailQueue:
                 attempts=0,
                 created_at=clock,
                 valid_until=valid_until,
+            )
+        )
+        self.session.flush()
+        return delivery_id
+
+    def enqueue_notice(
+        self,
+        *,
+        recipient: str,
+        notice_kind: str,
+        resource_type: str,
+        resource_id: UUID,
+        audience: Audience,
+        request_id: UUID,
+    ) -> UUID:
+        require_transaction(self.session)
+        if (
+            notice_kind not in SECURITY_NOTICE_TEXT
+            or resource_type != "identity"
+            or audience not in {Audience.CLIENT, Audience.ADMIN}
+        ):
+            raise ValueError("invalid_security_notice")
+        try:
+            email = validate_email(
+                recipient, check_deliverability=False, allow_smtputf8=False
+            ).ascii_email
+        except EmailNotValidError:
+            raise ValueError("invalid_email_recipient") from None
+        if email is None:
+            raise ValueError("invalid_email_recipient")
+        clock: datetime = self.session.execute(select(func.clock_timestamp())).scalar_one()
+        delivery_id = uuid4()
+        sealed = self.protector.seal(
+            json.dumps({"recipient": email, "notice_kind": notice_kind}), f"email:{delivery_id}"
+        )
+        audit = append_audit(
+            self.session,
+            actor_type="system",
+            action="email.queued",
+            resource_type="email_delivery",
+            resource_id=delivery_id,
+            request_id=request_id,
+            outcome="success",
+            details={"audience": audience.value},
+        )
+        event = enqueue(
+            self.session,
+            audit=audit,
+            event_type="email.deliver",
+            resource_type="email_delivery",
+            resource_id=delivery_id,
+        )
+        self.session.add(
+            EmailDelivery(
+                id=delivery_id,
+                outbox_id=event.id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                template="security_notice",
+                audience=audience.value,
+                sealed_payload=sealed,
+                state="queued",
+                attempts=0,
+                created_at=clock,
+                valid_until=clock + timedelta(hours=24),
             )
         )
         self.session.flush()

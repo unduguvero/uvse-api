@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
@@ -26,6 +27,7 @@ from uvse_api.api.journeys.contracts import (
     InvitationListResponse,
     InvitationView,
     LegalDocumentView,
+    NextAction,
     OnboardingStateResponse,
     ProfileView,
     ProfileWriteRequest,
@@ -34,9 +36,9 @@ from uvse_api.api.journeys.contracts import (
     ResumeRequest,
 )
 from uvse_api.api.journeys.transport import JourneyError, error_response, request_id
-from uvse_api.core.config import get_settings
+from uvse_api.core.config import Settings, get_settings
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.compliance.contracts import get_legal_policy
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot, get_legal_policy
 from uvse_api.domains.iam.contracts import (
     Audience,
     AuthenticatedActor,
@@ -48,6 +50,14 @@ from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGra
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.identities.service import create_identity, normalize_email
 from uvse_api.domains.iam.invitations.models import Invitation
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
+from uvse_api.domains.iam.mfa.service import MfaService, read_mfa_snapshot
+from uvse_api.domains.iam.onboarding.authority import OnboardingAuthority
+from uvse_api.domains.iam.onboarding.binding import (
+    OnboardingSource,
+    bind_registration,
+    read_onboarding_source,
+)
 from uvse_api.domains.iam.onboarding.service import read_onboarding_state
 from uvse_api.domains.iam.policies.service import PersistedAuthorizationBackend
 from uvse_api.domains.iam.profiles.service import read_profile, save_profile
@@ -59,7 +69,9 @@ from uvse_api.domains.iam.sessions.service import (
     revoke_own_session,
 )
 from uvse_api.domains.iam.verification.service import EmailVerificationService
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
+from uvse_api.domains.organizations.contracts import get_organization_activation
 from uvse_api.domains.organizations.service import (
     SqlOrganizationAuthority,
     SqlOrganizationEnrollment,
@@ -79,6 +91,10 @@ class Workflow:
         self.organizations = SqlOrganizationAuthority(session)
         self.authorizer = PersistedAuthorizationBackend(session, self.organizations)
         self.legal = get_legal_policy(session)
+
+    @property
+    def settings(self) -> Settings:
+        return get_settings()
 
     @property
     def protector(self) -> ProofProtector:
@@ -181,16 +197,21 @@ class Workflow:
             next_action=next_action,
         )
 
-    def _next_action(
-        self, identity: Identity
-    ) -> Literal["accept_legal", "verify_email", "complete_profile", "verify_totp"]:
+    def _next_action(self, identity: Identity) -> NextAction:
         if not self.legal.has_current_consent(identity.id):
             return "accept_legal"
         if identity.email_verified_at is None or identity.email_verified_at > _clock(self.session):
             return "verify_email"
-        return (
-            "verify_totp" if read_profile(self.session, user_id=identity.id) else "complete_profile"
-        )
+        if read_profile(self.session, user_id=identity.id) is None:
+            return "complete_profile"
+        mfa = read_mfa_snapshot(self.session, identity.id)
+        if not mfa.totp_verified:
+            return "verify_totp"
+        if not mfa.recovery_codes_acknowledged:
+            return "acknowledge_recovery_codes"
+        if self.session.get(WalletPin, identity.id, populate_existing=True) is None:
+            return "set_wallet_pin"
+        return "review_summary"
 
     def register(self, body: RegisterRequest, key: str) -> ContinuationResponse:
         self._hold_legal_publication()
@@ -265,7 +286,7 @@ class Workflow:
         self.legal.record_consents(
             identity.id, tuple(ref.reference() for ref in body.legal_acceptances), self.request_id
         )
-        self.invitations.accept(
+        placement = self.invitations.accept(
             invitation,
             user_id=identity.id,
             enrollment=SqlOrganizationEnrollment(self.session),
@@ -283,6 +304,13 @@ class Workflow:
             )
         )
         self.session.flush()
+        bind_registration(
+            self.session,
+            user_id=identity.id,
+            invitation_id=invitation.id,
+            audience=body.audience,
+            placement=placement,
+        )
         return self._continuation(identity.id, body.audience)
 
     def resume(self, body: ResumeRequest) -> ContinuationResponse:
@@ -325,28 +353,57 @@ class Workflow:
             raise JourneyError("credentials_invalid", 401)
         return self._continuation(user_id, body.audience)
 
+    def source(self, actor: AuthenticatedActor) -> OnboardingSource:
+        authority = OnboardingAuthority(self.session, actor, self.invitations)
+        authority.hold()
+        return read_onboarding_source(
+            self.session,
+            actor,
+            organizations=get_organization_activation(self.session),
+            authority=authority,
+        )
+
     def state(self, audience: Audience) -> OnboardingStateResponse:
         actor = self.actor(audience)
-        evidence = read_onboarding_state(self.session, actor=actor)
+        source = self.source(actor)
+        evidence = read_onboarding_state(self.session, actor=actor, source=source)
         identity = self.session.get(Identity, actor.user_id, populate_existing=True)
         if identity is None:
             raise JourneyError("authentication_required", 401)
         challenge = self.verification.status(user_id=actor.user_id, audience=audience)
+        kyc = get_kyc_snapshot(self.session, actor.user_id, lock=True)
+        recent = (
+            MfaService(self.session, self.protector).require_recent(actor)
+            if evidence.gates.email_verified and self.legal.has_current_consent(actor.user_id)
+            else False
+        )
+        recent_proof = (
+            self.session.get(MfaSessionProof, actor.session_id, populate_existing=True)
+            if recent
+            else None
+        )
         response = OnboardingStateResponse(
             user_id=actor.user_id,
             audience=audience,
             email_verified=evidence.gates.email_verified,
+            mfa_recent=recent,
+            mfa_proof_expires_at=recent_proof.verified_at + timedelta(seconds=300)
+            if recent_proof
+            else None,
+            kyc_status=kyc.status.value,
+            kyc_revision=kyc.revision,
             legal_current=self.legal.has_current_consent(actor.user_id),
             next_action=self._next_action(identity),
             verification=ChallengeResponse.model_validate(challenge) if challenge else None,
             state_version=evidence.state_version,
             gates=evidence.gates,
-            allowed_actions=["accept_legal"]
-            if not self.legal.has_current_consent(actor.user_id)
-            else (
-                ["verify_email"]
-                if not evidence.gates.email_verified
-                else (["edit_profile"] if evidence.gates.profile_complete else ["complete_profile"])
+            allowed_actions=list(
+                dict.fromkeys(
+                    [
+                        self._next_action(identity),
+                        *(["edit_profile"] if evidence.gates.profile_complete else []),
+                    ]
+                )
             ),
             profile=self._profile_view(actor.user_id),
         )
@@ -434,7 +491,14 @@ class Workflow:
         return self.state(audience)
 
     def logout(self, audience: Audience) -> None:
-        actor = self.actor(audience)
+        scheme, _, token = self.request.headers.get("authorization", "").partition(" ")
+        actor = (
+            resolve_token(self.session, token, expected_audience=audience)
+            if scheme.lower() == "bearer"
+            else None
+        )
+        if actor is None:
+            raise JourneyError("authentication_required", 401)
         revoke_own_session(
             self.session, actor, session_id=actor.session_id, request_id=self.request_id
         )

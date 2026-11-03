@@ -4,6 +4,12 @@
 
 ## Current increment
 
+Phase 4 implementation now covers full onboarding and its initial authorized
+Client/Admin workspace. See [complete onboarding](../architecture/complete-onboarding.md)
+for implemented migrations, exact source binding, key-retention limits and explicit
+Phase 5/6 boundaries. The following phase entries retain their historical acceptance
+limits; they do not negate later implemented capabilities.
+
 Phase 1 establishes an independent backend foundation: removal of Django runtime adapters/probes, Client/Admin audience and separate restricted-purpose contracts, canonical onboarding readiness/summary/confirmation policy, owned PostgreSQL audit/outbox/idempotency schema, migrations and focused architecture/database tests. It does not expose working signup/login/onboarding, deliver email or replace mobile/web transport. Record exact executed verification and remaining gaps in the local implementation progress artifact.
 
 Phase 2 implements organization hierarchy, separate memberships/administrator
