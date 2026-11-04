@@ -9,9 +9,10 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from uvse_api.api.journeys.completion import BusinessSessionView, CompletionWorkflow
+from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse, ProfileView
 from uvse_api.api.journeys.kyc import KycView
+from uvse_api.api.journeys.sessions_contracts import BusinessSessionView
 from uvse_api.api.journeys.transport import command, execute
 from uvse_api.domains.compliance.contracts import get_kyc_snapshot
 from uvse_api.domains.iam.contracts import Audience, ResourceScope

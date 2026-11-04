@@ -347,4 +347,5 @@ class RefreshService:
                 family.absolute_expires_at,
                 SecretStr(access),
                 SecretStr(refresh),
+                old_deadline,
             )

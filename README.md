@@ -11,8 +11,8 @@ no Django token decoder, session reader, database adapter, or support parity pro
 The Client/Admin signup surface now includes persisted profile, optional private KYC,
 real TOTP/recovery acknowledgement, mandatory Wallet PIN, exact summary confirmation,
 atomic activation and the initial scoped business session/workspace. Phase 5 now adds
-returning password/TOTP login and exact current workspace selection. Refresh rotation
-and workspace switching remain future increments. Finance, Communications,
+returning password/TOTP login, exact current workspace selection and one-use
+refresh for actual business credential pairs. Workspace switching remains a future increment. Finance, Communications,
 Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
 for exact contracts, recovery, key-retention limits and persistence ownership.
 
@@ -20,7 +20,9 @@ Phase 5's [internal login-proof foundation](docs/architecture/login-proof-founda
 adds persisted password/TOTP challenges with rotated, one-use proof consumption.
 The [returning-login composition](docs/architecture/returning-login.md) now adds
 peer-first budgets, current eligibility, paged own-context discovery, renewed legal
-consent and one-use issuance of an exact scoped 15-minute business session.
+consent and one-use issuance of an exact scoped 15-minute business session with
+a rotating refresh credential. See [refresh transport](docs/architecture/refresh-transport.md)
+for the strict replay/revocation contract and native-consumer boundary.
 
 ## Foundation
 

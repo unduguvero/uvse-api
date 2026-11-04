@@ -6,7 +6,6 @@ from uuid import UUID
 
 from pydantic import Field, SecretStr
 
-from uvse_api.api.journeys.completion import BusinessSessionView
 from uvse_api.api.journeys.contracts import Contract, LegalAcceptance, LegalDocumentView
 from uvse_api.domains.iam.authentication.workspaces import ContextKind, ContextReference
 from uvse_api.domains.iam.contracts import Audience
@@ -84,8 +83,3 @@ class LoginCompleteRequest(Contract):
     proof_token: Annotated[SecretStr, Field(min_length=43, max_length=43)]
     context: SelectedContext
     legal_acceptances: list[LegalAcceptance] = Field(default_factory=list, max_length=2)
-
-
-class AuthenticatedSessionResponse(BusinessSessionView):
-    access_token: str
-    token_type: Literal["Bearer"] = "Bearer"

@@ -3,7 +3,6 @@
 from fastapi.responses import JSONResponse
 
 from uvse_api.api.journeys.authentication_contracts import (
-    AuthenticatedSessionResponse,
     ContextChoice,
     LoginChallengeResponse,
     LoginCompleteRequest,
@@ -16,10 +15,12 @@ from uvse_api.api.journeys.authentication_contracts import (
 )
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import LegalDocumentView
+from uvse_api.api.journeys.sessions_contracts import AuthenticatedSessionResponse
 from uvse_api.api.journeys.transport import JourneyError, error_response
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.authentication.service import LoginChallengeService
 from uvse_api.domains.iam.authentication.workspaces import LoginPreview, ReturningLoginService
+from uvse_api.domains.iam.sessions.business import fence_business_pair
 from uvse_api.domains.iam.sessions.service import resolve_token
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -137,9 +138,19 @@ class AuthenticationWorkflow(CompletionWorkflow):
             acceptances=tuple(item.reference() for item in body.legal_acceptances),
             request_id=self.request_id,
         )
+        evidence = fence_business_pair(self.session, issued)
         token = issued.token.get_secret_value()
         actor = resolve_token(self.session, token, expected_audience=body.audience)
         if actor is None:
             raise PermissionError("business_session_denied")
         view = self.session_view(actor, token=token)
-        return AuthenticatedSessionResponse(**view.model_dump(), access_token=token)
+        response = AuthenticatedSessionResponse(
+            **view.model_dump(),
+            access_token=token,
+            refresh_token=issued.refresh.refresh_token.get_secret_value(),
+            refresh_expires_at=issued.refresh.refresh_expires_at,
+            refresh_absolute_expires_at=issued.refresh.refresh_absolute_expires_at,
+            family_id=issued.refresh.family_id,
+        )
+        fence_business_pair(self.session, issued, expected=evidence)
+        return response

@@ -1035,6 +1035,15 @@ def test_lost_confirmation_response_recovers_with_new_totp_and_revokes_lost_sess
     )
     assert completed.status_code == 200, completed.text
     lost = completed.json()
+    old_credentials = [lost]
+    for _ in range(2):
+        rotated = setup.client.post(
+            "/api/v1/auth/refresh",
+            json={"audience": "client", "refresh_token": old_credentials[-1]["refresh_token"]},
+        )
+        assert rotated.status_code == 200, rotated.text
+        old_credentials.append(rotated.json())
+        assert rotated.json()["session_id"] == lost["session_id"]
     started = setup.client.post(
         "/api/v1/auth/onboarding/completion-recovery",
         headers={**headers, "Idempotency-Key": key},
@@ -1069,6 +1078,37 @@ def test_lost_confirmation_response_recovers_with_new_totp_and_revokes_lost_sess
     )
     assert response.status_code == 200, response.text
     recovered = response.json()
+    from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
+
+    with Session(pg_engine) as session:
+        old_family = session.get(RefreshFamily, UUID(lost["family_id"]))
+        assert old_family is not None and old_family.revocation_reason == "security_changed"
+        edges = list(session.scalars(select(CompletionSessionIssuance)))
+        assert len(edges) == 2
+        assert {str(row.replacement_of) for row in edges if row.replacement_of} == {
+            lost["session_id"]
+        }
+    for credential in old_credentials:
+        assert (
+            setup.client.get(
+                "/api/v1/auth/session?audience=client",
+                headers={"Authorization": f"Bearer {credential['access_token']}"},
+            ).status_code
+            == 401
+        )
+        assert (
+            setup.client.post(
+                "/api/v1/auth/refresh",
+                json={"audience": "client", "refresh_token": credential["refresh_token"]},
+            ).status_code
+            == 403
+        )
+    usable = setup.client.post(
+        "/api/v1/auth/refresh",
+        json={"audience": "client", "refresh_token": recovered["refresh_token"]},
+    )
+    assert usable.status_code == 200, usable.text
+    recovered = {**recovered, **usable.json()}
     assert recovered["access_token"] != lost["access_token"] and recovered["purpose"] == "business"
     assert (
         setup.client.get(

@@ -7,7 +7,6 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.authentication_contracts import (
-    AuthenticatedSessionResponse,
     LoginChallengeResponse,
     LoginCompleteRequest,
     LoginContextsRequest,
@@ -18,6 +17,7 @@ from uvse_api.api.journeys.authentication_contracts import (
 )
 from uvse_api.api.journeys.authentication_workflow import AuthenticationWorkflow
 from uvse_api.api.journeys.contracts import ErrorResponse
+from uvse_api.api.journeys.sessions_contracts import AuthenticatedSessionResponse
 from uvse_api.api.journeys.transport import command, execute
 
 router = APIRouter(

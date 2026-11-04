@@ -6,7 +6,8 @@ transaction/savepoint. No bearer is retained in receipt or issuance records.
 
 import hashlib
 from collections.abc import Callable
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID
 
@@ -24,12 +25,42 @@ from uvse_api.domains.iam.onboarding.completion_recovery_models import (
     CompletionRecoveryChallenge,
     CompletionSessionIssuance,
 )
+from uvse_api.domains.iam.sessions.business import fence_business_pair
+from uvse_api.domains.iam.sessions.business_contracts import IssuedBusinessSession
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.iam.sessions.service import IssuedSession, _clock
+from uvse_api.domains.iam.sessions.refresh import RefreshService
+from uvse_api.domains.iam.sessions.service import _clock
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.contracts import SecurityNoticeQueue
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
+
+
+@dataclass(frozen=True, slots=True)
+class SourceProof:
+    session_id: UUID
+    user_id: UUID
+    audience: str
+    security_version: int
+    factor_id: UUID
+    factor_revision: int
+    method: str
+    verified_at: datetime
+    expires_at: datetime
+
+    @classmethod
+    def read(cls, proof: MfaSessionProof, expires_at: datetime) -> "SourceProof":
+        return cls(
+            proof.session_id,
+            proof.user_id,
+            proof.audience,
+            proof.security_version,
+            proof.factor_id,
+            proof.factor_revision,
+            proof.method,
+            proof.verified_at,
+            expires_at,
+        )
 
 
 class InitialSessionIssuer:
@@ -43,7 +74,7 @@ class InitialSessionIssuer:
     ) -> None:
         self.session, self.authority, self.mfa, self.notices = session, authority, mfa, notices
 
-    def _initial_proof(self, receipt: OnboardingCompletion) -> None:
+    def _initial_proof(self, receipt: OnboardingCompletion) -> SourceProof:
         original = self.session.get(
             IdentitySession, receipt.confirmation_session_id, populate_existing=True
         )
@@ -84,7 +115,11 @@ class InitialSessionIssuer:
         ):
             raise PermissionError("initial_session_proof_denied")
 
-    def _recovery_proof(self, receipt: OnboardingCompletion, actor: AuthenticatedActor) -> None:
+        return SourceProof.read(proof, original.expires_at)
+
+    def _recovery_proof(
+        self, receipt: OnboardingCompletion, actor: AuthenticatedActor
+    ) -> SourceProof:
         challenge = self.session.scalar(
             select(CompletionRecoveryChallenge)
             .where(
@@ -94,16 +129,30 @@ class InitialSessionIssuer:
             )
             .execution_options(populate_existing=True)
         )
+        proof = self.session.get(MfaSessionProof, actor.session_id, populate_existing=True)
         if (
-            actor.user_id != receipt.user_id
+            proof is None
+            or proof.method != "totp"
+            or actor.user_id != receipt.user_id
             or actor.audience != receipt.audience
             or actor.purpose != SessionPurpose.ACTIVATION_RECOVERY
             or challenge is None
             or challenge.consumed_at is not None
             or challenge.cancelled_at is not None
+            or not challenge.created_at
+            <= proof.verified_at
+            <= _clock(self.session)
+            < challenge.expires_at
             or not self.mfa.require_recent(actor)
         ):
             raise PermissionError("initial_session_proof_denied")
+
+        return SourceProof.read(
+            proof,
+            min(
+                challenge.expires_at, actor.expires_at, receipt.completed_at + timedelta(minutes=10)
+            ),
+        )
 
     def issue(
         self,
@@ -112,7 +161,7 @@ class InitialSessionIssuer:
         request_id: UUID,
         replacement_of: UUID | None = None,
         recovery_actor: AuthenticatedActor | None = None,
-    ) -> IssuedSession:
+    ) -> IssuedBusinessSession:
         require_transaction(self.session)
         if not self.authority(receipt):
             raise PermissionError("initial_session_authority_denied")
@@ -149,7 +198,7 @@ class InitialSessionIssuer:
         if replacement_of is None:
             if recovery_actor is not None or mappings:
                 raise PermissionError("initial_session_already_issued")
-            self._initial_proof(receipt)
+            source = self._initial_proof(receipt)
         else:
             old = self.session.get(IdentitySession, replacement_of, populate_existing=True)
             if (
@@ -162,7 +211,7 @@ class InitialSessionIssuer:
                 )
             ):
                 raise PermissionError("initial_session_proof_denied")
-            self._recovery_proof(receipt, recovery_actor)
+            source = self._recovery_proof(receipt, recovery_actor)
         clock = _clock(self.session)
         secret = token_urlsafe(32)
         with self.session.begin_nested():
@@ -189,7 +238,30 @@ class InitialSessionIssuer:
                     created_at=clock,
                 )
             )
+            self.session.add(
+                MfaSessionProof(
+                    session_id=record.id,
+                    user_id=source.user_id,
+                    audience=source.audience,
+                    security_version=record.security_version,
+                    factor_id=source.factor_id,
+                    factor_revision=source.factor_revision,
+                    method=source.method,
+                    verified_at=source.verified_at,
+                )
+            )
             self.session.flush()
+            refresh = RefreshService(self.session, self.notices).attach(
+                session_id=record.id, audience=Audience(receipt.audience), request_id=request_id
+            )
+            issued = IssuedBusinessSession(
+                record.id,
+                record.expires_at,
+                SecretStr(secret),
+                refresh,
+                min(source.expires_at, source.verified_at + timedelta(seconds=300)),
+            )
+            evidence = fence_business_pair(self.session, issued)
             audit = append_audit(
                 self.session,
                 actor_type="user",
@@ -219,10 +291,17 @@ class InitialSessionIssuer:
                 )
             if not self.authority(receipt):
                 raise PermissionError("initial_session_authority_denied")
-            if recovery_actor is not None:
+            current = (
                 self._recovery_proof(receipt, recovery_actor)
-            else:
-                self._initial_proof(receipt)
-            if _clock(self.session) >= record.expires_at:
+                if recovery_actor is not None
+                else self._initial_proof(receipt)
+            )
+            if current != source:
                 raise PermissionError("initial_session_proof_denied")
-        return IssuedSession(record.id, record.expires_at, SecretStr(secret))
+            fence_business_pair(
+                self.session,
+                issued,
+                expected=evidence,
+                deadline=source.verified_at + timedelta(seconds=300),
+            )
+        return issued

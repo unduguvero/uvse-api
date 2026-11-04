@@ -32,7 +32,10 @@ from uvse_api.domains.iam.onboarding.completion_recovery_models import (
     CompletionRecoveryChallenge,
     CompletionSessionIssuance,
 )
+from uvse_api.domains.iam.sessions.business import fence_business_pair
+from uvse_api.domains.iam.sessions.business_contracts import IssuedBusinessSession
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.revocation import revoke_locked_sessions
 from uvse_api.domains.iam.sessions.service import _clock, live_session, matches_actor
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -47,6 +50,12 @@ class RecoveryStarted:
     session_id: UUID
     expires_at: datetime
     token: SecretStr = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionRecovered:
+    receipt_id: UUID
+    issued: IssuedBusinessSession
 
 
 def _publication(session: Session) -> None:
@@ -348,14 +357,14 @@ class CompletionRecoveryService:
             raise PermissionError("mfa_recent_proof_required")
         return proof
 
-    def finish[T](
+    def finish(
         self,
         actor: AuthenticatedActor,
         *,
         challenge_id: UUID,
-        issuer: Callable[[OnboardingCompletion, UUID | None], T],
+        issuer: Callable[[OnboardingCompletion, UUID | None], IssuedBusinessSession],
         request_id: UUID,
-    ) -> T:
+    ) -> CompletionRecovered:
         lock_recovery_subject(self.session, actor, authority=self.authority)
         challenge = self.session.get(
             CompletionRecoveryChallenge, challenge_id, populate_existing=True
@@ -371,7 +380,15 @@ class CompletionRecoveryService:
         )
         if receipt is None:
             raise PermissionError("completion_recovery_denied")
-        self._proof(actor, challenge)
+        original_proof = self._proof(actor, challenge)
+        original_snapshot = (
+            original_proof.factor_id,
+            original_proof.factor_revision,
+            original_proof.security_version,
+            original_proof.verified_at,
+        )
+        proof_deadline = original_proof.verified_at + timedelta(minutes=5)
+        challenge_deadline = challenge.expires_at
         mappings = list(
             self.session.scalars(
                 select(CompletionSessionIssuance)
@@ -396,10 +413,9 @@ class CompletionRecoveryService:
         previous = self._latest_issuance(mappings)
         with self.session.begin_nested():
             clock = _clock(self.session)
-            for record in records:
-                if record.revoked_at is None:
-                    record.revoked_at = clock
+            revoke_locked_sessions(self.session, records, clock=clock, reason="security_changed")
             result = issuer(receipt, previous)
+            evidence = fence_business_pair(self.session, result)
             self.session.flush()
             after = list(
                 self.session.scalars(
@@ -414,6 +430,7 @@ class CompletionRecoveryService:
             issued = self.session.get(IdentitySession, after[0].session_id, populate_existing=True)
             if (
                 issued is None
+                or issued.id != result.session_id
                 or issued.revoked_at is not None
                 or issued.expires_at <= _clock(self.session)
             ):
@@ -431,9 +448,26 @@ class CompletionRecoveryService:
             self.session.flush()
             _completion_subject(self.session, receipt, self.authority)
             clock = _clock(self.session)
-            if clock >= challenge.expires_at or clock >= proof.verified_at + timedelta(minutes=5):
+            if (
+                clock >= challenge_deadline
+                or clock >= proof_deadline
+                or challenge.expires_at != challenge_deadline
+                or (
+                    proof.factor_id,
+                    proof.factor_revision,
+                    proof.security_version,
+                    proof.verified_at,
+                )
+                != original_snapshot
+            ):
                 raise PermissionError("completion_recovery_denied")
-        return result
+            fence_business_pair(
+                self.session,
+                result,
+                expected=evidence,
+                deadline=min(challenge_deadline, proof_deadline),
+            )
+        return CompletionRecovered(receipt.id, result)
 
     @staticmethod
     def _latest_issuance(mappings: list[CompletionSessionIssuance]) -> UUID:

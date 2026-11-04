@@ -21,6 +21,7 @@ from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, Session
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
+from uvse_api.domains.iam.sessions.revocation import revoke_locked_sessions
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -236,32 +237,100 @@ def revoke_own_session(
         or target is None
         or not _is_live(source, identity, clock)
         or not matches_actor(source, actor)
+        or not _family_live(session, source, now=now)
         or (
             target.id != source.id
             and (source.purpose != SessionPurpose.BUSINESS or target.audience != source.audience)
         )
     ):
         raise PermissionError("Session revocation denied")
-    if target.revoked_at is not None:
-        return False
-    target.revoked_at = clock
-    audit = append_audit(
-        session,
-        actor_type="user",
-        actor_id=actor.user_id,
-        action="sessions.revoked",
-        resource_type="session",
-        resource_id=target.id,
-        request_id=request_id,
-        outcome="success",
-        details={"reason_code": "user_revoked"},
+    source_version = source.security_version
+    source_digest = source.token_digest
+    source_family = session.scalar(
+        select(RefreshFamily)
+        .where(RefreshFamily.session_id == source.id)
+        .execution_options(populate_existing=True)
     )
-    enqueue(
-        session,
-        audit=audit,
-        event_type="sessions.revoked",
-        resource_type="session",
-        resource_id=target.id,
+    family_snapshot = (
+        (
+            source_family.id,
+            source_family.user_id,
+            source_family.audience,
+            source_family.security_version,
+            source_family.version,
+            source_family.created_at,
+            source_family.idle_expires_at,
+            source_family.absolute_expires_at,
+        )
+        if source_family is not None
+        else None
     )
-    session.flush()
+    with session.begin_nested():
+        changed = revoke_locked_sessions(session, [target], clock=clock, reason="user_revoked")
+        if not changed:
+            return False
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=actor.user_id,
+            action="sessions.revoked",
+            resource_type="session",
+            resource_id=target.id,
+            request_id=request_id,
+            outcome="success",
+            details={"reason_code": "user_revoked"},
+        )
+        enqueue(
+            session,
+            audit=audit,
+            event_type="sessions.revoked",
+            resource_type="session",
+            resource_id=target.id,
+        )
+        session.flush()
+        session.refresh(identity)
+        session.refresh(source)
+        session.refresh(target)
+        final_clock = _clock(session, now)
+        if (
+            not matches_actor(source, actor)
+            or source.token_digest != source_digest
+            or identity.security_version != source_version
+            or identity.status not in {"pending", "active"}
+            or source.security_version != source_version
+            or not source.created_at <= final_clock < source.expires_at
+            or target.revoked_at is None
+            or (
+                source.id != target.id
+                and (
+                    not _is_live(source, identity, final_clock)
+                    or not _family_live(session, source, now=now)
+                )
+            )
+        ):
+            raise PermissionError("Session revocation denied")
+        if source_family is not None:
+            session.refresh(source_family)
+            if (
+                source_family.id,
+                source_family.user_id,
+                source_family.audience,
+                source_family.security_version,
+                source_family.version,
+                source_family.created_at,
+                source_family.idle_expires_at,
+                source_family.absolute_expires_at,
+            ) != family_snapshot or _clock(session, now) >= min(
+                source_family.idle_expires_at, source_family.absolute_expires_at
+            ):
+                raise PermissionError("Session revocation denied")
+        family = session.scalar(
+            select(RefreshFamily)
+            .where(RefreshFamily.session_id == target.id)
+            .execution_options(populate_existing=True)
+        )
+        if family is not None and (
+            family.revoked_at is None or family.version != target.credential_generation
+        ):
+            raise PermissionError("Session revocation denied")
     return True

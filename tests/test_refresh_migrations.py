@@ -12,7 +12,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_invitations import invitation_setup as invitation_setup
-from test_refresh import another_proved_session, attached, engine_service
+from test_refresh import another_proved_session, attached
 
 from alembic import command
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -287,9 +287,7 @@ def test_token_parent_cannot_reference_another_real_family(
     with Session(pg_engine) as session, session.begin():
         case, _, first = attached(session, administrator, ids)
         second_session = another_proved_session(session, case)
-        second = engine_service(session, case).attach(
-            session_id=second_session.session_id, audience=case.audience, request_id=uuid4()
-        )
+        second = second_session.refresh
         parent = session.scalars(
             select(RefreshToken).where(RefreshToken.family_id == first.family_id)
         ).one()

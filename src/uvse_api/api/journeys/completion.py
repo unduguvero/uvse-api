@@ -12,6 +12,10 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.sessions_contracts import (
+    AuthenticatedSessionResponse,
+    BusinessSessionView,
+)
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.iam.contracts import (
     Audience,
@@ -27,9 +31,11 @@ from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompleti
 from uvse_api.domains.iam.onboarding.authority import ActiveCompletionAuthority, OnboardingAuthority
 from uvse_api.domains.iam.onboarding.completion_recovery import CompletionRecoveryService
 from uvse_api.domains.iam.onboarding.contracts import FinalConfirmationRequest, OnboardingSummary
+from uvse_api.domains.iam.sessions.business import fence_business_pair
+from uvse_api.domains.iam.sessions.business_contracts import IssuedBusinessSession
 from uvse_api.domains.iam.sessions.initial import InitialSessionIssuer
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.iam.sessions.service import IssuedSession, _clock, resolve_token
+from uvse_api.domains.iam.sessions.service import _clock, resolve_token
 from uvse_api.domains.organizations.contracts import (
     PLATFORM_PERMISSIONS,
     ROLE_PERMISSIONS,
@@ -44,24 +50,7 @@ router = APIRouter(
 ConfirmationKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 
 
-class BusinessSessionView(Contract):
-    session_id: UUID
-    user_id: UUID
-    audience: Audience
-    purpose: Literal["business"] = "business"
-    expires_at: datetime
-    role: str
-    organization_id: UUID | None
-    organization_name: str | None
-    membership_id: UUID | None
-    assignment_id: UUID | None
-    platform_grant_id: UUID | None
-    capabilities: list[str]
-
-
-class BusinessSessionResponse(BusinessSessionView):
-    access_token: str
-    token_type: Literal["Bearer"] = "Bearer"
+class BusinessSessionResponse(AuthenticatedSessionResponse):
     receipt_id: UUID
 
 
@@ -234,8 +223,9 @@ class CompletionWorkflow(Workflow):
         )
 
     def issued_response(
-        self, receipt: OnboardingCompletion, issued: IssuedSession
+        self, receipt: OnboardingCompletion, issued: IssuedBusinessSession
     ) -> BusinessSessionResponse:
+        evidence = fence_business_pair(self.session, issued)
         actor = resolve_token(
             self.session,
             issued.token.get_secret_value(),
@@ -261,7 +251,7 @@ class CompletionWorkflow(Workflow):
             if actor.audience == Audience.ADMIN
             else ["member.home.read", "memberships.read_self", "organizations.read"]
         )
-        return BusinessSessionResponse(
+        response = BusinessSessionResponse(
             session_id=issued.session_id,
             user_id=receipt.user_id,
             audience=Audience(receipt.audience),
@@ -275,7 +265,13 @@ class CompletionWorkflow(Workflow):
             capabilities=capabilities,
             access_token=issued.token.get_secret_value(),
             receipt_id=receipt.id,
+            refresh_token=issued.refresh.refresh_token.get_secret_value(),
+            refresh_expires_at=issued.refresh.refresh_expires_at,
+            refresh_absolute_expires_at=issued.refresh.refresh_absolute_expires_at,
+            family_id=issued.refresh.family_id,
         )
+        fence_business_pair(self.session, issued, expected=evidence)
+        return response
 
     def issue(
         self,
@@ -387,14 +383,20 @@ def finish_completion_recovery(
         def finish() -> BusinessSessionResponse | JSONResponse:
             if not w.mfa.prove(actor, code=body.code, request_id=w.request_id):
                 return error_response(request, JourneyError("totp_invalid", 422))
-            return w.recovery.finish(
+            result = w.recovery.finish(
                 actor,
                 challenge_id=body.challenge_id,
-                issuer=lambda receipt, previous: w.issue(
-                    receipt, replacement_of=previous, recovery_actor=actor
+                issuer=lambda receipt, previous: InitialSessionIssuer(
+                    session, authority=w.completed_authority, mfa=w.mfa, notices=w.email_queue
+                ).issue(
+                    receipt, request_id=w.request_id, replacement_of=previous, recovery_actor=actor
                 ),
                 request_id=w.request_id,
             )
+            receipt = session.get(OnboardingCompletion, result.receipt_id, populate_existing=True)
+            if receipt is None:
+                raise PermissionError("completion_unavailable")
+            return w.issued_response(receipt, result.issued)
 
         return command(request, session, finish)
 

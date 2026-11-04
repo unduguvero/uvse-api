@@ -25,8 +25,11 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof, RecoveryBundle
 from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompletion
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.sessions.business import BusinessEvidence, fence_business_pair
+from uvse_api.domains.iam.sessions.business_contracts import IssuedBusinessSession
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.iam.sessions.service import IssuedSession, _clock, live_session
+from uvse_api.domains.iam.sessions.refresh import RefreshService
+from uvse_api.domains.iam.sessions.service import _clock, live_session
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.contracts import SecurityNoticeQueue
 from uvse_api.domains.organizations.contracts import (
@@ -288,11 +291,13 @@ class ReturningLoginService:
         context: ContextReference,
         acceptances: tuple[AcceptedLegalReference, ...] = (),
         request_id: UUID,
-    ) -> IssuedSession:
+    ) -> IssuedBusinessSession:
         require_transaction(self.session)
         self.legal.current_documents()  # Mandatory publication → identity lock order.
 
-        def issue(proof: ProvedLogin) -> tuple[IssuedSession, ProvedLogin, WorkspaceChoice]:
+        evidence: BusinessEvidence | None = None
+
+        def issue(proof: ProvedLogin) -> tuple[IssuedBusinessSession, ProvedLogin, WorkspaceChoice]:
             if acceptances:
                 self.legal.record_consents(proof.user_id, acceptances, request_id)
             choice = self.resolve(proof, context)
@@ -329,6 +334,14 @@ class ReturningLoginService:
                 )
             )
             self.session.flush()
+            refresh = RefreshService(self.session, self.notices).attach(
+                session_id=record.id, audience=audience, request_id=request_id
+            )
+            issued = IssuedBusinessSession(
+                record.id, record.expires_at, SecretStr(secret), refresh, proof.expires_at
+            )
+            nonlocal evidence
+            evidence = fence_business_pair(self.session, issued)
             audit = append_audit(
                 self.session,
                 actor_type="user",
@@ -366,7 +379,8 @@ class ReturningLoginService:
                 or _clock(self.session) >= proof.expires_at
             ):
                 raise PermissionError("login_eligibility_denied")
-            return IssuedSession(record.id, record.expires_at, SecretStr(secret)), proof, choice
+            fence_business_pair(self.session, issued, expected=evidence, deadline=proof.expires_at)
+            return issued, proof, choice
 
         # Consumption adds its own mandatory audit/outbox after the consumer.
         # Fence the selected authority after those writes too, inside an outer
@@ -382,4 +396,5 @@ class ReturningLoginService:
                 or _clock(self.session) >= proof.expires_at
             ):
                 raise PermissionError("login_eligibility_denied")
+            fence_business_pair(self.session, issued, expected=evidence, deadline=proof.expires_at)
             return issued

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 import pyotp
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 from test_mfa import crypto as crypto
@@ -26,8 +27,12 @@ from uvse_api.domains.iam.onboarding.completion_recovery_models import (
     CompletionRecoveryChallenge,
     CompletionSessionIssuance,
 )
+from uvse_api.domains.iam.profiles.service import save_profile
+from uvse_api.domains.iam.sessions.initial import InitialSessionIssuer
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.service import _clock, issue_onboarding_session, resolve_token
+from uvse_api.domains.iam.wallet_pin.service import PinService
+from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
 from uvse_api.infrastructure.security.proofs import ProofProtector
 
 PASSWORD = "Correct test-only password! 49382"
@@ -37,7 +42,22 @@ KEY = "activation-test-key-12345678"
 def completed(session: Session, protector: ProofProtector, *, age_seconds: float = 0):
     from uvse_api.domains.audit.contracts import append_audit
 
-    actor, issued_factor, _, _ = enroll(session, protector)
+    actor, issued_factor, bundle, _ = enroll(session, protector)
+    mfa = MfaService(session, protector)
+    mfa.acknowledge_recovery(actor, bundle_id=bundle.id, request_id=uuid4())
+    save_profile(
+        session,
+        actor=actor,
+        first_name="Amina",
+        middle_name=None,
+        last_name="Test",
+        phone="+254712345678",
+        expected_revision=0,
+        request_id=uuid4(),
+    )
+    PinService(
+        session, mfa, peppers={"v1": SecretStr("p" * 64)}, active_pepper_version="v1"
+    ).create(actor, pin="102938", confirmation="102938", request_id=uuid4())
     provision_password(session, identity_id=actor.user_id, password=PASSWORD, request_id=uuid4())
     original = issue_onboarding_session(
         session, user_id=actor.user_id, audience=Audience.ADMIN, request_id=uuid4()
@@ -160,34 +180,25 @@ def begin(session: Session, protector: ProofProtector, original_token: str):
     return service, mfa, challenge, actor
 
 
-def issuer(session: Session):
+def issuer(session: Session, actor, protector: ProofProtector):
     def issue(receipt: OnboardingCompletion, replacement_of):
-        token = token_urlsafe(32)
-        clock = _clock(session)
-        record = IdentitySession(
-            user_id=receipt.user_id,
-            token_digest=hashlib.sha256(token.encode()).hexdigest(),
-            audience=receipt.audience,
-            purpose="business",
-            security_version=receipt.security_version,
-            created_at=clock,
-            expires_at=clock + timedelta(hours=1),
-            platform_grant_id=receipt.platform_grant_id,
-            assignment_id=receipt.assignment_id,
-            membership_id=receipt.membership_id,
+        # Use the real restricted actor and persisted proof, with the full owner issuer.
+        challenge = session.get(
+            CompletionRecoveryChallenge,
+            session.scalars(
+                select(CompletionRecoveryChallenge.id).where(
+                    CompletionRecoveryChallenge.session_id == actor.session_id
+                )
+            ).one(),
         )
-        session.add(record)
-        session.flush()
-        session.add(
-            CompletionSessionIssuance(
-                completion_id=receipt.id,
-                user_id=receipt.user_id,
-                session_id=record.id,
-                replacement_of=replacement_of,
-            )
-        )
-        session.flush()
-        return token
+        assert challenge is not None
+        service, mfa = recovery(session, protector)
+        return InitialSessionIssuer(
+            session,
+            authority=service.authority,
+            mfa=mfa,
+            notices=SqlEmailQueue(session, protector),
+        ).issue(receipt, replacement_of=replacement_of, recovery_actor=actor, request_id=uuid4())
 
     return issue
 
@@ -203,7 +214,7 @@ def test_lost_response_requires_new_same_challenge_totp_and_replaces_once(
             service.finish(
                 actor,
                 challenge_id=challenge.challenge_id,
-                issuer=issuer(session),
+                issuer=issuer(session, actor, crypto),
                 request_id=uuid4(),
             )
         factor = session.scalar(select(MfaFactor).where(MfaFactor.user_id == actor.user_id))
@@ -215,9 +226,14 @@ def test_lost_response_requires_new_same_challenge_totp_and_replaces_once(
             actor, code=pyotp.TOTP(secret).at((factor.last_counter + 1) * 30), request_id=uuid4()
         )
         token = service.finish(
-            actor, challenge_id=challenge.challenge_id, issuer=issuer(session), request_id=uuid4()
+            actor,
+            challenge_id=challenge.challenge_id,
+            issuer=issuer(session, actor, crypto),
+            request_id=uuid4(),
         )
-        business_actor = resolve_token(session, token, expected_audience=Audience.ADMIN)
+        business_actor = resolve_token(
+            session, token.issued.token.get_secret_value(), expected_audience=Audience.ADMIN
+        )
         assert business_actor is not None and business_actor.purpose == SessionPurpose.BUSINESS
         previous = session.get(IdentitySession, original_business)
         assert previous is not None and previous.revoked_at is not None
@@ -234,7 +250,7 @@ def test_lost_response_requires_new_same_challenge_totp_and_replaces_once(
             service.finish(
                 actor,
                 challenge_id=challenge.challenge_id,
-                issuer=issuer(session),
+                issuer=issuer(session, actor, crypto),
                 request_id=uuid4(),
             )
 
@@ -324,7 +340,7 @@ def proved_recovery(session, crypto):
     return receipt, service, mfa, challenge, actor, original_business
 
 
-@pytest.mark.parametrize("failure", ["raise", "no_map", "wrong_map", "late_effect"])
+@pytest.mark.parametrize("failure", ["raise", "wrong_result", "wrong_map", "late_effect"])
 def test_finish_failure_rolls_back_issued_bearer_old_revocation_and_consumption(
     pg_engine, crypto, monkeypatch, failure
 ):
@@ -337,14 +353,14 @@ def test_finish_failure_rolls_back_issued_bearer_old_revocation_and_consumption(
         before_maps = set(session.scalars(select(CompletionSessionIssuance.id)))
         before_audits = set(session.scalars(select(AuditRecord.id)))
         before_outbox = set(session.scalars(select(OutboxEvent.id)))
-        good_issuer = issuer(session)
+        good_issuer = issuer(session, actor, crypto)
 
         def issue(completion, replacement_of):
             if failure == "raise":
                 good_issuer(completion, replacement_of)
                 raise RuntimeError("late issuer failure")
-            if failure == "no_map":
-                return "not-an-issued-token"
+            if failure == "wrong_result":
+                return replace(good_issuer(completion, replacement_of), session_id=uuid4())
             return good_issuer(completion, None if failure == "wrong_map" else replacement_of)
 
         if failure == "late_effect":
@@ -486,7 +502,7 @@ def test_parallel_recovery_finishes_issue_exactly_one_replacement(pg_engine, cry
                 return service.finish(
                     actor,
                     challenge_id=challenge.challenge_id,
-                    issuer=issuer(session),
+                    issuer=issuer(session, actor, crypto),
                     request_id=uuid4(),
                 )
             except PermissionError:
@@ -558,7 +574,7 @@ def test_issuer_wait_crossing_challenge_deadline_rolls_back_replacement(pg_engin
         actor = replace(actor, expires_at=record.expires_at)
         before_sessions = set(session.scalars(select(IdentitySession.id)))
         before_maps = set(session.scalars(select(CompletionSessionIssuance.id)))
-        create = issuer(session)
+        create = issuer(session, actor, crypto)
 
         def delayed_issuer(receipt, replacement):
             value = create(receipt, replacement)
@@ -715,7 +731,7 @@ def test_replacement_uses_exact_issuance_lineage_not_transaction_timestamp_order
             actor, code=pyotp.TOTP(secret).at((factor.last_counter + 1) * 30), request_id=uuid4()
         )
         called = []
-        create = issuer(session)
+        create = issuer(session, actor, crypto)
 
         def issue(completion, replacement_of):
             called.append(replacement_of)

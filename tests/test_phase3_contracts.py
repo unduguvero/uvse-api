@@ -37,8 +37,8 @@ def test_signup_exports_restricted_setup_and_separate_returning_proofs() -> None
         assert "access_token" not in properties and "refresh_token" not in properties
     business = models["AuthenticatedSessionResponse"]["properties"]
     assert business["purpose"]["const"] == "business" and "access_token" in business
-    assert "receipt_id" not in business and "refresh_token" not in business
-    assert "/api/v1/auth/refresh" not in paths
+    assert "receipt_id" not in business and "refresh_token" in business
+    assert "/api/v1/auth/refresh" in paths
 
 
 def test_registration_validation_never_echoes_password_or_proof() -> None:

@@ -84,7 +84,7 @@ def test_real_returning_password_totp_selection_and_existing_workspace(
     assert response.status_code == 200, response.text
     business = response.json()
     assert business["purpose"] == "business" and business["role"] == role
-    assert "receipt_id" not in business and "refresh_token" not in business
+    assert "receipt_id" not in business and len(business["refresh_token"]) == 48
     headers = {"Authorization": f"Bearer {business['access_token']}"}
     assert (
         setup.client.get(

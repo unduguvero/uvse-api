@@ -28,9 +28,7 @@ def attached(session: Session, administrator, ids, role="member"):
     issued = returning_service(session, case).complete(
         token=case.token, audience=case.audience, context=case.context, request_id=uuid4()
     )
-    family = engine_service(session, case).attach(
-        session_id=issued.session_id, audience=case.audience, request_id=uuid4()
-    )
+    family = issued.refresh
     return case, issued, family
 
 
@@ -429,6 +427,7 @@ def test_attachment_requires_actual_current_same_session_totp_evidence(
         issued = returning_service(session, case).complete(
             token=case.token, audience=case.audience, context=case.context, request_id=uuid4()
         )
+        remove_refresh_fixture(session, issued)
         proof = session.get(MfaSessionProof, issued.session_id)
         assert proof is not None
         if mutation == "missing":
@@ -529,9 +528,7 @@ def test_replay_revokes_one_actual_device_family_without_global_version_change(
             request_id=uuid4(),
         )
         service = engine_service(session, case)
-        second_family = service.attach(
-            session_id=second.session_id, audience=case.audience, request_id=uuid4()
-        )
+        second_family = second.refresh
         counter = factor.last_counter
         assert isinstance(
             service.rotate(
@@ -572,6 +569,7 @@ def test_attachment_post_effect_digest_change_denies_and_rolls_back_new_family(
         issued = returning_service(session, case).complete(
             token=case.token, audience=case.audience, context=case.context, request_id=uuid4()
         )
+        remove_refresh_fixture(session, issued)
         original = module.enqueue
 
         def change_digest(current, **kwargs):
@@ -627,3 +625,12 @@ def another_proved_session(session: Session, case: ReturningCase):
         context=case.context,
         request_id=uuid4(),
     )
+
+
+def remove_refresh_fixture(session: Session, issued) -> None:
+    """Provision an access-only row for trusted attachment tests, never a public exchange."""
+    from sqlalchemy import delete
+
+    session.execute(delete(RefreshToken).where(RefreshToken.family_id == issued.refresh.family_id))
+    session.execute(delete(RefreshFamily).where(RefreshFamily.id == issued.refresh.family_id))
+    session.flush()

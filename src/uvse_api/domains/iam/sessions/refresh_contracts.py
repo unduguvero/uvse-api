@@ -1,4 +1,4 @@
-"""Internal one-time credential results; no public HTTP refresh contract yet."""
+"""Internal one-time credential results composed by the public session transport."""
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,6 +25,7 @@ class RotatedCredentials:
     refresh_absolute_expires_at: datetime
     access_token: SecretStr = field(repr=False)
     refresh_token: SecretStr = field(repr=False)
+    authorization_expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
