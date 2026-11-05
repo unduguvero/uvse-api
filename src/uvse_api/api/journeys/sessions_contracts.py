@@ -51,3 +51,30 @@ class RefreshRequest(Contract):
         if re.fullmatch(r"uvr1_[A-Za-z0-9_-]{43}", token.get_secret_value()) is None:
             raise ValueError("invalid_refresh_credential")
         return token
+
+
+class SessionManagementRequest(Contract):
+    audience: Audience
+
+
+class OwnSessionResponse(Contract):
+    session_id: UUID
+    audience: Audience
+    purpose: Literal["business"]
+    current: bool
+    created_at: datetime
+    expires_at: datetime
+    family_id: UUID | None
+    last_refreshed_at: datetime | None
+    refresh_expires_at: datetime | None
+    refresh_absolute_expires_at: datetime | None
+    device_id: UUID | None
+    device_label: str | None
+    device_platform: Literal["android", "ios", "web"] | None
+    revoked_at: datetime | None
+    status: Literal["active", "expired", "revoked"]
+
+
+class OwnSessionPageResponse(Contract):
+    items: list[OwnSessionResponse]
+    next_cursor: UUID | None

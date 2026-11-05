@@ -23,6 +23,9 @@ peer-first budgets, current eligibility, paged own-context discovery, renewed le
 consent and one-use issuance of an exact scoped 15-minute business session with
 a rotating refresh credential. See [refresh transport](docs/architecture/refresh-transport.md)
 for the strict replay/revocation contract and native-consumer boundary.
+[Own-session management](docs/architecture/own-session-management.md) adds private
+UUID-paged session metadata, same-audience own-device revocation, and explicit
+Client/Admin logout-all with atomic security-version invalidation.
 
 ## Foundation
 
