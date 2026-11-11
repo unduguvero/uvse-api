@@ -451,3 +451,146 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     assert ended.json()["state"] == "revoked" and ended.json()["version"] == 2
     assert replay.status_code == 200 and replay.json() == ended.json()
     assert stale.status_code == 409
+
+
+def test_membership_approval_queue_and_decision_are_scoped_revision_checked_and_idempotent(
+    setup: Setup, pg_engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        person = Identity(
+            email="approval-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(person)
+        session.flush()
+        pending = Membership(user_id=person.id, cbo_id=setup.cbo_id, state="pending", starts_at=now)
+        session.add(pending)
+        session.flush()
+        membership_id = pending.id
+
+    queue = setup.client.get(
+        "/api/v1/admin/community/approvals",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert queue.status_code == 200, queue.text
+    assert [item["membership_id"] for item in queue.json()["memberships"]] == [str(membership_id)]
+    assert queue.json()["memberships"][0]["decision_type"] == "cbo_admission"
+
+    path = f"/api/v1/admin/community/approvals/{membership_id}/decision"
+    headers = {**setup.admin_headers, "Idempotency-Key": "community-approve-key-0001"}
+    body = {"decision": "approve", "expected_version": 1}
+    approved = setup.client.post(path, headers=headers, json=body)
+    replay = setup.client.post(path, headers=headers, json=body)
+    stale = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "community-approve-key-0002"},
+        json=body,
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "active" and approved.json()["version"] == 2
+    assert replay.status_code == 200 and replay.json() == approved.json()
+    assert stale.status_code == 409
+    assert (
+        setup.client.get(
+            "/api/v1/admin/community/approvals",
+            params={"organization_id": str(setup.cbo_id)},
+            headers=setup.admin_headers,
+        ).json()["memberships"]
+        == []
+    )
+
+
+def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_engine) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    token = token_urlsafe(32)
+    with Session(pg_engine) as session, session.begin():
+        person = Identity(
+            email="placement-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        member = Identity(
+            email="group-leader@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all([person, member])
+        session.flush()
+        pending = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="pending",
+            starts_at=now,
+        )
+        session.add(pending)
+        assignment = AdminAssignment(
+            user_id=member.id,
+            organization_id=setup.group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=now,
+        )
+        session.add(assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=sha256(token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=member.security_version,
+                assignment_id=assignment.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            UUID(int=17),
+        )
+        membership_id = pending.id
+
+    headers = {"Authorization": f"Bearer {token}"}
+    group_queue = setup.client.get(
+        "/api/v1/admin/community/approvals",
+        params={"organization_id": str(setup.group_id)},
+        headers=headers,
+    )
+    cbo_queue = setup.client.get(
+        "/api/v1/admin/community/approvals",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=headers,
+    )
+    assert group_queue.status_code == 200, group_queue.text
+    assert group_queue.json()["memberships"][0]["decision_type"] == "group_placement"
+    assert cbo_queue.status_code == 403
+
+    decision = setup.client.post(
+        f"/api/v1/admin/community/approvals/{membership_id}/decision",
+        headers={**headers, "Idempotency-Key": "group-placement-review-0001"},
+        json={"decision": "approve", "expected_version": 1},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["state"] == "active"

@@ -22,6 +22,7 @@ from uvse_api.domains.organizations.service import (
     AssignmentRevisionConflict,
     MembershipRevisionConflict,
     _clock,
+    decide_pending_membership,
     revoke_assignment,
     revoke_membership,
 )
@@ -140,6 +141,28 @@ class AdminMembershipStateView(Contract):
     membership_id: UUID
     state: str
     version: int
+
+
+class AdminApprovalView(Contract):
+    membership_id: UUID
+    display_name: str
+    organization_id: UUID
+    organization_name: str
+    decision_type: Literal["cbo_admission", "group_placement"]
+    state: Literal["pending"]
+    version: int
+    starts_at: datetime
+
+
+class AdminApprovalsResponse(Contract):
+    organization_id: UUID
+    memberships: list[AdminApprovalView]
+    next_cursor: UUID | None
+
+
+class MembershipDecisionRequest(Contract):
+    decision: Literal["approve", "reject"]
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
 
 
 def _organization(session: Session, organization_id: UUID) -> Organization | None:
@@ -858,5 +881,192 @@ def end_membership(
             return AdminMembershipStateView.model_validate(stored.body)
 
         return command(request, session, end)
+
+    return execute(request, run)
+
+
+@router.get("/admin/community/approvals", response_model=AdminApprovalsResponse)
+def admin_membership_approvals(
+    request: Request,
+    organization_id: UUID,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> AdminApprovalsResponse | JSONResponse:
+    def run(session: Session) -> AdminApprovalsResponse | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_community_approvals", str(actor.user_id), limit=60)
+
+        def read() -> AdminApprovalsResponse:
+            selected = workflow.session_view(actor)
+            scope = workflow.organizations.scope(organization_id, lock=True)
+            if scope is None or scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}:
+                raise PermissionError("community_approvals_denied")
+            action = (
+                "placements.review"
+                if scope.kind is OrganizationKind.GROUP
+                else "memberships.approve"
+            )
+            resource = ResourceScope(
+                "organization",
+                resource_id=organization_id,
+                organization_id=organization_id,
+                tenant_id=scope.foundation_id,
+            )
+            if not workflow.authorizer.authorize(actor, action, resource):
+                raise PermissionError("community_approvals_denied")
+
+            statement = (
+                select(Membership, Profile, Organization.name)
+                .outerjoin(Profile, Profile.user_id == Membership.user_id)
+                .join(
+                    Organization,
+                    Organization.id == func.coalesce(Membership.group_id, Membership.cbo_id),
+                )
+                .where(
+                    Membership.state == "pending",
+                    (Membership.group_id == organization_id)
+                    if scope.kind is OrganizationKind.GROUP
+                    else (Membership.cbo_id == organization_id) & Membership.group_id.is_(None),
+                )
+                .order_by(Membership.id)
+                .limit(limit + 1)
+                .with_for_update(read=True, of=Membership)
+                .execution_options(populate_existing=True)
+            )
+            if cursor is not None:
+                cursor_exists = session.scalar(
+                    select(Membership.id).where(
+                        Membership.id == cursor,
+                        (Membership.group_id == organization_id)
+                        if scope.kind is OrganizationKind.GROUP
+                        else (Membership.cbo_id == organization_id) & Membership.group_id.is_(None),
+                    )
+                )
+                if cursor_exists is None:
+                    raise JourneyError("community_cursor_invalid", 422)
+                statement = statement.where(Membership.id > cursor)
+            rows = list(session.execute(statement))
+            items = [
+                AdminApprovalView(
+                    membership_id=membership.id,
+                    display_name=(
+                        " ".join(
+                            part
+                            for part in (
+                                profile.first_name if profile else None,
+                                profile.middle_name if profile else None,
+                                profile.last_name if profile else None,
+                            )
+                            if part
+                        ).strip()
+                        or "Member"
+                    ),
+                    organization_id=organization_id,
+                    organization_name=organization_name,
+                    decision_type=("group_placement" if membership.group_id else "cbo_admission"),
+                    state="pending",
+                    version=membership.version,
+                    starts_at=membership.starts_at,
+                )
+                for membership, profile, organization_name in rows[:limit]
+            ]
+            final = workflow.session_view(actor)
+            if (
+                final.assignment_id != selected.assignment_id
+                or final.platform_grant_id != selected.platform_grant_id
+                or final.organization_id != selected.organization_id
+            ):
+                raise PermissionError("community_approvals_denied")
+            return AdminApprovalsResponse(
+                organization_id=organization_id,
+                memberships=items,
+                next_cursor=items[-1].membership_id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/approvals/{membership_id}/decision",
+    response_model=AdminMembershipStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def decide_membership_approval(
+    membership_id: UUID,
+    body: MembershipDecisionRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminMembershipStateView | JSONResponse:
+    def run(session: Session) -> AdminMembershipStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_community_approval_decision", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+
+        def decide() -> AdminMembershipStateView:
+            target = session.scalar(
+                select(Membership)
+                .where(Membership.id == membership_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            target_scope = (
+                workflow.organizations.scope(target.group_id or target.cbo_id, lock=True)
+                if target is not None
+                else None
+            )
+            action = (
+                "placements.review"
+                if target is not None and target.group_id is not None
+                else "memberships.approve"
+            )
+            if (
+                target is None
+                or target_scope is None
+                or not workflow.authorizer.authorize(
+                    actor,
+                    action,
+                    ResourceScope(
+                        "membership",
+                        resource_id=membership_id,
+                        organization_id=target_scope.organization_id,
+                        tenant_id=target_scope.foundation_id,
+                    ),
+                )
+            ):
+                raise PermissionError("community_approvals_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = decide_pending_membership(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        membership_id=membership_id,
+                        expected_version=body.expected_version,
+                        decision=body.decision,
+                    )
+                except MembershipRevisionConflict as error:
+                    raise JourneyError("membership_revision_conflict", 409) from error
+                view = AdminMembershipStateView(
+                    membership_id=row.id, state=row.state, version=row.version
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="memberships.approval_decision",
+                key=idempotency_key,
+                payload={"membership_id": str(membership_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return AdminMembershipStateView.model_validate(stored.body)
+
+        return command(request, session, decide)
 
     return execute(request, run)

@@ -719,6 +719,63 @@ def revoke_membership(
     return row
 
 
+def decide_pending_membership(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    membership_id: UUID,
+    expected_version: int,
+    decision: str,
+) -> Membership:
+    """Approve or reject a pending CBO admission or initial Group placement."""
+    require_transaction(session)
+    if decision not in {"approve", "reject"}:
+        raise OrganizationInvalid("membership_decision_invalid")
+    row = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise OrganizationInvalid("membership_unavailable")
+    organization_id = row.group_id or row.cbo_id
+    scope = _required_scope(session, organization_id)
+    is_group_placement = row.group_id is not None
+    action = "placements.review" if is_group_placement else "memberships.approve"
+    _authorize(session, actor, authorizer, action, scope)
+    if row.version != expected_version:
+        raise MembershipRevisionConflict("membership_revision_conflict")
+    if row.state != "pending":
+        raise OrganizationInvalid("membership_decision_unavailable")
+    clock = _clock(session)
+    if decision == "approve":
+        if row.starts_at > clock or (row.expires_at is not None and row.expires_at <= clock):
+            raise OrganizationInvalid("membership_decision_unavailable")
+        row.state = "active"
+    else:
+        row.state = "revoked"
+        row.revoked_at = clock
+    row.version += 1
+    session.flush()
+    action_name = "membership.approved" if decision == "approve" else "membership.rejected"
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action=action_name,
+        event_type=action_name,
+        resource_type="membership",
+        resource_id=row.id,
+        scope_id=scope.organization_id,
+        state=row.state,
+        version=row.version,
+    )
+    return row
+
+
 class SqlOrganizationEnrollment:
     """Write pending placement using an exact proof-bound invitation capability.
 
