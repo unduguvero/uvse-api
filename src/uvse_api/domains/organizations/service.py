@@ -561,6 +561,89 @@ class SqlOrganizationEnrollment:
             )
         return PlacementSnapshot(row.id, placement_type, organization_id)
 
+    def accept_existing(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: InvitationPlacementAuthority,
+        request_id: UUID,
+    ) -> PlacementSnapshot:
+        """Accept a Client invitation through a transaction-bound IAM capability."""
+        require_transaction(self.session)
+
+        def authorize() -> None:
+            if target_role != "member" or not authority.authorize_client_placement(
+                invitation_id=invitation_id,
+                user_id=user_id,
+                organization_id=organization_id,
+                target_role=target_role,
+            ):
+                raise OrganizationDenied("client_invitation_placement_denied")
+
+        authorize()
+        scope = _required_scope(self.session, organization_id)
+        if scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}:
+            raise OrganizationInvalid("Membership requires CBO or Group")
+        cbo_id = (
+            scope.ancestry[1] if scope.kind is OrganizationKind.GROUP else scope.organization_id
+        )
+        clock = _clock(self.session)
+        with self.session.begin_nested():
+            current = self.session.scalar(
+                select(Membership)
+                .where(
+                    Membership.user_id == user_id,
+                    Membership.cbo_id == cbo_id,
+                    Membership.state.in_(("pending", "active")),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if scope.kind is OrganizationKind.GROUP and current is not None:
+                if current.state != "active" or current.group_id is not None:
+                    raise OrganizationInvalid("invitation_membership_conflict")
+                current.group_id = organization_id
+                current.group_parent_id = cbo_id
+                current.version += 1
+                row = current
+            elif current is not None:
+                raise OrganizationInvalid("invitation_membership_conflict")
+            else:
+                row = Membership(
+                    user_id=user_id,
+                    cbo_id=cbo_id,
+                    group_id=organization_id if scope.kind is OrganizationKind.GROUP else None,
+                    group_parent_id=cbo_id if scope.kind is OrganizationKind.GROUP else None,
+                    state="pending",
+                    starts_at=clock,
+                )
+                self.session.add(row)
+                self.session.flush()
+            authorize()
+            audit = append_audit(
+                self.session,
+                actor_type="user",
+                actor_id=user_id,
+                action="invitation.placement_created",
+                resource_type="membership",
+                resource_id=row.id,
+                scope_id=organization_id,
+                request_id=request_id,
+                outcome="success",
+                details={"state": row.state, "version": row.version},
+            )
+            enqueue(
+                self.session,
+                audit=audit,
+                event_type="invitation.placement_created",
+                resource_type="membership",
+                resource_id=row.id,
+            )
+        return PlacementSnapshot(row.id, "membership", organization_id, row.state)
+
 
 @dataclass(frozen=True, slots=True)
 class _ActivationTarget:

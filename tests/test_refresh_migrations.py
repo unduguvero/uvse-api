@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
+from alembic.script import ScriptDirectory
 from conftest import migration_config
 from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import IntegrityError
@@ -145,7 +146,7 @@ def test_downgrade_waits_for_concurrent_attachment_and_preserves_committed_linea
         assert connection.scalar(text("SELECT count(*) FROM uvse_refresh_token")) == 1
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0014_notification_inbox"
+            == ScriptDirectory.from_config(migration_config()).get_current_head()
         )
 
 

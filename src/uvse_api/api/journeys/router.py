@@ -10,6 +10,9 @@ from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import (
     AdminInvitationView,
     ChallengeResponse,
+    ClientInvitationListResponse,
+    ClientInvitationResponse,
+    ClientInvitationResponseRequest,
     ConfirmEmailRequest,
     ConsentRequest,
     ContinuationResponse,
@@ -149,6 +152,41 @@ def create_invitation(
         workflow.budget("invite", str(actor.user_id), limit=30)
         return command(
             request, workflow.session, lambda: workflow.create_invitation(body, idempotency_key)
+        )
+
+    return execute(request, lambda session: run(Workflow(session, request)))
+
+
+@router.get("/client/invitations", response_model=ClientInvitationListResponse)
+def list_client_invitations(
+    request: Request,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> ClientInvitationListResponse | JSONResponse:
+    return execute(
+        request,
+        lambda session: command(
+            request,
+            session,
+            lambda: Workflow(session, request).list_client_invitations(cursor, limit),
+        ),
+    )
+
+
+@router.post("/client/invitations/{invitation_id}/respond", response_model=ClientInvitationResponse)
+def respond_client_invitation(
+    invitation_id: UUID,
+    body: ClientInvitationResponseRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ClientInvitationResponse | JSONResponse:
+    def run(workflow: Workflow) -> ClientInvitationResponse | JSONResponse:
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("client_invitation_response", str(actor.user_id), limit=30)
+        return command(
+            request,
+            workflow.session,
+            lambda: workflow.respond_client_invitation(invitation_id, body, idempotency_key),
         )
 
     return execute(request, lambda session: run(Workflow(session, request)))

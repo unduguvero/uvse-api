@@ -74,7 +74,11 @@ def service(session: Session) -> tuple[InvitationService, CapturingQueue]:
     queue = CapturingQueue(SqlEmailQueue(session, crypto))
     authority = SqlOrganizationAuthority(session)
     return InvitationService(
-        session, authority, queue, PersistedAuthorizationBackend(session, authority)
+        session,
+        authority,
+        SqlOrganizationEnrollment(session),
+        queue,
+        PersistedAuthorizationBackend(session, authority),
     ), queue
 
 

@@ -54,7 +54,7 @@ class Invitation(Base):
             name="recipient_email",
         ),
         CheckConstraint("proof_digest ~ '^[0-9a-f]{64}$'", name="proof_digest"),
-        CheckConstraint("state IN ('pending','accepted','revoked')", name="state"),
+        CheckConstraint("state IN ('pending','accepted','declined','revoked')", name="state"),
         CheckConstraint("revision > 0", name="revision"),
         CheckConstraint("expires_at > created_at", name="expiry"),
         CheckConstraint(
@@ -63,7 +63,21 @@ class Invitation(Base):
             name="acceptance",
         ),
         CheckConstraint("(state = 'revoked') = (revoked_at IS NOT NULL)", name="revocation"),
+        CheckConstraint(
+            "(state = 'declined' AND declined_by IS NOT NULL AND declined_at IS NOT NULL) OR "
+            "(state <> 'declined' AND declined_by IS NULL AND declined_at IS NULL)",
+            name="decline",
+        ),
+        CheckConstraint("declined_at IS NULL OR declined_at >= created_at", name="decline_time"),
         Index("ix_invitation_organization_created", "organization_id", "created_at"),
+        Index(
+            "ix_invitation_recipient_audience_state_id",
+            "recipient_email",
+            "audience",
+            "target_role",
+            "state",
+            "id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -86,6 +100,10 @@ class Invitation(Base):
         ForeignKey("uvse_identity.id", ondelete="RESTRICT")
     )
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    declined_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    declined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     latest_delivery_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_email_delivery.id", ondelete="RESTRICT")

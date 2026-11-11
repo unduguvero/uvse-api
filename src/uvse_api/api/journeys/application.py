@@ -16,6 +16,10 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import (
     AdminInvitationView,
     ChallengeResponse,
+    ClientInvitationListResponse,
+    ClientInvitationResponse,
+    ClientInvitationResponseRequest,
+    ClientInvitationView,
     ConfirmEmailRequest,
     ConsentRequest,
     ContinuationResponse,
@@ -122,7 +126,11 @@ class Workflow:
         from uvse_api.domains.iam.invitations.service import InvitationService
 
         return InvitationService(
-            self.session, self.organizations, self.email_queue, self.authorizer
+            self.session,
+            self.organizations,
+            SqlOrganizationEnrollment(self.session),
+            self.email_queue,
+            self.authorizer,
         )
 
     def budget(self, operation: str, subject: str, *, limit: int = 10) -> None:
@@ -564,6 +572,67 @@ class Workflow:
                 )
             ]
         )
+
+    def list_client_invitations(
+        self, cursor: UUID | None, limit: int
+    ) -> ClientInvitationListResponse:
+        actor = self.actor(Audience.CLIENT, business=True)
+        rows = self.invitations.list_for_client(actor, cursor=cursor, limit=limit)
+        visible = rows[:limit]
+        return ClientInvitationListResponse(
+            invitations=[
+                ClientInvitationView(
+                    id=row.id,
+                    organization_id=row.organization_id,
+                    organization_kind=kind,
+                    organization_name=name,
+                    revision=row.revision,
+                    expires_at=row.expires_at,
+                )
+                for row, kind, name in visible
+            ],
+            next_cursor=visible[-1][0].id if len(rows) > limit and visible else None,
+        )
+
+    def respond_client_invitation(
+        self,
+        invitation_id: UUID,
+        body: ClientInvitationResponseRequest,
+        key: str,
+    ) -> ClientInvitationResponse:
+        actor = self.actor(Audience.CLIENT, business=True)
+
+        def respond(_session: Session) -> StoredResult:
+            result = self.invitations.respond_as_client(
+                actor,
+                invitation_id=invitation_id,
+                expected_revision=body.expected_revision,
+                action=body.action,
+                request_id=self.request_id,
+            )
+            return StoredResult(
+                200,
+                {
+                    "id": str(result.id),
+                    "state": result.state,
+                    "revision": result.revision,
+                    "membership_state": result.membership_state,
+                },
+            )
+
+        stored = execute_once(
+            self.session,
+            principal_id=actor.user_id,
+            operation="invitations.client.respond",
+            key=key,
+            payload={
+                "invitation_id": str(invitation_id),
+                "action": body.action,
+                "expected_revision": body.expected_revision,
+            },
+            command=respond,
+        )
+        return ClientInvitationResponse.model_validate(stored.body)
 
     def get_invitation(self, invitation_id: UUID) -> AdminInvitationView:
         return self._invitation_view(

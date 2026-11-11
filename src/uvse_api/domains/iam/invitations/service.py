@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
+from typing import Literal
 from uuid import UUID
 
 from pydantic import SecretStr
@@ -72,6 +73,25 @@ class InvitationPublic:
     revision: int
 
 
+@dataclass(frozen=True, slots=True)
+class ClientInvitation:
+    id: UUID
+    organization_id: UUID
+    organization_kind: Literal["cbo", "group"]
+    organization_name: str
+    revision: int
+    expires_at: datetime
+    next_cursor: UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClientInvitationResponse:
+    id: UUID
+    state: str
+    revision: int
+    membership_state: str | None
+
+
 def _digest(proof: str) -> str:
     if not _PROOF.fullmatch(proof):
         raise InvitationUnavailable("invitation_unavailable")
@@ -97,15 +117,20 @@ class InvitationService:
         self,
         session: Session,
         organizations: OrganizationAuthority,
+        enrollment: OrganizationEnrollment,
         email_queue: EmailQueue,
         authorizer: AuthorizationBackend,
     ) -> None:
         self.session = session
         self.organizations = organizations
+        self.enrollment = enrollment
         self.email_queue = email_queue
         self.authorizer = authorizer
         # Only proof-validated, transaction-locked rows can grant a placement.
         self._authorized_proofs: dict[UUID, tuple[str, SessionTransaction | None]] = {}
+        self._authorized_client_placements: dict[
+            UUID, tuple[AuthenticatedActor, UUID, SessionTransaction | None]
+        ] = {}
 
     def _scope(self, organization_id: UUID) -> OrganizationScope:
         scope = self.organizations.scope(organization_id, lock=True)
@@ -145,6 +170,175 @@ class InvitationService:
         ):
             raise InvitationDenied("invitation_denied")
         return record
+
+    def _selected_client(self, actor: AuthenticatedActor) -> tuple[IdentitySession, Identity]:
+        self.session.scalar(
+            select(Identity)
+            .where(Identity.id == actor.user_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        self.session.scalar(
+            select(IdentitySession)
+            .where(IdentitySession.id == actor.session_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        pair = live_session(self.session, actor.session_id)
+        if pair is None:
+            raise InvitationDenied("invitation_denied")
+        record, identity = pair
+        clock = _clock(self.session)
+        if (
+            not matches_actor(record, actor)
+            or record.audience != Audience.CLIENT
+            or record.purpose != SessionPurpose.BUSINESS
+            or identity.status != "active"
+            or identity.activated_at is None
+            or identity.activated_at > clock
+            or identity.email_verified_at is None
+            or record.membership_id is None
+            or record.assignment_id is not None
+            or record.platform_grant_id is not None
+            or self.organizations.membership(record.membership_id, actor.user_id, now=clock) is None
+        ):
+            raise InvitationDenied("invitation_denied")
+        return record, identity
+
+    def list_for_client(
+        self,
+        actor: AuthenticatedActor,
+        *,
+        cursor: UUID | None,
+        limit: int,
+    ) -> tuple[tuple[Invitation, Literal["cbo", "group"], str], ...]:
+        require_transaction(self.session)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invitation_limit_invalid")
+        _, identity = self._selected_client(actor)
+        clock = _clock(self.session)
+        if cursor is not None:
+            cursor_owner = self.session.scalar(
+                select(Invitation.id).where(
+                    Invitation.id == cursor,
+                    Invitation.recipient_email == identity.email,
+                    Invitation.audience == Audience.CLIENT,
+                    Invitation.target_role == "member",
+                )
+            )
+            if cursor_owner is None:
+                raise ValueError("invitation_cursor_invalid")
+        base_statement = select(Invitation).where(
+            Invitation.recipient_email == identity.email,
+            Invitation.audience == Audience.CLIENT,
+            Invitation.target_role == "member",
+            Invitation.state == "pending",
+            Invitation.expires_at > clock,
+        )
+        visible: list[tuple[Invitation, Literal["cbo", "group"], str]] = []
+        scan_cursor = cursor
+        while len(visible) <= limit:
+            statement = base_statement
+            if scan_cursor is not None:
+                statement = statement.where(Invitation.id > scan_cursor)
+            statement = (
+                statement.order_by(Invitation.id)
+                .limit(min(100, limit + 1))
+                .with_for_update(read=True, of=Invitation)
+                .execution_options(populate_existing=True)
+            )
+            rows = list(self.session.scalars(statement))
+            for row in rows:
+                scan_cursor = row.id
+                scope = self.organizations.scope(row.organization_id, lock=True)
+                if scope is not None and scope.kind is OrganizationKind.CBO:
+                    visible.append((row, "cbo", scope.name))
+                elif scope is not None and scope.kind is OrganizationKind.GROUP:
+                    visible.append((row, "group", scope.name))
+                if len(visible) > limit:
+                    break
+            if len(rows) < min(100, limit + 1):
+                break
+        return tuple(visible)
+
+    def respond_as_client(
+        self,
+        actor: AuthenticatedActor,
+        *,
+        invitation_id: UUID,
+        expected_revision: int,
+        action: str,
+        request_id: UUID,
+    ) -> ClientInvitationResponse:
+        require_transaction(self.session)
+        if action not in {"accept", "decline"}:
+            raise ValueError("invitation_response_invalid")
+        with self.session.begin_nested():
+            _, identity = self._selected_client(actor)
+            row = self.session.scalar(
+                select(Invitation)
+                .where(Invitation.id == invitation_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            clock = _clock(self.session)
+            if (
+                row is None
+                or row.recipient_email != identity.email
+                or row.audience != Audience.CLIENT
+                or row.target_role != "member"
+                or row.state != "pending"
+                or row.expires_at <= clock
+                or not self._issuer_allowed(row)
+            ):
+                raise InvitationUnavailable("invitation_unavailable")
+            if type(expected_revision) is not int or expected_revision != row.revision:
+                raise ValueError("invitation_revision_conflict")
+            membership_state: str | None = None
+            with self.session.begin_nested():
+                self.email_queue.cancel_email(
+                    resource_type="invitation", resource_id=row.id, request_id=request_id
+                )
+                if action == "decline":
+                    row.state = "declined"
+                    row.declined_by = actor.user_id
+                    row.declined_at = clock
+                    row.revision += 1
+                else:
+                    scope = self._scope(row.organization_id)
+                    if scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}:
+                        raise InvitationUnavailable("invitation_unavailable")
+                    self._authorized_client_placements[row.id] = (
+                        actor,
+                        actor.user_id,
+                        self.session.get_transaction(),
+                    )
+                    try:
+                        placement = self.enrollment.accept_existing(
+                            invitation_id=row.id,
+                            user_id=actor.user_id,
+                            organization_id=row.organization_id,
+                            target_role=row.target_role,
+                            authority=self,
+                            request_id=request_id,
+                        )
+                    finally:
+                        self._authorized_client_placements.pop(row.id, None)
+                    membership_state = placement.state
+                    row.state = "accepted"
+                    row.accepted_by = actor.user_id
+                    row.accepted_at = clock
+                    row.revision += 1
+                self._selected_client(actor)
+                self._effects(
+                    row,
+                    actor_id=actor.user_id,
+                    action=f"invitation.{action}ed"
+                    if action == "decline"
+                    else "invitation.accepted",
+                    request_id=request_id,
+                )
+            return ClientInvitationResponse(row.id, row.state, row.revision, membership_state)
 
     def _issuer_allowed(self, row: Invitation) -> bool:
         identity = self.session.scalar(
@@ -424,7 +618,7 @@ class InvitationService:
         require_transaction(self.session)
         row = self._locked(invitation_id)
         self._admin_scope(actor, row.organization_id, row.target_role)
-        if row.state == "accepted":
+        if row.state in {"accepted", "declined"}:
             raise InvitationUnavailable("invitation_unavailable")
         if row.state == "revoked":
             return row
@@ -512,6 +706,34 @@ class InvitationService:
             and identity.email == row.recipient_email
             and row.expires_at > _clock(self.session)
         )
+
+    def authorize_client_placement(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> bool:
+        row = self._locked(invitation_id)
+        capability = self._authorized_client_placements.get(row.id)
+        if (
+            capability is None
+            or capability[1] != user_id
+            or capability[2] is not self.session.get_transaction()
+            or row.state != "pending"
+            or row.organization_id != organization_id
+            or row.target_role != target_role
+            or row.audience != Audience.CLIENT
+            or not self._issuer_allowed(row)
+            or row.expires_at <= _clock(self.session)
+        ):
+            return False
+        try:
+            _, identity = self._selected_client(capability[0])
+        except InvitationDenied:
+            return False
+        return identity.id == user_id and identity.email == row.recipient_email
 
     def accept(
         self,

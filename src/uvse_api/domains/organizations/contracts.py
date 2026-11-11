@@ -93,6 +93,7 @@ class PlacementSnapshot:
     id: UUID
     placement_type: str
     organization_id: UUID
+    state: str = "pending"
 
 
 class InvitationPlacementAuthority(Protocol):
@@ -107,9 +108,29 @@ class InvitationPlacementAuthority(Protocol):
         target_role: str,
     ) -> bool: ...
 
+    def authorize_client_placement(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> bool: ...
+
 
 class OrganizationEnrollment(Protocol):
     def enroll(
+        self,
+        *,
+        invitation_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+        authority: InvitationPlacementAuthority,
+        request_id: UUID,
+    ) -> PlacementSnapshot: ...
+
+    def accept_existing(
         self,
         *,
         invitation_id: UUID,

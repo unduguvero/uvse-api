@@ -184,6 +184,34 @@ class InvitationListResponse(Contract):
     invitations: list[AdminInvitationView]
 
 
+class ClientInvitationView(Contract):
+    id: UUID
+    organization_id: UUID
+    organization_kind: Literal["cbo", "group"]
+    organization_name: Annotated[str, Field(min_length=1, max_length=160)]
+    target_role: Literal["member"] = "member"
+    revision: Annotated[int, Field(ge=1)]
+    state: Literal["pending"] = "pending"
+    expires_at: datetime
+
+
+class ClientInvitationListResponse(Contract):
+    invitations: list[ClientInvitationView]
+    next_cursor: UUID | None
+
+
+class ClientInvitationResponseRequest(Contract):
+    action: Literal["accept", "decline"]
+    expected_revision: Annotated[int, Field(strict=True, ge=1)]
+
+
+class ClientInvitationResponse(Contract):
+    id: UUID
+    state: Literal["accepted", "declined"]
+    revision: Annotated[int, Field(ge=2)]
+    membership_state: Literal["active", "pending"] | None
+
+
 class ErrorDetail(Contract):
     code: str
     message: str
