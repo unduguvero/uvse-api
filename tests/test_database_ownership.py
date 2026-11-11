@@ -50,6 +50,10 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_kyc_asset",
             "uvse_kyc_review",
             "uvse_notification_inbox",
+            "uvse_factor_recovery_case",
+            "uvse_factor_recovery_evidence",
+            "uvse_factor_recovery_review",
+            "uvse_factor_recovery_enrollment",
         }
     )
     assert not table_name_in_scope("helpdesk_ticketcategory", "table", frozenset())

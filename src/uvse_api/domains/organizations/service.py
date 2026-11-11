@@ -182,6 +182,50 @@ class SqlOrganizationAuthority:
             return None
         return MembershipSnapshot(row.id, row.user_id, row.cbo_id, row.group_id, scope)
 
+    def current_membership(
+        self, user_id: UUID, *, now: datetime, lock: bool = False
+    ) -> MembershipSnapshot | None:
+        clock = _aware(now)
+        statement = (
+            select(Membership.id)
+            .where(
+                Membership.user_id == user_id,
+                Membership.state == "active",
+                Membership.starts_at <= clock,
+                or_(Membership.expires_at.is_(None), Membership.expires_at > clock),
+            )
+            .order_by(Membership.id)
+            .limit(1)
+        )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        membership_id = self.session.scalar(statement)
+        if membership_id is None:
+            return None
+        return self.membership(membership_id, user_id, now=clock)
+
+    def current_assignment(
+        self, user_id: UUID, *, now: datetime, lock: bool = False
+    ) -> AssignmentSnapshot | None:
+        clock = _aware(now)
+        statement = (
+            select(AdminAssignment.id)
+            .where(
+                AdminAssignment.user_id == user_id,
+                AdminAssignment.state == "active",
+                AdminAssignment.starts_at <= clock,
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > clock),
+            )
+            .order_by(AdminAssignment.id)
+            .limit(1)
+        )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        assignment_id = self.session.scalar(statement)
+        if assignment_id is None:
+            return None
+        return self.assignment(assignment_id, user_id, now=clock)
+
 
 def _authorize(
     session: Session,

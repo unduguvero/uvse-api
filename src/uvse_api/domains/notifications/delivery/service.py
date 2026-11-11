@@ -57,6 +57,8 @@ class SqlEmailQueue:
         if (template, resource_type) not in {
             ("invitation", "invitation"),
             ("verify_email", "verification_challenge"),
+            ("factor_recovery", "factor_recovery_case"),
+            ("factor_recovery_reset", "factor_recovery_case"),
         } or audience not in {Audience.CLIENT, Audience.ADMIN}:
             raise ValueError("invalid_email_resource")
         try:

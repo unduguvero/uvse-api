@@ -126,6 +126,17 @@ def test_private_cipher_authenticates_asset_subject_type_and_hides_content() -> 
             cipher.open(sealed, **changed)
 
 
+def test_recovery_photo_cipher_binds_ciphertext_to_asset_and_identity() -> None:
+    cipher = PrivateAssetCipher(encryption_key())
+    asset, user = uuid4(), uuid4()
+    raw = b"recovery identity proof"
+    sealed = cipher.seal_recovery(raw, asset_id=asset, user_id=user)
+    assert raw not in sealed and len(sealed) == len(raw) + 28
+    assert cipher.open_recovery(sealed, asset_id=asset, user_id=user) == raw
+    with pytest.raises(ValueError, match="private_document_unavailable"):
+        cipher.open_recovery(sealed, asset_id=asset, user_id=uuid4())
+
+
 def test_canonical_images_reject_wrong_format_type_and_oversize() -> None:
     from uvse_api.integrations.private_storage.images import canonical_image
 

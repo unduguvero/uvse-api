@@ -76,6 +76,10 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_kyc_asset",
         "uvse_kyc_review",
         "uvse_notification_inbox",
+        "uvse_factor_recovery_case",
+        "uvse_factor_recovery_evidence",
+        "uvse_factor_recovery_review",
+        "uvse_factor_recovery_enrollment",
     }
     with pg_engine.begin() as connection:
         config = migration_config()

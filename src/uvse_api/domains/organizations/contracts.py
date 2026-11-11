@@ -60,11 +60,20 @@ class OrganizationAuthority(Protocol):
         self, membership_id: UUID, user_id: UUID, *, now: datetime
     ) -> MembershipSnapshot | None: ...
 
+    def current_membership(
+        self, user_id: UUID, *, now: datetime, lock: bool = False
+    ) -> MembershipSnapshot | None: ...
+
+    def current_assignment(
+        self, user_id: UUID, *, now: datetime, lock: bool = False
+    ) -> AssignmentSnapshot | None: ...
+
 
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
 _MEMBERSHIP_LIFECYCLE = frozenset({"memberships.end"})
 _ADMIN_OPERATIONS = _SCOPED_READ | _MEMBER_MANAGEMENT | frozenset({"audit.read", "kyc.review"})
+_RECOVERY_REVIEW = frozenset({"factor_recovery.review"})
 
 _ORGANIZATION_CREATE: dict[ScopedRole, frozenset[str]] = {
     ScopedRole.FOUNDATION_ADMIN: frozenset(
@@ -102,18 +111,21 @@ def _delegation(roles: tuple[ScopedRole, ...]) -> frozenset[str]:
 
 ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     ScopedRole.FOUNDATION_ADMIN: _ADMIN_OPERATIONS
+    | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.FOUNDATION_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.FOUNDATION_ADMIN]
     | _ORGANIZATION_ARCHIVE[ScopedRole.FOUNDATION_ADMIN]
     | _MEMBERSHIP_LIFECYCLE
     | _delegation(tuple(ScopedRole)),
     ScopedRole.BRANCH_ADMIN: _ADMIN_OPERATIONS
+    | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.BRANCH_ADMIN]
     | _ORGANIZATION_ARCHIVE[ScopedRole.BRANCH_ADMIN]
     | _MEMBERSHIP_LIFECYCLE
     | _delegation((ScopedRole.CBO_ADMIN, ScopedRole.GROUP_LEADER)),
     ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS
+    | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.CBO_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.CBO_ADMIN]
     | _ORGANIZATION_ARCHIVE[ScopedRole.CBO_ADMIN]

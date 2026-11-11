@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: uvse-api-e2e-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: uvse_e2e
+      POSTGRES_PASSWORD: ${UVSE_E2E_POSTGRES_PASSWORD:?Run scripts/e2e/start-db.sh first}
+      POSTGRES_DB: uvse_e2e
+    ports:
+      - "127.0.0.1:5546:5432"
+    volumes:
+      - uvse_e2e_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uvse_e2e -d uvse_e2e"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  uvse_e2e_pg_data:

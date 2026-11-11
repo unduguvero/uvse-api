@@ -1,0 +1,418 @@
+"""Seed reusable Greek-themed accounts through the real FastAPI journeys.
+
+Run only against the local ``uvse_e2e`` database with scripts/e2e/.env loaded.
+"""
+
+import json
+import os
+from pathlib import Path
+from secrets import token_urlsafe
+from urllib.parse import urlparse
+from uuid import UUID, uuid4
+
+import pyotp
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.api.journeys import application, transport
+from uvse_api.domains.compliance.contracts import LegalDocumentType
+from uvse_api.domains.compliance.service import publish_document
+from uvse_api.domains.iam.grants.bootstrap import bootstrap_first_admin
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.infrastructure.security.proofs import ProofProtector
+from uvse_api.main import create_app
+
+STATE_DIR = Path(__file__).with_name(".state")
+ACCOUNTS_PATH = STATE_DIR / "accounts.json"
+OPERATOR_ID = UUID("c0643cc1-9914-4f7f-8b62-2df4555a0ad1")
+
+
+type ApiObject = dict[str, object]
+
+
+def _object(value: object) -> ApiObject:
+    if not isinstance(value, dict):
+        raise RuntimeError("e2e_response_object_expected")
+    return value
+
+
+def _objects(value: object) -> list[ApiObject]:
+    if not isinstance(value, list):
+        raise RuntimeError("e2e_response_list_expected")
+    return [_object(item) for item in value]
+
+
+def _text(value: ApiObject, key: str) -> str:
+    item = value.get(key)
+    if not isinstance(item, str):
+        raise RuntimeError(f"e2e_response_text_missing:{key}")
+    return item
+
+
+ACCOUNTS = (
+    (
+        "hera.foundation@example.com",
+        "Hera",
+        "Foundation",
+        "admin",
+        "foundation_admin",
+        "foundation",
+    ),
+    ("athena.branch@example.com", "Athena", "Branch", "admin", "branch_admin", "branch"),
+    ("apollo.cbo@example.com", "Apollo", "Community", "admin", "cbo_admin", "cbo"),
+    ("artemis.group@example.com", "Artemis", "Leader", "admin", "group_leader", "group"),
+    ("persephone.member@example.com", "Persephone", "Member", "client", "member", "group"),
+    ("hermes.member@example.com", "Hermes", "Member", "client", "member", "cbo"),
+)
+
+
+def _require_local_database() -> None:
+    database_url = os.environ.get("DATABASE_URL", "")
+    parsed = urlparse(database_url)
+    if (
+        os.environ.get("ENVIRONMENT") != "local"
+        or parsed.hostname not in {"127.0.0.1", "localhost"}
+        or parsed.port != 5546
+        or parsed.path != "/uvse_e2e"
+        or parsed.scheme != "postgresql+psycopg"
+    ):
+        raise SystemExit(
+            "Refusing to seed: DATABASE_URL must target local 127.0.0.1:5546/uvse_e2e."
+        )
+
+
+def _mail_secret(engine, protector: ProofProtector, resource_id: UUID) -> str:
+    with Session(engine) as session:
+        delivery = session.scalar(
+            select(EmailDelivery)
+            .where(EmailDelivery.resource_id == resource_id, EmailDelivery.state == "queued")
+            .order_by(EmailDelivery.created_at.desc(), EmailDelivery.id.desc())
+            .limit(1)
+        )
+    if delivery is None or delivery.sealed_payload is None:
+        raise RuntimeError("e2e_mail_delivery_not_queued")
+    payload = _object(json.loads(protector.open(delivery.sealed_payload, f"email:{delivery.id}")))
+    return _text(payload, "secret")
+
+
+def _checked(response, expected: int) -> ApiObject:
+    if response.status_code != expected:
+        raise RuntimeError(f"e2e_seed_http_{response.status_code}: {response.text[:500]}")
+    if not response.content:
+        raise RuntimeError("e2e_json_response_missing")
+    return _object(response.json())
+
+
+def _legal_acceptances(client: TestClient) -> list[dict[str, object]]:
+    docs = _objects(_checked(client.get("/api/v1/legal/current"), 200)["documents"])
+    return [
+        {
+            "document_id": _text(doc, "id"),
+            "document_type": _text(doc, "document_type"),
+            "version": _text(doc, "version"),
+            "content_hash": _text(doc, "content_hash"),
+            "accepted": True,
+        }
+        for doc in docs
+    ]
+
+
+def _complete_onboarding(
+    client: TestClient,
+    engine,
+    protector: ProofProtector,
+    *,
+    email: str,
+    password: str,
+    audience: str,
+    first_name: str,
+    last_name: str,
+    invitation_proof: str | None = None,
+) -> tuple[str, str]:
+    base = f"/api/v1/onboarding/{audience}"
+    first_admin_resumed = invitation_proof is None
+    if first_admin_resumed:
+        resumed = _checked(
+            client.post(
+                "/api/v1/auth/onboarding/resume",
+                json={"email": email, "password": password, "audience": audience},
+            ),
+            200,
+        )
+        headers = {"Authorization": f"Bearer {_text(resumed, 'access_token')}"}
+        _checked(
+            client.post(
+                base + "/consent",
+                headers=headers,
+                json={"legal_acceptances": _legal_acceptances(client)},
+            ),
+            200,
+        )
+    else:
+        registered = _checked(
+            client.post(
+                "/api/v1/auth/register",
+                headers={"Idempotency-Key": token_urlsafe(24)},
+                json={
+                    "invitation_proof": invitation_proof,
+                    "audience": audience,
+                    "password": password,
+                    "legal_acceptances": _legal_acceptances(client),
+                },
+            ),
+            201,
+        )
+        headers = {"Authorization": f"Bearer {_text(registered, 'access_token')}"}
+
+    if first_admin_resumed:
+        verification = _checked(client.post(base + "/email-verification", headers=headers), 200)
+    else:
+        state = _checked(client.get(base + "/state", headers=headers), 200)
+        verification = _object(state["verification"])
+    challenge_id = UUID(_text(verification, "challenge_id"))
+    _checked(
+        client.post(
+            base + "/email-verification/confirm",
+            headers=headers,
+            json={
+                "challenge_id": str(challenge_id),
+                "code": _mail_secret(engine, protector, challenge_id),
+            },
+        ),
+        200,
+    )
+    _checked(
+        client.put(
+            base + "/profile",
+            headers=headers,
+            json={
+                "first_name": first_name,
+                "last_name": last_name,
+                "middle_name": None,
+                "phone": "+254700000001",
+                "expected_revision": 0,
+            },
+        ),
+        200,
+    )
+    _checked(client.post(base + "/kyc/skip", headers=headers, json={"expected_revision": 0}), 200)
+    enrollment = _checked(client.post(base + "/totp/enrollment", headers=headers), 201)
+    secret = _text(enrollment, "secret")
+    confirmed = _checked(
+        client.post(
+            base + "/totp/confirm",
+            headers=headers,
+            json={
+                "enrollment_id": _text(enrollment, "enrollment_id"),
+                "code": pyotp.TOTP(secret).now(),
+            },
+        ),
+        200,
+    )
+    _checked(
+        client.post(
+            base + "/recovery/acknowledge",
+            headers=headers,
+            json={"bundle_id": _text(confirmed, "bundle_id"), "acknowledged": True},
+        ),
+        200,
+    )
+    _checked(
+        client.post(
+            base + "/wallet-pin",
+            headers=headers,
+            json={"pin": "123456", "confirmation": "123456"},
+        ),
+        200,
+    )
+    summary = _checked(client.get(base + "/summary", headers=headers), 200)
+    business = _checked(
+        client.post(
+            base + "/confirm",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"state_version": summary["state_version"], "confirmed": True},
+        ),
+        200,
+    )
+    return secret, _text(business, "access_token")
+
+
+def _bootstrap_admin(
+    engine, client: TestClient, protector: ProofProtector, password: str
+) -> tuple[str, str]:
+    with Session(engine) as session, session.begin():
+        if session.scalar(select(func.count()).select_from(Identity)):
+            raise RuntimeError(
+                "e2e_database_has_partial_seed; inspect local data before continuing"
+            )
+        bootstrap_first_admin(
+            session,
+            email="zeus.platform@example.com",
+            password=password,
+            operator_id=OPERATOR_ID,
+            reason_code="local_e2e_seed",
+            request_id=uuid4(),
+        )
+        for document_type in LegalDocumentType:
+            publish_document(
+                session,
+                document_type=document_type,
+                version="local-e2e-1",
+                title=f"Local E2E {document_type.value}",
+                content=f"Synthetic local E2E content for {document_type.value}. Not legal advice.",
+                operator_id=OPERATOR_ID,
+                reason_code="local_e2e_seed",
+                request_id=uuid4(),
+            )
+    return _complete_onboarding(
+        client,
+        engine,
+        protector,
+        email="zeus.platform@example.com",
+        password=password,
+        audience="admin",
+        first_name="Zeus",
+        last_name="Platform",
+    )
+
+
+def _create_organization(
+    client: TestClient, headers: dict[str, str], kind: str, name: str, parent_id: str | None
+) -> str:
+    payload = _checked(
+        client.post(
+            "/api/v1/admin/organizations",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"kind": kind, "name": name, "parent_id": parent_id},
+        ),
+        201,
+    )
+    return _text(payload, "id")
+
+
+def _invite(
+    client: TestClient,
+    engine,
+    protector: ProofProtector,
+    headers: dict[str, str],
+    *,
+    email: str,
+    role: str,
+    organization_id: str,
+) -> str:
+    invitation = _checked(
+        client.post(
+            "/api/v1/admin/invitations",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={
+                "recipient_email": email,
+                "target_role": role,
+                "organization_id": organization_id,
+            },
+        ),
+        201,
+    )
+    return _mail_secret(engine, protector, UUID(_text(invitation, "id")))
+
+
+def main() -> None:
+    _require_local_database()
+    if not os.environ.get("PROOF_ENCRYPTION_KEY") or not os.environ.get("PROOF_INTEGRITY_KEY"):
+        raise SystemExit("Load scripts/e2e/.env before seeding the E2E database.")
+
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    if ACCOUNTS_PATH.exists():
+        with ACCOUNTS_PATH.open() as file:
+            saved = json.load(file)
+        with Session(transport.get_engine()) as session:
+            active_count = session.scalar(
+                select(func.count()).select_from(Identity).where(Identity.status == "active")
+            )
+        if active_count == len(ACCOUNTS) + 1 and len(saved["accounts"]) == len(ACCOUNTS) + 1:
+            print(
+                "Greek-themed E2E accounts already exist; database and credentials are unchanged."
+            )
+            return
+        raise SystemExit("E2E seed state is partial; inspect the local DB and scripts/e2e/.state/.")
+
+    engine = transport.get_engine()
+    password = token_urlsafe(24) + "-Greek-E2E"
+    encryption_key = os.environ["PROOF_ENCRYPTION_KEY"]
+    protector = ProofProtector(encryption_key, os.environ["PROOF_INTEGRITY_KEY"])
+    settings = application.get_settings()
+    with TestClient(create_app()) as client:
+        zeus_secret, zeus_access = _bootstrap_admin(engine, client, protector, password)
+        admin_headers = {"Authorization": f"Bearer {zeus_access}"}
+        foundation_id = _create_organization(
+            client, admin_headers, "foundation", "Olympus Foundation", None
+        )
+        branch_id = _create_organization(
+            client, admin_headers, "branch", "Athena Branch", foundation_id
+        )
+        cbo_id = _create_organization(client, admin_headers, "cbo", "Delphi Community", branch_id)
+        group_id = _create_organization(client, admin_headers, "group", "Ithaca Group", cbo_id)
+        organization_ids = {
+            "foundation": foundation_id,
+            "branch": branch_id,
+            "cbo": cbo_id,
+            "group": group_id,
+        }
+        result = [
+            {
+                "email": "zeus.platform@example.com",
+                "first_name": "Zeus",
+                "last_name": "Platform",
+                "audience": "admin",
+                "role": "platform_admin",
+                "organization_id": None,
+                "totp_secret": zeus_secret,
+            }
+        ]
+        for email, first_name, last_name, audience, role, scope_kind in ACCOUNTS:
+            organization_id = organization_ids[scope_kind]
+            proof = _invite(
+                client,
+                engine,
+                protector,
+                admin_headers,
+                email=email,
+                role=role,
+                organization_id=organization_id,
+            )
+            secret, _access = _complete_onboarding(
+                client,
+                engine,
+                protector,
+                email=email,
+                password=password,
+                audience=audience,
+                first_name=first_name,
+                last_name=last_name,
+                invitation_proof=proof,
+            )
+            result.append(
+                {
+                    "email": email,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "audience": audience,
+                    "role": role,
+                    "organization_id": organization_id,
+                    "totp_secret": secret,
+                }
+            )
+        credentials = {"password": password, "accounts": result}
+        ACCOUNTS_PATH.write_text(json.dumps(credentials, indent=2) + "\n")
+        ACCOUNTS_PATH.chmod(0o600)
+    print(
+        f"Created {len(result)} active E2E accounts and the Olympus hierarchy in {settings.environment} mode."
+    )
+    print(
+        "Local TOTP seeds and sign-in credentials are stored in ignored scripts/e2e/.state/accounts.json."
+    )
+
+
+if __name__ == "__main__":
+    main()

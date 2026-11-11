@@ -13,7 +13,8 @@ class EmailDelivery(Base):
     __tablename__ = "uvse_email_delivery"
     __table_args__ = (
         CheckConstraint(
-            "template IN ('invitation','verify_email','security_notice')", name="template"
+            "template IN ('invitation','verify_email','security_notice','factor_recovery','factor_recovery_reset')",
+            name="template",
         ),
         CheckConstraint("audience IN ('client','admin')", name="audience"),
         CheckConstraint(

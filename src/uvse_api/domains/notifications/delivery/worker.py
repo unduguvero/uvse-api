@@ -95,6 +95,22 @@ def _message(
             "It expires in 10 minutes and can be used once.\n"
             "This verifies your email only. Do not share this code."
         )
+    elif row.template == "factor_recovery":
+        subject = "Verify your Undugu recovery request"
+        text = (
+            f"Your recovery request email code is {payload['secret']}.\n"
+            "It expires in 10 minutes and can be used once.\n"
+            "This code does not reset your authenticator or grant account access. "
+            "Ignore this message if you did not request account recovery."
+        )
+    elif row.template == "factor_recovery_reset":
+        subject = "Continue your Undugu account recovery"
+        text = (
+            f"Your one-time recovery proof is {payload['secret']}.\n"
+            "It expires in 15 minutes and can be used once to set up a new authenticator.\n"
+            "It does not sign you in or grant access to your account. "
+            "Ignore this message if you did not request account recovery."
+        )
     else:
         raise ValueError("Unsupported delivery template")
     return OutgoingEmail(row.id, payload["recipient"], subject, text)

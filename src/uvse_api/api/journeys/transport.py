@@ -105,6 +105,12 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "invitation_revision_conflict": 409,
             "invitation_membership_conflict": 409,
             "membership_revision_conflict": 409,
+            "kyc_document_invalid": 422,
+            "private_storage_configuration_required": 503,
+            "factor_recovery_limit_invalid": 422,
+            "factor_recovery_review_invalid": 422,
+            "factor_recovery_revision_conflict": 409,
+            "factor_recovery_evidence_required": 409,
             "verification_cooldown": 429,
         }
         code = str(error)

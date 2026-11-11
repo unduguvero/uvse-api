@@ -53,3 +53,23 @@ class PrivateAssetCipher:
             )
         except InvalidTag:
             raise ValueError("private_document_unavailable") from None
+
+    @staticmethod
+    def _recovery_aad(asset_id: UUID, user_id: UUID) -> bytes:
+        return b"uvse:factor-recovery-photo-id:v1\x00" + asset_id.bytes + user_id.bytes
+
+    def seal_recovery(self, content: bytes, *, asset_id: UUID, user_id: UUID) -> bytes:
+        if not 1 <= len(content) <= MAX_DOCUMENT_BYTES:
+            raise ValueError("private_document_unavailable")
+        nonce = os.urandom(12)
+        return nonce + self._cipher.encrypt(nonce, content, self._recovery_aad(asset_id, user_id))
+
+    def open_recovery(self, ciphertext: bytes, *, asset_id: UUID, user_id: UUID) -> bytes:
+        if not 29 <= len(ciphertext) <= MAX_DOCUMENT_BYTES + 28:
+            raise ValueError("private_document_unavailable")
+        try:
+            return self._cipher.decrypt(
+                ciphertext[:12], ciphertext[12:], self._recovery_aad(asset_id, user_id)
+            )
+        except InvalidTag:
+            raise ValueError("private_document_unavailable") from None

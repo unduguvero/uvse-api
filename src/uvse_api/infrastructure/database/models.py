@@ -17,6 +17,12 @@ from uvse_api.domains.iam.onboarding.completion_recovery_models import (
 )
 from uvse_api.domains.iam.onboarding.models import OnboardingProgress
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.recovery.models import (
+    FactorRecoveryCase,
+    FactorRecoveryEnrollment,
+    FactorRecoveryEvidence,
+    FactorRecoveryReview,
+)
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily, RefreshToken
@@ -45,6 +51,10 @@ __all__ = [
     "KycAsset",
     "KycCase",
     "KycReview",
+    "FactorRecoveryCase",
+    "FactorRecoveryEnrollment",
+    "FactorRecoveryEvidence",
+    "FactorRecoveryReview",
     "Profile",
     "OnboardingProgress",
     "AdminAssignment",
