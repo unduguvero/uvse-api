@@ -38,6 +38,7 @@ class Organization(Base):
         ),
         CheckConstraint("state IN ('active','inactive')", name="state"),
         CheckConstraint("length(trim(name)) > 0", name="name"),
+        CheckConstraint("version > 0", name="version"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -46,6 +47,11 @@ class Organization(Base):
     parent_kind: Mapped[str | None] = mapped_column(String(16))
     name: Mapped[str] = mapped_column(String(160))
     state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    contact_name: Mapped[str | None] = mapped_column(String(160))
+    contact_email: Mapped[str | None] = mapped_column(String(254))
+    contact_phone: Mapped[str | None] = mapped_column(String(32))
+    contact_public: Mapped[bool] = mapped_column(default=False, server_default="false")
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

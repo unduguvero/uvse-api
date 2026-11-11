@@ -75,6 +75,38 @@ def test_direct_cbo_member_receives_explicit_no_group_without_private_fields(
     assert "document" not in response.text and "kyc" not in response.text
 
 
+def test_client_community_only_exposes_contacts_marked_public(setup: Setup, pg_engine) -> None:
+    headers = client_business_headers(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        owner = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        membership = session.scalars(select(Membership).where(Membership.user_id == owner.id)).one()
+        membership.group_id = setup.group_id
+        membership.group_parent_id = setup.cbo_id
+        cbo = session.get(Organization, setup.cbo_id)
+        assert cbo is not None
+        cbo.contact_name = "Community Desk"
+        cbo.contact_email = "desk@example.com"
+        cbo.contact_phone = "+254700000001"
+        cbo.contact_public = False
+        group = session.get(Organization, setup.group_id)
+        assert group is not None
+        group.contact_name = "Group Desk"
+        group.contact_email = "group@example.com"
+        group.contact_phone = "+254700000002"
+        group.contact_public = True
+
+    response = setup.client.get("/api/v1/client/community", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["cbo"]["public_contact"] is None
+    assert body["group"]["public_contact"] == {
+        "name": "Group Desk",
+        "email": "group@example.com",
+        "phone": "+254700000002",
+    }
+    assert "desk@example.com" not in response.text
+
+
 def test_group_directory_lists_only_active_fellows_with_allowlisted_names(
     setup: Setup, pg_engine
 ) -> None:
@@ -281,3 +313,34 @@ def test_admin_community_is_limited_to_selected_assignment_descendants(
     assert str(setup.cbo_id) in ids
     assert str(expected_sibling_branch) not in ids
     assert str(expected_sibling_cbo) not in ids
+
+    page = setup.client.get(
+        "/api/v1/admin/community?limit=1",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert page.status_code == 200, page.text
+    assert len(page.json()["organizations"]) == 1
+    assert page.json()["next_cursor"] is not None
+    next_page = setup.client.get(
+        "/api/v1/admin/community",
+        params={"limit": 1, "cursor": page.json()["next_cursor"]},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert next_page.status_code == 200, next_page.text
+    assert len(next_page.json()["organizations"]) == 1
+    assert next_page.json()["organizations"][0]["id"] != page.json()["organizations"][0]["id"]
+    filtered = setup.client.get(
+        "/api/v1/admin/community",
+        params={"kind": "cbo", "search": "CBO"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert filtered.status_code == 200, filtered.text
+    assert all(item["kind"] == "cbo" for item in filtered.json()["organizations"])
+    assert all("cbo" in item["name"].lower() for item in filtered.json()["organizations"])
+    foreign_cursor = setup.client.get(
+        "/api/v1/admin/community",
+        params={"cursor": str(expected_sibling_cbo)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert foreign_cursor.status_code == 422
+    assert foreign_cursor.json()["error"]["code"] == "community_cursor_invalid"

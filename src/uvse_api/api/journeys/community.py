@@ -30,6 +30,26 @@ class CommunityOrganizationView(Contract):
     kind: OrganizationKind
     name: str
     parent_id: UUID | None
+    state: str
+    version: int
+    contact_name: str | None
+    contact_email: str | None
+    contact_phone: str | None
+    contact_public: bool
+
+
+class PublishedCommunityContact(Contract):
+    name: str | None
+    email: str | None
+    phone: str | None
+
+
+class ClientCommunityOrganizationView(Contract):
+    id: UUID
+    kind: OrganizationKind
+    name: str
+    parent_id: UUID | None
+    public_contact: PublishedCommunityContact | None
 
 
 class CommunityMemberView(Contract):
@@ -38,8 +58,8 @@ class CommunityMemberView(Contract):
 
 
 class ClientCommunityResponse(Contract):
-    cbo: CommunityOrganizationView
-    group: CommunityOrganizationView | None
+    cbo: ClientCommunityOrganizationView
+    group: ClientCommunityOrganizationView | None
     membership_state: Literal["active"]
     member_directory_state: Literal["not_in_group", "available", "empty"]
     members: list[CommunityMemberView]
@@ -50,6 +70,7 @@ class AdminCommunityResponse(Contract):
     role: Literal["platform_admin", "foundation_admin", "branch_admin", "cbo_admin", "group_leader"]
     scope: CommunityOrganizationView | None
     organizations: list[CommunityOrganizationView]
+    next_cursor: UUID | None
 
 
 def _organization(session: Session, organization_id: UUID) -> Organization | None:
@@ -61,9 +82,40 @@ def _organization(session: Session, organization_id: UUID) -> Organization | Non
     return row
 
 
-def _community_organization(row: Organization) -> CommunityOrganizationView:
+def _community_organization(
+    row: Organization, *, public_only: bool = False
+) -> CommunityOrganizationView:
+    expose_contact = not public_only or row.contact_public
     return CommunityOrganizationView(
-        id=row.id, kind=OrganizationKind(row.kind), name=row.name, parent_id=row.parent_id
+        id=row.id,
+        kind=OrganizationKind(row.kind),
+        name=row.name,
+        parent_id=row.parent_id,
+        state=row.state,
+        version=row.version,
+        contact_name=row.contact_name if expose_contact else None,
+        contact_email=row.contact_email if expose_contact else None,
+        contact_phone=row.contact_phone if expose_contact else None,
+        contact_public=row.contact_public if not public_only else expose_contact,
+    )
+
+
+def _client_community_organization(row: Organization) -> ClientCommunityOrganizationView:
+    contact = (
+        PublishedCommunityContact(
+            name=row.contact_name,
+            email=row.contact_email,
+            phone=row.contact_phone,
+        )
+        if row.contact_public
+        else None
+    )
+    return ClientCommunityOrganizationView(
+        id=row.id,
+        kind=OrganizationKind(row.kind),
+        name=row.name,
+        parent_id=row.parent_id,
+        public_contact=contact,
     )
 
 
@@ -205,8 +257,8 @@ def client_community(
             if final.membership_id != selected.membership_id:
                 raise PermissionError("community_membership_denied")
             return ClientCommunityResponse(
-                cbo=_community_organization(cbo),
-                group=_community_organization(group) if group is not None else None,
+                cbo=_client_community_organization(cbo),
+                group=_client_community_organization(group) if group is not None else None,
                 membership_state="active",
                 member_directory_state=directory_state,
                 members=members,
@@ -219,7 +271,13 @@ def client_community(
 
 
 @router.get("/admin/community", response_model=AdminCommunityResponse)
-def admin_community(request: Request) -> AdminCommunityResponse | JSONResponse:
+def admin_community(
+    request: Request,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    search: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+    kind: OrganizationKind | None = None,
+) -> AdminCommunityResponse | JSONResponse:
     def run(session: Session) -> AdminCommunityResponse | JSONResponse:
         workflow = CompletionWorkflow(session, request)
         actor = workflow.actor(Audience.ADMIN, business=True)
@@ -268,15 +326,49 @@ def admin_community(request: Request) -> AdminCommunityResponse | JSONResponse:
                 )
             ):
                 raise PermissionError("community_scope_denied")
+            statement = select(Organization).where(Organization.state == "active")
+            if current_scope_id is not None:
+                descendants = (
+                    select(Organization.id)
+                    .where(
+                        Organization.id == current_scope_id,
+                        Organization.state == "active",
+                    )
+                    .cte(name="community_descendants", recursive=True)
+                )
+                child = Organization.__table__.alias("community_child")
+                descendants = descendants.union_all(
+                    select(child.c.id)
+                    .join(descendants, child.c.parent_id == descendants.c.id)
+                    .where(child.c.state == "active")
+                )
+                statement = statement.where(Organization.id.in_(select(descendants.c.id)))
+            if cursor is not None:
+                cursor_scope = workflow.organizations.scope(cursor)
+                if cursor_scope is None or (
+                    current_scope_id is not None and current_scope_id not in cursor_scope.ancestry
+                ):
+                    raise JourneyError("community_cursor_invalid", 422)
+                if kind is not None and cursor_scope.kind is not kind:
+                    raise JourneyError("community_cursor_invalid", 422)
+                statement = statement.where(Organization.id > cursor)
+            if search is not None:
+                needle = search.strip()
+                if not needle:
+                    raise JourneyError("community_search_invalid", 422)
+                statement = statement.where(Organization.name.ilike(f"%{needle}%"))
+            if kind is not None:
+                statement = statement.where(Organization.kind == kind.value)
+            rows = list(
+                session.scalars(
+                    statement.order_by(Organization.id)
+                    .limit(limit + 1)
+                    .with_for_update(read=True)
+                    .execution_options(populate_existing=True)
+                )
+            )
             visible: list[Organization] = []
-            for row in session.scalars(
-                select(Organization)
-                .where(Organization.state == "active")
-                .order_by(Organization.id)
-                .limit(101)
-                .with_for_update(read=True)
-                .execution_options(populate_existing=True)
-            ):
+            for row in rows[:limit]:
                 candidate = workflow.organizations.scope(row.id, lock=True)
                 if candidate is None:
                     continue
@@ -294,8 +386,6 @@ def admin_community(request: Request) -> AdminCommunityResponse | JSONResponse:
                 ):
                     continue
                 visible.append(row)
-                if len(visible) > 100:
-                    raise JourneyError("community_scope_too_large", 422)
             final = workflow.session_view(actor)
             if (
                 final.assignment_id != selected.assignment_id
@@ -307,6 +397,7 @@ def admin_community(request: Request) -> AdminCommunityResponse | JSONResponse:
                 role=role,
                 scope=_community_organization(scope_row) if scope_row is not None else None,
                 organizations=[_community_organization(row) for row in visible],
+                next_cursor=rows[limit - 1].id if len(rows) > limit and visible else None,
             )
 
         return command(request, session, read)

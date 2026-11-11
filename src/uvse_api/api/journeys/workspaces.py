@@ -13,12 +13,18 @@ from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse, ProfileView
 from uvse_api.api.journeys.kyc import KycView
 from uvse_api.api.journeys.sessions_contracts import BusinessSessionView
-from uvse_api.api.journeys.transport import command, execute
+from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.compliance.contracts import get_kyc_snapshot
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 from uvse_api.domains.organizations.contracts import OrganizationKind
 from uvse_api.domains.organizations.models import Organization
-from uvse_api.domains.organizations.service import create_organization
+from uvse_api.domains.organizations.service import (
+    OrganizationArchiveBlocked,
+    OrganizationRevisionConflict,
+    archive_organization,
+    create_organization,
+    update_organization,
+)
 from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once
 
 router = APIRouter(
@@ -32,12 +38,31 @@ class OrganizationView(Contract):
     kind: OrganizationKind
     name: str
     parent_id: UUID | None
+    state: str
+    version: int
+    contact_name: str | None
+    contact_email: str | None
+    contact_phone: str | None
+    contact_public: bool
 
 
 class OrganizationCreateRequest(Contract):
     kind: OrganizationKind
     name: Annotated[str, Field(min_length=1, max_length=160)]
     parent_id: UUID | None = None
+
+
+class OrganizationUpdateRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+    name: Annotated[str, Field(min_length=1, max_length=160)]
+    contact_name: Annotated[str | None, Field(max_length=160)] = None
+    contact_email: Annotated[str | None, Field(max_length=254)] = None
+    contact_phone: Annotated[str | None, Field(max_length=32)] = None
+    contact_public: bool = False
+
+
+class OrganizationArchiveRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
 
 
 class WorkspaceView(Contract):
@@ -111,12 +136,18 @@ def create_org(
         w = CompletionWorkflow(session, request)
         actor = w.actor(Audience.ADMIN, business=True)
         w.budget("organizations_create", str(actor.user_id), limit=30)
+        w.session_view(actor)
 
         def create() -> OrganizationView:
             resource = ResourceScope(
                 "organization", resource_id=body.parent_id, organization_id=body.parent_id
             )
-            if not w.authorizer.authorize(actor, "organizations.create", resource):
+            create_action = (
+                "organizations.create"
+                if body.kind is OrganizationKind.FOUNDATION
+                else f"organizations.create.{body.kind.value}"
+            )
+            if not w.authorizer.authorize(actor, create_action, resource):
                 raise PermissionError("organization_denied")
 
             def change(_session: Session) -> StoredResult:
@@ -157,5 +188,113 @@ def create_org(
             return OrganizationView.model_validate(row)
 
         return command(request, session, create)
+
+    return execute(request, run)
+
+
+@router.patch(
+    "/admin/organizations/{organization_id}",
+    response_model=OrganizationView,
+    responses={409: {"model": ErrorResponse}},
+)
+def update_org(
+    organization_id: UUID,
+    body: OrganizationUpdateRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> OrganizationView | JSONResponse:
+    def run(session: Session) -> OrganizationView | JSONResponse:
+        w = CompletionWorkflow(session, request)
+        actor = w.actor(Audience.ADMIN, business=True)
+        w.budget("organizations_update", str(actor.user_id), limit=60)
+        w.session_view(actor)
+
+        def change() -> OrganizationView:
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = update_organization(
+                        session,
+                        actor=actor,
+                        authorizer=w.authorizer,
+                        request_id=w.request_id,
+                        organization_id=organization_id,
+                        expected_version=body.expected_version,
+                        name=body.name,
+                        contact_name=body.contact_name,
+                        contact_email=body.contact_email,
+                        contact_phone=body.contact_phone,
+                        contact_public=body.contact_public,
+                    )
+                except OrganizationRevisionConflict as error:
+                    raise JourneyError("organization_revision_conflict", 409) from error
+                return StoredResult(
+                    200, OrganizationView.model_validate(row).model_dump(mode="json")
+                )
+
+            result = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="organizations.update",
+                key=idempotency_key,
+                payload={"organization_id": str(organization_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return OrganizationView.model_validate(result.body)
+
+        return command(request, session, change)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/organizations/{organization_id}/archive",
+    response_model=OrganizationView,
+    responses={409: {"model": ErrorResponse}},
+)
+def archive_org(
+    organization_id: UUID,
+    body: OrganizationArchiveRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> OrganizationView | JSONResponse:
+    def run(session: Session) -> OrganizationView | JSONResponse:
+        w = CompletionWorkflow(session, request)
+        actor = w.actor(Audience.ADMIN, business=True)
+        w.budget("organizations_archive", str(actor.user_id), limit=30)
+        w.session_view(actor)
+
+        def change() -> OrganizationView:
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = archive_organization(
+                        session,
+                        actor=actor,
+                        authorizer=w.authorizer,
+                        request_id=w.request_id,
+                        organization_id=organization_id,
+                        expected_version=body.expected_version,
+                        invitation_guard=w.invitations,
+                    )
+                except OrganizationArchiveBlocked as error:
+                    raise JourneyError(
+                        "organization_archive_blocked", 409, blockers=error.blockers
+                    ) from error
+                except OrganizationRevisionConflict as error:
+                    raise JourneyError("organization_revision_conflict", 409) from error
+                return StoredResult(
+                    200, OrganizationView.model_validate(row).model_dump(mode="json")
+                )
+
+            result = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="organizations.archive",
+                key=idempotency_key,
+                payload={"organization_id": str(organization_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return OrganizationView.model_validate(result.body)
+
+        return command(request, session, change)
 
     return execute(request, run)

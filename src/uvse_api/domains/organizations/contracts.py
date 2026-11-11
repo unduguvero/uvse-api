@@ -63,11 +63,34 @@ class OrganizationAuthority(Protocol):
 
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
-_ADMIN_OPERATIONS = (
-    _SCOPED_READ
-    | _MEMBER_MANAGEMENT
-    | frozenset({"organizations.create", "audit.read", "kyc.review"})
-)
+_ADMIN_OPERATIONS = _SCOPED_READ | _MEMBER_MANAGEMENT | frozenset({"audit.read", "kyc.review"})
+
+_ORGANIZATION_CREATE: dict[ScopedRole, frozenset[str]] = {
+    ScopedRole.FOUNDATION_ADMIN: frozenset(
+        {"organizations.create.branch", "organizations.create.cbo", "organizations.create.group"}
+    ),
+    ScopedRole.BRANCH_ADMIN: frozenset({"organizations.create.cbo"}),
+    ScopedRole.CBO_ADMIN: frozenset({"organizations.create.group"}),
+    ScopedRole.GROUP_LEADER: frozenset(),
+}
+_ORGANIZATION_UPDATE: dict[ScopedRole, frozenset[str]] = {
+    ScopedRole.FOUNDATION_ADMIN: frozenset(
+        {"organizations.update.branch", "organizations.update.cbo", "organizations.update.group"}
+    ),
+    ScopedRole.BRANCH_ADMIN: frozenset({"organizations.update.cbo"}),
+    ScopedRole.CBO_ADMIN: frozenset({"organizations.update.group"}),
+    ScopedRole.GROUP_LEADER: frozenset({"organizations.update.group"}),
+}
+_ORGANIZATION_ARCHIVE: dict[ScopedRole, frozenset[str]] = {
+    ScopedRole.FOUNDATION_ADMIN: frozenset(
+        {"organizations.archive.branch", "organizations.archive.cbo", "organizations.archive.group"}
+    ),
+    ScopedRole.BRANCH_ADMIN: frozenset({"organizations.archive.cbo"}),
+    ScopedRole.CBO_ADMIN: frozenset({"organizations.archive.group"}),
+    # The current Group Leader has an active assignment on this Group. An
+    # authorized CBO/Branch/Foundation administrator archives it after blockers clear.
+    ScopedRole.GROUP_LEADER: frozenset(),
+}
 
 
 def _delegation(roles: tuple[ScopedRole, ...]) -> frozenset[str]:
@@ -77,14 +100,28 @@ def _delegation(roles: tuple[ScopedRole, ...]) -> frozenset[str]:
 
 
 ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
-    ScopedRole.FOUNDATION_ADMIN: _ADMIN_OPERATIONS | _delegation(tuple(ScopedRole)),
+    ScopedRole.FOUNDATION_ADMIN: _ADMIN_OPERATIONS
+    | _ORGANIZATION_CREATE[ScopedRole.FOUNDATION_ADMIN]
+    | _ORGANIZATION_UPDATE[ScopedRole.FOUNDATION_ADMIN]
+    | _ORGANIZATION_ARCHIVE[ScopedRole.FOUNDATION_ADMIN]
+    | _delegation(tuple(ScopedRole)),
     ScopedRole.BRANCH_ADMIN: _ADMIN_OPERATIONS
+    | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
+    | _ORGANIZATION_UPDATE[ScopedRole.BRANCH_ADMIN]
+    | _ORGANIZATION_ARCHIVE[ScopedRole.BRANCH_ADMIN]
     | _delegation((ScopedRole.CBO_ADMIN, ScopedRole.GROUP_LEADER)),
-    ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS | _delegation((ScopedRole.GROUP_LEADER,)),
-    ScopedRole.GROUP_LEADER: _SCOPED_READ | _MEMBER_MANAGEMENT,
+    ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS
+    | _ORGANIZATION_CREATE[ScopedRole.CBO_ADMIN]
+    | _ORGANIZATION_UPDATE[ScopedRole.CBO_ADMIN]
+    | _ORGANIZATION_ARCHIVE[ScopedRole.CBO_ADMIN]
+    | _delegation((ScopedRole.GROUP_LEADER,)),
+    ScopedRole.GROUP_LEADER: _SCOPED_READ
+    | _MEMBER_MANAGEMENT
+    | _ORGANIZATION_UPDATE[ScopedRole.GROUP_LEADER]
+    | _ORGANIZATION_ARCHIVE[ScopedRole.GROUP_LEADER],
 }
 PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values()) | frozenset(
-    {"platform.grants.manage"}
+    {"organizations.create", "platform.grants.manage"}
 )
 
 
@@ -116,6 +153,12 @@ class InvitationPlacementAuthority(Protocol):
         organization_id: UUID,
         target_role: str,
     ) -> bool: ...
+
+
+class OrganizationInvitationGuard(Protocol):
+    """Provides the current pending invitation blocker for an organization archive."""
+
+    def has_pending_for_organizations(self, organization_ids: list[UUID], at: datetime) -> bool: ...
 
 
 class OrganizationEnrollment(Protocol):

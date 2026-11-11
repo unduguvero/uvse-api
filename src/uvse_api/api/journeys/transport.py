@@ -13,8 +13,19 @@ from uvse_api.infrastructure.database.session import get_engine
 
 
 class JourneyError(Exception):
-    def __init__(self, code: str, status: int = 409, retry_after: int | None = None) -> None:
-        self.code, self.status, self.retry_after = code, status, retry_after
+    def __init__(
+        self,
+        code: str,
+        status: int = 409,
+        retry_after: int | None = None,
+        blockers: list[str] | None = None,
+    ) -> None:
+        self.code, self.status, self.retry_after, self.blockers = (
+            code,
+            status,
+            retry_after,
+            blockers,
+        )
 
 
 def request_id(request: Request) -> UUID:
@@ -29,16 +40,17 @@ def error_response(request: Request, error: JourneyError) -> JSONResponse:
     headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
     if error.retry_after is not None:
         headers["Retry-After"] = str(error.retry_after)
+    detail: dict[str, object] = {
+        "code": error.code,
+        "message": error.code.replace("_", " "),
+        "request_id": str(request_id(request)),
+    }
+    if error.blockers is not None:
+        detail["blockers"] = error.blockers
     return JSONResponse(
         status_code=error.status,
         headers=headers,
-        content={
-            "error": {
-                "code": error.code,
-                "message": error.code.replace("_", " "),
-                "request_id": str(request_id(request)),
-            }
-        },
+        content={"error": detail},
     )
 
 

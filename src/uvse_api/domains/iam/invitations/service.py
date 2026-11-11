@@ -132,6 +132,20 @@ class InvitationService:
             UUID, tuple[AuthenticatedActor, UUID, SessionTransaction | None]
         ] = {}
 
+    def has_pending_for_organizations(self, organization_ids: list[UUID], at: datetime) -> bool:
+        return (
+            self.session.scalar(
+                select(Invitation.id)
+                .where(
+                    Invitation.organization_id.in_(organization_ids),
+                    Invitation.state == "pending",
+                    Invitation.expires_at > at,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     def _scope(self, organization_id: UUID) -> OrganizationScope:
         scope = self.organizations.scope(organization_id, lock=True)
         if scope is None:

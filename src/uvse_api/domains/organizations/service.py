@@ -24,6 +24,7 @@ from uvse_api.domains.organizations.contracts import (
     EnrollmentPlacementSnapshot,
     InvitationPlacementAuthority,
     MembershipSnapshot,
+    OrganizationInvitationGuard,
     OrganizationKind,
     OrganizationScope,
     PlacementActivationAuthority,
@@ -54,6 +55,18 @@ class OrganizationDenied(PermissionError):
 
 class OrganizationInvalid(ValueError):
     """Invalid or unavailable hierarchy/resource; no mutation was performed."""
+
+
+class OrganizationRevisionConflict(ValueError):
+    """The caller's organization version is stale."""
+
+
+class OrganizationArchiveBlocked(ValueError):
+    """A safe archive is blocked by current organization dependencies."""
+
+    def __init__(self, blockers: list[str]) -> None:
+        super().__init__("organization_archive_blocked")
+        self.blockers = blockers
 
 
 def _aware(now: datetime) -> datetime:
@@ -251,7 +264,10 @@ def create_organization(
         scope = _required_scope(session, parent_id)
         if scope.kind != parent_kind:
             raise OrganizationInvalid("Incorrect parent organization kind")
-    _authorize(session, actor, authorizer, "organizations.create", scope)
+    create_action = (
+        "organizations.create" if scope is None else f"organizations.create.{kind.value}"
+    )
+    _authorize(session, actor, authorizer, create_action, scope)
     row = Organization(
         kind=kind.value,
         name=name,
@@ -261,7 +277,7 @@ def create_organization(
     with session.begin_nested():
         session.add(row)
         session.flush()
-        _authorize(session, actor, authorizer, "organizations.create", scope)
+        _authorize(session, actor, authorizer, create_action, scope)
         _effects(
             session,
             actor=actor,
@@ -273,7 +289,180 @@ def create_organization(
             scope_id=row.id,
             state=row.state,
         )
-        _authorize(session, actor, authorizer, "organizations.create", scope)
+        _authorize(session, actor, authorizer, create_action, scope)
+    return row
+
+
+def update_organization(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    organization_id: UUID,
+    expected_version: int,
+    name: str,
+    contact_name: str | None,
+    contact_email: str | None,
+    contact_phone: str | None,
+    contact_public: bool,
+) -> Organization:
+    require_transaction(session)
+    row = session.scalar(
+        select(Organization)
+        .where(Organization.id == organization_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.state != "active":
+        raise OrganizationInvalid("Organization scope is unavailable")
+    scope = _required_scope(session, organization_id)
+    action = f"organizations.update.{row.kind}"
+    _authorize(session, actor, authorizer, action, scope)
+    if row.version != expected_version:
+        raise OrganizationRevisionConflict("organization_revision_conflict")
+    normalized_name = name.strip()
+    if not normalized_name or len(normalized_name) > 160:
+        raise OrganizationInvalid("Organization name must contain 1 to 160 characters")
+    email = contact_email.strip().lower() if contact_email else None
+    if email is not None and (len(email) > 254 or "@" not in email):
+        raise OrganizationInvalid("Organization contact email is invalid")
+    normalized_contact_name = contact_name.strip() if contact_name else None
+    normalized_phone = contact_phone.strip() if contact_phone else None
+    if normalized_contact_name == "":
+        normalized_contact_name = None
+    if normalized_phone == "":
+        normalized_phone = None
+    row.name = normalized_name
+    row.contact_name = normalized_contact_name
+    row.contact_email = email
+    row.contact_phone = normalized_phone
+    row.contact_public = contact_public
+    row.version += 1
+    session.flush()
+    _authorize(session, actor, authorizer, action, scope)
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action=action,
+        event_type="organization.updated",
+        resource_type="organization",
+        resource_id=row.id,
+        scope_id=row.id,
+        state=row.state,
+        version=row.version,
+    )
+    return row
+
+
+def _descendant_ids(session: Session, root_id: UUID) -> list[UUID]:
+    found = [root_id]
+    frontier = [root_id]
+    while frontier:
+        children = list(
+            session.scalars(
+                select(Organization.id)
+                .where(Organization.parent_id.in_(frontier))
+                .order_by(Organization.id)
+            )
+        )
+        frontier = [child_id for child_id in children if child_id not in found]
+        found.extend(frontier)
+    return found
+
+
+def archive_organization(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    organization_id: UUID,
+    expected_version: int,
+    invitation_guard: OrganizationInvitationGuard,
+) -> Organization:
+    require_transaction(session)
+    row = session.scalar(
+        select(Organization)
+        .where(Organization.id == organization_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.state != "active":
+        raise OrganizationInvalid("Organization scope is unavailable")
+    scope = _required_scope(session, organization_id)
+    action = f"organizations.archive.{row.kind}"
+    _authorize(session, actor, authorizer, action, scope)
+    if row.version != expected_version:
+        raise OrganizationRevisionConflict("organization_revision_conflict")
+
+    ids = _descendant_ids(session, organization_id)
+    now = _clock(session)
+    blockers: list[str] = []
+    if (
+        session.scalar(
+            select(Organization.id)
+            .where(
+                Organization.parent_id == organization_id,
+                Organization.state == "active",
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("active_child_organizations")
+    if (
+        session.scalar(
+            select(AdminAssignment.id)
+            .where(
+                AdminAssignment.organization_id.in_(ids),
+                AdminAssignment.state.in_(("pending", "active")),
+                AdminAssignment.starts_at <= now,
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("current_staff_assignments")
+    if (
+        session.scalar(
+            select(Membership.id)
+            .where(
+                Membership.cbo_id.in_(ids) | Membership.group_id.in_(ids),
+                Membership.state.in_(("pending", "active")),
+                Membership.starts_at <= now,
+                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("current_memberships")
+    if invitation_guard.has_pending_for_organizations(ids, now):
+        blockers.append("pending_invitations")
+    if blockers:
+        raise OrganizationArchiveBlocked(blockers)
+
+    # Blocker scans and lock waits can outlive the authorization read. Re-read
+    # the selected authority before changing hierarchy state.
+    _authorize(session, actor, authorizer, action, scope)
+    row.state = "inactive"
+    row.version += 1
+    session.flush()
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action=action,
+        event_type="organization.archived",
+        resource_type="organization",
+        resource_id=row.id,
+        scope_id=row.id,
+        state=row.state,
+        version=row.version,
+    )
     return row
 
 

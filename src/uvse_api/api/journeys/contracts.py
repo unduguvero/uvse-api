@@ -216,6 +216,7 @@ class ErrorDetail(Contract):
     code: str
     message: str
     request_id: UUID
+    blockers: list[str] | None = None
 
 
 class ErrorResponse(Contract):

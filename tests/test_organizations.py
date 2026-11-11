@@ -57,6 +57,13 @@ def test_explicit_role_matrix_prevents_peer_and_platform_escalation() -> None:
     assert all(
         "platform.grants.manage" not in permissions for permissions in ROLE_PERMISSIONS.values()
     )
+    assert "organizations.create.branch" in ROLE_PERMISSIONS[ScopedRole.FOUNDATION_ADMIN]
+    assert "organizations.create.cbo" in ROLE_PERMISSIONS[ScopedRole.BRANCH_ADMIN]
+    assert "organizations.create.group" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "organizations.create.group" not in ROLE_PERMISSIONS[ScopedRole.BRANCH_ADMIN]
+    assert "organizations.create.group" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "organizations.archive.group" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "organizations.archive.group" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
 
 
 def test_mutations_require_a_caller_owned_transaction() -> None:
@@ -122,6 +129,35 @@ def test_scope_is_self_through_root_and_reloads_changed_ancestors(
             foundation.state = "inactive"
         assert authority.scope(group_id) is None
         assert authority.scope(uuid4()) is None
+
+
+@pytest.mark.parametrize(
+    ("parent_index", "kind", "expected_action"),
+    [
+        (1, OrganizationKind.CBO, "organizations.create.cbo"),
+        (2, OrganizationKind.GROUP, "organizations.create.group"),
+    ],
+)
+def test_create_organization_uses_kind_specific_permission(
+    pg_engine: Engine,
+    hierarchy: tuple[UUID, UUID, UUID, UUID, UUID],
+    parent_index: int,
+    kind: OrganizationKind,
+    expected_action: str,
+) -> None:
+    parent_id = hierarchy[parent_index]
+    authorizer = ScopedAuthorizer(parent_id)
+    with Session(pg_engine) as session, session.begin():
+        create_organization(
+            session,
+            actor=_actor(uuid4()),
+            authorizer=authorizer,
+            request_id=uuid4(),
+            kind=kind,
+            name="Created by scoped role",
+            parent_id=parent_id,
+        )
+    assert authorizer.last_action == expected_action
 
 
 @pytest.mark.parametrize(
