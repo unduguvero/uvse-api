@@ -422,13 +422,14 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
         cached_membership = reader.get(Membership, membership_id)
         assert cached_assignment is not None and cached_membership is not None
         with Session(pg_engine) as writer, writer.begin():
-            for _ in range(2):
+            for expected_version in (1, 2):
                 assignment = revoke_assignment(
                     writer,
                     actor=_actor(uuid4()),
                     authorizer=ScopedAuthorizer(hierarchy[2]),
                     request_id=uuid4(),
                     assignment_id=assignment_id,
+                    expected_version=expected_version,
                 )
                 membership = revoke_membership(
                     writer,

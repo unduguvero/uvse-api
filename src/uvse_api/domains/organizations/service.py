@@ -69,6 +69,10 @@ class OrganizationArchiveBlocked(ValueError):
         self.blockers = blockers
 
 
+class AssignmentRevisionConflict(ValueError):
+    """The caller's staff assignment revision is stale."""
+
+
 def _aware(now: datetime) -> datetime:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("A timezone-aware clock is required")
@@ -585,6 +589,7 @@ def revoke_assignment(
     authorizer: AuthorizationBackend,
     request_id: UUID,
     assignment_id: UUID,
+    expected_version: int,
 ) -> AdminAssignment:
     require_transaction(session)
     row = session.scalar(
@@ -595,9 +600,13 @@ def revoke_assignment(
     )
     if row is None:
         raise OrganizationInvalid("Assignment unavailable")
+    if row.user_id == actor.user_id:
+        raise OrganizationDenied("An administrator cannot revoke their current assignment")
     scope = _required_scope(session, row.organization_id)
     action = f"assignments.revoke.{row.role}"
     _authorize(session, actor, authorizer, action, scope)
+    if row.version != expected_version:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
     if row.state != "revoked":
         clock = _clock(session)  # Sample before changing state: queries may autoflush.
         row.state = "revoked"

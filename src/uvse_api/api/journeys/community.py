@@ -1,9 +1,10 @@
 """Audience-scoped community reads derived from current selected authority."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import select
@@ -16,8 +17,13 @@ from uvse_api.domains.iam.contracts import Audience, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.organizations.contracts import OrganizationKind
-from uvse_api.domains.organizations.models import Membership, Organization
-from uvse_api.domains.organizations.service import _clock
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.service import (
+    AssignmentRevisionConflict,
+    _clock,
+    revoke_assignment,
+)
+from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once
 
 router = APIRouter(
     tags=["Community"],
@@ -71,6 +77,39 @@ class AdminCommunityResponse(Contract):
     scope: CommunityOrganizationView | None
     organizations: list[CommunityOrganizationView]
     next_cursor: UUID | None
+
+
+class AdminStaffView(Contract):
+    assignment_id: UUID
+    user_id: UUID
+    display_name: str
+    email: str
+    organization_id: UUID
+    organization_name: str
+    role: str
+    state: str
+    version: int
+    starts_at: datetime
+    expires_at: datetime | None
+
+
+class AdminStaffResponse(Contract):
+    organization_id: UUID
+    assignments: list[AdminStaffView]
+    next_cursor: UUID | None
+
+
+class StaffRevokeRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AdminStaffStateView(Contract):
+    assignment_id: UUID
+    user_id: UUID
+    organization_id: UUID
+    role: str
+    state: str
+    version: int
 
 
 def _organization(session: Session, organization_id: UUID) -> Organization | None:
@@ -401,5 +440,199 @@ def admin_community(
             )
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get("/admin/community/staff", response_model=AdminStaffResponse)
+def admin_staff(
+    request: Request,
+    organization_id: UUID,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> AdminStaffResponse | JSONResponse:
+    def run(session: Session) -> AdminStaffResponse | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_staff", str(actor.user_id), limit=60)
+
+        def read() -> AdminStaffResponse:
+            selected = workflow.session_view(actor)
+            root = workflow.organizations.scope(organization_id, lock=True)
+            if root is None or not workflow.authorizer.authorize(
+                actor,
+                "assignments.read",
+                ResourceScope(
+                    "organization",
+                    resource_id=organization_id,
+                    organization_id=organization_id,
+                    tenant_id=root.foundation_id,
+                ),
+            ):
+                raise PermissionError("community_staff_denied")
+
+            descendants = (
+                select(Organization.id)
+                .where(Organization.id == organization_id, Organization.state == "active")
+                .cte(name="staff_descendants", recursive=True)
+            )
+            child = Organization.__table__.alias("staff_child")
+            descendants = descendants.union_all(
+                select(child.c.id)
+                .join(descendants, child.c.parent_id == descendants.c.id)
+                .where(child.c.state == "active")
+            )
+            allowed_ids = select(descendants.c.id)
+            if cursor is not None:
+                if (
+                    session.scalar(
+                        select(AdminAssignment.id).where(
+                            AdminAssignment.id == cursor,
+                            AdminAssignment.organization_id.in_(allowed_ids),
+                        )
+                    )
+                    is None
+                ):
+                    raise JourneyError("community_cursor_invalid", 422)
+            statement = (
+                select(AdminAssignment, Identity.email, Profile, Organization.name)
+                .select_from(AdminAssignment)
+                .join(Identity, Identity.id == AdminAssignment.user_id)
+                .outerjoin(Profile, Profile.user_id == Identity.id)
+                .join(Organization, Organization.id == AdminAssignment.organization_id)
+                .where(AdminAssignment.organization_id.in_(allowed_ids))
+                .order_by(AdminAssignment.id)
+                .limit(limit + 1)
+                .with_for_update(read=True, of=AdminAssignment)
+                .execution_options(populate_existing=True)
+            )
+            if cursor is not None:
+                statement = statement.where(AdminAssignment.id > cursor)
+            rows = list(session.execute(statement))
+            assignments: list[AdminStaffView] = []
+            for assignment, email, profile, organization_name in rows[:limit]:
+                display_name = (
+                    " ".join(
+                        part
+                        for part in (
+                            profile.first_name if profile else None,
+                            profile.middle_name if profile else None,
+                            profile.last_name if profile else None,
+                        )
+                        if part
+                    ).strip()
+                    or email
+                )
+                assignments.append(
+                    AdminStaffView(
+                        assignment_id=assignment.id,
+                        user_id=assignment.user_id,
+                        display_name=display_name,
+                        email=email,
+                        organization_id=assignment.organization_id,
+                        organization_name=organization_name,
+                        role=assignment.role,
+                        state=assignment.state,
+                        version=assignment.version,
+                        starts_at=assignment.starts_at,
+                        expires_at=assignment.expires_at,
+                    )
+                )
+            final = workflow.session_view(actor)
+            if (
+                final.assignment_id != selected.assignment_id
+                or final.platform_grant_id != selected.platform_grant_id
+            ):
+                raise PermissionError("community_staff_denied")
+            return AdminStaffResponse(
+                organization_id=organization_id,
+                assignments=assignments,
+                next_cursor=assignments[-1].assignment_id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/staff/{assignment_id}/revoke",
+    response_model=AdminStaffStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def revoke_staff(
+    assignment_id: UUID,
+    body: StaffRevokeRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminStaffStateView | JSONResponse:
+    def run(session: Session) -> AdminStaffStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_staff_revoke", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+
+        def revoke() -> AdminStaffStateView:
+            target = session.scalar(
+                select(AdminAssignment)
+                .where(AdminAssignment.id == assignment_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            target_scope = (
+                workflow.organizations.scope(target.organization_id, lock=True)
+                if target is not None
+                else None
+            )
+            if (
+                target is None
+                or target.user_id == actor.user_id
+                or target_scope is None
+                or not workflow.authorizer.authorize(
+                    actor,
+                    f"assignments.revoke.{target.role}",
+                    ResourceScope(
+                        "organization",
+                        resource_id=target.organization_id,
+                        organization_id=target.organization_id,
+                        tenant_id=target_scope.foundation_id,
+                    ),
+                )
+            ):
+                raise PermissionError("community_staff_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = revoke_assignment(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        assignment_id=assignment_id,
+                        expected_version=body.expected_version,
+                    )
+                except AssignmentRevisionConflict as error:
+                    raise JourneyError("assignment_revision_conflict", 409) from error
+                view = AdminStaffStateView(
+                    assignment_id=row.id,
+                    user_id=row.user_id,
+                    organization_id=row.organization_id,
+                    role=row.role,
+                    state=row.state,
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="assignments.revoke",
+                key=idempotency_key,
+                payload={"assignment_id": str(assignment_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return AdminStaffStateView.model_validate(stored.body)
+
+        return command(request, session, revoke)
 
     return execute(request, run)

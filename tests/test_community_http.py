@@ -285,6 +285,16 @@ def test_admin_community_is_limited_to_selected_assignment_descendants(
         )
         session.add(assignment)
         session.flush()
+        sibling_assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=sibling_branch.id,
+            scope_kind="branch",
+            role="branch_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.add(sibling_assignment)
+        session.flush()
         session.add(
             IdentitySession(
                 user_id=identity.id,
@@ -313,6 +323,22 @@ def test_admin_community_is_limited_to_selected_assignment_descendants(
     assert str(setup.cbo_id) in ids
     assert str(expected_sibling_branch) not in ids
     assert str(expected_sibling_cbo) not in ids
+
+    staff = setup.client.get(
+        "/api/v1/admin/community/staff",
+        params={"organization_id": str(expected_branch)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert staff.status_code == 200, staff.text
+    assert [item["organization_id"] for item in staff.json()["assignments"]] == [
+        str(expected_branch)
+    ]
+    forbidden_staff = setup.client.get(
+        "/api/v1/admin/community/staff",
+        params={"organization_id": str(expected_sibling_branch)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert forbidden_staff.status_code == 403
 
     page = setup.client.get(
         "/api/v1/admin/community?limit=1",
