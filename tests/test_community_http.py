@@ -1,0 +1,283 @@
+"""Community reads must follow the authenticated exact membership or assignment."""
+
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from secrets import token_urlsafe
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_returning_login_http import completed, current_totp
+from test_signup_http import Setup
+from test_signup_http import setup as setup
+
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+
+
+def client_business_headers(setup: Setup, engine) -> dict[str, str]:
+    factor_secret = completed(setup, engine, "client", "member")
+    challenge = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": "client",
+        },
+    )
+    assert challenge.status_code == 200, challenge.text
+    proof = setup.client.post(
+        "/api/v1/auth/login/totp",
+        json={
+            "audience": "client",
+            "challenge_token": challenge.json()["challenge_token"],
+            "code": current_totp(engine, factor_secret),
+        },
+    )
+    assert proof.status_code == 200, proof.text
+    context = proof.json()["preview"]["contexts"][0]["reference"]
+    completed_login = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": "client",
+            "proof_token": proof.json()["proof_token"],
+            "context": context,
+        },
+    )
+    assert completed_login.status_code == 200, completed_login.text
+    return {"Authorization": f"Bearer {completed_login.json()['access_token']}"}
+
+
+def test_direct_cbo_member_receives_explicit_no_group_without_private_fields(
+    setup: Setup, pg_engine
+) -> None:
+    headers = client_business_headers(setup, pg_engine)
+    response = setup.client.get("/api/v1/client/community", headers=headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["membership_state"] == "active"
+    assert body["cbo"]["id"] == str(setup.cbo_id)
+    assert body["group"] is None
+    assert body["member_directory_state"] == "not_in_group"
+    assert body["members"] == [] and body["next_cursor"] is None
+    assert set(body) == {
+        "cbo",
+        "group",
+        "membership_state",
+        "member_directory_state",
+        "members",
+        "next_cursor",
+    }
+    assert "phone" not in response.text and "email" not in response.text
+    assert "document" not in response.text and "kyc" not in response.text
+
+
+def test_group_directory_lists_only_active_fellows_with_allowlisted_names(
+    setup: Setup, pg_engine
+) -> None:
+    headers = client_business_headers(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        now = datetime.now(UTC) - timedelta(seconds=1)
+        owner = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        membership = session.scalars(select(Membership).where(Membership.user_id == owner.id)).one()
+        membership.group_id = setup.group_id
+        membership.group_parent_id = setup.cbo_id
+        peer = Identity(
+            id=UUID(int=10_001),
+            email="peer@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(peer)
+        session.flush()
+        session.add(
+            Profile(
+                user_id=peer.id,
+                first_name="Nia",
+                middle_name="Wanjiku",
+                last_name="Peer",
+                phone="+254712345679",
+                revision=1,
+            )
+        )
+        session.add(
+            Membership(
+                id=UUID(int=20_001),
+                user_id=peer.id,
+                cbo_id=setup.cbo_id,
+                group_id=setup.group_id,
+                group_parent_id=setup.cbo_id,
+                state="active",
+                starts_at=now,
+            )
+        )
+        future_peer = Identity(
+            id=UUID(int=10_003),
+            email="future-peer@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(future_peer)
+        session.flush()
+        session.add(
+            Membership(
+                id=UUID(int=20_002),
+                user_id=future_peer.id,
+                cbo_id=setup.cbo_id,
+                group_id=setup.group_id,
+                group_parent_id=setup.cbo_id,
+                state="active",
+                starts_at=datetime.now(UTC) + timedelta(days=1),
+            )
+        )
+        later_peer = Identity(
+            id=UUID(int=10_004),
+            email="later-peer@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(later_peer)
+        session.flush()
+        session.add(
+            Profile(
+                user_id=later_peer.id,
+                first_name="Asha",
+                middle_name=None,
+                last_name="Later",
+                phone="+254712345680",
+                revision=1,
+            )
+        )
+        session.add(
+            Membership(
+                id=UUID(int=20_003),
+                user_id=later_peer.id,
+                cbo_id=setup.cbo_id,
+                group_id=setup.group_id,
+                group_parent_id=setup.cbo_id,
+                state="active",
+                starts_at=now,
+            )
+        )
+        inactive = Identity(
+            email="inactive-peer@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(inactive)
+        session.flush()
+        session.add(
+            Membership(
+                user_id=inactive.id,
+                cbo_id=setup.cbo_id,
+                group_id=setup.group_id,
+                group_parent_id=setup.cbo_id,
+                state="revoked",
+                revoked_at=datetime.now(UTC),
+                starts_at=now - timedelta(seconds=1),
+            )
+        )
+
+    response = setup.client.get("/api/v1/client/community?limit=1", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["cbo"]["id"] == str(setup.cbo_id)
+    assert body["group"]["id"] == str(setup.group_id)
+    assert body["member_directory_state"] == "available"
+    assert len(body["members"]) == 1
+    assert body["members"][0]["display_name"] == "Nia Wanjiku Peer"
+    assert body["next_cursor"] == body["members"][0]["membership_id"]
+    assert set(body["members"][0]) == {"membership_id", "display_name"}
+    assert "peer@example.com" not in response.text
+    assert "+254712345679" not in response.text
+    assert "inactive-peer@example.com" not in response.text
+    assert "future-peer@example.com" not in response.text
+    second_page = setup.client.get(
+        "/api/v1/client/community",
+        params={"limit": 1, "cursor": body["next_cursor"]},
+        headers=headers,
+    )
+    assert second_page.status_code == 200, second_page.text
+    assert [item["display_name"] for item in second_page.json()["members"]] == ["Asha Later"]
+    assert second_page.json()["next_cursor"] is None
+
+    foreign_cursor = setup.client.get(
+        "/api/v1/client/community",
+        params={"limit": 1, "cursor": "00000000-0000-0000-0000-000000000123"},
+        headers=headers,
+    )
+    assert foreign_cursor.status_code == 422
+    assert "peer@example.com" not in foreign_cursor.text
+
+
+def test_admin_community_is_limited_to_selected_assignment_descendants(
+    setup: Setup, pg_engine
+) -> None:
+    token = token_urlsafe(32)
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalars(
+            select(Identity).where(Identity.email == "admin@example.com")
+        ).one()
+        cbo = session.get(Organization, setup.cbo_id)
+        assert cbo is not None
+        # Use the fixture hierarchy's Branch as the assigned scope.
+        assigned_branch = session.get(Organization, cbo.parent_id)
+        assert assigned_branch is not None
+        sibling_branch = Organization(
+            kind="branch",
+            name="Sibling Branch",
+            parent_id=assigned_branch.parent_id,
+            parent_kind="foundation",
+        )
+        session.add(sibling_branch)
+        session.flush()
+        sibling_cbo = Organization(
+            kind="cbo", name="Other CBO", parent_id=sibling_branch.id, parent_kind="branch"
+        )
+        session.add(sibling_cbo)
+        session.flush()
+        assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=assigned_branch.id,
+            scope_kind="branch",
+            role="branch_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.add(assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=identity.id,
+                token_digest=sha256(token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=identity.security_version,
+                assignment_id=assignment.id,
+                created_at=datetime.now(UTC) - timedelta(seconds=1),
+                expires_at=datetime.now(UTC) + timedelta(minutes=15),
+            )
+        )
+        expected_branch = assigned_branch.id
+        expected_sibling_branch = sibling_branch.id
+        expected_sibling_cbo = sibling_cbo.id
+
+    response = setup.client.get(
+        "/api/v1/admin/community", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["role"] == "branch_admin"
+    assert body["scope"]["id"] == str(expected_branch)
+    ids = {row["id"] for row in body["organizations"]}
+    assert str(expected_branch) in ids
+    assert str(setup.cbo_id) in ids
+    assert str(expected_sibling_branch) not in ids
+    assert str(expected_sibling_cbo) not in ids
