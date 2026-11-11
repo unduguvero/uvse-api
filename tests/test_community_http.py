@@ -339,6 +339,12 @@ def test_admin_community_is_limited_to_selected_assignment_descendants(
         headers={"Authorization": f"Bearer {token}"},
     )
     assert forbidden_staff.status_code == 403
+    forbidden_people = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(expected_sibling_branch)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert forbidden_people.status_code == 403
 
     page = setup.client.get(
         "/api/v1/admin/community?limit=1",
@@ -370,3 +376,78 @@ def test_admin_community_is_limited_to_selected_assignment_descendants(
     )
     assert foreign_cursor.status_code == 422
     assert foreign_cursor.json()["error"]["code"] == "community_cursor_invalid"
+
+
+def test_admin_people_directory_and_membership_end_are_scoped_and_revision_checked(
+    setup: Setup, pg_engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        person = Identity(
+            email="community-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(person)
+        session.flush()
+        session.add(
+            Profile(
+                user_id=person.id,
+                first_name="Nia",
+                middle_name=None,
+                last_name="Member",
+                phone="+254712345678",
+                revision=1,
+            )
+        )
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        membership_id = membership.id
+
+    page = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert page.status_code == 200, page.text
+    item = page.json()["memberships"][0]
+    assert item == {
+        "membership_id": str(membership_id),
+        "display_name": "Nia Member",
+        "cbo_id": str(setup.cbo_id),
+        "group_id": str(setup.group_id),
+        "organization_name": "Group",
+        "state": "active",
+        "version": 1,
+        "starts_at": item["starts_at"],
+        "expires_at": None,
+    }
+    assert "community-person@example.com" not in page.text
+    assert "+254712345678" not in page.text
+
+    path = f"/api/v1/admin/community/people/{membership_id}/end"
+    headers = {
+        **setup.admin_headers,
+        "Idempotency-Key": "community-membership-end-key-01",
+    }
+    body = {"expected_version": 1}
+    ended = setup.client.post(path, headers=headers, json=body)
+    replay = setup.client.post(path, headers=headers, json=body)
+    stale = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "community-membership-end-key-02"},
+        json=body,
+    )
+    assert ended.status_code == 200, ended.text
+    assert ended.json()["state"] == "revoked" and ended.json()["version"] == 2
+    assert replay.status_code == 200 and replay.json() == ended.json()
+    assert stale.status_code == 409

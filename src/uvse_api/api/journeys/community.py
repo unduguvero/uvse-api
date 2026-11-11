@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -20,8 +20,10 @@ from uvse_api.domains.organizations.contracts import OrganizationKind
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.domains.organizations.service import (
     AssignmentRevisionConflict,
+    MembershipRevisionConflict,
     _clock,
     revoke_assignment,
+    revoke_membership,
 )
 from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once
 
@@ -108,6 +110,34 @@ class AdminStaffStateView(Contract):
     user_id: UUID
     organization_id: UUID
     role: str
+    state: str
+    version: int
+
+
+class AdminPeopleMemberView(Contract):
+    membership_id: UUID
+    display_name: str
+    cbo_id: UUID
+    group_id: UUID | None
+    organization_name: str
+    state: str
+    version: int
+    starts_at: datetime
+    expires_at: datetime | None
+
+
+class AdminPeopleResponse(Contract):
+    organization_id: UUID
+    memberships: list[AdminPeopleMemberView]
+    next_cursor: UUID | None
+
+
+class MembershipEndRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AdminMembershipStateView(Contract):
+    membership_id: UUID
     state: str
     version: int
 
@@ -634,5 +664,199 @@ def revoke_staff(
             return AdminStaffStateView.model_validate(stored.body)
 
         return command(request, session, revoke)
+
+    return execute(request, run)
+
+
+@router.get("/admin/community/people", response_model=AdminPeopleResponse)
+def admin_people(
+    request: Request,
+    organization_id: UUID,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> AdminPeopleResponse | JSONResponse:
+    def run(session: Session) -> AdminPeopleResponse | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_community_people", str(actor.user_id), limit=60)
+
+        def read() -> AdminPeopleResponse:
+            selected = workflow.session_view(actor)
+            root = workflow.organizations.scope(organization_id, lock=True)
+            if root is None or not workflow.authorizer.authorize(
+                actor,
+                "memberships.read",
+                ResourceScope(
+                    "organization",
+                    resource_id=organization_id,
+                    organization_id=organization_id,
+                    tenant_id=root.foundation_id,
+                ),
+            ):
+                raise PermissionError("community_people_denied")
+
+            descendants = (
+                select(Organization.id)
+                .where(Organization.id == organization_id, Organization.state == "active")
+                .cte(name="people_descendants", recursive=True)
+            )
+            child = Organization.__table__.alias("people_child")
+            descendants = descendants.union_all(
+                select(child.c.id)
+                .join(descendants, child.c.parent_id == descendants.c.id)
+                .where(child.c.state == "active")
+            )
+            allowed_ids = select(descendants.c.id)
+            if cursor is not None:
+                if (
+                    session.scalar(
+                        select(Membership.id).where(
+                            Membership.id == cursor,
+                            (Membership.cbo_id.in_(allowed_ids))
+                            | (Membership.group_id.in_(allowed_ids)),
+                        )
+                    )
+                    is None
+                ):
+                    raise JourneyError("community_cursor_invalid", 422)
+
+            statement = (
+                select(Membership, Profile, Organization.name)
+                .select_from(Membership)
+                .outerjoin(Profile, Profile.user_id == Membership.user_id)
+                .join(
+                    Organization,
+                    Organization.id == func.coalesce(Membership.group_id, Membership.cbo_id),
+                )
+                .where(
+                    (Membership.cbo_id.in_(allowed_ids)) | (Membership.group_id.in_(allowed_ids))
+                )
+                .order_by(Membership.id)
+                .limit(limit + 1)
+                .with_for_update(read=True, of=Membership)
+                .execution_options(populate_existing=True)
+            )
+            if cursor is not None:
+                statement = statement.where(Membership.id > cursor)
+            rows = list(session.execute(statement))
+            memberships: list[AdminPeopleMemberView] = []
+            for membership, profile, organization_name in rows[:limit]:
+                display_name = (
+                    " ".join(
+                        part
+                        for part in (
+                            profile.first_name if profile else None,
+                            profile.middle_name if profile else None,
+                            profile.last_name if profile else None,
+                        )
+                        if part
+                    ).strip()
+                    or "Member"
+                )
+                memberships.append(
+                    AdminPeopleMemberView(
+                        membership_id=membership.id,
+                        display_name=display_name,
+                        cbo_id=membership.cbo_id,
+                        group_id=membership.group_id,
+                        organization_name=organization_name,
+                        state=membership.state,
+                        version=membership.version,
+                        starts_at=membership.starts_at,
+                        expires_at=membership.expires_at,
+                    )
+                )
+            final = workflow.session_view(actor)
+            if (
+                final.assignment_id != selected.assignment_id
+                or final.platform_grant_id != selected.platform_grant_id
+            ):
+                raise PermissionError("community_people_denied")
+            return AdminPeopleResponse(
+                organization_id=organization_id,
+                memberships=memberships,
+                next_cursor=memberships[-1].membership_id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/people/{membership_id}/end",
+    response_model=AdminMembershipStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def end_membership(
+    membership_id: UUID,
+    body: MembershipEndRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminMembershipStateView | JSONResponse:
+    def run(session: Session) -> AdminMembershipStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_community_membership_end", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+
+        def end() -> AdminMembershipStateView:
+            target = session.scalar(
+                select(Membership)
+                .where(Membership.id == membership_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            target_scope = (
+                workflow.organizations.scope(target.group_id or target.cbo_id, lock=True)
+                if target is not None
+                else None
+            )
+            if (
+                target is None
+                or target_scope is None
+                or not workflow.authorizer.authorize(
+                    actor,
+                    "memberships.end",
+                    ResourceScope(
+                        "organization",
+                        resource_id=target_scope.organization_id,
+                        organization_id=target_scope.organization_id,
+                        tenant_id=target_scope.foundation_id,
+                    ),
+                )
+            ):
+                raise PermissionError("community_people_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = revoke_membership(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        membership_id=membership_id,
+                        expected_version=body.expected_version,
+                    )
+                except MembershipRevisionConflict as error:
+                    raise JourneyError("membership_revision_conflict", 409) from error
+                view = AdminMembershipStateView(
+                    membership_id=row.id,
+                    state=row.state,
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="memberships.end",
+                key=idempotency_key,
+                payload={"membership_id": str(membership_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return AdminMembershipStateView.model_validate(stored.body)
+
+        return command(request, session, end)
 
     return execute(request, run)

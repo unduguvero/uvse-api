@@ -104,6 +104,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "invitation_cursor_invalid": 422,
             "invitation_revision_conflict": 409,
             "invitation_membership_conflict": 409,
+            "membership_revision_conflict": 409,
             "verification_cooldown": 429,
         }
         code = str(error)

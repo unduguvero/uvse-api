@@ -49,6 +49,8 @@ def test_explicit_role_matrix_prevents_peer_and_platform_escalation() -> None:
     assert "assignments.grant.cbo_admin" not in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert "assignments.grant.group_leader" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert "memberships.manage" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "memberships.end" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "memberships.end" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert not any(
         action.startswith("assignments.grant")
         for action in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
@@ -437,6 +439,7 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
                     authorizer=ScopedAuthorizer(hierarchy[2]),
                     request_id=uuid4(),
                     membership_id=membership_id,
+                    expected_version=expected_version,
                 )
                 assert assignment.version == 2 and membership.version == 2
             assert writer.scalar(text("SELECT count(*) FROM uvse_audit_record")) == 2

@@ -73,6 +73,10 @@ class AssignmentRevisionConflict(ValueError):
     """The caller's staff assignment revision is stale."""
 
 
+class MembershipRevisionConflict(ValueError):
+    """The caller's membership revision is stale."""
+
+
 def _aware(now: datetime) -> datetime:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("A timezone-aware clock is required")
@@ -635,6 +639,7 @@ def revoke_membership(
     authorizer: AuthorizationBackend,
     request_id: UUID,
     membership_id: UUID,
+    expected_version: int,
 ) -> Membership:
     require_transaction(session)
     row = session.scalar(
@@ -646,7 +651,9 @@ def revoke_membership(
     if row is None:
         raise OrganizationInvalid("Membership unavailable")
     scope = _required_scope(session, row.group_id or row.cbo_id)
-    _authorize(session, actor, authorizer, "memberships.manage", scope)
+    _authorize(session, actor, authorizer, "memberships.end", scope)
+    if row.version != expected_version:
+        raise MembershipRevisionConflict("membership_revision_conflict")
     if row.state != "revoked":
         clock = _clock(session)  # Sample before changing state: queries may autoflush.
         row.state = "revoked"
@@ -657,7 +664,7 @@ def revoke_membership(
             session,
             actor=actor,
             request_id=request_id,
-            action="memberships.manage",
+            action="memberships.end",
             event_type="membership.revoked",
             resource_type="membership",
             resource_id=row.id,
