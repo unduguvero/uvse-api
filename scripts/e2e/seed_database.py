@@ -5,13 +5,16 @@ Run only against the local ``uvse_e2e`` database with scripts/e2e/.env loaded.
 
 import json
 import os
+from io import BytesIO
 from pathlib import Path
 from secrets import token_urlsafe
+from time import sleep
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 import pyotp
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -21,6 +24,7 @@ from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
 from uvse_api.domains.iam.grants.bootstrap import bootstrap_first_admin
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.mfa.models import MfaFactor
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.organizations.models import GroupPlacementRequest, Membership, Organization
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -394,6 +398,100 @@ def _ensure_pending_hermes_group_placement(engine) -> None:
         )
 
 
+def _synthetic_persephone_id_image() -> bytes:
+    """Draw a visibly synthetic identity card with no real personal data."""
+    with Image.new("RGB", (640, 400), "#f4f0df") as image:
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (12, 12, 628, 388), radius=24, fill="#ffffff", outline="#1d593c", width=6
+        )
+        draw.rectangle((18, 18, 622, 92), fill="#1d593c")
+        draw.text((42, 38), "SYNTHETIC E2E TEST DOCUMENT", fill="#ffffff")
+        draw.rounded_rectangle(
+            (42, 122, 222, 342), radius=10, fill="#e6eadf", outline="#8f927c", width=2
+        )
+        draw.ellipse((98, 158, 166, 226), fill="#8aa18b")
+        draw.rounded_rectangle((75, 234, 189, 323), radius=34, fill="#8aa18b")
+        draw.text((252, 144), "PERSEPHONE MEMBER", fill="#173f2e")
+        draw.text((252, 198), "NO REAL IDENTITY DATA", fill="#3c453b")
+        draw.text((252, 252), "NOT A GOVERNMENT DOCUMENT", fill="#8d3f35")
+        draw.text((42, 356), "LOCAL TEST FIXTURE ONLY", fill="#3c453b")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def _ensure_pending_persephone_kyc(
+    client: TestClient, engine, *, password: str, accounts: list[ApiObject]
+) -> None:
+    """Keep a repeatable encrypted KYC review item using ordinary API auth."""
+    account = next(
+        item for item in accounts if item.get("email") == "persephone.member@example.com"
+    )
+    email = _text(account, "email")
+    audience = _text(account, "audience")
+    with Session(engine) as session:
+        while True:
+            now = session.scalar(select(func.clock_timestamp()))
+            last_counter = session.scalar(
+                select(MfaFactor.last_counter)
+                .join(Identity, Identity.id == MfaFactor.user_id)
+                .where(Identity.email == email)
+            )
+            if now is None or last_counter is None:
+                raise RuntimeError("e2e_persephone_factor_missing")
+            counter = int(now.timestamp()) // 30
+            if counter > last_counter:
+                code = pyotp.TOTP(_text(account, "totp_secret")).at(counter * 30)
+                break
+            sleep(0.1)
+    challenge = _checked(
+        client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": password, "audience": audience},
+        ),
+        200,
+    )
+    verified = _checked(
+        client.post(
+            "/api/v1/auth/login/totp",
+            json={
+                "audience": audience,
+                "challenge_token": _text(challenge, "challenge_token"),
+                "code": code,
+            },
+        ),
+        200,
+    )
+    preview = _object(verified["preview"])
+    context = next(
+        item for item in _objects(preview["contexts"]) if item.get("role") == _text(account, "role")
+    )
+    signed_in = _checked(
+        client.post(
+            "/api/v1/auth/login/complete",
+            json={
+                "audience": audience,
+                "proof_token": _text(verified, "proof_token"),
+                "context": _object(context["reference"]),
+            },
+        ),
+        200,
+    )
+    headers = {"Authorization": f"Bearer {_text(signed_in, 'access_token')}"}
+    snapshot = _checked(client.get("/api/v1/kyc/client", headers=headers), 200)
+    if snapshot.get("status") == "pending_verification" and snapshot.get("documents"):
+        return
+    _checked(
+        client.put(
+            f"/api/v1/kyc/client/documents/national_id_front?expected_revision={snapshot['revision']}",
+            headers={**headers, "Content-Type": "image/png"},
+            content=_synthetic_persephone_id_image(),
+        ),
+        200,
+    )
+
+
 def main() -> None:
     _require_local_database()
     if not os.environ.get("PROOF_ENCRYPTION_KEY") or not os.environ.get("PROOF_INTEGRITY_KEY"):
@@ -409,7 +507,14 @@ def main() -> None:
             )
         if active_count == len(ACCOUNTS) + 1 and len(saved["accounts"]) == len(ACCOUNTS) + 1:
             _ensure_pending_hermes_group_placement(transport.get_engine())
-            print("Greek-themed E2E accounts exist; reusable Group placement review data is ready.")
+            with TestClient(create_app()) as client:
+                _ensure_pending_persephone_kyc(
+                    client,
+                    transport.get_engine(),
+                    password=_text(saved, "password"),
+                    accounts=_objects(saved["accounts"]),
+                )
+            print("Greek-themed E2E accounts and reusable Community/KYC review data are ready.")
             return
         raise SystemExit("E2E seed state is partial; inspect the local DB and scripts/e2e/.state/.")
 
@@ -483,6 +588,7 @@ def main() -> None:
         credentials = {"password": password, "accounts": result}
         ACCOUNTS_PATH.write_text(json.dumps(credentials, indent=2) + "\n")
         ACCOUNTS_PATH.chmod(0o600)
+        _ensure_pending_persephone_kyc(client, engine, password=password, accounts=result)
     print(
         f"Created {len(result)} active E2E accounts and the Olympus hierarchy in {settings.environment} mode."
     )

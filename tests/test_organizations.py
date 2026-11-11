@@ -15,6 +15,7 @@ from uvse_api.domains.iam.contracts import (
     ResourceScope,
     SessionPurpose,
 )
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.contracts import (
     PLATFORM_PERMISSIONS,
     ROLE_PERMISSIONS,
@@ -267,6 +268,9 @@ def test_provisioning_remains_pending_and_records_actual_role_scope(
     from uvse_api.domains.organizations.service import provision_assignment, provision_membership
 
     with Session(pg_engine) as session, session.begin():
+        membership_subject = Identity(email=f"{uuid4().hex}@example.test", status="pending")
+        session.add(membership_subject)
+        session.flush()
         authorizer = ScopedAuthorizer(hierarchy[2])
         assignment = provision_assignment(
             session,
@@ -291,7 +295,7 @@ def test_provisioning_remains_pending_and_records_actual_role_scope(
             actor=_actor(uuid4()),
             authorizer=group_authorizer,
             request_id=uuid4(),
-            user_id=subject_id,
+            user_id=membership_subject.id,
             cbo_id=hierarchy[2],
             group_id=hierarchy[3],
         )
@@ -304,7 +308,7 @@ def test_provisioning_remains_pending_and_records_actual_role_scope(
         )
         assert (
             SqlOrganizationAuthority(session).membership(
-                membership.id, subject_id, now=datetime.now(UTC)
+                membership.id, membership_subject.id, now=datetime.now(UTC)
             )
             is None
         )
@@ -356,6 +360,11 @@ def test_authority_requires_subject_current_state_and_time_window(
 
     now = datetime.now(UTC)
     with Session(pg_engine) as session, session.begin():
+        membership_subject = Identity(
+            email=f"{uuid4().hex}@example.test", status="active", activated_at=now
+        )
+        session.add(membership_subject)
+        session.flush()
         assignment = AdminAssignment(
             user_id=subject_id,
             organization_id=hierarchy[1],
@@ -366,7 +375,7 @@ def test_authority_requires_subject_current_state_and_time_window(
             expires_at=now + timedelta(minutes=1),
         )
         membership = Membership(
-            user_id=subject_id,
+            user_id=membership_subject.id,
             cbo_id=hierarchy[2],
             group_id=hierarchy[3],
             group_parent_id=hierarchy[2],
@@ -378,21 +387,24 @@ def test_authority_requires_subject_current_state_and_time_window(
         session.flush()
         authority = SqlOrganizationAuthority(session)
         found = authority.assignment(assignment.id, subject_id, now=now)
-        member = authority.membership(membership.id, subject_id, now=now)
+        member = authority.membership(membership.id, membership_subject.id, now=now)
         assert found is not None and found.role is ScopedRole.BRANCH_ADMIN
         assert member is not None and member.scope.organization_id == hierarchy[3]
         assert authority.assignment(assignment.id, uuid4(), now=now) is None
         assert authority.membership(membership.id, uuid4(), now=now) is None
         for invalid_clock in (now - timedelta(minutes=2), now + timedelta(minutes=1)):
             assert authority.assignment(assignment.id, subject_id, now=invalid_clock) is None
-            assert authority.membership(membership.id, subject_id, now=invalid_clock) is None
+            assert (
+                authority.membership(membership.id, membership_subject.id, now=invalid_clock)
+                is None
+            )
         with pytest.raises(ValueError, match="timezone-aware"):
             authority.assignment(assignment.id, subject_id, now=datetime(2026, 1, 1))
         assignment.state = "pending"
         membership.state = "pending"
         session.flush()
         assert authority.assignment(assignment.id, subject_id, now=now) is None
-        assert authority.membership(membership.id, subject_id, now=now) is None
+        assert authority.membership(membership.id, membership_subject.id, now=now) is None
 
 
 def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
@@ -403,6 +415,11 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
 
     now = datetime.now(UTC)
     with Session(pg_engine) as setup, setup.begin():
+        membership_subject = Identity(
+            email=f"{uuid4().hex}@example.test", status="active", activated_at=now
+        )
+        setup.add(membership_subject)
+        setup.flush()
         assignment = AdminAssignment(
             user_id=subject_id,
             organization_id=hierarchy[2],
@@ -412,7 +429,7 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
             starts_at=now - timedelta(minutes=1),
         )
         membership = Membership(
-            user_id=subject_id,
+            user_id=membership_subject.id,
             cbo_id=hierarchy[2],
             state="active",
             starts_at=now - timedelta(minutes=1),
@@ -420,10 +437,11 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
         setup.add_all([assignment, membership])
         setup.flush()
         assignment_id, membership_id = assignment.id, membership.id
+        membership_subject_id = membership_subject.id
     with Session(pg_engine, expire_on_commit=False) as reader:
         authority = SqlOrganizationAuthority(reader)
         assert authority.assignment(assignment_id, subject_id, now=now) is not None
-        assert authority.membership(membership_id, subject_id, now=now) is not None
+        assert authority.membership(membership_id, membership_subject_id, now=now) is not None
         cached_assignment = reader.get(AdminAssignment, assignment_id)
         cached_membership = reader.get(Membership, membership_id)
         assert cached_assignment is not None and cached_membership is not None
@@ -449,7 +467,10 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
             assert writer.scalar(text("SELECT count(*) FROM uvse_audit_record")) == 2
             assert writer.scalar(text("SELECT count(*) FROM uvse_outbox")) == 2
         assert authority.assignment(assignment_id, subject_id, now=datetime.now(UTC)) is None
-        assert authority.membership(membership_id, subject_id, now=datetime.now(UTC)) is None
+        assert (
+            authority.membership(membership_id, membership_subject_id, now=datetime.now(UTC))
+            is None
+        )
 
 
 @pytest.mark.parametrize(

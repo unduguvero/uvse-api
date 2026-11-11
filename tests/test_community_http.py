@@ -557,21 +557,6 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
             cbo_id=setup.cbo_id,
         )
         session.add(placement_request)
-        leader_membership = Membership(
-            user_id=member.id,
-            cbo_id=setup.cbo_id,
-            state="active",
-            starts_at=now,
-        )
-        session.add(leader_membership)
-        session.flush()
-        self_request = GroupPlacementRequest(
-            membership_id=leader_membership.id,
-            user_id=member.id,
-            group_id=setup.group_id,
-            cbo_id=setup.cbo_id,
-        )
-        session.add(self_request)
         assignment = AdminAssignment(
             user_id=member.id,
             organization_id=setup.group_id,
@@ -613,7 +598,6 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
         )
         membership_id = pending.id
         placement_request_id = placement_request.id
-        self_request_id = self_request.id
 
     headers = {"Authorization": f"Bearer {token}"}
     group_queue = setup.client.get(
@@ -629,8 +613,7 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
     assert group_queue.status_code == 200, group_queue.text
     assert group_queue.json()["memberships"][0]["decision_type"] == "group_placement"
     assert {item["request_id"] for item in group_queue.json()["placement_requests"]} == {
-        str(placement_request_id),
-        str(self_request_id),
+        str(placement_request_id)
     }
     assert cbo_queue.status_code == 403
 
@@ -650,12 +633,6 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
         "Idempotency-Key": "group-placement-request-approve-01",
     }
     placement_body = {"decision": "approve", "expected_version": 1}
-    self_decision = setup.client.post(
-        f"/api/v1/admin/community/placement-requests/{self_request_id}/decision",
-        headers={**headers, "Idempotency-Key": "group-placement-self-review-01"},
-        json=placement_body,
-    )
-    assert self_decision.status_code == 403
     placement_decision = setup.client.post(
         placement_decision_path, headers=placement_headers, json=placement_body
     )

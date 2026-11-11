@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import pyotp
 import pytest
 from sqlalchemy import Engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_authentication import issue_proof
 from test_authentication import protector as protector
@@ -253,8 +254,11 @@ def test_exact_selection_rejects_unowned_mistyped_or_no_longer_current_context(
         assert membership is not None
         selected = case.context
         if mutation == "other_user":
+            other_user = Identity(email=f"{uuid4().hex}@example.test", status="pending")
+            session.add(other_user)
+            session.flush()
             other = Membership(
-                user_id=administrator.user_id,
+                user_id=other_user.id,
                 cbo_id=membership.cbo_id,
                 group_id=membership.group_id,
                 group_parent_id=membership.group_parent_id,
@@ -721,7 +725,7 @@ def test_platform_grant_is_a_separate_exact_current_admin_selection(
             session, administrator, ids, "member" if mutation == "client_audience" else "cbo_admin"
         )
         clock = datetime.now(UTC)
-        if mutation == "other_user":
+        if mutation in {"other_user", "client_audience"}:
             grant = session.scalars(
                 select(PlatformGrant).where(PlatformGrant.user_id == administrator.user_id)
             ).one()
@@ -861,7 +865,7 @@ def test_admin_selection_revalidates_exact_assignment_ownership_and_lifecycle(
         assert service.challenges.inspect(token=case.token, audience=case.audience)
 
 
-def test_later_admin_authority_does_not_require_original_completion_audience(
+def test_client_identity_cannot_acquire_admin_authority(
     pg_engine: Engine, invitation_setup
 ) -> None:
     from uvse_api.domains.iam.grants.models import PlatformGrant
@@ -869,48 +873,10 @@ def test_later_admin_authority_does_not_require_original_completion_audience(
     administrator, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
         case = returning_case(session, administrator, ids, "member")
-        identity = session.get(Identity, case.user_id)
-        factor = session.scalars(select(MfaFactor).where(MfaFactor.user_id == case.user_id)).one()
-        assert identity is not None
         grant = PlatformGrant(user_id=case.user_id, status="active", starts_at=datetime.now(UTC))
         session.add(grant)
-        session.flush()
-        service = returning_service(session, case)
-        started = service.challenges.begin(
-            email=identity.email,
-            password="activation test password 123",
-            audience=Audience.ADMIN,
-            request_id=uuid4(),
-        )
-        assert started is not None
-        seed = case.crypto.open(factor.sealed_secret or "", f"mfa-seed:{factor.id}")
-        proof = service.challenges.prove(
-            token=started.token.get_secret_value(),
-            audience=Audience.ADMIN,
-            code=pyotp.TOTP(seed).at((factor.last_counter + 1) * 30),
-            request_id=uuid4(),
-        )
-        assert proof is not None
-        preview = service.preview(token=proof.token.get_secret_value(), audience=Audience.ADMIN)
-        reference = ContextReference("platform_grant", grant.id)
-        assert preview.missing_gates == ()
-        assert [choice.reference for choice in preview.contexts] == [reference]
-        assert preview.selected_context == reference
-        issued = service.complete(
-            token=proof.token.get_secret_value(),
-            audience=Audience.ADMIN,
-            context=reference,
-            request_id=uuid4(),
-        )
-        assert resolve_token(
-            session, issued.token.get_secret_value(), expected_audience=Audience.ADMIN
-        )
-        assert (
-            resolve_token(
-                session, issued.token.get_secret_value(), expected_audience=Audience.CLIENT
-            )
-            is None
-        )
+        with pytest.raises(IntegrityError, match="account audience"):
+            session.flush()
 
 
 @pytest.mark.parametrize("grant_first", [True, False])

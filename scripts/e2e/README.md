@@ -47,6 +47,22 @@ encrypted authenticator seeds, digest-only recovery codes, accepted current
 legal documents, and ordinary API sessions. Use the login screen for device
 verification; do not add test-only authentication bypasses.
 
+Each identity belongs to exactly one account class. `hera.foundation`,
+`athena.branch`, `apollo.cbo`, `artemis.group`, and `zeus.platform` are Admin
+accounts and must be tested in the Admin app. `persephone.member` and
+`hermes.member` are Client accounts and must be tested in the Client app. A
+person who needs both administrative and member access must use two separately
+invited email identities. PostgreSQL rejects any identity that is assigned to
+both classes, and login cannot issue a business session for the other app's
+audience.
+
+Persephone also has one synthetic, encrypted `national_id_front` document pending
+review. It is generated as visibly fake test artwork and contains no real ID
+data. Foundation, Branch and CBO Admin scopes can review it; the Group Leader
+scope is denied. The fixture keeps it pending when seeding is repeated, and a
+reviewed document can be resubmitted through the ordinary Client API for a
+later review run.
+
 The seed command can be run again safely; it verifies the existing seed and
 does not create new identities or rotate credentials. If setup was interrupted
 before the account file was written, inspect the database first. Do not reset

@@ -8,6 +8,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 from test_invitations import invitation_setup as invitation_setup
 
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.contracts import get_organization_context_directory
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 
@@ -18,6 +19,9 @@ def test_directory_scans_past_inactive_ancestry_and_pages_only_own_valid_context
     actor, ids, _ = invitation_setup
     now = datetime.now(UTC)
     with Session(pg_engine) as session, session.begin():
+        member = Identity(email=f"{uuid4().hex}@example.test", status="active", activated_at=now)
+        session.add(member)
+        session.flush()
         for i in range(1, 105):
             group = Organization(
                 id=UUID(int=1000 + i),
@@ -32,7 +36,7 @@ def test_directory_scans_past_inactive_ancestry_and_pages_only_own_valid_context
             session.add(
                 Membership(
                     id=UUID(int=i),
-                    user_id=actor.user_id,
+                    user_id=member.id,
                     cbo_id=ids[2],
                     group_id=group.id,
                     group_parent_id=ids[2],
@@ -42,16 +46,16 @@ def test_directory_scans_past_inactive_ancestry_and_pages_only_own_valid_context
             )
         session.flush()
         directory = get_organization_context_directory(session)
-        page = directory.page(user_id=actor.user_id, kind="membership", limit=1)
+        page = directory.page(user_id=member.id, kind="membership", limit=1)
         assert [item.id for item in page.contexts] == [UUID(int=102)]
         assert page.next_cursor == UUID(int=102)
         page2 = directory.page(
-            user_id=actor.user_id, kind="membership", cursor=page.next_cursor, limit=1
+            user_id=member.id, kind="membership", cursor=page.next_cursor, limit=1
         )
         assert [item.id for item in page2.contexts] == [UUID(int=103)]
         assert page2.next_cursor == UUID(int=103)
         page3 = directory.page(
-            user_id=actor.user_id, kind="membership", cursor=page2.next_cursor, limit=1
+            user_id=member.id, kind="membership", cursor=page2.next_cursor, limit=1
         )
         assert [item.id for item in page3.contexts] == [UUID(int=104)] and page3.next_cursor is None
         assert directory.page(user_id=uuid4(), kind="membership").contexts == ()
@@ -59,13 +63,11 @@ def test_directory_scans_past_inactive_ancestry_and_pages_only_own_valid_context
             directory.resolve(user_id=uuid4(), kind="membership", context_id=UUID(int=102)) is None
         )
         assert (
-            directory.resolve(
-                user_id=actor.user_id, kind="admin_assignment", context_id=UUID(int=102)
-            )
+            directory.resolve(user_id=member.id, kind="admin_assignment", context_id=UUID(int=102))
             is None
         )
         assert all(
-            item.user_id == actor.user_id and item.scope.organization_id == UUID(int=1102)
+            item.user_id == member.id and item.scope.organization_id == UUID(int=1102)
             for item in page.contexts
         )
 
@@ -87,9 +89,18 @@ def test_directory_requires_active_ancestry_even_for_exact_own_selection(
 ) -> None:
     actor, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
+        clock = datetime.now(UTC)
+        member = Identity(
+            email=f"{uuid4().hex}@example.test",
+            status="active",
+            email_verified_at=clock,
+            activated_at=clock,
+        )
+        session.add(member)
+        session.flush()
         row = (
             Membership(
-                user_id=actor.user_id, cbo_id=ids[2], state="active", starts_at=datetime.now(UTC)
+                user_id=member.id, cbo_id=ids[2], state="active", starts_at=datetime.now(UTC)
             )
             if kind == "membership"
             else AdminAssignment(
@@ -104,9 +115,10 @@ def test_directory_requires_active_ancestry_even_for_exact_own_selection(
         session.add(row)
         session.flush()
         directory = get_organization_context_directory(session)
-        assert directory.resolve(user_id=actor.user_id, kind=kind, context_id=row.id) is not None
+        user_id = member.id if kind == "membership" else actor.user_id
+        assert directory.resolve(user_id=user_id, kind=kind, context_id=row.id) is not None
         ancestor = session.get(Organization, ids[1])
         assert ancestor is not None
         ancestor.state = "inactive"
         session.flush()
-        assert directory.resolve(user_id=actor.user_id, kind=kind, context_id=row.id) is None
+        assert directory.resolve(user_id=user_id, kind=kind, context_id=row.id) is None

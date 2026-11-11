@@ -103,6 +103,11 @@ def main() -> None:
     credentials = _object(json.loads(state_path.read_text()))
     engine = get_engine()
     successful = 0
+    group_scope_id = next(
+        _text(account, "organization_id")
+        for account in _objects(credentials["accounts"])
+        if account.get("role") == "group_leader"
+    )
     for account in _objects(credentials["accounts"]):
         audience = _text(account, "audience")
         expected_role = _text(account, "role")
@@ -167,8 +172,22 @@ def main() -> None:
             allowed = expected_role != "group_leader"
             scoped_expected = 200 if allowed else 403
             for path in ("/api/v1/admin/audit", "/api/v1/admin/kyc/pending"):
-                status, body, text = _request(path + "?" + query, headers=headers)
-                _expect(status, scoped_expected, body, text)
+                scoped_query = query
+                if path.endswith("/admin/kyc/pending") and allowed:
+                    scoped_query = urlencode({"organization_id": group_scope_id})
+                status, body, text = _request(path + "?" + scoped_query, headers=headers)
+                checked_body = _expect(status, scoped_expected, body, text)
+                if path.endswith("/admin/kyc/pending") and allowed:
+                    with Session(engine) as database:
+                        persephone_id = database.scalar(
+                            select(Identity.id).where(
+                                Identity.email == "persephone.member@example.com"
+                            )
+                        )
+                    if persephone_id is None or str(persephone_id) not in {
+                        _text(case, "subject_id") for case in _objects(checked_body["cases"])
+                    }:
+                        raise RuntimeError("e2e_scoped_kyc_fixture_missing")
 
         query = urlencode({"audience": audience})
         status, sessions, text = _request(

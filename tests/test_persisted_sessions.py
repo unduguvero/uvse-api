@@ -447,7 +447,8 @@ def test_member_owns_only_selected_membership_and_never_admin_actions(pg_engine:
     with Session(pg_engine) as session, session.begin():
         user_id = identity(session, active=True)
         tree = organization_tree(session)
-        assignment(session, user_id, tree["foundation"], "foundation_admin")
+        administrator_id = identity(session, active=True)
+        assignment(session, administrator_id, tree["foundation"], "foundation_admin")
         membership = Membership(
             id=uuid4(),
             user_id=user_id,
@@ -691,12 +692,13 @@ def test_revocation_requires_business_purpose_and_same_audience_for_other_sessio
     from uvse_api.infrastructure.outbox.models import OutboxEvent
 
     with Session(pg_engine) as session, session.begin():
-        user_id = identity(session, active=True)
+        client_user_id = identity(session, active=True)
+        admin_user_id = identity(session, active=True)
         tree = organization_tree(session)
-        grant = PlatformGrant(id=uuid4(), user_id=user_id, status="active")
+        grant = PlatformGrant(id=uuid4(), user_id=admin_user_id, status="active")
         membership = Membership(
             id=uuid4(),
-            user_id=user_id,
+            user_id=client_user_id,
             cbo_id=tree["cbo"],
             state="active",
         )
@@ -704,6 +706,7 @@ def test_revocation_requires_business_purpose_and_same_audience_for_other_sessio
         session.flush()
 
         def future_business(audience: Audience) -> AuthenticatedActor:
+            user_id = admin_user_id if audience == Audience.ADMIN else client_user_id
             return business_session(
                 session,
                 user_id,
@@ -713,8 +716,9 @@ def test_revocation_requires_business_purpose_and_same_audience_for_other_sessio
             )
 
         if source_purpose == SessionPurpose.ONBOARDING:
+            source_user_id = admin_user_id if source_audience == Audience.ADMIN else client_user_id
             issued = issue_onboarding_session(
-                session, user_id=user_id, audience=source_audience, request_id=uuid4()
+                session, user_id=source_user_id, audience=source_audience, request_id=uuid4()
             )
             source = resolve_token(
                 session, issued.token.get_secret_value(), expected_audience=source_audience

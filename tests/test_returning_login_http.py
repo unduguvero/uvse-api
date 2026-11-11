@@ -138,6 +138,66 @@ def test_real_returning_password_totp_selection_and_existing_workspace(
     assert replay.status_code == 403 and business["access_token"] not in replay.text
 
 
+@pytest.mark.parametrize(
+    ("account_audience", "wrong_audience", "role"),
+    [("client", "admin", "member"), ("admin", "client", "foundation_admin")],
+)
+def test_account_cannot_complete_login_in_the_other_app_audience(
+    setup: Setup,
+    pg_engine: Engine,
+    account_audience: str,
+    wrong_audience: str,
+    role: str,
+) -> None:
+    secret = completed(setup, pg_engine, account_audience, role)
+    started = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": wrong_audience,
+        },
+    )
+    assert started.status_code == 200, started.text
+    proved = setup.client.post(
+        "/api/v1/auth/login/totp",
+        json={
+            "audience": wrong_audience,
+            "challenge_token": started.json()["challenge_token"],
+            "code": current_totp(pg_engine, secret),
+        },
+    )
+    assert proved.status_code == 200, proved.text
+    assert proved.json()["preview"]["contexts"] == []
+    assert "complete_login" not in proved.json()["preview"]["allowed_actions"]
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.organizations.models import AdminAssignment, Membership
+
+    placement = Membership if account_audience == "client" else AdminAssignment
+    with Session(pg_engine) as session:
+        placement_id = session.scalar(
+            select(placement.id)
+            .join(Identity, Identity.id == placement.user_id)
+            .where(Identity.email == "new@example.com")
+        )
+    assert placement_id is not None
+    kind = "membership" if account_audience == "client" else "admin_assignment"
+    denied = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": wrong_audience,
+            "proof_token": proved.json()["proof_token"],
+            "context": {"kind": kind, "id": str(placement_id)},
+        },
+    )
+    assert denied.status_code == 403
+    assert "access_token" not in denied.text
+
+
 def test_new_legal_publication_blocks_existing_business_but_keeps_logout(
     setup: Setup, pg_engine: Engine
 ) -> None:
