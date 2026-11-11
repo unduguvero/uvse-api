@@ -7,29 +7,39 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
-from uvse_api.domains.iam.contracts import Audience, ResourceScope
+from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
-from uvse_api.domains.organizations.contracts import OrganizationKind
+from uvse_api.domains.organizations.contracts import (
+    ExecutiveOffice,
+    OrganizationKind,
+    OrganizationScope,
+    ScopedRole,
+)
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
+    ExecutiveAppointment,
     GroupPlacementRequest,
     Membership,
     Organization,
 )
 from uvse_api.domains.organizations.service import (
     AssignmentRevisionConflict,
+    ExecutiveAppointmentConflict,
+    ExecutiveAppointmentRevisionConflict,
     GroupPlacementRevisionConflict,
     MembershipRevisionConflict,
     _clock,
+    appoint_executive,
     decide_group_placement_request,
     decide_pending_membership,
+    demote_executive,
     revoke_assignment,
     revoke_membership,
 )
@@ -77,6 +87,8 @@ class ClientCommunityResponse(Contract):
     cbo: ClientCommunityOrganizationView
     group: ClientCommunityOrganizationView | None
     membership_state: Literal["active"]
+    cbo_executive_office: ExecutiveOffice | None
+    group_executive_office: ExecutiveOffice | None
     member_directory_state: Literal["not_in_group", "available", "empty"]
     members: list[CommunityMemberView]
     next_cursor: UUID | None
@@ -132,6 +144,9 @@ class AdminPeopleMemberView(Contract):
     version: int
     starts_at: datetime
     expires_at: datetime | None
+    executive_appointment_id: UUID | None
+    executive_office: ExecutiveOffice | None
+    executive_version: int | None
 
 
 class AdminPeopleResponse(Contract):
@@ -142,6 +157,53 @@ class AdminPeopleResponse(Contract):
 
 class MembershipEndRequest(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class ExecutiveAppointmentRequest(Contract):
+    office: ExecutiveOffice
+    expected_version: Annotated[int | None, Field(strict=True, ge=1)] = None
+
+
+class ExecutiveDemotionRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AdminExecutiveStateView(Contract):
+    appointment_id: UUID
+    membership_id: UUID
+    organization_id: UUID
+    office: ExecutiveOffice
+    state: Literal["active", "revoked"]
+    version: int
+
+
+class SqlMemberIdentityEligibility:
+    """IAM identity status adapter for the Organizations public eligibility port."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def is_active_client_member(self, user_id: UUID, *, now: datetime) -> bool:
+        identity_id = self.session.scalar(
+            select(Identity.id)
+            .where(
+                Identity.id == user_id,
+                Identity.status == "active",
+                Identity.activated_at.is_not(None),
+                Identity.activated_at <= now,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return identity_id is not None
+
+
+def _executive_appointment_state(row: ExecutiveAppointment) -> Literal["active", "revoked"]:
+    if row.state == "active":
+        return "active"
+    if row.state == "revoked":
+        return "revoked"
+    raise JourneyError("executive_appointment_unavailable", 409)
 
 
 class AdminMembershipStateView(Contract):
@@ -372,6 +434,23 @@ def client_community(
                 if members:
                     directory_state = "available"
 
+            appointments = {
+                appointment.organization_id: ExecutiveOffice(appointment.office)
+                for appointment in session.scalars(
+                    select(ExecutiveAppointment)
+                    .where(
+                        ExecutiveAppointment.membership_id == membership.id,
+                        ExecutiveAppointment.state == "active",
+                        ExecutiveAppointment.organization_id.in_(
+                            [membership.cbo_id]
+                            + ([membership.group_id] if membership.group_id is not None else [])
+                        ),
+                    )
+                    .with_for_update(read=True)
+                    .execution_options(populate_existing=True)
+                )
+            }
+
             # Recheck selected authority after all directory row locks/waits.
             final = workflow.session_view(actor)
             if final.membership_id != selected.membership_id:
@@ -380,6 +459,12 @@ def client_community(
                 cbo=_client_community_organization(cbo),
                 group=_client_community_organization(group) if group is not None else None,
                 membership_state="active",
+                cbo_executive_office=appointments.get(membership.cbo_id),
+                group_executive_office=(
+                    appointments.get(membership.group_id)
+                    if membership.group_id is not None
+                    else None
+                ),
                 member_directory_state=directory_state,
                 members=members,
                 next_cursor=next_cursor,
@@ -772,9 +857,17 @@ def admin_people(
                     raise JourneyError("community_cursor_invalid", 422)
 
             statement = (
-                select(Membership, Profile, Organization.name)
+                select(Membership, Profile, Organization.name, ExecutiveAppointment)
                 .select_from(Membership)
                 .outerjoin(Profile, Profile.user_id == Membership.user_id)
+                .outerjoin(
+                    ExecutiveAppointment,
+                    and_(
+                        ExecutiveAppointment.membership_id == Membership.id,
+                        ExecutiveAppointment.organization_id == organization_id,
+                        ExecutiveAppointment.state == "active",
+                    ),
+                )
                 .join(
                     Organization,
                     Organization.id == func.coalesce(Membership.group_id, Membership.cbo_id),
@@ -791,7 +884,7 @@ def admin_people(
                 statement = statement.where(Membership.id > cursor)
             rows = list(session.execute(statement))
             memberships: list[AdminPeopleMemberView] = []
-            for membership, profile, organization_name in rows[:limit]:
+            for membership, profile, organization_name, appointment in rows[:limit]:
                 display_name = (
                     " ".join(
                         part
@@ -815,6 +908,11 @@ def admin_people(
                         version=membership.version,
                         starts_at=membership.starts_at,
                         expires_at=membership.expires_at,
+                        executive_appointment_id=appointment.id if appointment else None,
+                        executive_office=(
+                            ExecutiveOffice(appointment.office) if appointment else None
+                        ),
+                        executive_version=appointment.version if appointment else None,
                     )
                 )
             final = workflow.session_view(actor)
@@ -830,6 +928,167 @@ def admin_people(
             )
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+def _authorized_executive_scope(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, organization_id: UUID
+) -> OrganizationScope:
+    selected = workflow.session_view(actor)
+    scope = workflow.organizations.scope(organization_id, lock=True)
+    expected_role = {
+        OrganizationKind.CBO: ScopedRole.CBO_ADMIN,
+        OrganizationKind.GROUP: ScopedRole.GROUP_LEADER,
+    }
+    if (
+        scope is None
+        or scope.kind not in expected_role
+        or selected.organization_id != organization_id
+        or selected.role != expected_role[scope.kind].value
+        or not workflow.authorizer.authorize(
+            actor,
+            "executives.manage",
+            ResourceScope(
+                "organization",
+                resource_id=organization_id,
+                organization_id=organization_id,
+                tenant_id=scope.foundation_id,
+            ),
+        )
+    ):
+        raise PermissionError("executive_management_denied")
+    return scope
+
+
+@router.put(
+    "/admin/community/organizations/{organization_id}/executives/{membership_id}",
+    response_model=AdminExecutiveStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def put_executive_appointment(
+    organization_id: UUID,
+    membership_id: UUID,
+    body: ExecutiveAppointmentRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminExecutiveStateView | JSONResponse:
+    def run(session: Session) -> AdminExecutiveStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_executive_appointment", str(actor.user_id), limit=30)
+
+        def appoint() -> AdminExecutiveStateView:
+            _authorized_executive_scope(workflow, actor, organization_id)
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = appoint_executive(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        organization_id=organization_id,
+                        membership_id=membership_id,
+                        office=body.office,
+                        expected_version=body.expected_version,
+                        identity_eligibility=SqlMemberIdentityEligibility(session),
+                    )
+                except ExecutiveAppointmentRevisionConflict as error:
+                    raise JourneyError("executive_revision_conflict", 409) from error
+                except ExecutiveAppointmentConflict as error:
+                    raise JourneyError("executive_office_unavailable", 409) from error
+                view = AdminExecutiveStateView(
+                    appointment_id=row.id,
+                    membership_id=row.membership_id,
+                    organization_id=row.organization_id,
+                    office=ExecutiveOffice(row.office),
+                    state=_executive_appointment_state(row),
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="executives.appoint",
+                key=idempotency_key,
+                payload={
+                    "organization_id": str(organization_id),
+                    "membership_id": str(membership_id),
+                    **body.model_dump(mode="json"),
+                },
+                command=mutate,
+            )
+            return AdminExecutiveStateView.model_validate(stored.body)
+
+        return command(request, session, appoint)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/executives/{appointment_id}/demote",
+    response_model=AdminExecutiveStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def post_executive_demotion(
+    appointment_id: UUID,
+    body: ExecutiveDemotionRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminExecutiveStateView | JSONResponse:
+    def run(session: Session) -> AdminExecutiveStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_executive_demotion", str(actor.user_id), limit=30)
+
+        def demote() -> AdminExecutiveStateView:
+            target = session.scalar(
+                select(ExecutiveAppointment)
+                .where(ExecutiveAppointment.id == appointment_id)
+                .execution_options(populate_existing=True)
+            )
+            if target is None:
+                raise PermissionError("executive_management_denied")
+            _authorized_executive_scope(workflow, actor, target.organization_id)
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = demote_executive(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        appointment_id=appointment_id,
+                        expected_version=body.expected_version,
+                    )
+                except ExecutiveAppointmentRevisionConflict as error:
+                    raise JourneyError("executive_revision_conflict", 409) from error
+                view = AdminExecutiveStateView(
+                    appointment_id=row.id,
+                    membership_id=row.membership_id,
+                    organization_id=row.organization_id,
+                    office=ExecutiveOffice(row.office),
+                    state=_executive_appointment_state(row),
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="executives.demote",
+                key=idempotency_key,
+                payload={
+                    "appointment_id": str(appointment_id),
+                    **body.model_dump(mode="json"),
+                },
+                command=mutate,
+            )
+            return AdminExecutiveStateView.model_validate(stored.body)
+
+        return command(request, session, demote)
 
     return execute(request, run)
 

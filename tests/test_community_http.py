@@ -5,21 +5,25 @@ from hashlib import sha256
 from secrets import token_urlsafe
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from test_returning_login_http import completed, current_totp
 from test_signup_http import Setup
 from test_signup_http import setup as setup
 
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
+    ExecutiveAppointment,
     GroupPlacementRequest,
     Membership,
     Organization,
 )
+from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 def client_business_headers(setup: Setup, engine) -> dict[str, str]:
@@ -55,6 +59,57 @@ def client_business_headers(setup: Setup, engine) -> dict[str, str]:
     return {"Authorization": f"Bearer {completed_login.json()['access_token']}"}
 
 
+def scoped_admin_headers(
+    setup: Setup, engine, *, role: str, organization_id: UUID
+) -> dict[str, str]:
+    token = token_urlsafe(32)
+    with Session(engine) as session, session.begin():
+        identity = Identity(
+            email=f"{role}-{organization_id}@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(identity)
+        session.flush()
+        organization = session.get(Organization, organization_id)
+        assert organization is not None
+        assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=organization_id,
+            scope_kind=organization.kind,
+            role=role,
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=identity.id,
+                token_digest=sha256(token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=1,
+                assignment_id=assignment.id,
+                created_at=datetime.now(UTC) - timedelta(minutes=1),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            identity.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            UUID(int=1),
+        )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_direct_cbo_member_receives_explicit_no_group_without_private_fields(
     setup: Setup, pg_engine
 ) -> None:
@@ -72,6 +127,8 @@ def test_direct_cbo_member_receives_explicit_no_group_without_private_fields(
         "cbo",
         "group",
         "membership_state",
+        "cbo_executive_office",
+        "group_executive_office",
         "member_directory_state",
         "members",
         "next_cursor",
@@ -435,6 +492,9 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
         "version": 1,
         "starts_at": item["starts_at"],
         "expires_at": None,
+        "executive_appointment_id": None,
+        "executive_office": None,
+        "executive_version": None,
     }
     assert "community-person@example.com" not in page.text
     assert "+254712345678" not in page.text
@@ -456,6 +516,236 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     assert ended.json()["state"] == "revoked" and ended.json()["version"] == 2
     assert replay.status_code == 200 and replay.json() == ended.json()
     assert stale.status_code == 409
+
+
+def test_cbo_admin_appoints_and_demotes_member_executive_with_client_visibility(
+    setup: Setup, pg_engine
+) -> None:
+    client_headers = client_business_headers(setup, pg_engine)
+    with Session(pg_engine) as session:
+        member = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        membership = session.scalars(
+            select(Membership).where(Membership.user_id == member.id)
+        ).one()
+        membership_id = membership.id
+        membership_version = membership.version
+
+    admin_headers = scoped_admin_headers(
+        setup, pg_engine, role="cbo_admin", organization_id=setup.cbo_id
+    )
+    path = f"/api/v1/admin/community/organizations/{setup.cbo_id}/executives/{membership_id}"
+    platform_denied = setup.client.put(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "executive-platform-denied-01"},
+        json={"office": "chairperson"},
+    )
+    client_denied = setup.client.put(
+        path,
+        headers={**client_headers, "Idempotency-Key": "executive-client-denied-01"},
+        json={"office": "chairperson"},
+    )
+    assert platform_denied.status_code == 403
+    assert client_denied.status_code in {401, 403}
+
+    assignment = setup.client.put(
+        path,
+        headers={**admin_headers, "Idempotency-Key": "executive-appoint-key-001"},
+        json={"office": "chairperson"},
+    )
+    assert assignment.status_code == 200, assignment.text
+    first = assignment.json()
+    assert first["office"] == "chairperson" and first["state"] == "active"
+
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        other = Identity(
+            email="executive-contender@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(other)
+        session.flush()
+        other_membership = Membership(
+            user_id=other.id, cbo_id=setup.cbo_id, state="active", starts_at=now
+        )
+        session.add(other_membership)
+        session.flush()
+        other_membership_id = other_membership.id
+    occupied_office = setup.client.put(
+        f"/api/v1/admin/community/organizations/{setup.cbo_id}/executives/{other_membership_id}",
+        headers={**admin_headers, "Idempotency-Key": "executive-office-occupied-01"},
+        json={"office": "chairperson"},
+    )
+    assert occupied_office.status_code == 409
+    replay = setup.client.put(
+        path,
+        headers={**admin_headers, "Idempotency-Key": "executive-appoint-key-001"},
+        json={"office": "chairperson"},
+    )
+    assert replay.status_code == 200 and replay.json() == first
+
+    client_view = setup.client.get("/api/v1/client/community", headers=client_headers)
+    assert client_view.status_code == 200, client_view.text
+    assert client_view.json()["cbo_executive_office"] == "chairperson"
+    assert client_view.json()["group_executive_office"] is None
+
+    people = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=admin_headers,
+    )
+    listed = next(
+        item for item in people.json()["memberships"] if item["membership_id"] == str(membership_id)
+    )
+    assert listed["executive_appointment_id"] == first["appointment_id"]
+    assert listed["executive_office"] == "chairperson"
+    assert listed["executive_version"] == 1
+
+    demoted = setup.client.post(
+        f"/api/v1/admin/community/executives/{first['appointment_id']}/demote",
+        headers={**admin_headers, "Idempotency-Key": "executive-demote-key-001"},
+        json={"expected_version": 1},
+    )
+    assert demoted.status_code == 200, demoted.text
+    assert demoted.json()["state"] == "revoked" and demoted.json()["version"] == 2
+    assert (
+        setup.client.get("/api/v1/client/community", headers=client_headers).json()[
+            "cbo_executive_office"
+        ]
+        is None
+    )
+    second = setup.client.put(
+        path,
+        headers={**admin_headers, "Idempotency-Key": "executive-appoint-key-002"},
+        json={"office": "secretary"},
+    )
+    assert second.status_code == 200, second.text
+    ended = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/end",
+        headers={**admin_headers, "Idempotency-Key": "executive-membership-end-01"},
+        json={"expected_version": membership_version},
+    )
+    assert ended.status_code == 200, ended.text
+    with Session(pg_engine) as session:
+        history = session.scalars(
+            select(ExecutiveAppointment).where(ExecutiveAppointment.membership_id == membership_id)
+        ).all()
+        assert len(history) == 2 and all(row.state == "revoked" for row in history)
+        actions = session.scalars(
+            select(AuditRecord.action).where(
+                AuditRecord.resource_type == "executive_appointment",
+                AuditRecord.resource_id.in_([row.id for row in history]),
+            )
+        ).all()
+        event_count = session.scalar(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(
+                OutboxEvent.resource_type == "executive_appointment",
+                OutboxEvent.resource_id.in_([row.id for row in history]),
+            )
+        )
+        assert "executives.appointed" in actions
+        assert "executives.demoted" in actions
+        assert event_count == 4
+
+
+def test_group_leader_assigns_group_executive_but_cannot_assign_cbo_office(
+    setup: Setup, pg_engine
+) -> None:
+    client_headers = client_business_headers(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        member = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        membership = session.scalars(
+            select(Membership).where(Membership.user_id == member.id)
+        ).one()
+        membership.group_id = setup.group_id
+        membership.group_parent_id = setup.cbo_id
+        membership_id = membership.id
+
+    admin_headers = scoped_admin_headers(
+        setup, pg_engine, role="group_leader", organization_id=setup.group_id
+    )
+    group_appointment = setup.client.put(
+        f"/api/v1/admin/community/organizations/{setup.group_id}/executives/{membership_id}",
+        headers={**admin_headers, "Idempotency-Key": "group-executive-appoint-01"},
+        json={"office": "treasurer"},
+    )
+    assert group_appointment.status_code == 200, group_appointment.text
+    cbo_headers = scoped_admin_headers(
+        setup, pg_engine, role="cbo_admin", organization_id=setup.cbo_id
+    )
+    cbo_appointment = setup.client.put(
+        f"/api/v1/admin/community/organizations/{setup.cbo_id}/executives/{membership_id}",
+        headers={**cbo_headers, "Idempotency-Key": "cbo-executive-appoint-01"},
+        json={"office": "chairperson"},
+    )
+    assert cbo_appointment.status_code == 200, cbo_appointment.text
+    member_view = setup.client.get("/api/v1/client/community", headers=client_headers)
+    assert member_view.status_code == 200, member_view.text
+    assert member_view.json()["cbo_executive_office"] == "chairperson"
+    assert member_view.json()["group_executive_office"] == "treasurer"
+
+    wrong_scope = setup.client.put(
+        f"/api/v1/admin/community/organizations/{setup.cbo_id}/executives/{membership_id}",
+        headers={**admin_headers, "Idempotency-Key": "group-executive-wrong-scope-01"},
+        json={"office": "secretary"},
+    )
+    assert wrong_scope.status_code == 403
+
+
+def test_concurrent_cbo_appointments_cannot_occupy_one_office_twice(
+    setup: Setup, pg_engine
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client_business_headers(setup, pg_engine)
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        first = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        first_membership = session.scalars(
+            select(Membership).where(Membership.user_id == first.id)
+        ).one()
+        second = Identity(
+            email="concurrent-executive@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(second)
+        session.flush()
+        second_membership = Membership(
+            user_id=second.id, cbo_id=setup.cbo_id, state="active", starts_at=now
+        )
+        session.add(second_membership)
+        session.flush()
+        membership_ids = [first_membership.id, second_membership.id]
+
+    admin_headers = scoped_admin_headers(
+        setup, pg_engine, role="cbo_admin", organization_id=setup.cbo_id
+    )
+
+    def appoint(membership_id: UUID, suffix: str) -> int:
+        response = setup.client.put(
+            f"/api/v1/admin/community/organizations/{setup.cbo_id}/executives/{membership_id}",
+            headers={**admin_headers, "Idempotency-Key": f"executive-race-key-{suffix}"},
+            json={"office": "treasurer"},
+        )
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda item: appoint(*item), zip(membership_ids, ("001", "002"))))
+    assert sorted(statuses) == [200, 409]
+    with Session(pg_engine) as session:
+        winners = session.scalars(
+            select(ExecutiveAppointment).where(
+                ExecutiveAppointment.organization_id == setup.cbo_id,
+                ExecutiveAppointment.office == "treasurer",
+                ExecutiveAppointment.state == "active",
+            )
+        ).all()
+        assert len(winners) == 1
 
 
 def test_membership_approval_queue_and_decision_are_scoped_revision_checked_and_idempotent(

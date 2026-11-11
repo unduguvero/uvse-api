@@ -49,6 +49,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_organization",
         "uvse_admin_assignment",
         "uvse_membership",
+        "uvse_executive_appointment",
         "uvse_group_placement_request",
         "uvse_session",
         "uvse_legal_document",

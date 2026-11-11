@@ -43,7 +43,8 @@
     "uvse_refresh_family",
     "uvse_refresh_token",
     "uvse_notification_inbox",
-    "uvse_group_placement_request"
+    "uvse_group_placement_request",
+    "uvse_executive_appointment"
   ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }

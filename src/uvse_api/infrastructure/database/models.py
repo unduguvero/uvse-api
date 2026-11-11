@@ -32,6 +32,7 @@ from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
+    ExecutiveAppointment,
     GroupPlacementRequest,
     Membership,
     Organization,
@@ -63,6 +64,7 @@ __all__ = [
     "Profile",
     "OnboardingProgress",
     "AdminAssignment",
+    "ExecutiveAppointment",
     "ConsentEvidence",
     "CurrentLegal",
     "LegalDocument",

@@ -23,6 +23,12 @@ class ScopedRole(StrEnum):
     GROUP_LEADER = "group_leader"
 
 
+class ExecutiveOffice(StrEnum):
+    CHAIRPERSON = "chairperson"
+    SECRETARY = "secretary"
+    TREASURER = "treasurer"
+
+
 @dataclass(frozen=True, slots=True)
 class OrganizationScope:
     organization_id: UUID
@@ -69,10 +75,17 @@ class OrganizationAuthority(Protocol):
     ) -> AssignmentSnapshot | None: ...
 
 
+class MemberIdentityEligibility(Protocol):
+    """Lock and validate an active, verified Client identity in the caller's transaction."""
+
+    def is_active_client_member(self, user_id: UUID, *, now: datetime) -> bool: ...
+
+
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
 _MEMBERSHIP_LIFECYCLE = frozenset({"memberships.end"})
 _MEMBERSHIP_APPROVAL = frozenset({"memberships.approve"})
+_EXECUTIVE_MANAGEMENT = frozenset({"executives.manage"})
 _GROUP_PLACEMENT_REVIEW = frozenset({"placements.review"})
 _ADMIN_OPERATIONS = _SCOPED_READ | _MEMBER_MANAGEMENT | frozenset({"audit.read", "kyc.review"})
 _RECOVERY_REVIEW = frozenset({"factor_recovery.review"})
@@ -135,9 +148,11 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _ORGANIZATION_ARCHIVE[ScopedRole.CBO_ADMIN]
     | _MEMBERSHIP_LIFECYCLE
     | _MEMBERSHIP_APPROVAL
+    | _EXECUTIVE_MANAGEMENT
     | _delegation((ScopedRole.GROUP_LEADER,)),
     ScopedRole.GROUP_LEADER: _SCOPED_READ
     | _MEMBER_MANAGEMENT
+    | _EXECUTIVE_MANAGEMENT
     | _ORGANIZATION_UPDATE[ScopedRole.GROUP_LEADER]
     | _ORGANIZATION_ARCHIVE[ScopedRole.GROUP_LEADER]
     | _GROUP_PLACEMENT_REVIEW,

@@ -5,7 +5,7 @@ One independently deployable FastAPI backend owns the new UVSE platform. [ADR 00
 | Domain | Ownership | Implemented boundary |
 | --- | --- | --- |
 | IAM | identities, credentials, sessions, audience/purpose, permissions, invitations, onboarding, email verification, TOTP, recovery and standalone Wallet PIN | Independent onboarding/activation, returning password/TOTP login, refresh rotation, session management, fresh-TOTP workspace switching, authorization policy and standalone PIN lifecycle |
-| Organizations | Foundation → Branch → CBO → optional Group → Member; memberships, role/scope assignments and leadership lifecycle | Typed hierarchy, pending provisioning/revocation, active context discovery, scoped authority and PostgreSQL constraints; authorized organization and invitation operations |
+| Organizations | Foundation → Branch → CBO → optional Group → Member; admin assignments and Client executive appointments | Typed hierarchy, membership lifecycle, scoped authority, auditable CBO/Group Chairperson/Secretary/Treasurer appointments and PostgreSQL constraints |
 | Finance | wallets, exact-value ledger, payments and reconciliation | Planned and deferred; no ownership or implementation dependency for mandatory Wallet PIN |
 | Compliance | effective legal publication, immutable consent evidence, privacy/retention, optional KYC metadata, private document access and reviewer decisions | Immutable legal publication/current consent and private KYC assets/review implemented; KYC remains informational and never an access gate |
 | Audit | immutable business/security event evidence, redaction, scoped inspection/export | Immutable audit persistence with scoped operational inspection implemented |
@@ -28,5 +28,7 @@ A domain owns its use cases and persistence. Routers call services; services enf
 - Every mapped table and migration belongs exclusively to this independent FastAPI database. No Django table handover, shadow read, dual write or gateway is permitted.
 
 Operational routes remain unavailable until authentication, assignment/scope policy, persistence, concurrency/failure tests and consumer verification exist. Financial movements require atomic balanced posting, exact money, verified provider evidence and reconciliation; this roadmap does not implement them.
+
+Member executive offices remain separate from Admin authority and grant no financial capability. See [member executive appointments](executive-appointments.md).
 
 Phase 3 composition and exact route/state boundaries: [invitation signup](invitation-signup.md). Financial movements, communications, support and analytics remain outside the implemented member/admin journey.

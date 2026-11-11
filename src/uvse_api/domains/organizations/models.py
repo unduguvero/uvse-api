@@ -145,6 +145,58 @@ class Membership(Base):
     version: Mapped[int] = mapped_column(default=1, server_default="1")
 
 
+class ExecutiveAppointment(Base):
+    """A Client member's current or historical office in a CBO or Group."""
+
+    __tablename__ = "uvse_executive_appointment"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["membership_id", "member_user_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "organization_kind"],
+            ["uvse_organization.id", "uvse_organization.kind"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(["appointed_by"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        CheckConstraint("organization_kind IN ('cbo','group')", name="organization_kind"),
+        CheckConstraint("office IN ('chairperson','secretary','treasurer')", name="office"),
+        CheckConstraint("state IN ('active','revoked')", name="state"),
+        CheckConstraint("(state = 'revoked') = (revoked_at IS NOT NULL)", name="revocation"),
+        CheckConstraint("version > 0", name="version"),
+        Index(
+            "uq_executive_appointment_member_org_current",
+            "membership_id",
+            "organization_id",
+            unique=True,
+            postgresql_where=text("state = 'active'"),
+        ),
+        Index(
+            "uq_executive_appointment_office_org_current",
+            "organization_id",
+            "office",
+            unique=True,
+            postgresql_where=text("state = 'active'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    membership_id: Mapped[UUID]
+    member_user_id: Mapped[UUID]
+    organization_id: Mapped[UUID]
+    organization_kind: Mapped[str] = mapped_column(String(16))
+    office: Mapped[str] = mapped_column(String(24))
+    state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    appointed_by: Mapped[UUID]
+    appointed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+
+
 class GroupPlacementRequest(Base):
     """A direct CBO member's request to join one of its Groups."""
 

@@ -36,8 +36,8 @@ src/uvse_api/
       grants/                    # separate privileged platform grants
     organizations/
       contracts.py               # public scopes/snapshots, roles and permissions
-      models.py                  # typed hierarchy, memberships and admin assignments
-      service.py                 # current scope, pending provision and revocation
+      models.py                  # hierarchy, memberships, admin assignments, executive history
+      service.py                 # current scope, pending provision, revocation and appointments
     compliance/
       legal_documents/ consent/  # effective publication and immutable acceptance
       kyc/                       # private assets, metadata and informational review

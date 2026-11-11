@@ -9,6 +9,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -22,7 +23,9 @@ from uvse_api.domains.iam.contracts import (
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
     EnrollmentPlacementSnapshot,
+    ExecutiveOffice,
     InvitationPlacementAuthority,
+    MemberIdentityEligibility,
     MembershipSnapshot,
     OrganizationInvitationGuard,
     OrganizationKind,
@@ -33,6 +36,7 @@ from uvse_api.domains.organizations.contracts import (
 )
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
+    ExecutiveAppointment,
     GroupPlacementRequest,
     Membership,
     Organization,
@@ -80,6 +84,14 @@ class AssignmentRevisionConflict(ValueError):
 
 class MembershipRevisionConflict(ValueError):
     """The caller's membership revision is stale."""
+
+
+class ExecutiveAppointmentRevisionConflict(ValueError):
+    """The caller's executive appointment revision is stale."""
+
+
+class ExecutiveAppointmentConflict(ValueError):
+    """The member or office already has a conflicting active appointment."""
 
 
 class GroupPlacementRevisionConflict(ValueError):
@@ -741,6 +753,31 @@ def revoke_membership(
                 resource_type="group_placement_request",
                 resource_id=placement_request.id,
             )
+        appointments = session.scalars(
+            select(ExecutiveAppointment)
+            .where(
+                ExecutiveAppointment.membership_id == row.id,
+                ExecutiveAppointment.state == "active",
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        for appointment in appointments:
+            appointment.state = "revoked"
+            appointment.revoked_at = clock
+            appointment.version += 1
+            _effects(
+                session,
+                actor=actor,
+                request_id=request_id,
+                action="executives.revoked_membership_end",
+                event_type="executive.revoked",
+                resource_type="executive_appointment",
+                resource_id=appointment.id,
+                scope_id=appointment.organization_id,
+                state="revoked",
+                version=appointment.version,
+            )
         row.state = "revoked"
         row.revoked_at = clock
         row.version += 1
@@ -754,6 +791,167 @@ def revoke_membership(
             resource_type="membership",
             resource_id=row.id,
             scope_id=scope.organization_id,
+            state="revoked",
+            version=row.version,
+        )
+    return row
+
+
+def appoint_executive(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    organization_id: UUID,
+    membership_id: UUID,
+    office: ExecutiveOffice,
+    expected_version: int | None,
+    identity_eligibility: MemberIdentityEligibility,
+) -> ExecutiveAppointment:
+    """Appoint or change one active member office in an exact CBO or Group."""
+    require_transaction(session)
+    membership = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    scope = _required_scope(session, organization_id)
+    if scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}:
+        raise OrganizationInvalid("executive_organization_invalid")
+    _authorize(session, actor, authorizer, "executives.manage", scope)
+    clock = _clock(session)
+    organization = session.scalar(
+        select(Organization).where(Organization.id == organization_id).with_for_update()
+    )
+    if (
+        membership is None
+        or organization is None
+        or membership.state != "active"
+        or membership.starts_at > clock
+        or (membership.expires_at is not None and membership.expires_at <= clock)
+        or not identity_eligibility.is_active_client_member(membership.user_id, now=clock)
+        or (scope.kind is OrganizationKind.CBO and membership.cbo_id != organization_id)
+        or (scope.kind is OrganizationKind.GROUP and membership.group_id != organization_id)
+    ):
+        raise OrganizationInvalid("executive_membership_unavailable")
+    current = session.scalar(
+        select(ExecutiveAppointment)
+        .where(
+            ExecutiveAppointment.membership_id == membership_id,
+            ExecutiveAppointment.organization_id == organization_id,
+            ExecutiveAppointment.state == "active",
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current is not None:
+        if expected_version is None:
+            raise ExecutiveAppointmentRevisionConflict("executive_version_required")
+        if current.version != expected_version:
+            raise ExecutiveAppointmentRevisionConflict("executive_revision_conflict")
+        if current.office == office.value:
+            return current
+        current.state = "revoked"
+        current.revoked_at = clock
+        current.version += 1
+        session.flush()
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="executives.office_changed",
+            event_type="executive.revoked",
+            resource_type="executive_appointment",
+            resource_id=current.id,
+            scope_id=organization_id,
+            state="revoked",
+            version=current.version,
+        )
+    elif expected_version is not None:
+        raise ExecutiveAppointmentRevisionConflict("executive_revision_conflict")
+
+    appointment = ExecutiveAppointment(
+        membership_id=membership.id,
+        member_user_id=membership.user_id,
+        organization_id=organization_id,
+        organization_kind=scope.kind.value,
+        office=office.value,
+        state="active",
+        appointed_by=actor.user_id,
+        appointed_at=clock,
+    )
+    try:
+        with session.begin_nested():
+            session.add(appointment)
+            session.flush()
+    except IntegrityError as error:
+        raise ExecutiveAppointmentConflict("executive_office_unavailable") from error
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action="executives.appointed",
+        event_type="executive.appointed",
+        resource_type="executive_appointment",
+        resource_id=appointment.id,
+        scope_id=organization_id,
+        state="active",
+        version=appointment.version,
+    )
+    return appointment
+
+
+def demote_executive(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    appointment_id: UUID,
+    expected_version: int,
+) -> ExecutiveAppointment:
+    """Demote an appointed Client member while preserving the history row."""
+    require_transaction(session)
+    membership_id = session.scalar(
+        select(ExecutiveAppointment.membership_id).where(ExecutiveAppointment.id == appointment_id)
+    )
+    if membership_id is None:
+        raise OrganizationInvalid("executive_appointment_unavailable")
+    membership = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    row = session.scalar(
+        select(ExecutiveAppointment)
+        .where(ExecutiveAppointment.id == appointment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or membership is None:
+        raise OrganizationInvalid("executive_appointment_unavailable")
+    scope = _required_scope(session, row.organization_id)
+    _authorize(session, actor, authorizer, "executives.manage", scope)
+    if row.version != expected_version:
+        raise ExecutiveAppointmentRevisionConflict("executive_revision_conflict")
+    if row.state == "active":
+        clock = _clock(session)  # Sample before mutation: the clock query can autoflush.
+        row.state = "revoked"
+        row.revoked_at = clock
+        row.version += 1
+        session.flush()
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="executives.demoted",
+            event_type="executive.demoted",
+            resource_type="executive_appointment",
+            resource_id=row.id,
+            scope_id=row.organization_id,
             state="revoked",
             version=row.version,
         )
