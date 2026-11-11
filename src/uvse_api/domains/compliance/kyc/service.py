@@ -12,6 +12,7 @@ from uvse_api.domains.compliance.kyc.contracts import (
     KycAccessPolicy,
     KycDocumentSummary,
     KycDocumentType,
+    KycPendingReview,
     KycSnapshot,
     KycStatus,
     PrivateDocument,
@@ -86,6 +87,53 @@ class KycService:
 
     def snapshot(self, user_id: UUID) -> KycSnapshot:
         return read_kyc_snapshot(self.session, user_id)
+
+    def pending_for_review(
+        self,
+        actor: AuthenticatedActor,
+        *,
+        organization_id: UUID,
+        limit: int,
+    ) -> tuple[KycPendingReview, ...]:
+        require_transaction(self.session)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("kyc_queue_limit_invalid")
+        if not self.access.authorize_review_scope(actor, organization_id=organization_id):
+            raise PermissionError("kyc_access_denied")
+        active_document_count = (
+            select(func.count())
+            .select_from(KycAsset)
+            .where(KycAsset.user_id == KycCase.user_id, KycAsset.active)
+            .scalar_subquery()
+        )
+        rows = self.session.execute(
+            select(
+                KycCase.user_id,
+                KycCase.organization_id,
+                KycCase.state,
+                KycCase.revision,
+                KycCase.updated_at,
+                active_document_count.label("document_count"),
+            )
+            .where(
+                KycCase.organization_id == organization_id,
+                KycCase.state == KycStatus.PENDING_VERIFICATION.value,
+                active_document_count > 0,
+            )
+            .order_by(KycCase.updated_at.desc(), KycCase.user_id.asc())
+            .limit(limit)
+        )
+        return tuple(
+            KycPendingReview(
+                subject_id=row.user_id,
+                organization_id=row.organization_id,
+                status=KycStatus(row.state),
+                revision=row.revision,
+                document_count=row.document_count,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        )
 
     def _lock_case(self, user_id: UUID) -> KycCase | None:
         # Serialize even first writes when no case row exists. Domain-separated

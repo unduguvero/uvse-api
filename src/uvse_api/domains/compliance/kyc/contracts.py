@@ -43,6 +43,16 @@ class KycSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class KycPendingReview:
+    subject_id: UUID
+    organization_id: UUID
+    status: KycStatus
+    revision: int
+    document_count: int
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class PrivateDocument:
     content: bytes = field(repr=False)
     media_type: str
@@ -72,4 +82,8 @@ class KycAccessPolicy(Protocol):
         review: bool,
     ) -> bool:
         """Authorize the actual subject/case scope; never trust a caller's scope header."""
+        ...
+
+    def authorize_review_scope(self, actor: AuthenticatedActor, *, organization_id: UUID) -> bool:
+        """Authorize queue discovery for an actual organization scope."""
         ...

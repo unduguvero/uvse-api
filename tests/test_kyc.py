@@ -65,6 +65,9 @@ class Access:
             and (self.deny_access_after is None or self.access_calls <= self.deny_access_after)
         )
 
+    def authorize_review_scope(self, actor: AuthenticatedActor, *, organization_id: UUID) -> bool:
+        return self.allowed and actor.user_id == self.reviewer and organization_id == self.scope
+
 
 def actors(session: Session) -> tuple[AuthenticatedActor, AuthenticatedActor, Access]:
     owner = create_identity(session, email="kyc-owner@example.com", request_id=uuid4())

@@ -51,6 +51,19 @@ class KycView(Contract):
     organization_id: UUID | None
 
 
+class KycPendingCase(Contract):
+    subject_id: UUID
+    organization_id: UUID
+    status: KycStatus
+    revision: int
+    document_count: Annotated[int, Field(strict=True, ge=1)]
+    updated_at: datetime
+
+
+class KycPendingResponse(Contract):
+    cases: list[KycPendingCase]
+
+
 class KycRevisionRequest(Contract):
     expected_revision: Annotated[int, Field(strict=True, ge=0)]
 
@@ -194,6 +207,23 @@ class PersistedKycAccess:
             ),
         )
 
+    def authorize_review_scope(self, actor: AuthenticatedActor, *, organization_id: UUID) -> bool:
+        if actor.audience != Audience.ADMIN or actor.purpose != SessionPurpose.BUSINESS:
+            return False
+        self._business_scope(actor)
+        scope = self.workflow.organizations.scope(organization_id, lock=True)
+        if scope is None:
+            return False
+        return self.workflow.authorizer.authorize(
+            actor,
+            "kyc.review",
+            ResourceScope(
+                "kyc_case",
+                organization_id=scope.organization_id,
+                tenant_id=scope.foundation_id,
+            ),
+        )
+
 
 class KycWorkflow(Workflow):
     def kyc(self, *, private_bytes: bool = False) -> KycService:
@@ -224,6 +254,32 @@ class KycWorkflow(Workflow):
         if actor.purpose == SessionPurpose.BUSINESS:
             self.require_current_legal(actor.user_id)
         return actor
+
+
+@router.get("/admin/kyc/pending", response_model=KycPendingResponse)
+def pending_kyc(
+    request: Request,
+    organization_id: UUID,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> KycPendingResponse | JSONResponse:
+    def run(session: Session) -> KycPendingResponse | JSONResponse:
+        workflow = KycWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("kyc_queue", str(actor.user_id), limit=120)
+        return command(
+            request,
+            session,
+            lambda: KycPendingResponse(
+                cases=[
+                    KycPendingCase.model_validate(case, from_attributes=True)
+                    for case in workflow.kyc().pending_for_review(
+                        actor, organization_id=organization_id, limit=limit
+                    )
+                ]
+            ),
+        )
+
+    return execute(request, run)
 
 
 def _read(request: Request, audience: Audience, *, onboarding: bool) -> KycView | JSONResponse:

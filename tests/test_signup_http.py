@@ -859,6 +859,28 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     asset_id = result["documents"][0]["id"]
     assert result["status"] == "pending_verification" and result["revision"] == 2
     assert "ciphertext" not in uploaded.text and "url" not in uploaded.text
+    queue = setup.client.get(
+        "/api/v1/admin/kyc/pending",
+        params={"organization_id": str(setup.cbo_id), "limit": 20},
+        headers=setup.admin_headers,
+    )
+    assert queue.status_code == 200, queue.text
+    cases = queue.json()["cases"]
+    assert len(cases) == 1
+    assert cases[0]["subject_id"] == registered["user_id"]
+    assert cases[0]["organization_id"] == str(setup.cbo_id)
+    assert cases[0]["status"] == "pending_verification"
+    assert cases[0]["revision"] == 2 and cases[0]["document_count"] == 1
+    assert datetime.fromisoformat(cases[0]["updated_at"]).tzinfo is not None
+    assert set(cases[0]) == {
+        "subject_id",
+        "organization_id",
+        "status",
+        "revision",
+        "document_count",
+        "updated_at",
+    }
+    assert asset_id not in queue.text and "ciphertext" not in queue.text
     downloaded = setup.client.get("/api/v1/kyc/client/documents/" + asset_id, headers=headers)
     assert downloaded.status_code == 200, downloaded.text
     assert downloaded.headers["x-content-type-options"] == "nosniff"
@@ -874,6 +896,13 @@ def test_optional_private_kyc_http_owner_review_and_revision(
         json={"decision": "verified", "expected_revision": 2, "reason_code": "documents_match"},
     )
     assert reviewed.status_code == 200, reviewed.text
+    emptied_queue = setup.client.get(
+        "/api/v1/admin/kyc/pending",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert emptied_queue.status_code == 200, emptied_queue.text
+    assert emptied_queue.json()["cases"] == []
     updated = setup.client.get(base + "/state", headers=headers).json()
     assert updated["kyc_status"] == "verified" and updated["state_version"] > state["state_version"]
     assert not updated["gates"]["wallet_pin_configured"]
@@ -1370,6 +1399,22 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
             == 403
         )
         assert setup.client.get("/api/v1/admin/kyc/" + subject_id, headers=actor).status_code == 403
+        assert (
+            setup.client.get(
+                "/api/v1/admin/kyc/pending",
+                params={"organization_id": str(setup.cbo_id)},
+                headers=actor,
+            ).status_code
+            == 403
+        )
+        assert (
+            setup.client.get(
+                "/api/v1/admin/audit",
+                params={"organization_id": str(setup.cbo_id)},
+                headers=actor,
+            ).status_code
+            == 403
+        )
         denied = setup.client.post(
             "/api/v1/admin/kyc/" + subject_id + "/review",
             headers=actor,
@@ -1379,6 +1424,13 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
     allowed, assignment_id = kyc_reviewer(
         pg_engine, role="foundation_admin", organization_id=setup.foundation_id, kind="foundation"
     )
+    allowed_queue = setup.client.get(
+        "/api/v1/admin/kyc/pending",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=allowed,
+    )
+    assert allowed_queue.status_code == 200, allowed_queue.text
+    assert [case["subject_id"] for case in allowed_queue.json()["cases"]] == [subject_id]
     assert (
         setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed).status_code
         == 200
@@ -1399,6 +1451,67 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
     assert (
         setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed).status_code
         == 403
+    )
+
+
+def test_scoped_audit_reader_returns_only_safe_exact_scope_records(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.api.journeys.audit import _safe_details
+    from uvse_api.domains.audit.records.service import append_audit
+
+    assert _safe_details(
+        {"state": "pending", "version": 3, "email": "private@example.test", "nested": {"x": 1}}
+    ) == {"state": "pending", "version": 3}
+
+    with Session(pg_engine) as session, session.begin():
+        actor_id = session.scalar(select(Identity.id).where(Identity.email == "admin@example.com"))
+        assert actor_id is not None
+        in_scope = append_audit(
+            session,
+            actor_type="user",
+            actor_id=actor_id,
+            action="test.scope_event",
+            resource_type="test_resource",
+            resource_id=uuid4(),
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "pending", "version": 3},
+        )
+        in_scope_id = in_scope.id
+        append_audit(
+            session,
+            actor_type="user",
+            actor_id=actor_id,
+            action="test.child_scope_event",
+            resource_type="test_resource",
+            resource_id=uuid4(),
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "pending"},
+        )
+
+    response = setup.client.get(
+        "/api/v1/admin/audit",
+        params={"organization_id": str(setup.cbo_id), "limit": 20},
+        headers=setup.admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["organization_id"] == str(setup.cbo_id)
+    events = response.json()["events"]
+    assert [event["id"] for event in events] == [str(in_scope_id)]
+    assert events[0]["scope_id"] == str(setup.cbo_id)
+    assert events[0]["details"] == {"state": "pending", "version": 3}
+    assert "email" not in response.text and "secret" not in response.text
+    assert (
+        setup.client.get(
+            "/api/v1/admin/audit",
+            params={"organization_id": str(setup.cbo_id), "limit": 101},
+            headers=setup.admin_headers,
+        ).status_code
+        == 422
     )
 
 
