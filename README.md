@@ -12,7 +12,8 @@ The Client/Admin signup surface now includes persisted profile, optional private
 real TOTP/recovery acknowledgement, mandatory Wallet PIN, exact summary confirmation,
 atomic activation and the initial scoped business session/workspace. Phase 5 now adds
 returning password/TOTP login, exact current workspace selection and one-use
-refresh for actual business credential pairs. Workspace switching remains a future increment. Finance, Communications,
+refresh for actual business credential pairs, own-session management, and
+fresh-TOTP workspace switching that replaces the scoped session atomically. Finance, Communications,
 Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
 for exact contracts, recovery, key-retention limits and persistence ownership.
 

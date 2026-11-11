@@ -60,5 +60,6 @@ error and commits its outer transaction. No command commits internally.
 
 Expired access cannot use refresh or login proof as a management bearer. If
 refresh cannot meet current business readiness, fresh password/TOTP is the
-existing remedy. These additive API routes do not implement native consumers,
-workspace switching, or a browser refresh-token store.
+existing remedy. These additive API routes do not implement a browser refresh-token
+store. Workspace switching uses a separate fresh-TOTP command that retires the
+source session and family while issuing a pair bound to one revalidated target.

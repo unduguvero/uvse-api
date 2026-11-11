@@ -2,12 +2,48 @@
 
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
+from time import monotonic, sleep
 
 import pyotp
 import pytest
 from sqlalchemy import Engine
 from test_signup_http import Setup, ready_for_completion
 from test_signup_http import setup as setup
+
+
+def fresh_totp(engine: Engine, secret: str) -> str:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.iam.mfa.models import MfaFactor
+
+    deadline = monotonic() + 35
+    while monotonic() < deadline:
+        with Session(engine) as session:
+            now = session.scalar(select(func.clock_timestamp()))
+            assert now is not None
+            last_counter = session.scalar(
+                select(MfaFactor.last_counter)
+                .join(Identity, Identity.id == MfaFactor.user_id)
+                .where(Identity.email == "new@example.com")
+            )
+        assert last_counter is not None
+        current_counter = int(now.timestamp()) // 30
+        if current_counter >= last_counter:
+            return pyotp.TOTP(secret).at((last_counter + 1) * 30)
+        sleep(0.05)
+    raise AssertionError("A fresh TOTP counter did not become available.")
+
+
+def current_totp(engine: Engine, secret: str) -> str:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    with Session(engine) as session:
+        now = session.scalar(select(func.clock_timestamp()))
+    assert now is not None
+    return pyotp.TOTP(secret).at(now + timedelta(seconds=30))
 
 
 def completed(setup: Setup, pg_engine: Engine, audience: str, role: str) -> str:
@@ -55,7 +91,7 @@ def test_real_returning_password_totp_selection_and_existing_workspace(
         json={
             "audience": audience,
             "challenge_token": challenge["challenge_token"],
-            "code": pyotp.TOTP(secret).at(datetime.now(UTC) + timedelta(seconds=30)),
+            "code": current_totp(pg_engine, secret),
         },
     )
     assert response.status_code == 200, response.text
@@ -157,6 +193,185 @@ def test_new_legal_publication_blocks_existing_business_but_keeps_logout(
         "/api/v1/auth/logout", headers=setup.admin_headers, json={"audience": "admin"}
     )
     assert response.status_code == 204, response.text
+
+
+def test_workspace_switch_requires_fresh_totp_and_replaces_exact_business_session(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.organizations.models import AdminAssignment, Organization
+
+    secret = completed(setup, pg_engine, "admin", "foundation_admin")
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalars(
+            select(Identity).where(Identity.email == "new@example.com")
+        ).one()
+        target_organization = Organization(kind="foundation", name="Second Foundation")
+        session.add(target_organization)
+        session.flush()
+        target = AdminAssignment(
+            user_id=identity.id,
+            organization_id=target_organization.id,
+            scope_kind="foundation",
+            role="foundation_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.add(target)
+        session.flush()
+        target_id = target.id
+        target_organization_id = target_organization.id
+
+    challenge = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": "admin",
+        },
+    )
+    assert challenge.status_code == 200, challenge.text
+    proof = setup.client.post(
+        "/api/v1/auth/login/totp",
+        json={
+            "audience": "admin",
+            "challenge_token": challenge.json()["challenge_token"],
+            "code": current_totp(pg_engine, secret),
+        },
+    )
+    assert proof.status_code == 200, proof.text
+    current = next(
+        item["reference"]
+        for item in proof.json()["preview"]["contexts"]
+        if item["reference"]["kind"] == "admin_assignment"
+    )
+    login = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": "admin",
+            "proof_token": proof.json()["proof_token"],
+            "context": current,
+        },
+    )
+    assert login.status_code == 200, login.text
+    old = login.json()
+    headers = {"Authorization": f"Bearer {old['access_token']}"}
+
+    choices = setup.client.get("/api/v1/auth/workspaces?audience=admin", headers=headers)
+    assert choices.status_code == 200, choices.text
+    choice_ids = {row["reference"]["id"] for row in choices.json()["items"]}
+    assert current["id"] in choice_ids and str(target_id) in choice_ids
+
+    body = {
+        "audience": "admin",
+        "context": {"kind": "admin_assignment", "id": str(target_id)},
+        "code": "000000",
+    }
+    denied = setup.client.post("/api/v1/auth/workspaces/switch", headers=headers, json=body)
+    assert denied.status_code == 403, denied.text
+    assert (
+        setup.client.get("/api/v1/auth/session?audience=admin", headers=headers).status_code == 200
+    )
+
+    body["code"] = fresh_totp(pg_engine, secret)
+    switched = setup.client.post("/api/v1/auth/workspaces/switch", headers=headers, json=body)
+    assert switched.status_code == 200, switched.text
+    new = switched.json()
+    assert new["session_id"] != old["session_id"]
+    assert new["assignment_id"] == str(target_id)
+    assert new["organization_id"] == str(target_organization_id)
+    assert new["role"] == "foundation_admin"
+    assert len(new["refresh_token"]) == 48
+    assert (
+        setup.client.get(
+            "/api/v1/admin/workspace", headers={"Authorization": f"Bearer {new['access_token']}"}
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.get("/api/v1/auth/session?audience=admin", headers=headers).status_code == 401
+    )
+
+    old_refresh = setup.client.post(
+        "/api/v1/auth/refresh", json={"audience": "admin", "refresh_token": old["refresh_token"]}
+    )
+    assert old_refresh.status_code == 403
+
+
+def test_workspace_switch_rejects_cross_audience_and_foreign_contexts(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uuid import uuid4
+
+    secret = completed(setup, pg_engine, "admin", "foundation_admin")
+    challenge = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": "admin",
+        },
+    )
+    proof = setup.client.post(
+        "/api/v1/auth/login/totp",
+        json={
+            "audience": "admin",
+            "challenge_token": challenge.json()["challenge_token"],
+            "code": pyotp.TOTP(secret).at(datetime.now(UTC) + timedelta(seconds=30)),
+        },
+    )
+    selection = proof.json()["preview"]["contexts"][0]["reference"]
+    login = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": "admin",
+            "proof_token": proof.json()["proof_token"],
+            "context": selection,
+        },
+    )
+    assert login.status_code == 200, login.text
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    cross_audience = setup.client.post(
+        "/api/v1/auth/workspaces/switch",
+        headers=headers,
+        json={
+            "audience": "client",
+            "context": {"kind": "membership", "id": str(uuid4())},
+            "code": fresh_totp(pg_engine, secret),
+        },
+    )
+    assert cross_audience.status_code == 401
+    foreign_body = {
+        "audience": "admin",
+        "context": {"kind": "admin_assignment", "id": str(uuid4())},
+        "code": fresh_totp(pg_engine, secret),
+    }
+    foreign = setup.client.post(
+        "/api/v1/auth/workspaces/switch",
+        headers=headers,
+        json=foreign_body,
+    )
+    assert foreign.status_code == 403
+    replay = setup.client.post("/api/v1/auth/workspaces/switch", headers=headers, json=foreign_body)
+    assert replay.status_code == 403
+    assert (
+        setup.client.get("/api/v1/auth/session?audience=admin", headers=headers).status_code == 200
+    )
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.audit.records.models import AuditRecord
+
+    with Session(pg_engine) as session:
+        denied = session.scalars(
+            select(AuditRecord).where(AuditRecord.action == "sessions.workspace_switch_denied")
+        ).all()
+    assert denied and all(row.outcome == "denied" for row in denied)
 
 
 def test_denied_login_is_generic_redacted_and_commits_peer_first_budgets(

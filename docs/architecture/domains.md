@@ -4,12 +4,12 @@ One independently deployable FastAPI backend owns the new UVSE platform. [ADR 00
 
 | Domain | Ownership | Implemented boundary |
 | --- | --- | --- |
-| IAM | identities, credentials, sessions, audience/purpose, permissions, invitations, onboarding, email verification, TOTP, recovery and standalone Wallet PIN | Identity/Argon2id/restricted sessions, pending bootstrap, selected-authority policy and Phase 3 invitation/signup/consent/email-verification HTTP; activation/business login remain unavailable |
-| Organizations | Foundation → Branch → CBO → optional Group → Member; memberships, role/scope assignments and leadership lifecycle | Typed hierarchy, pending provisioning/revocation, scoped authority and PostgreSQL constraints; public routes/activation remain planned |
+| IAM | identities, credentials, sessions, audience/purpose, permissions, invitations, onboarding, email verification, TOTP, recovery and standalone Wallet PIN | Independent onboarding/activation, returning password/TOTP login, refresh rotation, session management, fresh-TOTP workspace switching, authorization policy and standalone PIN lifecycle |
+| Organizations | Foundation → Branch → CBO → optional Group → Member; memberships, role/scope assignments and leadership lifecycle | Typed hierarchy, pending provisioning/revocation, active context discovery, scoped authority and PostgreSQL constraints; authorized organization and invitation operations |
 | Finance | wallets, exact-value ledger, payments and reconciliation | Planned and deferred; no ownership or implementation dependency for mandatory Wallet PIN |
-| Compliance | effective legal publication, immutable consent evidence, privacy/retention, optional KYC metadata, private document access and reviewer decisions | Immutable legal publication/current consent implemented; KYC/private assets/review planned and informational, never an access gate |
-| Audit | immutable business/security event evidence, redaction, scoped inspection/export | Phase 1 persistence foundation; inspection/export operations planned |
-| Notifications | durable delivery outbox use, recipients, delivery attempts, email provider/test sink, inbox/preferences | Encrypted email queue, fenced dispatcher, local sink and TLS SMTP acceptance implemented; receipts/inbox/preferences planned |
+| Compliance | effective legal publication, immutable consent evidence, privacy/retention, optional KYC metadata, private document access and reviewer decisions | Immutable legal publication/current consent and private KYC assets/review implemented; KYC remains informational and never an access gate |
+| Audit | immutable business/security event evidence, redaction, scoped inspection/export | Immutable audit persistence with scoped operational inspection implemented |
+| Notifications | durable delivery outbox use, recipients, delivery attempts, email provider/test sink, inbox/preferences | Encrypted email queue, fenced dispatcher, local sink, TLS SMTP acceptance and scoped mobile inbox implemented |
 | Communications | announcements, meetings and messages | Planned, outside current journey scope |
 | Support | scoped support and case management | Planned; historical pilot removed rather than retained as a bridge |
 | Analytics | authorized projections and reporting | Planned, outside current journey scope |
@@ -29,4 +29,4 @@ A domain owns its use cases and persistence. Routers call services; services enf
 
 Operational routes remain unavailable until authentication, assignment/scope policy, persistence, concurrency/failure tests and consumer verification exist. Financial movements require atomic balanced posting, exact money, verified provider evidence and reconciliation; this roadmap does not implement them.
 
-Phase 3 composition and exact route/state boundaries: [invitation signup](invitation-signup.md). The catalog marks IAM/Compliance/Notifications partial; no complete business journey is claimed.
+Phase 3 composition and exact route/state boundaries: [invitation signup](invitation-signup.md). Financial movements, communications, support and analytics remain outside the implemented member/admin journey.

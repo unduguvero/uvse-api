@@ -2,9 +2,9 @@
 
 Client and Admin returning login is implemented by the independent FastAPI API.
 The ordinary bearer resolver accepts only actual sessions. A password challenge
-and its rotated proved secret grant no business access. Native consumers, refresh
-rotation, workspace switching, password/factor repair and web BFF transport are
-later increments.
+and its rotated proved secret grant no business access. Native consumers now use
+the independent login, refresh, session and workspace-switch contracts.
+Password/factor repair and web BFF transport remain later increments.
 
 | POST path under `/api/v1` | Body | Result |
 | --- | --- | --- |
@@ -12,6 +12,8 @@ later increments.
 | `/auth/login/totp` | audience, challenge_token, six ASCII digits in code | rotated proof_token, `login_selection`, original expiry, preview |
 | `/auth/login/contexts` | audience, proof_token, optional UUID cursor and limit (default 50, max 100) | own current context page and readiness preview |
 | `/auth/login/complete` | audience, proof_token, context `{kind,id}`, optional exact legal_acceptances | real `AuthenticatedSessionResponse`, sharing `BusinessSessionView`, plus access_token/token_type |
+| `GET /auth/workspaces` | bearer + required `audience` query | bounded active contexts owned by this identity in the same audience |
+| `POST /auth/workspaces/switch` | bearer + `{audience, context:{kind,id}, code}` | fresh TOTP, exact target recheck, source pair revocation and new scoped session pair in one transaction |
 
 All bodies reject extra fields. Context kind is exactly `membership`,
 `admin_assignment` or `platform_grant`; clients cannot supply role, capabilities,
@@ -22,6 +24,15 @@ responses contain safe codes and a server-generated request ID and use no-store.
 Password subjects use the credential normalizer. Password, TOTP, discovery and
 completion have separate peer-first budgets: subject 10 and peer 100 per 900s.
 Expected denial counters/budgets and generic redacted denial audit/outbox commit.
+
+Workspace switching accepts no caller role or capability. The target must be a
+currently active membership, Admin assignment or Admin platform grant owned by
+the authenticated identity and matching its audience. A valid TOTP is consumed
+even when a stale or foreign target is rejected. Success carries only the real
+fresh TOTP evidence to a new session, retires the source session and refresh
+family, and fences the new pair against current legal and target authority before
+return. A lost response requires a fresh login; the command has no retry or
+response replay cache.
 
 Preview reports user/audience, actual proof deadline, missing mandatory gates,
 allowed actions, current legal content when consent needs renewal, the current

@@ -25,8 +25,9 @@ authentication service, proxy or compatibility dependency is involved.
    business session. Members need no unrelated second approval.
 6. The initial Client home/Admin workspace reads current selected authority.
    The first platform administrator can create Foundation → Branch → CBO → Group
-   through authorized, idempotent API commands. These initial workspaces are not
-   the future returning-login, refresh or workspace-switching implementation.
+   through authorized, idempotent API commands. Returning password/TOTP login,
+   refresh rotation, session management and fresh-TOTP workspace switching are
+   implemented as separate session commands.
 
 ## Ownership and migrations
 
@@ -102,8 +103,10 @@ specific TOTP proof/recovery workflow, not onboarding, business routes, PIN
 replacement or long-lived recovery-code management.
 
 The initial business bearer lasts 15 minutes. [Returning credentials+TOTP login](returning-login.md)
-now issues a separate current-authority session. Refresh rotation/reuse detection,
-workspace switching and general lost-factor recovery remain later increments. The bounded completion-recovery route is not a
+issues a separate current-authority session. Refresh rotation/reuse detection,
+session management and workspace switching are separate session commands.
+General lost-factor recovery remains unresolved pending an identity-proofing policy. The bounded
+completion-recovery route is not a
 returning-user login endpoint.
 
 ## Private KYC and notifications

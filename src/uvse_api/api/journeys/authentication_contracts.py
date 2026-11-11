@@ -78,6 +78,16 @@ class LoginContextsRequest(Contract):
     limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
 
 
+class WorkspaceChoicesResponse(Contract):
+    items: list[ContextChoice]
+
+
+class WorkspaceSwitchRequest(Contract):
+    audience: Audience
+    context: SelectedContext
+    code: Annotated[str, Field(pattern=r"^[0-9]{6}$")]
+
+
 class LoginCompleteRequest(Contract):
     audience: Audience
     proof_token: Annotated[SecretStr, Field(min_length=43, max_length=43)]
