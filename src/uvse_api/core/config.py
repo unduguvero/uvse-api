@@ -3,6 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,10 +13,11 @@ class Settings(BaseSettings):
     environment: Literal["local", "test", "staging", "production"] = "local"
     database_url: str | None = None
     redis_url: str = "redis://127.0.0.1:6379/0"
-
-    support_pilot_enabled: bool = False
-    support_pilot_key: str | None = None
-    legacy_read_only_database_url: str | None = None
+    proof_encryption_key: SecretStr | None = None
+    proof_integrity_key: SecretStr | None = None
+    private_asset_encryption_key: SecretStr | None = None
+    wallet_pin_peppers: dict[str, SecretStr] = Field(default_factory=dict)
+    wallet_pin_active_pepper_version: str = "v1"
 
 
 @lru_cache

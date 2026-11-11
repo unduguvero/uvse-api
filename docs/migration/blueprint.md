@@ -1,39 +1,43 @@
-# Undugu FCMS: Django to FastAPI migration blueprint
+# Independent FastAPI implementation sequence
 
-**Legacy:** [undugufcms](https://github.com/miannilisso/undugufcms) (Django).
-**Target:** [uvse-api](https://github.com/miannilisso/uvse-api) (FastAPI).
-**Web:** [uvse-web](https://github.com/miannilisso/uvse-web) (Admin/Client/Studio). Mobile apps remain separate.
+**Governing decision:** [ADR 001](../architecture/decisions-independent-platform.md). This replaces the former Django shadow-read, compatibility and table-handover migration plan. `undugufcms` is read-only historical source; no Django service/database may be required by the new platform.
 
-Migration plan; not evidence of production parity or completed authentication/finance cutover.
+## Current increment
 
-## Inventory
+Phase 4 implementation now covers full onboarding and its initial authorized
+Client/Admin workspace. See [complete onboarding](../architecture/complete-onboarding.md)
+for implemented migrations, exact source binding, key-retention limits and explicit
+Phase 5/6 boundaries. The following phase entries retain their historical acceptance
+limits; they do not negate later implemented capabilities.
 
-See [inventory.csv](inventory.csv) for a 27-capability source-to-target map. Business domains are IAM, Organizations, Finance, Notifications, Communications, Support and Analytics.
+Phase 1 establishes an independent backend foundation: removal of Django runtime adapters/probes, Client/Admin audience and separate restricted-purpose contracts, canonical onboarding readiness/summary/confirmation policy, owned PostgreSQL audit/outbox/idempotency schema, migrations and focused architecture/database tests. It does not expose working signup/login/onboarding, deliver email or replace mobile/web transport. Record exact executed verification and remaining gaps in the local implementation progress artifact.
 
-## Core invariants
+Phase 2 implements organization hierarchy, separate memberships/administrator
+assignments, pending one-time platform bootstrap, identity/credential lifecycle,
+restricted session storage/revocation and a live selected-authority provider.
+These are internal foundations: HTTP providers/business issuers, activation,
+invitations, verification, real MFA/PIN and consumer integration remain unavailable.
+See [organization/identity architecture](../architecture/organization-identity.md).
 
-- Foundation → Branch → CBO → optional Group → Member; one Foundation, scoped and auditable membership approvals, history of CBO membership lifecycle.
-- The same identity may be an eligible Member and a scoped staff operator; Admin/Client/Web/Onboarding are server-authorized audiences, not user-controlled role flags.
-- Maintain finance posting invariants, provider-signed or independently verified events, exact money values, idempotency, recovery and reconciliation. Do not implement anonymous example finance CRUD.
-- Preserve user legal/consent records and audited permission changes across releases.
+The original `_local/docs/audits/uvse-user-journeys-audit.md` remains unchanged. Its KYC restrictions, PIN deferral and quarantine advice are superseded. Historical source maps and pilot/signature/session documents are explicitly reference-only.
 
-## Progressive cutover
+## Ordered delivery
 
-1. Freeze Django commit and collect models, route schemas, auth policies, database constraints, signals, tasks and test baselines for each operation.
-2. Reproduce data shape and denial semantics with synthetic unit tests before testing anonymized Django database snapshots.
-3. Keep Django the sole writer and migration owner of existing tables; FastAPI reads through explicit least-privilege connection until handover.
-4. Validate contract, resource-scope policy, PostgreSQL parity, rollback and operational evidence before routing a single endpoint.
-5. Transfer write/schema ownership exactly once and only after rehearsed migrations. Never let Django migrations and Alembic compete for a legacy table.
-6. Leave sensitive authentication, lending, ledger and payment operations to later phases with additional acceptance gates.
+| Phase | Modules and acceptance boundary |
+| --- | --- |
+| 1. Architecture/foundation | independent configuration/database ownership, removal checks, typed canonical policy, audit/outbox/idempotency persistence and real disposable PostgreSQL verification |
+| 2. Organization/identity | hierarchy, role/scope assignments, platform bootstrap, independent identities/credentials and session foundations |
+| 3. Invitations/consent | atomic invite acceptance, current effective legal snapshots/acceptance, verified email and durable delivery; initial native integration |
+| 4. Complete onboarding | profile persistence, optional private KYC/review, verified TOTP/recovery acknowledgement, required PIN, safe summary and exact-version atomic confirmation/activation |
+| 5. Login/workspaces | credentials + authenticator TOTP, refresh rotation/reuse protection, live Client membership/Admin assignments, workspace restoration/switching |
+| 6. Operations | scoped audit/inbox/delivery operations, KYC review, recovery/security management and concurrency/failure testing |
+| 7. Web parity | Client/Admin web journeys using the same backend authority; secure server session/BFF, HttpOnly cookies, origin/CSRF checks |
+| 8. End-to-end verification | fresh database provisioning; Member/Admin and returning-login journeys; KYC skipped/pending access; PIN/scope/session enforcement; audit/delivery durability; native/web verification |
 
-## First pilot
+## Release evidence
 
-[Support ticket categories](support-category-pilot.md) has an internal disabled-by-default FastAPI read-only adapter, a fixture-backed test suite, an opt-in PostgreSQL ACL test and a JSON comparison command. No Django auth/session compatibility or production traffic cutover is claimed. This pilot is a **shadow-read foundation only**.
+For each increment distinguish implemented/tested, implemented/unverified, planned, disabled and superseded. Unit contract tests do not prove persistent workflows or actual native/web journeys. Use disposable PostgreSQL integration tests for migrations and persistent behavior; never historical databases or production credentials.
 
-## Release gates
+Shared endpoint changes require explicit mobile/web contract replacement and appropriate generated-client/OpenAPI updates once operational routes exist. Do not preserve old contracts through an adapter simply to avoid consumer work. Existing UI/screens and design tokens should be reused where appropriate.
 
-All Django and FastAPI tests, schema and error-contract parity, strict cross-domain import rules, no overbroad permissions, provider callback replay tests, financial reconciliation, backup/restore and rollback must be separately verified. Historical Django test counts in legacy documentation are not current release evidence.
-
-## IAM shadow authentication checkpoint
-
-The [read-only IAM session adapter](iam-session-adapter.md) now contains policy and route-audience parity checks, a SELECT-only Django session reader, an injectable (and **not installed**) authenticated HTTP adapter, and denial tests for revoked, suspicious, expired, missing or mismatched sessions. The production key verifier and Django-equivalent audience eligibility implementation are **not complete**, and Django still owns refresh rotation, expiry state and activity writes. These tests do not authorize a login or client cutover.
+Unfinished home/finance/security actions must stay unavailable without Django fallback or fabricated success. KYC remains informational; mandatory gates and final confirmation cannot be bypassed by frontend state. Production legal content and provider secrets require approved publication/configuration rather than invented values.

@@ -1,126 +1,135 @@
 # UVSE API
 
-Modular FastAPI migration destination for **Undugu Vero Social Ecosystem**.
+Independent FastAPI backend foundation for **Undugu Vero Social Ecosystem**.
 
-The existing [Django backend](https://github.com/miannilisso/undugufcms) remains the system of record for identity, payments, membership, consent, audit, and legacy data until each capability passes an explicit cutover. This repository does not yet expose working IAM, wallet, finance, or onboarding operations.
+Phases 1–4 establish API-owned persistence, organization/identity foundations,
+invitation-only registration, exact legal consent, restricted continuation and
+server-proved email verification with durable delivery. The service uses its own database, configuration, and
+migrations. Historical Django code is reference material only; the runtime has
+no Django token decoder, session reader, database adapter, or support parity probe.
+
+The Client/Admin signup surface now includes persisted profile, optional private KYC,
+real TOTP/recovery acknowledgement, mandatory Wallet PIN, exact summary confirmation,
+atomic activation and the initial scoped business session/workspace. Phase 5 now adds
+returning password/TOTP login, exact current workspace selection and one-use
+refresh for actual business credential pairs, own-session management, and
+fresh-TOTP workspace switching that replaces the scoped session atomically. Finance, Communications,
+Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
+for exact contracts, recovery, key-retention limits and persistence ownership.
+
+Phase 5's [internal login-proof foundation](docs/architecture/login-proof-foundation.md)
+adds persisted password/TOTP challenges with rotated, one-use proof consumption.
+The [returning-login composition](docs/architecture/returning-login.md) now adds
+peer-first budgets, current eligibility, paged own-context discovery, renewed legal
+consent and one-use issuance of an exact scoped 15-minute business session with
+a rotating refresh credential. See [refresh transport](docs/architecture/refresh-transport.md)
+for the strict replay/revocation contract and native-consumer boundary.
+[Own-session management](docs/architecture/own-session-management.md) adds private
+UUID-paged session metadata, same-audience own-device revocation, and explicit
+Client/Admin logout-all with atomic security-version invalidation.
 
 ## Foundation
 
-- Python 3.13, uv, FastAPI, Pydantic Settings
-- Explicit planned-domain registry: IAM, Organizations, Finance, Notifications, Communications, Support, Analytics
-- SQLAlchemy 2.x session provider, Alembic migration framework (initially no claimed tables)
-- Redis and Celery bootstrap
-- Liveness/readiness endpoints, strict typing, automated smoke tests and CI
+- Python 3.13, uv with the repository lockfile, FastAPI, and Pydantic Settings.
+- SQLAlchemy 2.x sessions and Alembic migrations over API-owned metadata.
+- `uvse_audit_record`, `uvse_outbox`, and `uvse_idempotency_record` as persistence foundations.
+- Server-declared audience contracts and fail-closed authorization interfaces.
+- Typed organization hierarchy, separate memberships/admin assignments/platform grants,
+  Argon2id credentials, permanent first-admin reservation and opaque session storage.
+- Redis and Celery bootstrap, health endpoints, domain import checks, and CI.
+
+The mail dispatcher claims only email events, encrypts recoverable proofs and
+distinguishes local delivery from SMTP provider acceptance. Notification inboxes
+and final-delivery receipts remain future work. See [signup architecture](docs/architecture/invitation-signup.md)
+and the [publication/email runbook](docs/operations/invitation-signup.md).
+
+See [foundation storage operations](docs/operations/foundation-storage.md) for
+transaction ownership, replay limits, lease fencing, audit privileges and test isolation.
+See [organization/identity architecture](docs/architecture/organization-identity.md)
+and the [first-admin runbook](docs/operations/first-admin-bootstrap.md) for operator provisioning and the implemented continuation. Bootstrap itself creates
+pending records; only completed, proved onboarding activates them.
 
 ## Local development
 
 ```bash
-uv sync --group dev
+uv sync --locked --group dev
 cp .env.example .env
 # Update both POSTGRES_PASSWORD and DATABASE_URL in local .env.
 docker compose up -d
+uv run alembic upgrade head
 uv run uvicorn uvse_api.main:app --reload --reload-dir src/uvse_api
 ```
 
-- `GET /health/live` — process is running; **not** proof of database readiness
-- `GET /health/ready` — PostgreSQL and Redis reachable; returns HTTP 503 otherwise
-- `GET /api/v1/platform/domains` — planned module catalog, not business endpoints
-- `GET /docs` — generated OpenAPI documentation
+`DATABASE_URL` must point to this API's database. The example uses local PostgreSQL
+on port 5543 and Redis on port 6381. Alembic owns the reviewed tables declared
+in the [schema ownership manifest](src/uvse_api/infrastructure/database/ownership.json).
+Run migrations and autogeneration only against an API-owned database.
+
+The current HTTP surface is:
+
+- `GET /health/live` — process liveness.
+- `GET /health/ready` — PostgreSQL and Redis connectivity; HTTP 503 when unavailable.
+- `GET /api/v1/platform/domains` — planned domain catalog.
+- Invitation resolve/register, restricted resume/state/consent/email verification/logout,
+  current legal documents and scoped Admin invitation lifecycle/history routes under `/api/v1`.
+  See [exact contracts and restrictions](docs/architecture/invitation-signup.md#http-contracts).
+- Profile, KYC/private downloads/scoped review, authenticator/recovery/PIN, summary/confirmation,
+  bounded completion recovery, current business session, initial Client/Admin workspaces and
+  authorized organization creation. OpenAPI is the authoritative DTO/route contract.
+- `GET /docs`, `GET /redoc`, and `GET /openapi.json` — API documentation.
+
+## Verification
 
 ```bash
+uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src/
+uv run pyright
+uv run python scripts/check_architecture.py
 uv run pytest -q
+```
+
+The [development policy](AGENTS.md#python-modernization-and-deprecation-policy)
+keeps Python 3.13 typing, Pydantic v2 and SQLAlchemy 2.x conventions current.
+Ruff enables only explicitly selected preview rules (currently UP052), Pyright
+reports deprecated APIs as errors, and pytest treats deprecation/future warnings
+as errors. Strict mypy remains enabled. Sync the locked dev environment before
+using the repository's VS Code settings so editor and CI tools agree.
+
+Unit and runtime tests run without external services. PostgreSQL integration
+tests require `UVSE_TEST_DATABASE_URL` pointing to a disposable **localhost**
+database named `uvse_foundation_test`. The fixtures refuse other hosts and
+database names. CI supplies its own PostgreSQL 17 service and runs these tests
+alongside the unit suite.
+
+```bash
+UVSE_TEST_DATABASE_URL='postgresql+psycopg://uvse_test_admin:temporary-local-only@127.0.0.1:5544/uvse_foundation_test' uv run pytest -q -m postgres
+```
+
+The PostgreSQL suite exercises real migration and storage behavior. To check a
+local development database after applying migrations:
+
+```bash
 uv run alembic check
 ```
 
-Database migrations require `DATABASE_URL`. Create an Alembic revision only after introducing a FastAPI-owned model and explicitly importing it in `alembic/env.py`. **Never run experimental Alembic autogeneration against a Django-managed production database.**
+## Architecture and scaffolding
 
-The first local `uv sync` will produce `uv.lock`; commit a reviewed lockfile before making the migration foundation a production dependency.
+Use the [domain architecture](docs/architecture/domains.md),
+[target file map](docs/architecture/target-file-map.md), and
+[planned feature catalog](docs/architecture/planned-domains.json) to place new
+work. Audience and authorization boundaries are described in
+[API audiences](docs/architecture/api-audiences.md); migration ownership is
+described in [schema ownership](docs/migration/schema-ownership.md).
 
-## Repository boundaries
-
-- [Migration blueprint](docs/migration/blueprint.md)
-- [Domain architecture](docs/architecture/domains.md)
-- [Admin and Client web apps](https://github.com/miannilisso/uvse-web)
-- Mobile apps live in their dedicated client/admin workspace.
-
-The migration starts with low-risk read-only capability parity. Existing API contracts, authorization boundaries, and financial/audit records must be retained.
-
-## Phase 2 — Support category shadow-read pilot
-
-The [Django migration inventory](docs/migration/inventory.csv) maps the current repository's major business capabilities to target domains. The [Support category pilot](docs/migration/support-category-pilot.md) is a safe first read-only implementation exercise.
-
-- Source: `undugufcms/helpdesk/api/user.py`, Django JWT-protected `GET /api/helpdesk/categories`.
-- Internal FastAPI probe: `GET /internal/migration/support/categories` (hidden from OpenAPI).
-- **Disabled by default.** To test manually, use an anonymized **copy** of the Django database, a SELECT-only database role, a 32+ character internal key, and `SUPPORT_PILOT_ENABLED=true`. See the runbook for security and comparison instructions.
-- No IAM session migration or authorization parity is claimed; no Admin/Client app should call this probe. Django remains the exclusive owner of the legacy table and its migrations.
-
-The automated pilot tests use isolated SQLite fixtures, not production data. Final PR acceptance still requires local CI, actual PostgreSQL parity, and review of the security and cutover gates.
-
-## PostgreSQL shadow-read verification
-
-Phase 3 adds a JSON response comparator, strict public-field validation, isolated Postgres role-permission integration test and a GitHub Actions PostgreSQL test service.
+The [feature scaffolder](docs/architecture/scaffolding.md) previews files without
+activating routes, registering jobs, or creating migrations:
 
 ```bash
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src/
-uv run pytest -q
+uv run python scripts/scaffold_feature.py notifications templates --layers schemas,service,policies
+# Review the preview before adding --write.
 ```
 
-The optional PostgreSQL test only runs when `UVSE_PILOT_TEST_ADMIN_URL` explicitly points to a **localhost** database named `uvse_pilot_test`. In CI, that database is disposable and created by the PostgreSQL service. Local unit/route tests use disposable fixtures and require no external database. The pilot cannot be enabled in a production environment.
-
-For a real Django/FastAPI comparison, use an anonymized Django database copy and capture only authorized JSON responses, then compare without printing their contents:
-
-```bash
-uv run python scripts/compare_support_categories.py django_categories.json fastapi_categories.json
-```
-
-See [the Support pilot runbook](docs/migration/support-category-pilot.md). No public route, migration ownership or authorization cutover is approved yet.
-
-## Complete module and submodule architecture
-
-Before implementing additional IAM/Finance/Support code, use the [complete target directory and file map](docs/architecture/target-file-map.md), the [Django-to-domain ownership table](docs/architecture/legacy-to-domain-map.md), and the [design-only JSON feature catalog](docs/architecture/planned-domains.json). These are *planned* modules; they do not enable routes, create Alembic tables or claim migrated features. The existing guarded Support pilot remains a separate internal read-only adapter.
-
-## Architecture foundations — safety contracts and feature scaffolder
-
-- [Server-declared audiences and fail-closed authorization contracts](docs/architecture/api-audiences.md). These are typed interfaces; **no operational IAM provider exists**.
-- [Alembic table-ownership manifest and transfer gate](docs/migration/schema-ownership.md). The initial manifest owns zero Django tables.
-- [Preview-first module generator](docs/architecture/scaffolding.md) and static cross-domain import checker.
-
-```bash
-uv run python scripts/check_architecture.py
-uv run python scripts/scaffold_feature.py iam identities --layers schemas,service,policies
-# Only after reviewing the preview, explicitly add --write.
-uv run pytest -q
-```
-
-Scaffold generation never activates routes, registers background jobs, or creates a database migration. Check the draft PR and green local verification before integration. GitHub Actions is currently reporting startup failures before jobs execute; CI is not yet confirmed green.
-
-## IAM legacy-session compatibility checkpoint
-
-The first IAM migration checkpoint now includes a **disabled** Django session/audience
-verification layer. It does **not** implement a production token decoder, current
-membership/leadership eligibility lookup, login, token refresh or session writes.
-
-- `domains/iam/authentication/legacy_policy.py`: exact JTI + session, audience,
-  active state, MFA and account-deletion guards.
-- `domains/iam/authentication/legacy_routes.py`: frozen legacy audience map,
-  including specific MFA setup/deletion exceptions.
-- `domains/iam/authentication/session_reader.py`: read-only Django session lookup
-  with ambiguous/missing JTI denial.
-- `domains/iam/authentication/legacy_request.py`: HTTP bridge for legacy routes,
-  not registered in the application.
-- [IAM migration checkpoint and remaining gates](docs/migration/iam-session-adapter.md).
-
-```bash
-uv run pytest -q tests/test_legacy_auth_policy.py tests/test_legacy_routes.py
-uv run pytest -q tests/test_legacy_session_reader.py tests/test_legacy_request_adapter.py
-uv run python scripts/check_architecture.py
-```
-
-Use the tests as parity specifications, **not** evidence of completed production
-authentication. Django owns the session lifecycle and current eligibility until
-an explicitly tested migration and traffic cutover.
+Mobile reuses its existing UI/tokens and generated API contracts in a separate
+repository. Web Client/Admin parity remains Phase 7; no Django runtime is used.

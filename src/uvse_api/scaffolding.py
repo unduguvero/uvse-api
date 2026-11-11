@@ -38,9 +38,7 @@ def load_catalog(path: Path = CATALOG_PATH) -> dict[str, object]:
     return value
 
 
-def approved_feature(
-    catalog: dict[str, object], domain: str, feature: str
-) -> None:
+def approved_feature(catalog: dict[str, object], domain: str, feature: str) -> None:
     if not _SLUG_PATTERN.fullmatch(domain) or not _SLUG_PATTERN.fullmatch(feature):
         raise ValueError("Domain and feature must be lowercase Python identifiers")
     raw = catalog.get("domains")
@@ -51,8 +49,7 @@ def approved_feature(
             continue
         candidates = entry.get("features", [])
         if isinstance(candidates, list) and any(
-            isinstance(item, dict) and item.get("id") == feature
-            for item in candidates
+            isinstance(item, dict) and item.get("id") == feature for item in candidates
         ):
             return
     raise ValueError(f"Unknown planned feature: {domain}/{feature}")
@@ -89,16 +86,16 @@ def plan_feature(
     )
     files[feature_path / "README.md"] = (
         f"# {domain}/{feature}\n\n"
-        "Status: **planned / not migrated**. Django owns legacy writes and "
-        "migrations until formal handover.\n\n"
+        "Status: **planned / not implemented**. This independent FastAPI feature "
+        "owns its new persistence and migrations; historical runtime bridges are prohibited.\n\n"
         "Before activation: define authenticated audience, resource-scoped "
         "permissions, behavioral and denial tests, DB ownership, API contract "
-        "parity and rollback. No endpoint is automatically registered.\n"
+        "and recovery. No endpoint is automatically registered.\n"
     )
     for layer in layers:
         files[feature_path / f"{layer}.py"] = (
             f'"""Planned {domain}/{feature} {layer} layer.\n\n'
-            'Add implementation and tests before activating the feature.\n'
+            "Add implementation and tests before activating the feature.\n"
             '"""\n'
         )
     return files
@@ -108,9 +105,7 @@ def write_feature(files: dict[Path, str]) -> None:
     """Never overwrite existing files; reject collisions before any changes."""
     collisions = [path for path in files if path.exists()]
     if collisions:
-        raise FileExistsError(
-            "Refusing to overwrite: " + ", ".join(str(p) for p in collisions)
-        )
+        raise FileExistsError("Refusing to overwrite: " + ", ".join(str(p) for p in collisions))
     for path, content in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive mode provides an additional last-moment collision guard.

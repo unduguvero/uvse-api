@@ -77,7 +77,10 @@ def app_with_contract_routes() -> FastAPI:
 
 def test_default_has_no_authentication_provider() -> None:
     client = TestClient(app_with_contract_routes())
-    assert client.get("/admin", headers={"X-Role": "super-admin", "X-Audience": "admin"}).status_code == 503
+    assert (
+        client.get("/admin", headers={"X-Role": "super-admin", "X-Audience": "admin"}).status_code
+        == 503
+    )
     assert client.get("/support").status_code == 503
 
 
@@ -89,9 +92,7 @@ def test_missing_identity_is_denied() -> None:
 
 def test_expired_identity_is_denied() -> None:
     app = app_with_contract_routes()
-    app.state.authentication_backend = FakeAuthenticator(
-        actor(Audience.ADMIN, expired=True)
-    )
+    app.state.authentication_backend = FakeAuthenticator(actor(Audience.ADMIN, expired=True))
     assert TestClient(app).get("/admin").status_code == 401
 
 
@@ -126,3 +127,34 @@ def test_naive_expiry_is_rejected() -> None:
             audience=Audience.ADMIN,
             expires_at=datetime(2030, 1, 1),
         )
+
+
+@pytest.mark.parametrize("value", ["web", "onboarding"])
+def test_delivery_platform_and_restricted_purpose_are_not_identity_audiences(value: str) -> None:
+    with pytest.raises(ValueError):
+        Audience(value)
+
+
+def test_onboarding_session_cannot_access_business_audience_route() -> None:
+    from dataclasses import replace
+
+    from uvse_api.domains.iam.contracts import SessionPurpose
+
+    app = app_with_contract_routes()
+    app.state.authentication_backend = FakeAuthenticator(
+        replace(actor(Audience.ADMIN), purpose=SessionPurpose.ONBOARDING)
+    )
+    assert TestClient(app).get("/admin").status_code == 403
+
+
+def test_onboarding_cannot_pass_resource_permission_even_with_allowing_backend() -> None:
+    from dataclasses import replace
+
+    from uvse_api.domains.iam.contracts import SessionPurpose
+
+    app = app_with_contract_routes()
+    app.state.authentication_backend = FakeAuthenticator(
+        replace(actor(Audience.ADMIN), purpose=SessionPurpose.ONBOARDING)
+    )
+    app.state.authorization_backend = FakeAuthorizer(True)
+    assert TestClient(app).get("/support").status_code == 403

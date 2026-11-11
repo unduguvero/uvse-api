@@ -1,10 +1,34 @@
-"""Versioned API composition; no Django business routes are activated."""
+"""Versioned independent API composition; business capabilities are explicit."""
 
 from fastapi import APIRouter
 
+from uvse_api.api.journeys.audit import router as audit_router
+from uvse_api.api.journeys.authentication import router as authentication_router
+from uvse_api.api.journeys.community import router as community_router
+from uvse_api.api.journeys.completion import router as completion_router
+from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
+from uvse_api.api.journeys.kyc import router as kyc_router
+from uvse_api.api.journeys.notifications import router as notifications_router
+from uvse_api.api.journeys.router import router as journeys_router
+from uvse_api.api.journeys.security import router as security_router
+from uvse_api.api.journeys.sessions import router as sessions_router
+from uvse_api.api.journeys.workspace_switch import router as workspace_switch_router
+from uvse_api.api.journeys.workspaces import router as workspace_router
 from uvse_api.api.platform import router as platform_router
 from uvse_api.domains.registry import register_domain_routers
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(platform_router)
+api_router.include_router(journeys_router)
+api_router.include_router(security_router)
+api_router.include_router(kyc_router)
+api_router.include_router(completion_router)
+api_router.include_router(factor_recovery_router)
+api_router.include_router(authentication_router)
+api_router.include_router(sessions_router)
+api_router.include_router(workspace_router)
+api_router.include_router(workspace_switch_router)
+api_router.include_router(community_router)
+api_router.include_router(audit_router)
+api_router.include_router(notifications_router)
 register_domain_routers(api_router)

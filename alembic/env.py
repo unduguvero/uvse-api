@@ -1,9 +1,10 @@
 """Alembic only sees and compares formally owned FastAPI tables."""
 
-from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import Connection, create_engine, pool
 
+from alembic import context
 from uvse_api.core.config import get_settings
+from uvse_api.infrastructure.database import models  # noqa: F401
 from uvse_api.infrastructure.database.base import Base
 from uvse_api.infrastructure.database.ownership import (
     owned_table_names,
@@ -41,18 +42,26 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def migrate_connection(connection: Connection) -> None:
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_name=include_name,
+        compare_type=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
 def run_migrations_online() -> None:
+    supplied = context.config.attributes.get("connection")
+    if supplied is not None:
+        migrate_connection(supplied)
+        return
     engine = create_engine(database_url(), poolclass=pool.NullPool)
     try:
         with engine.connect() as connection:
-            context.configure(
-                connection=connection,
-                target_metadata=target_metadata,
-                include_name=include_name,
-                compare_type=True,
-            )
-            with context.begin_transaction():
-                context.run_migrations()
+            migrate_connection(connection)
     finally:
         engine.dispose()
 

@@ -1,7 +1,7 @@
 [project]
 name = "uvse-api"
 version = "0.1.0"
-description = "Modular FastAPI migration target for Undugu Vero Social Ecosystem"
+description = "Independent modular FastAPI backend for Undugu Vero Social Ecosystem"
 requires-python = ">=3.13"
 dependencies = [
   "fastapi>=0.128.2,<1",
@@ -12,11 +12,27 @@ dependencies = [
   "alembic>=1.13,<2",
   "redis>=5,<9",
   "celery[redis]>=5.6,<6",
-  "PyJWT>=2.10,<3",
+  "argon2-cffi>=25.1,<26",
+  "email-validator>=2.3,<3",
+  "cryptography>=49,<51",
+  "pyotp>=2.10,<3",
+  "pillow>=12,<14",
 ]
 
+[project.scripts]
+uvse-prune-rate-limits = "uvse_api.infrastructure.security.prune:main"
+uvse-dispatch-email = "uvse_api.domains.notifications.delivery.dispatch:main"
+uvse-publish-legal = "uvse_api.domains.compliance.publish_file:main"
+uvse-bootstrap-admin = "uvse_api.domains.iam.grants.bootstrap:main"
+
 [dependency-groups]
-dev = ["ruff>=0.15", "mypy>=1.15", "pytest>=8", "httpx>=0.27"]
+dev = [
+  "ruff>=0.17.3,<0.18",
+  "mypy>=1.15",
+  "pyright>=1.1.414,<1.2",
+  "pytest>=8",
+  "httpx2>=2.16,<3",
+]
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -28,9 +44,23 @@ packages = ["src/uvse_api"]
 [tool.ruff]
 target-version = "py313"
 line-length = 100
+required-version = ">=0.17.3,<0.18"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP"]
+extend-select = ["UP052"]
+preview = true
+explicit-preview-rules = true
+
+[tool.pyright]
+include = ["src", "alembic", "scripts", "tests"]
+extraPaths = ["src"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
+reportDeprecated = "error"
+deprecateTypingAliases = true
 
 [tool.mypy]
 python_version = "3.13"
@@ -43,3 +73,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["postgres: opt-in integration test using disposable local PostgreSQL"]
+filterwarnings = [
+  "error::DeprecationWarning",
+  "error::PendingDeprecationWarning",
+  "error::FutureWarning",
+  "error::starlette.exceptions.StarletteDeprecationWarning",
+]

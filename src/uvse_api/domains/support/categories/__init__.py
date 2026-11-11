@@ -1,1 +1,1 @@
-"""Legacy category read-only parity pilot."""
+"""Planned independent support category feature; no routes are enabled."""

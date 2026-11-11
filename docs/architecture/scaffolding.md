@@ -1,32 +1,26 @@
-# Safely scaffolding new UVSE API domains/features
+# Preview-first independent feature scaffolding
 
-The proposed domain/feature names are in `docs/architecture/planned-domains.json` (9 planned domains, 80 features). Actual runtime activation is managed separately in `src/uvse_api/domains/registry.py`.
-
-Preview a feature without creating anything:
+`docs/architecture/planned-domains.json` is design/scaffolding input. `src/uvse_api/domains/registry.py` controls actual runtime route activation. Neither entry nor generated skeleton means a capability works.
 
 ```sh
-uv run python scripts/scaffold_feature.py iam identities
+uv run python scripts/scaffold_feature.py notifications templates
 uv run python scripts/scaffold_feature.py finance wallets --layers schemas,service,repository
 ```
 
-The `--layers` options are: `router,schemas,models,service,repository,contracts,policies,events,handlers,tasks,workflows,rules,validators,exceptions`. Use `repository` (singular), not `repositories`.
+Available layers: `router,schemas,models,service,repository,contracts,policies,events,handlers,tasks,workflows,rules,validators,exceptions`. Use singular `repository`.
 
-Explicitly write only the requested empty source skeletons:
+After reviewing the preview, write selected new skeletons explicitly:
 
 ```sh
-uv run python scripts/scaffold_feature.py iam identities --layers schemas,service,policies --write
+uv run python scripts/scaffold_feature.py notifications templates --layers schemas,service,policies --write
 ```
 
-The generator:
-- Requires both the domain and feature to exist in the planned catalog and validates safe identifiers.
-- Defaults to **dry run**, refuses existing features and overwrites, and creates only selected layer files plus `__init__.py` and a feature README.
-- Never edits `domains/registry.py`, Alembic metadata, API routers, provider credentials, or another domain's business rules.
-- Does **not** claim that any generated feature is implemented or secure. Add real tests, policies, model ownership and routes before activation.
+The generator validates catalog membership and safe identifiers, refuses existing features/overwrites, and creates only selected files plus package/README files. It does not activate routes, claim tables, register tasks or configure providers. All new persistence and contracts must follow [ADR 001](decisions-independent-platform.md); Django handovers, compatibility routes and gateway fallbacks are prohibited.
 
-Import boundaries can be checked independently:
+Before activation implement authenticated audience/purpose and actual resource scope, authoritative persistence, public contracts and meaningful denial/concurrency/failure tests. Review owned migrations on disposable PostgreSQL. Add only features needed for the current increment.
 
 ```sh
 uv run python scripts/check_architecture.py
 ```
 
-Cross-domain imports of internal services/models/repositories are prohibited; consumers should import `domains.<other>.contracts` only. Direct `django` or `ninja` imports are rejected under `src/uvse_api`. The guard is static and does not replace review of dynamic imports, external service usage, or architectural contracts.
+Cross-domain imports use `domains.<other>.contracts`, never private services/models/repositories. Static guards supplement source/runtime tests and do not prove arbitrary dynamic imports, raw SQL or HTTP fallback absence by themselves.
