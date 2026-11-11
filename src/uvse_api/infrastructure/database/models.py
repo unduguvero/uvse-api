@@ -23,6 +23,7 @@ from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily, RefreshT
 from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
 from uvse_api.infrastructure.outbox.models import OutboxEvent
@@ -54,6 +55,7 @@ __all__ = [
     "RegistrationReceipt",
     "EmailVerificationChallenge",
     "EmailDelivery",
+    "NotificationInboxItem",
     "RateLimitBucket",
     "AuditRecord",
     "BootstrapReservation",

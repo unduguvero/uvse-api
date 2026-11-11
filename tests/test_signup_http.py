@@ -1515,6 +1515,117 @@ def test_scoped_audit_reader_returns_only_safe_exact_scope_records(
     )
 
 
+def test_admin_notification_inbox_is_owned_by_the_current_business_actor(setup: Setup) -> None:
+    response = setup.client.get("/api/v1/admin/notifications?limit=25", headers=setup.admin_headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"audience": "admin", "unread_count": 0, "items": []}
+
+
+def test_notification_inbox_isolated_by_identity_and_audience(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.iam.contracts import Audience
+    from uvse_api.domains.iam.identities.service import create_identity
+    from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
+    from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+
+    other_email = "another-admin@example.com"
+    with Session(pg_engine) as session, session.begin():
+        own_id = session.scalar(select(Identity.id).where(Identity.email == "admin@example.com"))
+        assert own_id is not None
+        other = create_identity(session, email=other_email, request_id=uuid4())
+        queue = SqlEmailQueue(session, setup.crypto)
+        queue.enqueue_notice(
+            recipient="admin@example.com",
+            notice_kind="wallet_pin.changed",
+            resource_type="identity",
+            resource_id=own_id,
+            audience=Audience.ADMIN,
+            request_id=uuid4(),
+        )
+        queue.enqueue_notice(
+            recipient="admin@example.com",
+            notice_kind="mfa.verified",
+            resource_type="identity",
+            resource_id=own_id,
+            audience=Audience.ADMIN,
+            request_id=uuid4(),
+        )
+        queue.enqueue_notice(
+            recipient="admin@example.com",
+            notice_kind="sessions.signed_in",
+            resource_type="identity",
+            resource_id=own_id,
+            audience=Audience.CLIENT,
+            request_id=uuid4(),
+        )
+        queue.enqueue_notice(
+            recipient=other_email,
+            notice_kind="mfa.verified",
+            resource_type="identity",
+            resource_id=other.id,
+            audience=Audience.ADMIN,
+            request_id=uuid4(),
+        )
+        other_notice = session.scalar(
+            select(NotificationInboxItem.id).where(NotificationInboxItem.recipient_id == other.id)
+        )
+        assert other_notice is not None
+        own_admin_notice = session.scalar(
+            select(NotificationInboxItem.id).where(
+                NotificationInboxItem.recipient_id == own_id,
+                NotificationInboxItem.audience == Audience.ADMIN.value,
+                NotificationInboxItem.notice_kind == "wallet_pin.changed",
+            )
+        )
+        client_notice = session.scalar(
+            select(NotificationInboxItem.id).where(
+                NotificationInboxItem.recipient_id == own_id,
+                NotificationInboxItem.audience == Audience.CLIENT.value,
+            )
+        )
+        assert own_admin_notice is not None and client_notice is not None
+
+    response = setup.client.get("/api/v1/admin/notifications?limit=1", headers=setup.admin_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["audience"] == "admin"
+    assert response.json()["unread_count"] == 2
+    assert len(response.json()["items"]) == 1
+
+    own_read = setup.client.post(
+        f"/api/v1/admin/notifications/{own_admin_notice}/read", headers=setup.admin_headers
+    )
+    assert own_read.status_code == 200, own_read.text
+    repeated_read = setup.client.post(
+        f"/api/v1/admin/notifications/{own_admin_notice}/read", headers=setup.admin_headers
+    )
+    assert repeated_read.json()["read_at"] == own_read.json()["read_at"]
+    assert (
+        setup.client.post(
+            f"/api/v1/admin/notifications/{other_notice}/read", headers=setup.admin_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        setup.client.post(
+            f"/api/v1/admin/notifications/{client_notice}/read", headers=setup.admin_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        setup.client.get("/api/v1/client/notifications", headers=setup.admin_headers).status_code
+        == 401
+    )
+    marked_all = setup.client.post(
+        "/api/v1/admin/notifications/read-all", headers=setup.admin_headers
+    )
+    assert marked_all.status_code == 200, marked_all.text
+    assert marked_all.json() == {"updated_count": 1}
+    final = setup.client.get("/api/v1/admin/notifications", headers=setup.admin_headers)
+    assert final.json()["unread_count"] == 0
+
+
 def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_review(
     setup: Setup, pg_engine: Engine
 ) -> None:

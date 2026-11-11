@@ -62,6 +62,7 @@ def test_downgrade_refuses_to_discard_existing_replay_lineage(
     administrator, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
         _, _, family = attached(session, administrator, ids)
+        session.execute(text("DELETE FROM uvse_notification_inbox"))
     with pg_engine.begin() as connection:
         config = migration_config()
         config.attributes["connection"] = connection
@@ -107,6 +108,7 @@ def test_downgrade_waits_for_concurrent_attachment_and_preserves_committed_linea
         transaction = writer.begin()
         try:
             _, _, family = attached(writer, administrator, ids)
+            writer.execute(text("DELETE FROM uvse_notification_inbox"))
             with ThreadPoolExecutor(max_workers=1) as executor:
                 pending = executor.submit(downgrade)
                 try:
@@ -143,7 +145,7 @@ def test_downgrade_waits_for_concurrent_attachment_and_preserves_committed_linea
         assert connection.scalar(text("SELECT count(*) FROM uvse_refresh_token")) == 1
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0013_refresh_families"
+            == "0014_notification_inbox"
         )
 
 
@@ -154,6 +156,7 @@ def test_downgrade_refuses_snapshot_isolation_without_discarding_evidence(
     administrator, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
         _, _, family = attached(session, administrator, ids)
+        session.execute(text("DELETE FROM uvse_notification_inbox"))
     with pg_engine.connect().execution_options(isolation_level=isolation) as connection:
         with connection.begin():
             config = migration_config()

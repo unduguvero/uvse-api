@@ -14,6 +14,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.security.proofs import ProofProtector
@@ -161,6 +162,15 @@ class SqlEmailQueue:
             event_type="email.deliver",
             resource_type="email_delivery",
             resource_id=delivery_id,
+        )
+        self.session.add(
+            NotificationInboxItem(
+                recipient_id=resource_id,
+                audit_record_id=audit.id,
+                audience=audience.value,
+                notice_kind=notice_kind,
+                created_at=clock,
+            )
         )
         self.session.add(
             EmailDelivery(

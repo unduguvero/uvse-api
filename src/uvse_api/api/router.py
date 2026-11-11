@@ -6,6 +6,7 @@ from uvse_api.api.journeys.audit import router as audit_router
 from uvse_api.api.journeys.authentication import router as authentication_router
 from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.kyc import router as kyc_router
+from uvse_api.api.journeys.notifications import router as notifications_router
 from uvse_api.api.journeys.router import router as journeys_router
 from uvse_api.api.journeys.security import router as security_router
 from uvse_api.api.journeys.sessions import router as sessions_router
@@ -23,4 +24,5 @@ api_router.include_router(authentication_router)
 api_router.include_router(sessions_router)
 api_router.include_router(workspace_router)
 api_router.include_router(audit_router)
+api_router.include_router(notifications_router)
 register_domain_routers(api_router)

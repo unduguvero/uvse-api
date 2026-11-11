@@ -37,7 +37,8 @@
     "uvse_completion_session_issuance",
     "uvse_login_challenge",
     "uvse_refresh_family",
-    "uvse_refresh_token"
+    "uvse_refresh_token",
+    "uvse_notification_inbox"
   ],
   "notes": "Independent PostgreSQL only. Historical table mappings and handoffs are unsupported."
 }
