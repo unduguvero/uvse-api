@@ -143,3 +143,48 @@ class Membership(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(default=1, server_default="1")
+
+
+class GroupPlacementRequest(Base):
+    """A direct CBO member's request to join one of its Groups."""
+
+    __tablename__ = "uvse_group_placement_request"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["membership_id", "user_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["group_id", "cbo_id"],
+            ["uvse_organization.id", "uvse_organization.parent_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("state IN ('pending','approved','rejected','cancelled')", name="state"),
+        CheckConstraint(
+            "(state = 'pending' AND decided_at IS NULL AND decided_by IS NULL) OR "
+            "(state IN ('approved','rejected','cancelled') AND decided_at IS NOT NULL AND decided_by IS NOT NULL)",
+            name="decision",
+        ),
+        CheckConstraint("version > 0", name="version"),
+        Index(
+            "uq_group_placement_request_pending_membership",
+            "membership_id",
+            unique=True,
+            postgresql_where=text("state = 'pending'"),
+        ),
+        Index("ix_group_placement_request_group_state_id", "group_id", "state", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    membership_id: Mapped[UUID]
+    user_id: Mapped[UUID]
+    group_id: Mapped[UUID]
+    cbo_id: Mapped[UUID]
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decided_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )

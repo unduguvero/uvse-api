@@ -90,6 +90,7 @@ class ClientInvitationResponse:
     state: str
     revision: int
     membership_state: str | None
+    placement_state: str | None = None
 
 
 def _digest(proof: str) -> str:
@@ -309,6 +310,7 @@ class InvitationService:
             if type(expected_revision) is not int or expected_revision != row.revision:
                 raise ValueError("invitation_revision_conflict")
             membership_state: str | None = None
+            placement_state: str | None = None
             with self.session.begin_nested():
                 self.email_queue.cancel_email(
                     resource_type="invitation", resource_id=row.id, request_id=request_id
@@ -339,6 +341,7 @@ class InvitationService:
                     finally:
                         self._authorized_client_placements.pop(row.id, None)
                     membership_state = placement.state
+                    placement_state = placement.placement_state
                     row.state = "accepted"
                     row.accepted_by = actor.user_id
                     row.accepted_at = clock
@@ -352,7 +355,9 @@ class InvitationService:
                     else "invitation.accepted",
                     request_id=request_id,
                 )
-            return ClientInvitationResponse(row.id, row.state, row.revision, membership_state)
+            return ClientInvitationResponse(
+                row.id, row.state, row.revision, membership_state, placement_state
+            )
 
     def _issuer_allowed(self, row: Invitation) -> bool:
         identity = self.session.scalar(

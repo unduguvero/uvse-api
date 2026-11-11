@@ -30,7 +30,12 @@ from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    GroupPlacementRequest,
+    Membership,
+    Organization,
+)
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
@@ -73,6 +78,7 @@ __all__ = [
     "IdentitySession",
     "IdempotencyRecord",
     "Membership",
+    "GroupPlacementRequest",
     "Organization",
     "OutboxEvent",
     "PasswordCredential",

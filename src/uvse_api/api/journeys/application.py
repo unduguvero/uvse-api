@@ -617,6 +617,7 @@ class Workflow:
                     "state": result.state,
                     "revision": result.revision,
                     "membership_state": result.membership_state,
+                    "placement_state": result.placement_state,
                 },
             )
 

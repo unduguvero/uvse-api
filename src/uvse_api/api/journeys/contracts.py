@@ -210,6 +210,7 @@ class ClientInvitationResponse(Contract):
     state: Literal["accepted", "declined"]
     revision: Annotated[int, Field(ge=2)]
     membership_state: Literal["active", "pending"] | None
+    placement_state: Literal["pending_review"] | None = None
 
 
 class ErrorDetail(Contract):

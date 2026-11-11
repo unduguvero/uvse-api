@@ -15,7 +15,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import GroupPlacementRequest, Membership
 
 
 def insert_member_invitation(
@@ -97,7 +97,7 @@ def test_client_inbox_only_lists_addressed_pending_invitations_without_private_f
     assert next_page.json()["next_cursor"] is None
 
 
-def test_client_accepts_exact_group_invite_and_retry_is_idempotent(setup: Setup, pg_engine) -> None:
+def test_existing_member_group_invite_acceptance_is_idempotent(setup: Setup, pg_engine) -> None:
     headers = client_business_headers(setup, pg_engine)
     with Session(pg_engine) as session, session.begin():
         invitation_id = insert_member_invitation(session, setup=setup)
@@ -119,6 +119,7 @@ def test_client_accepts_exact_group_invite_and_retry_is_idempotent(setup: Setup,
     assert retry.status_code == 200 and retry.json() == first.json()
     assert first.json()["state"] == "accepted"
     assert first.json()["membership_state"] == "active"
+    assert first.json()["placement_state"] == "pending_review"
     with Session(pg_engine) as session:
         invitation = session.get(Invitation, invitation_id)
         assert invitation is not None
@@ -129,16 +130,61 @@ def test_client_accepts_exact_group_invite_and_retry_is_idempotent(setup: Setup,
             )
         ).one()
         assert invitation.state == "accepted" and invitation.revision == 2
-        assert membership.group_id == setup.group_id and membership.state == "active"
+        assert membership.group_id is None and membership.state == "active"
+        placement = session.scalars(
+            select(GroupPlacementRequest).where(
+                GroupPlacementRequest.membership_id == membership.id
+            )
+        ).one()
+        assert placement.group_id == setup.group_id and placement.state == "pending"
         actions = set(
             session.scalars(
                 select(AuditRecord.action).where(
                     AuditRecord.actor_id == invitation.accepted_by,
-                    AuditRecord.action.in_(("invitation.accepted", "invitation.placement_created")),
+                    AuditRecord.action.in_(
+                        ("invitation.accepted", "invitation.group_placement_requested")
+                    ),
                 )
             )
         )
-        assert actions == {"invitation.accepted", "invitation.placement_created"}
+        assert actions == {"invitation.accepted", "invitation.group_placement_requested"}
+
+
+def test_existing_direct_cbo_member_group_invite_waits_for_group_review(
+    setup: Setup, pg_engine
+) -> None:
+    headers = client_business_headers(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        invitation_id = insert_member_invitation(session, setup=setup)
+
+    accepted = setup.client.post(
+        f"/api/v1/client/invitations/{invitation_id}/respond",
+        headers={**headers, "Idempotency-Key": "existing-group-placement-key-01"},
+        json={"action": "accept", "expected_revision": 1},
+    )
+
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["membership_state"] == "active"
+    assert accepted.json()["placement_state"] == "pending_review"
+    with Session(pg_engine) as session:
+        identity = session.scalars(
+            select(Identity).where(Identity.email == "new@example.com")
+        ).one()
+        membership = session.scalars(
+            select(Membership).where(
+                Membership.user_id == identity.id,
+                Membership.cbo_id == setup.cbo_id,
+            )
+        ).one()
+        assert membership.state == "active"
+        assert membership.group_id is None
+        placement = session.scalars(
+            select(GroupPlacementRequest).where(
+                GroupPlacementRequest.membership_id == membership.id
+            )
+        ).one()
+        assert placement.group_id == setup.group_id
+        assert placement.state == "pending" and placement.version == 1
 
 
 def test_client_cannot_respond_to_an_invitation_addressed_to_another_email(

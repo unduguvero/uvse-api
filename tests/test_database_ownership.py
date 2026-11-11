@@ -23,6 +23,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_organization",
             "uvse_admin_assignment",
             "uvse_membership",
+            "uvse_group_placement_request",
             "uvse_session",
             "uvse_legal_document",
             "uvse_current_legal",

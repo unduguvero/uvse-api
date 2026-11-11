@@ -14,7 +14,12 @@ from test_signup_http import setup as setup
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    GroupPlacementRequest,
+    Membership,
+    Organization,
+)
 
 
 def client_business_headers(setup: Setup, engine) -> dict[str, str]:
@@ -514,13 +519,19 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
             security_version=1,
             activated_at=now,
         )
+        direct_person = Identity(
+            email="direct-placement-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
         member = Identity(
             email="group-leader@example.com",
             status="active",
             security_version=1,
             activated_at=now,
         )
-        session.add_all([person, member])
+        session.add_all([person, direct_person, member])
         session.flush()
         pending = Membership(
             user_id=person.id,
@@ -531,6 +542,36 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
             starts_at=now,
         )
         session.add(pending)
+        direct_member = Membership(
+            user_id=direct_person.id,
+            cbo_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(direct_member)
+        session.flush()
+        placement_request = GroupPlacementRequest(
+            membership_id=direct_member.id,
+            user_id=direct_person.id,
+            group_id=setup.group_id,
+            cbo_id=setup.cbo_id,
+        )
+        session.add(placement_request)
+        leader_membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(leader_membership)
+        session.flush()
+        self_request = GroupPlacementRequest(
+            membership_id=leader_membership.id,
+            user_id=member.id,
+            group_id=setup.group_id,
+            cbo_id=setup.cbo_id,
+        )
+        session.add(self_request)
         assignment = AdminAssignment(
             user_id=member.id,
             organization_id=setup.group_id,
@@ -571,6 +612,8 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
             UUID(int=17),
         )
         membership_id = pending.id
+        placement_request_id = placement_request.id
+        self_request_id = self_request.id
 
     headers = {"Authorization": f"Bearer {token}"}
     group_queue = setup.client.get(
@@ -585,6 +628,10 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
     )
     assert group_queue.status_code == 200, group_queue.text
     assert group_queue.json()["memberships"][0]["decision_type"] == "group_placement"
+    assert {item["request_id"] for item in group_queue.json()["placement_requests"]} == {
+        str(placement_request_id),
+        str(self_request_id),
+    }
     assert cbo_queue.status_code == 403
 
     decision = setup.client.post(
@@ -594,3 +641,80 @@ def test_group_leader_can_decide_only_pending_group_placements(setup: Setup, pg_
     )
     assert decision.status_code == 200, decision.text
     assert decision.json()["state"] == "active"
+
+    placement_decision_path = (
+        f"/api/v1/admin/community/placement-requests/{placement_request_id}/decision"
+    )
+    placement_headers = {
+        **headers,
+        "Idempotency-Key": "group-placement-request-approve-01",
+    }
+    placement_body = {"decision": "approve", "expected_version": 1}
+    self_decision = setup.client.post(
+        f"/api/v1/admin/community/placement-requests/{self_request_id}/decision",
+        headers={**headers, "Idempotency-Key": "group-placement-self-review-01"},
+        json=placement_body,
+    )
+    assert self_decision.status_code == 403
+    placement_decision = setup.client.post(
+        placement_decision_path, headers=placement_headers, json=placement_body
+    )
+    placement_replay = setup.client.post(
+        placement_decision_path, headers=placement_headers, json=placement_body
+    )
+    assert placement_decision.status_code == 200, placement_decision.text
+    assert placement_decision.json() == placement_replay.json()
+    assert placement_decision.json()["request_state"] == "approved"
+    assert placement_decision.json()["membership_state"] == "active"
+    with Session(pg_engine) as session:
+        approved_membership = session.get(Membership, placement_decision.json()["membership_id"])
+        approved_request = session.get(GroupPlacementRequest, placement_request_id)
+        assert approved_membership is not None and approved_membership.group_id == setup.group_id
+        assert approved_request is not None
+        assert approved_request.decided_by is not None and approved_request.version == 2
+
+
+def test_ending_direct_membership_cancels_open_group_placement_requests(
+    setup: Setup, pg_engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        person = Identity(
+            email="cancel-placement-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(person)
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        placement_request = GroupPlacementRequest(
+            membership_id=membership.id,
+            user_id=person.id,
+            group_id=setup.group_id,
+            cbo_id=setup.cbo_id,
+        )
+        session.add(placement_request)
+        session.flush()
+        membership_id = membership.id
+        placement_request_id = placement_request.id
+
+    response = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/end",
+        headers={**setup.admin_headers, "Idempotency-Key": "cancel-open-placement-request-01"},
+        json={"expected_version": 1},
+    )
+
+    assert response.status_code == 200, response.text
+    with Session(pg_engine) as session:
+        placement_request = session.get(GroupPlacementRequest, placement_request_id)
+        assert placement_request is not None
+        assert placement_request.state == "cancelled"
+        assert placement_request.decided_by is not None and placement_request.version == 2

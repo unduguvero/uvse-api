@@ -17,11 +17,18 @@ from uvse_api.domains.iam.contracts import Audience, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.organizations.contracts import OrganizationKind
-from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    GroupPlacementRequest,
+    Membership,
+    Organization,
+)
 from uvse_api.domains.organizations.service import (
     AssignmentRevisionConflict,
+    GroupPlacementRevisionConflict,
     MembershipRevisionConflict,
     _clock,
+    decide_group_placement_request,
     decide_pending_membership,
     revoke_assignment,
     revoke_membership,
@@ -158,6 +165,27 @@ class AdminApprovalsResponse(Contract):
     organization_id: UUID
     memberships: list[AdminApprovalView]
     next_cursor: UUID | None
+    placement_requests: list["AdminGroupPlacementRequestView"] = Field(default_factory=list)
+    next_placement_request_cursor: UUID | None = None
+
+
+class AdminGroupPlacementRequestView(Contract):
+    request_id: UUID
+    membership_id: UUID
+    display_name: str
+    organization_id: UUID
+    organization_name: str
+    state: Literal["pending"]
+    version: int
+    created_at: datetime
+
+
+class AdminGroupPlacementDecisionView(Contract):
+    request_id: UUID
+    request_state: Literal["approved", "rejected"]
+    membership_id: UUID
+    membership_state: Literal["active"]
+    version: int
 
 
 class MembershipDecisionRequest(Contract):
@@ -890,6 +918,7 @@ def admin_membership_approvals(
     request: Request,
     organization_id: UUID,
     cursor: UUID | None = None,
+    placement_cursor: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> AdminApprovalsResponse | JSONResponse:
     def run(session: Session) -> AdminApprovalsResponse | JSONResponse:
@@ -978,13 +1007,159 @@ def admin_membership_approvals(
                 or final.organization_id != selected.organization_id
             ):
                 raise PermissionError("community_approvals_denied")
+            placement_requests: list[AdminGroupPlacementRequestView] = []
+            next_placement_request_cursor = None
+            if scope.kind is OrganizationKind.GROUP:
+                request_statement = (
+                    select(GroupPlacementRequest, Profile, Organization.name)
+                    .outerjoin(Profile, Profile.user_id == GroupPlacementRequest.user_id)
+                    .join(Organization, Organization.id == GroupPlacementRequest.group_id)
+                    .where(
+                        GroupPlacementRequest.group_id == organization_id,
+                        GroupPlacementRequest.state == "pending",
+                    )
+                    .order_by(GroupPlacementRequest.id)
+                    .limit(limit + 1)
+                    .with_for_update(read=True, of=GroupPlacementRequest)
+                    .execution_options(populate_existing=True)
+                )
+                if placement_cursor is not None:
+                    cursor_exists = session.scalar(
+                        select(GroupPlacementRequest.id).where(
+                            GroupPlacementRequest.id == placement_cursor,
+                            GroupPlacementRequest.group_id == organization_id,
+                        )
+                    )
+                    if cursor_exists is None:
+                        raise JourneyError("community_cursor_invalid", 422)
+                    request_statement = request_statement.where(
+                        GroupPlacementRequest.id > placement_cursor
+                    )
+                request_rows = list(session.execute(request_statement))
+                placement_requests = [
+                    AdminGroupPlacementRequestView(
+                        request_id=placement.id,
+                        membership_id=placement.membership_id,
+                        display_name=(
+                            " ".join(
+                                part
+                                for part in (
+                                    profile.first_name if profile else None,
+                                    profile.middle_name if profile else None,
+                                    profile.last_name if profile else None,
+                                )
+                                if part
+                            ).strip()
+                            or "Member"
+                        ),
+                        organization_id=organization_id,
+                        organization_name=organization_name,
+                        state="pending",
+                        version=placement.version,
+                        created_at=placement.created_at,
+                    )
+                    for placement, profile, organization_name in request_rows[:limit]
+                ]
+                if len(request_rows) > limit:
+                    next_placement_request_cursor = placement_requests[-1].request_id
             return AdminApprovalsResponse(
                 organization_id=organization_id,
                 memberships=items,
                 next_cursor=items[-1].membership_id if len(rows) > limit else None,
+                placement_requests=placement_requests,
+                next_placement_request_cursor=next_placement_request_cursor,
             )
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/placement-requests/{placement_request_id}/decision",
+    response_model=AdminGroupPlacementDecisionView,
+    responses={409: {"model": ErrorResponse}},
+)
+def decide_group_placement(
+    placement_request_id: UUID,
+    body: MembershipDecisionRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminGroupPlacementDecisionView | JSONResponse:
+    def run(session: Session) -> AdminGroupPlacementDecisionView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_group_placement_decision", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+
+        def decide() -> AdminGroupPlacementDecisionView:
+            target = session.scalar(
+                select(GroupPlacementRequest)
+                .where(GroupPlacementRequest.id == placement_request_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            target_scope = (
+                workflow.organizations.scope(target.group_id, lock=True)
+                if target is not None
+                else None
+            )
+            if (
+                target is None
+                or target_scope is None
+                or target_scope.kind is not OrganizationKind.GROUP
+                or not workflow.authorizer.authorize(
+                    actor,
+                    "placements.review",
+                    ResourceScope(
+                        "group_placement_request",
+                        resource_id=placement_request_id,
+                        organization_id=target_scope.organization_id,
+                        tenant_id=target_scope.foundation_id,
+                    ),
+                )
+            ):
+                raise PermissionError("community_approvals_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = decide_group_placement_request(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        placement_request_id=placement_request_id,
+                        expected_version=body.expected_version,
+                        decision=body.decision,
+                    )
+                except GroupPlacementRevisionConflict as error:
+                    raise JourneyError("membership_revision_conflict", 409) from error
+                membership = session.get(Membership, row.membership_id)
+                if membership is None:
+                    raise JourneyError("membership_decision_unavailable", 409)
+                view = AdminGroupPlacementDecisionView(
+                    request_id=row.id,
+                    request_state="approved" if body.decision == "approve" else "rejected",
+                    membership_id=membership.id,
+                    membership_state="active",
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="memberships.group_placement_decision",
+                key=idempotency_key,
+                payload={
+                    "placement_request_id": str(placement_request_id),
+                    **body.model_dump(mode="json"),
+                },
+                command=mutate,
+            )
+            return AdminGroupPlacementDecisionView.model_validate(stored.body)
+
+        return command(request, session, decide)
 
     return execute(request, run)
 

@@ -153,6 +153,7 @@ class PlacementSnapshot:
     placement_type: str
     organization_id: UUID
     state: str = "pending"
+    placement_state: str | None = None
 
 
 class InvitationPlacementAuthority(Protocol):

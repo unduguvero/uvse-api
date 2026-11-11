@@ -16,11 +16,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys import application, transport
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
 from uvse_api.domains.iam.grants.bootstrap import bootstrap_first_admin
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.organizations.models import GroupPlacementRequest, Membership, Organization
+from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.security.proofs import ProofProtector
 from uvse_api.main import create_app
 
@@ -317,6 +320,80 @@ def _invite(
     return _mail_secret(engine, protector, UUID(_text(invitation, "id")))
 
 
+def _ensure_pending_hermes_group_placement(engine) -> None:
+    """Keep one repeatable review item for native Group Leader verification."""
+    with Session(engine) as session, session.begin():
+        membership = session.scalar(
+            select(Membership)
+            .join(Identity, Identity.id == Membership.user_id)
+            .where(
+                Identity.email == "hermes.member@example.com",
+                Membership.state == "active",
+            )
+            .with_for_update()
+        )
+        group = session.scalar(
+            select(Organization).where(
+                Organization.kind == "group", Organization.name == "Ithaca Group"
+            )
+        )
+        if membership is None or group is None or group.parent_id != membership.cbo_id:
+            raise RuntimeError("e2e_hermes_group_placement_fixture_unavailable")
+        if membership.group_id == group.id:
+            approved = session.scalar(
+                select(GroupPlacementRequest.id).where(
+                    GroupPlacementRequest.membership_id == membership.id,
+                    GroupPlacementRequest.group_id == group.id,
+                    GroupPlacementRequest.state == "approved",
+                )
+            )
+            if approved is None:
+                raise RuntimeError("e2e_hermes_group_placement_history_missing")
+            return
+        if membership.group_id is not None:
+            raise RuntimeError("e2e_hermes_group_placement_fixture_scope_conflict")
+        existing = session.scalar(
+            select(GroupPlacementRequest)
+            .where(
+                GroupPlacementRequest.membership_id == membership.id,
+                GroupPlacementRequest.state == "pending",
+            )
+            .with_for_update()
+        )
+        if existing is not None:
+            if existing.group_id != group.id:
+                raise RuntimeError("e2e_hermes_group_placement_fixture_scope_conflict")
+            return
+        placement = GroupPlacementRequest(
+            membership_id=membership.id,
+            user_id=membership.user_id,
+            group_id=group.id,
+            cbo_id=membership.cbo_id,
+        )
+        session.add(placement)
+        session.flush()
+        request_id = uuid4()
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=membership.user_id,
+            action="e2e.group_placement_request_seeded",
+            resource_type="group_placement_request",
+            resource_id=placement.id,
+            scope_id=group.id,
+            request_id=request_id,
+            outcome="success",
+            details={"state": "pending", "version": placement.version},
+        )
+        enqueue(
+            session,
+            audit=audit,
+            event_type="e2e.group_placement_request_seeded",
+            resource_type="group_placement_request",
+            resource_id=placement.id,
+        )
+
+
 def main() -> None:
     _require_local_database()
     if not os.environ.get("PROOF_ENCRYPTION_KEY") or not os.environ.get("PROOF_INTEGRITY_KEY"):
@@ -331,9 +408,8 @@ def main() -> None:
                 select(func.count()).select_from(Identity).where(Identity.status == "active")
             )
         if active_count == len(ACCOUNTS) + 1 and len(saved["accounts"]) == len(ACCOUNTS) + 1:
-            print(
-                "Greek-themed E2E accounts already exist; database and credentials are unchanged."
-            )
+            _ensure_pending_hermes_group_placement(transport.get_engine())
+            print("Greek-themed E2E accounts exist; reusable Group placement review data is ready.")
             return
         raise SystemExit("E2E seed state is partial; inspect the local DB and scripts/e2e/.state/.")
 
@@ -403,6 +479,7 @@ def main() -> None:
                     "totp_secret": secret,
                 }
             )
+        _ensure_pending_hermes_group_placement(engine)
         credentials = {"password": password, "accounts": result}
         ACCOUNTS_PATH.write_text(json.dumps(credentials, indent=2) + "\n")
         ACCOUNTS_PATH.chmod(0o600)

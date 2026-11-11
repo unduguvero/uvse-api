@@ -31,7 +31,12 @@ from uvse_api.domains.organizations.contracts import (
     PlacementSnapshot,
     ScopedRole,
 )
-from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    GroupPlacementRequest,
+    Membership,
+    Organization,
+)
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -75,6 +80,10 @@ class AssignmentRevisionConflict(ValueError):
 
 class MembershipRevisionConflict(ValueError):
     """The caller's membership revision is stale."""
+
+
+class GroupPlacementRevisionConflict(ValueError):
+    """The caller's Group placement request revision is stale."""
 
 
 def _aware(now: datetime) -> datetime:
@@ -700,6 +709,38 @@ def revoke_membership(
         raise MembershipRevisionConflict("membership_revision_conflict")
     if row.state != "revoked":
         clock = _clock(session)  # Sample before changing state: queries may autoflush.
+        requests = session.scalars(
+            select(GroupPlacementRequest)
+            .where(
+                GroupPlacementRequest.membership_id == row.id,
+                GroupPlacementRequest.state == "pending",
+            )
+            .with_for_update()
+        ).all()
+        for placement_request in requests:
+            placement_request.state = "cancelled"
+            placement_request.decided_at = clock
+            placement_request.decided_by = actor.user_id
+            placement_request.version += 1
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="group_placement_request.cancelled",
+                resource_type="group_placement_request",
+                resource_id=placement_request.id,
+                scope_id=placement_request.group_id,
+                request_id=request_id,
+                outcome="success",
+                details={"state": "cancelled", "version": placement_request.version},
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type="group_placement_request.cancelled",
+                resource_type="group_placement_request",
+                resource_id=placement_request.id,
+            )
         row.state = "revoked"
         row.revoked_at = clock
         row.version += 1
@@ -772,6 +813,88 @@ def decide_pending_membership(
         scope_id=scope.organization_id,
         state=row.state,
         version=row.version,
+    )
+    return row
+
+
+def decide_group_placement_request(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    placement_request_id: UUID,
+    expected_version: int,
+    decision: str,
+) -> GroupPlacementRequest:
+    """Review a direct CBO member's request to join a Group."""
+    require_transaction(session)
+    if decision not in {"approve", "reject"}:
+        raise OrganizationInvalid("membership_decision_invalid")
+    row = session.scalar(
+        select(GroupPlacementRequest)
+        .where(GroupPlacementRequest.id == placement_request_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise OrganizationInvalid("membership_decision_unavailable")
+    scope = _required_scope(session, row.group_id)
+    if scope.kind is not OrganizationKind.GROUP or scope.ancestry[1] != row.cbo_id:
+        raise OrganizationInvalid("membership_decision_unavailable")
+    _authorize(session, actor, authorizer, "placements.review", scope)
+    if row.version != expected_version:
+        raise GroupPlacementRevisionConflict("membership_revision_conflict")
+    if row.state != "pending":
+        raise OrganizationInvalid("membership_decision_unavailable")
+    membership = session.scalar(
+        select(Membership)
+        .where(Membership.id == row.membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        membership is None
+        or membership.user_id != row.user_id
+        or membership.cbo_id != row.cbo_id
+        or membership.state != "active"
+        or membership.group_id is not None
+    ):
+        raise OrganizationInvalid("membership_decision_unavailable")
+    if actor.user_id == membership.user_id:
+        raise OrganizationDenied("placement_self_review_denied")
+    clock = _clock(session)
+    if decision == "approve":
+        membership.group_id = row.group_id
+        membership.group_parent_id = row.cbo_id
+        membership.version += 1
+        row.state = "approved"
+        action_name = "group_placement_request.approved"
+    else:
+        row.state = "rejected"
+        action_name = "group_placement_request.rejected"
+    row.decided_at = clock
+    row.decided_by = actor.user_id
+    row.version += 1
+    session.flush()
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor.user_id,
+        action=action_name,
+        resource_type="group_placement_request",
+        resource_id=row.id,
+        scope_id=row.group_id,
+        request_id=request_id,
+        outcome="success",
+        details={"state": row.state, "version": row.version},
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=action_name,
+        resource_type="group_placement_request",
+        resource_id=row.id,
     )
     return row
 
@@ -909,12 +1032,58 @@ class SqlOrganizationEnrollment:
                 .execution_options(populate_existing=True)
             )
             if scope.kind is OrganizationKind.GROUP and current is not None:
-                if current.state != "active" or current.group_id is not None:
+                if (
+                    current.state != "active"
+                    or current.group_id is not None
+                    or current.starts_at > clock
+                    or (current.expires_at is not None and current.expires_at <= clock)
+                ):
                     raise OrganizationInvalid("invitation_membership_conflict")
-                current.group_id = organization_id
-                current.group_parent_id = cbo_id
-                current.version += 1
-                row = current
+                existing_request = self.session.scalar(
+                    select(GroupPlacementRequest.id)
+                    .where(
+                        GroupPlacementRequest.membership_id == current.id,
+                        GroupPlacementRequest.state == "pending",
+                    )
+                    .with_for_update()
+                )
+                if existing_request is not None:
+                    raise OrganizationInvalid("invitation_membership_conflict")
+                placement_request = GroupPlacementRequest(
+                    membership_id=current.id,
+                    user_id=user_id,
+                    group_id=organization_id,
+                    cbo_id=cbo_id,
+                )
+                self.session.add(placement_request)
+                self.session.flush()
+                audit = append_audit(
+                    self.session,
+                    actor_type="user",
+                    actor_id=user_id,
+                    action="invitation.group_placement_requested",
+                    resource_type="group_placement_request",
+                    resource_id=placement_request.id,
+                    scope_id=organization_id,
+                    request_id=request_id,
+                    outcome="success",
+                    details={"state": "pending"},
+                )
+                enqueue(
+                    self.session,
+                    audit=audit,
+                    event_type="invitation.group_placement_requested",
+                    resource_type="group_placement_request",
+                    resource_id=placement_request.id,
+                )
+                authorize()
+                return PlacementSnapshot(
+                    placement_request.id,
+                    "group_placement_request",
+                    organization_id,
+                    state="active",
+                    placement_state="pending_review",
+                )
             elif current is not None:
                 raise OrganizationInvalid("invitation_membership_conflict")
             else:

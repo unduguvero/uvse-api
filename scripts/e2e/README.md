@@ -31,6 +31,12 @@ Run `uv run python scripts/e2e/verify_database.py` in another shell with
 selected workspace, Client/Admin inbox, scoped audit and KYC queues, own
 sessions, and refresh rotation for every seeded account.
 
+The idempotent seed also prepares a Group placement review item for Hermes,
+the direct CBO member, under Artemis's Ithaca Group assignment. Approving it
+through the Admin app updates Hermes's membership and retains the reviewed
+request and audit history. Re-running the seed preserves that completed state;
+it does not roll back an approval or recreate credentials.
+
 ## Fixture accounts
 
 The database is seeded once with synthetic Greek-mythology
