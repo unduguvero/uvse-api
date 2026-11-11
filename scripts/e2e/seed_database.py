@@ -327,21 +327,24 @@ def _invite(
 def _ensure_pending_hermes_group_placement(engine) -> None:
     """Keep one repeatable review item for native Group Leader verification."""
     with Session(engine) as session, session.begin():
+        group = session.scalar(
+            select(Organization).where(
+                Organization.kind == "group", Organization.name == "Ithaca Group"
+            )
+        )
+        if group is None:
+            raise RuntimeError("e2e_hermes_group_placement_fixture_unavailable")
         membership = session.scalar(
             select(Membership)
             .join(Identity, Identity.id == Membership.user_id)
             .where(
                 Identity.email == "hermes.member@example.com",
                 Membership.state == "active",
+                Membership.cbo_id == group.parent_id,
             )
             .with_for_update()
         )
-        group = session.scalar(
-            select(Organization).where(
-                Organization.kind == "group", Organization.name == "Ithaca Group"
-            )
-        )
-        if membership is None or group is None or group.parent_id != membership.cbo_id:
+        if membership is None:
             raise RuntimeError("e2e_hermes_group_placement_fixture_unavailable")
         if membership.group_id == group.id:
             approved = session.scalar(
@@ -501,11 +504,14 @@ def main() -> None:
     if ACCOUNTS_PATH.exists():
         with ACCOUNTS_PATH.open() as file:
             saved = json.load(file)
+        saved_accounts = _objects(saved.get("accounts"))
+        required_emails = {"zeus.platform@example.com"} | {account[0] for account in ACCOUNTS}
+        saved_emails = {_text(account, "email") for account in saved_accounts}
         with Session(transport.get_engine()) as session:
             active_count = session.scalar(
                 select(func.count()).select_from(Identity).where(Identity.status == "active")
             )
-        if active_count == len(ACCOUNTS) + 1 and len(saved["accounts"]) == len(ACCOUNTS) + 1:
+        if required_emails <= saved_emails and active_count == len(saved_accounts):
             _ensure_pending_hermes_group_placement(transport.get_engine())
             with TestClient(create_app()) as client:
                 _ensure_pending_persephone_kyc(
