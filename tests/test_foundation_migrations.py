@@ -85,6 +85,14 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_wallet",
         "uvse_finance_wallet_balance",
         "uvse_finance_hold",
+        "uvse_finance_fee_policy",
+        "uvse_finance_approval_policy",
+        "uvse_finance_approval_tier",
+        "uvse_finance_quote",
+        "uvse_verified_person",
+        "uvse_identity_person_binding",
+        "uvse_identity_link_request",
+        "uvse_identity_person_event",
         "uvse_finance_reconciliation_finding",
         "uvse_factor_recovery_case",
         "uvse_factor_recovery_evidence",
@@ -106,6 +114,155 @@ def test_deliberate_migration_downgrade_and_upgrade(pg_engine: Engine) -> None:
     assert set(inspect(pg_engine).get_table_names()) == {"alembic_version"}
     migrate(pg_engine)
     assert "uvse_audit_record" in inspect(pg_engine).get_table_names()
+
+
+@pytest.mark.postgres
+def test_finance_default_fee_and_approval_policies_are_seeded(pg_engine: Engine) -> None:
+    with pg_engine.connect() as connection:
+        fee = connection.execute(
+            text(
+                "SELECT version, state, threshold_minor, rate_basis_points, rounding, "
+                "provider_charge_minor FROM uvse_finance_fee_policy "
+                "WHERE policy_key='kes.withdrawal.platform'"
+            )
+        ).one()
+        approval = connection.execute(
+            text(
+                "SELECT version, state FROM uvse_finance_approval_policy "
+                "WHERE policy_key='finance.organization.source_approval'"
+            )
+        ).one()
+        tiers = connection.execute(
+            text(
+                "SELECT minimum_amount_minor, additional_approvals FROM uvse_finance_approval_tier "
+                "WHERE policy_id=(SELECT id FROM uvse_finance_approval_policy "
+                "WHERE policy_key='finance.organization.source_approval' AND version=1)"
+            )
+        ).all()
+        audit_count = connection.scalar(text("SELECT count(*) FROM uvse_audit_record"))
+    assert fee == (1, "published", 20_000, 200, "half_up", 0)
+    assert approval == (1, "published")
+    assert tiers == [(0, 0)]
+    assert audit_count == 0
+
+
+@pytest.mark.postgres
+def test_published_finance_fee_policy_is_immutable(pg_engine: Engine) -> None:
+    with pytest.raises(DBAPIError, match="published finance policy is immutable"):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_fee_policy SET rate_basis_points=300 "
+                    "WHERE policy_key='kes.withdrawal.platform' AND version=1"
+                )
+            )
+
+
+@pytest.mark.postgres
+def test_finance_policy_constraints_reject_invalid_versions_amounts_and_tiers(
+    pg_engine: Engine,
+) -> None:
+    audit_id = uuid4()
+    policy_id = uuid4()
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_audit_record "
+                "(id,actor_type,action,resource_type,request_id,outcome,details) "
+                "VALUES (:id,'system','finance.policy.test','finance_policy',:request,'success','{}')"
+            ),
+            {"id": audit_id, "request": uuid4()},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_approval_policy "
+                "(id,policy_key,version,state,created_audit_record_id) "
+                "VALUES (:id,'test.approval',1,'draft',:audit)"
+            ),
+            {"id": policy_id, "audit": audit_id},
+        )
+
+    invalid_fee_values = [
+        (
+            "same-version",
+            "kes.withdrawal.platform",
+            1,
+            "KES",
+            20_000,
+            200,
+            "draft",
+            None,
+            None,
+            "23505",
+        ),
+        ("invalid-rate", "test.withdrawal", 1, "KES", 0, 10_001, "draft", None, None, "23514"),
+        ("invalid-currency", "test.fx", 1, "USD", 0, 0, "draft", None, None, "23514"),
+        (
+            "missing-effective",
+            "test.missing-effective",
+            1,
+            "KES",
+            0,
+            0,
+            "published",
+            None,
+            None,
+            "23514",
+        ),
+    ]
+    for (
+        key,
+        policy_key,
+        version,
+        currency,
+        threshold,
+        rate,
+        state,
+        published,
+        effective,
+        sqlstate,
+    ) in invalid_fee_values:
+        with pytest.raises(DBAPIError) as failure:
+            with pg_engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO uvse_finance_fee_policy "
+                        "(id,policy_key,version,state,currency,threshold_minor,rate_basis_points,"
+                        "created_audit_record_id,published_at,effective_at) VALUES "
+                        "(:id,:policy_key,:version,:state,:currency,:threshold,:rate,:audit,:published,:effective)"
+                    ),
+                    {
+                        "id": uuid4(),
+                        "policy_key": policy_key,
+                        "version": version,
+                        "state": state,
+                        "currency": currency,
+                        "threshold": threshold,
+                        "rate": rate,
+                        "audit": audit_id,
+                        "published": published,
+                        "effective": effective,
+                    },
+                )
+        assert getattr(failure.value.orig, "sqlstate", None) == sqlstate
+
+    for minimum, additional in [(-1, 0), (0, 11)]:
+        with pytest.raises(DBAPIError) as failure:
+            with pg_engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO uvse_finance_approval_tier "
+                        "(id,policy_id,minimum_amount_minor,additional_approvals) "
+                        "VALUES (:id,:policy,:minimum,:additional)"
+                    ),
+                    {
+                        "id": uuid4(),
+                        "policy": policy_id,
+                        "minimum": minimum,
+                        "additional": additional,
+                    },
+                )
+        assert getattr(failure.value.orig, "sqlstate", None) == "23514"
 
 
 @pytest.mark.postgres

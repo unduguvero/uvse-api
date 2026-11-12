@@ -21,7 +21,15 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationScope,
 )
 
-_MEMBER_PERMISSIONS = frozenset({"organizations.read", "member.home.read", "memberships.read_self"})
+_MEMBER_PERMISSIONS = frozenset(
+    {
+        "organizations.read",
+        "member.home.read",
+        "memberships.read_self",
+        "finance.quote.personal.create",
+        "finance.quote.organization.create",
+    }
+)
 
 
 class PersistedAuthorizationBackend:
@@ -115,8 +123,12 @@ class PersistedAuthorizationBackend:
             if scope is not None:
                 return True
             return (
-                action == "organizations.create"
-                and resource.resource_type == "organization"
+                (
+                    action == "organizations.create"
+                    and resource.resource_type == "organization"
+                    or action == "finance.policy.manage"
+                    and resource.resource_type == "finance_policy"
+                )
                 and resource.organization_id is None
                 and resource.resource_id is None
                 and resource.tenant_id is None

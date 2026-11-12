@@ -9,6 +9,12 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalBatch,
     FinanceJournalEntry,
 )
+from uvse_api.domains.finance.policies.models import (
+    FinanceApprovalPolicy,
+    FinanceApprovalTier,
+    FinanceFeePolicy,
+    FinanceQuote,
+)
 from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.authentication.models import LoginChallenge
@@ -24,6 +30,12 @@ from uvse_api.domains.iam.onboarding.completion_recovery_models import (
     CompletionSessionIssuance,
 )
 from uvse_api.domains.iam.onboarding.models import OnboardingProgress
+from uvse_api.domains.iam.persons.models import (
+    IdentityLinkRequest,
+    IdentityPersonBinding,
+    IdentityPersonEvent,
+    VerifiedPerson,
+)
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.recovery.models import (
     FactorRecoveryCase,
@@ -71,6 +83,10 @@ __all__ = [
     "FactorRecoveryReview",
     "Profile",
     "OnboardingProgress",
+    "VerifiedPerson",
+    "IdentityPersonBinding",
+    "IdentityLinkRequest",
+    "IdentityPersonEvent",
     "AdminAssignment",
     "ExecutiveAppointment",
     "ConsentEvidence",
@@ -101,4 +117,8 @@ __all__ = [
     "FinanceWalletBalance",
     "FinanceHold",
     "FinanceReconciliationFinding",
+    "FinanceFeePolicy",
+    "FinanceApprovalPolicy",
+    "FinanceApprovalTier",
+    "FinanceQuote",
 ]

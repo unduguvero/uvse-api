@@ -33,6 +33,8 @@ class NotificationInboxItem(Base):
             "'finance.transfer.rejected','finance.transfer.posted',"
             "'finance.withdrawal.processing','finance.withdrawal.completed',"
             "'finance.withdrawal.failed','finance.withdrawal.reconciliation',"
+            "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
+            "'identity.link.unlinked','identity.link.declined',"
             "'finance.policy.changed','finance.wallet.frozen')",
             name="notice_kind",
         ),

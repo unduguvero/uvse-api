@@ -55,6 +55,15 @@ class MembershipSnapshot:
     scope: OrganizationScope
 
 
+@dataclass(frozen=True, slots=True)
+class ExecutiveAppointmentSnapshot:
+    id: UUID
+    membership_id: UUID
+    user_id: UUID
+    organization_id: UUID
+    office: ExecutiveOffice
+
+
 class OrganizationAuthority(Protocol):
     def scope(self, organization_id: UUID, *, lock: bool = False) -> OrganizationScope | None: ...
 
@@ -73,6 +82,16 @@ class OrganizationAuthority(Protocol):
     def current_assignment(
         self, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> AssignmentSnapshot | None: ...
+
+    def executive_appointment(
+        self,
+        membership_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        *,
+        now: datetime,
+        lock: bool = False,
+    ) -> ExecutiveAppointmentSnapshot | None: ...
 
 
 class MemberIdentityEligibility(Protocol):
@@ -158,7 +177,7 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _GROUP_PLACEMENT_REVIEW,
 }
 PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values()) | frozenset(
-    {"organizations.create", "platform.grants.manage"}
+    {"organizations.create", "platform.grants.manage", "finance.policy.manage"}
 )
 
 

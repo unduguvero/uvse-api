@@ -149,6 +149,34 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Finance policy updated",
         "A finance policy affecting your organization was updated.",
     ),
+    "identity.link.requested": NotificationCopy(
+        "security",
+        "Identity link request",
+        "A verified person asked to link a separate UVSE account. Review this request in Settings.",
+        "action_required",
+    ),
+    "identity.link.accepted": NotificationCopy(
+        "security",
+        "Identity accounts linked",
+        "A separate UVSE account was linked to your verified person record.",
+    ),
+    "identity.link.unlink_requested": NotificationCopy(
+        "security",
+        "Identity unlink request",
+        "A linked UVSE account asked to unlink. Review this request in Settings.",
+        "action_required",
+    ),
+    "identity.link.unlinked": NotificationCopy(
+        "security",
+        "Identity accounts unlinked",
+        "A UVSE account was removed from your verified person record.",
+        "security",
+    ),
+    "identity.link.declined": NotificationCopy(
+        "security",
+        "Identity request declined",
+        "A request to change linked UVSE identities was declined.",
+    ),
     "finance.wallet.frozen": NotificationCopy(
         "finance",
         "Wallet requires attention",

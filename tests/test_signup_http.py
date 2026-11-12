@@ -20,6 +20,7 @@ from uvse_api.api.journeys import application, security, transport
 from uvse_api.core.config import Settings
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
+from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
@@ -1662,6 +1663,571 @@ def test_finance_reads_are_audience_scoped_and_wallets_are_server_owned(
         ).status_code
         == 401
     )
+
+
+def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.wallets.service import (
+        ensure_organization_wallet,
+        ensure_personal_wallet,
+    )
+    from uvse_api.domains.organizations.contracts import OrganizationKind
+    from uvse_api.domains.organizations.models import ExecutiveAppointment
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="finance-quote-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                membership_id=membership.id,
+                security_version=1,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        administrator = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert administrator is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=membership.id,
+                member_user_id=member.id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="secretary",
+                state="active",
+                appointed_by=administrator.id,
+                appointed_at=now,
+                version=1,
+            )
+        )
+        personal_wallet = ensure_personal_wallet(session, identity_id=member.id)
+        group_scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert group_scope is not None and group_scope.kind == OrganizationKind.GROUP
+        group_wallet = ensure_organization_wallet(session, scope=group_scope)
+        cbo_scope = SqlOrganizationAuthority(session).scope(setup.cbo_id)
+        assert cbo_scope is not None and cbo_scope.kind == OrganizationKind.CBO
+        cbo_wallet = ensure_organization_wallet(session, scope=cbo_scope)
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        personal_wallet_id, group_wallet_id, cbo_wallet_id = (
+            personal_wallet.id,
+            group_wallet.id,
+            cbo_wallet.id,
+        )
+
+    withdrawal_key = token_urlsafe(24)
+    headers = {"Authorization": f"Bearer {member_token}", "Idempotency-Key": withdrawal_key}
+    withdrawal = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers=headers,
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "20100",
+        },
+    )
+    assert withdrawal.status_code == 201, withdrawal.text
+    withdrawal_json = withdrawal.json()
+    assert withdrawal_json["amount_minor"] == "20100"
+    assert withdrawal_json["platform_fee_minor"] == "402"
+    assert withdrawal_json["provider_charge_minor"] == "0"
+    assert withdrawal_json["total_debit_minor"] == "20502"
+    assert withdrawal_json["required_source_approvals"] == 0
+    replay = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers=headers,
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "20100",
+        },
+    )
+    assert replay.status_code == 201
+    assert replay.json()["quote_id"] == withdrawal_json["quote_id"]
+    conflict = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers=headers,
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "20101",
+        },
+    )
+    assert conflict.status_code == 409
+
+    organization_withdrawal = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={"Authorization": f"Bearer {member_token}", "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(group_wallet_id),
+            "amount_minor": "20100",
+        },
+    )
+    assert organization_withdrawal.status_code == 201, organization_withdrawal.text
+    assert organization_withdrawal.json()["platform_fee_minor"] == "402"
+    assert organization_withdrawal.json()["required_source_approvals"] == 1
+
+    transfer = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={"Authorization": f"Bearer {member_token}", "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(group_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "100000",
+        },
+    )
+    assert transfer.status_code == 201, transfer.text
+    transfer_json = transfer.json()
+    assert transfer_json["platform_fee_minor"] == "0"
+    assert transfer_json["total_debit_minor"] == "100000"
+    assert transfer_json["required_source_approvals"] == 1
+
+    quote_id = transfer_json["quote_id"]
+    detail = setup.client.get(
+        f"/api/v1/client/finance/quotes/{quote_id}",
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json() == transfer_json
+    foreign_member, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
+    )
+    foreign_detail = setup.client.get(
+        f"/api/v1/client/finance/quotes/{quote_id}", headers=foreign_member
+    )
+    assert foreign_detail.status_code == 404
+    valid = setup.client.post(
+        f"/api/v1/client/finance/quotes/{quote_id}/validate",
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["valid"] is True
+    admin_audience = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={
+            "Authorization": f"Bearer {setup.admin_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "100",
+        },
+    )
+    assert admin_audience.status_code == 401
+
+    with Session(pg_engine) as session, session.begin():
+        appointment = session.scalar(
+            select(ExecutiveAppointment).where(
+                ExecutiveAppointment.member_user_id
+                == session.scalar(
+                    select(Identity.id).where(Identity.email == "finance-quote-member@example.com")
+                ),
+                ExecutiveAppointment.organization_id == setup.group_id,
+            )
+        )
+        assert appointment is not None
+        appointment.state = "revoked"
+        appointment.revoked_at = datetime.now(UTC)
+    invalid_after_revoke = setup.client.post(
+        f"/api/v1/client/finance/quotes/{quote_id}/validate",
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert invalid_after_revoke.status_code == 200, invalid_after_revoke.text
+    assert invalid_after_revoke.json() == {
+        "valid": False,
+        "reason": "authorization_changed",
+    }
+
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceHold)) == 0
+        from uvse_api.domains.audit.records.models import AuditRecord
+        from uvse_api.domains.finance.policies.models import FinanceQuote
+
+        invalidated_quote = session.get(FinanceQuote, UUID(quote_id))
+        assert invalidated_quote is not None
+        assert invalidated_quote.state == "invalidated"
+        assert invalidated_quote.invalidation_reason == "authorization_changed"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(
+                    AuditRecord.action == "finance.quote.invalidated",
+                    AuditRecord.resource_id == UUID(quote_id),
+                )
+            )
+            == 1
+        )
+
+
+def test_finance_policy_changes_require_platform_grant_and_recent_totp(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+
+    draft_key = token_urlsafe(24)
+    response = setup.client.post(
+        "/api/v1/admin/finance/policies/fee/drafts",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1, "threshold_minor": 20_000, "rate_basis_points": 300},
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "mfa_recent_proof_required"
+
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+    )
+    assigned_admin = setup.client.post(
+        "/api/v1/admin/finance/policies/fee/drafts",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1, "threshold_minor": 20_000, "rate_basis_points": 300},
+    )
+    assert assigned_admin.status_code == 403
+    assert assigned_admin.json()["error"]["code"] == "finance_policy_access_denied"
+
+    with Session(pg_engine) as session, session.begin():
+        identity_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(setup.admin_token.encode()).hexdigest()
+            )
+        )
+        assert identity_session is not None
+        clock = session.scalar(select(func.clock_timestamp()))
+        assert clock is not None
+        factor = MfaFactor(
+            user_id=identity_session.user_id,
+            enrollment_session_id=identity_session.id,
+            state="verified",
+            sealed_secret="encrypted-test-secret",
+            created_at=clock - timedelta(days=1),
+            expires_at=clock + timedelta(days=1),
+            verified_at=clock,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=identity_session.id,
+                user_id=identity_session.user_id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=identity_session.security_version,
+                audience="admin",
+                method="totp",
+                verified_at=clock,
+            )
+        )
+    draft = setup.client.post(
+        "/api/v1/admin/finance/policies/fee/drafts",
+        headers={**setup.admin_headers, "Idempotency-Key": draft_key},
+        json={"expected_version": 1, "threshold_minor": 20_000, "rate_basis_points": 250},
+    )
+    assert draft.status_code == 201, draft.text
+    draft_json = draft.json()
+    assert draft_json["version"] == 2 and draft_json["state"] == "draft"
+    replayed_draft = setup.client.post(
+        "/api/v1/admin/finance/policies/fee/drafts",
+        headers={**setup.admin_headers, "Idempotency-Key": draft_key},
+        json={"expected_version": 1, "threshold_minor": 20_000, "rate_basis_points": 250},
+    )
+    assert replayed_draft.status_code == 201
+    assert replayed_draft.json() == draft_json
+    conflicting_draft = setup.client.post(
+        "/api/v1/admin/finance/policies/fee/drafts",
+        headers={**setup.admin_headers, "Idempotency-Key": draft_key},
+        json={"expected_version": 1, "threshold_minor": 20_000, "rate_basis_points": 300},
+    )
+    assert conflicting_draft.status_code == 409
+    assert conflicting_draft.json()["error"]["code"] == "idempotency_payload_conflict"
+    publish_key = token_urlsafe(24)
+    published = setup.client.post(
+        f"/api/v1/admin/finance/policies/fee/{draft_json['policy_id']}/publish",
+        headers={**setup.admin_headers, "Idempotency-Key": publish_key},
+        json={"expected_version": 2},
+    )
+    assert published.status_code == 200, published.text
+    assert published.json()["state"] == "published"
+    replayed_publish = setup.client.post(
+        f"/api/v1/admin/finance/policies/fee/{draft_json['policy_id']}/publish",
+        headers={**setup.admin_headers, "Idempotency-Key": publish_key},
+        json={"expected_version": 2},
+    )
+    assert replayed_publish.status_code == 200
+    assert replayed_publish.json() == published.json()
+    history = setup.client.get("/api/v1/admin/finance/policies", headers=setup.admin_headers)
+    assert history.status_code == 200, history.text
+    assert any(
+        item["version"] == 2 and item["state"] == "published" for item in history.json()["items"]
+    )
+    approval_draft = setup.client.post(
+        "/api/v1/admin/finance/policies/approval/drafts",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "expected_version": 1,
+            "tiers": [
+                {"minimum_amount_minor": 0, "additional_approvals": 0},
+                {"minimum_amount_minor": 500_000, "additional_approvals": 2},
+            ],
+        },
+    )
+    assert approval_draft.status_code == 201, approval_draft.text
+    approval_json = approval_draft.json()
+    assert approval_json["version"] == 2 and approval_json["state"] == "draft"
+    approval_published = setup.client.post(
+        f"/api/v1/admin/finance/policies/approval/{approval_json['policy_id']}/publish",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 2},
+    )
+    assert approval_published.status_code == 200, approval_published.text
+    assert approval_published.json()["state"] == "published"
+    with Session(pg_engine) as session, session.begin():
+        identity_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(setup.admin_token.encode()).hexdigest()
+            )
+        )
+        assert identity_session is not None
+        grant = session.scalar(
+            select(PlatformGrant).where(PlatformGrant.user_id == identity_session.user_id)
+        )
+        assert grant is not None
+        revoked_at = session.scalar(select(func.clock_timestamp()))
+        assert revoked_at is not None
+        grant.status = "revoked"
+        grant.revoked_at = revoked_at
+    revoked_replay = setup.client.post(
+        f"/api/v1/admin/finance/policies/fee/{draft_json['policy_id']}/publish",
+        headers={**setup.admin_headers, "Idempotency-Key": publish_key},
+        json={"expected_version": 2},
+    )
+    assert revoked_replay.status_code == 403
+    assert revoked_replay.json()["error"]["code"] == "finance_policy_access_denied"
+
+
+def test_verified_person_identity_links_need_both_audiences_and_allow_mutual_unlink(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.compliance.kyc.models import KycCase
+    from uvse_api.domains.iam.grants.models import PlatformGrant
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.persons.models import (
+        IdentityLinkRequest,
+        IdentityPersonBinding,
+        IdentityPersonEvent,
+    )
+    from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
+    from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+
+    client_token, admin_token = token_urlsafe(32), token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        identities = [
+            Identity(
+                email="linked-client@example.com",
+                status="active",
+                security_version=1,
+                activated_at=now,
+                email_verified_at=now,
+            ),
+            Identity(
+                email="linked-admin@example.com",
+                status="active",
+                security_version=1,
+                activated_at=now,
+                email_verified_at=now,
+            ),
+        ]
+        session.add_all(identities)
+        session.flush()
+        client_identity_id, admin_identity_id = identities[0].id, identities[1].id
+        membership = Membership(
+            user_id=identities[0].id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        grant = PlatformGrant(user_id=identities[1].id, status="active", starts_at=now)
+        session.add_all([membership, grant])
+        session.flush()
+        sessions = [
+            IdentitySession(
+                user_id=identities[0].id,
+                token_digest=hashlib.sha256(client_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            ),
+            IdentitySession(
+                user_id=identities[1].id,
+                token_digest=hashlib.sha256(admin_token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=1,
+                platform_grant_id=grant.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            ),
+        ]
+        session.add_all(sessions)
+        session.flush()
+        for identity, identity_session in zip(identities, sessions, strict=True):
+            factor = MfaFactor(
+                user_id=identity.id,
+                enrollment_session_id=identity_session.id,
+                state="verified",
+                sealed_secret="encrypted-test-secret",
+                created_at=now - timedelta(days=1),
+                expires_at=now + timedelta(days=1),
+                verified_at=now,
+                last_counter=1,
+                revision=1,
+            )
+            session.add(factor)
+            session.flush()
+            session.add(
+                MfaSessionProof(
+                    session_id=identity_session.id,
+                    user_id=identity.id,
+                    factor_id=factor.id,
+                    factor_revision=1,
+                    security_version=1,
+                    audience=identity_session.audience,
+                    method="totp",
+                    verified_at=now,
+                )
+            )
+            session.add(KycCase(user_id=identity.id, state="verified", revision=1, updated_at=now))
+        legal = get_legal_policy(session)
+        references = tuple(
+            AcceptedLegalReference(
+                document.id,
+                document.document_type,
+                document.version,
+                document.content_hash,
+                True,
+            )
+            for document in legal.current_documents()
+        )
+        legal.record_consents(identities[0].id, references, uuid4())
+        legal.record_consents(identities[1].id, references, uuid4())
+
+    client_headers = {"Authorization": f"Bearer {client_token}"}
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    unknown = setup.client.post(
+        "/api/v1/client/identity-links",
+        headers=client_headers,
+        json={"target_email": "not-present@example.com", "target_audience": "admin"},
+    )
+    assert unknown.status_code == 202, unknown.text
+    assert setup.client.get(
+        "/api/v1/admin/identity-links/pending", headers=admin_headers
+    ).json() == {"items": []}
+    requested = setup.client.post(
+        "/api/v1/client/identity-links",
+        headers=client_headers,
+        json={"target_email": "linked-admin@example.com", "target_audience": "admin"},
+    )
+    assert requested.status_code == 202, requested.text
+    pending = setup.client.get("/api/v1/admin/identity-links/pending", headers=admin_headers)
+    assert pending.status_code == 200, pending.text
+    request_id = pending.json()["items"][0]["request_id"]
+    accepted = setup.client.post(
+        f"/api/v1/admin/identity-links/{request_id}/accept", headers=admin_headers
+    )
+    assert accepted.status_code == 200, accepted.text
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(IdentityPersonBinding)) == 2
+        assert session.scalar(select(func.count()).select_from(IdentityPersonEvent)) == 2
+        notification_count = session.scalar(select(func.count()).select_from(NotificationInboxItem))
+        assert notification_count is not None and notification_count >= 3
+        assert (
+            SqlPersonLinkAuthority(session).shared_person(
+                admin_identity_id,
+                client_identity_id,
+            )
+            is not None
+        )
+
+    unlink = setup.client.post(
+        "/api/v1/client/identity-links/unlink-request",
+        headers=client_headers,
+        json={"target_identity_id": str(admin_identity_id), "target_audience": "admin"},
+    )
+    assert unlink.status_code == 202, unlink.text
+    admin_pending = setup.client.get("/api/v1/admin/identity-links/pending", headers=admin_headers)
+    unlink_id = next(
+        item["request_id"] for item in admin_pending.json()["items"] if item["kind"] == "unlink"
+    )
+    unlinked = setup.client.post(
+        f"/api/v1/admin/identity-links/{unlink_id}/unlink-accept", headers=admin_headers
+    )
+    assert unlinked.status_code == 200, unlinked.text
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(IdentityPersonBinding)) == 1
+        assert session.scalar(select(func.count()).select_from(IdentityPersonEvent)) == 3
+        assert session.scalar(select(func.count()).select_from(IdentityLinkRequest)) == 2
+        assert (
+            SqlPersonLinkAuthority(session).shared_person(client_identity_id, admin_identity_id)
+            is None
+        )
 
 
 def test_admin_finance_wallet_selection_stays_within_assigned_cbo(

@@ -23,6 +23,7 @@ from uvse_api.domains.iam.contracts import (
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
     EnrollmentPlacementSnapshot,
+    ExecutiveAppointmentSnapshot,
     ExecutiveOffice,
     InvitationPlacementAuthority,
     MemberIdentityEligibility,
@@ -246,6 +247,44 @@ class SqlOrganizationAuthority:
         if assignment_id is None:
             return None
         return self.assignment(assignment_id, user_id, now=clock)
+
+    def executive_appointment(
+        self,
+        membership_id: UUID,
+        user_id: UUID,
+        organization_id: UUID,
+        *,
+        now: datetime,
+        lock: bool = False,
+    ) -> ExecutiveAppointmentSnapshot | None:
+        clock = _aware(now)
+        statement = (
+            select(ExecutiveAppointment)
+            .where(
+                ExecutiveAppointment.membership_id == membership_id,
+                ExecutiveAppointment.member_user_id == user_id,
+                ExecutiveAppointment.organization_id == organization_id,
+                ExecutiveAppointment.state == "active",
+                ExecutiveAppointment.appointed_at <= clock,
+                or_(
+                    ExecutiveAppointment.revoked_at.is_(None),
+                    ExecutiveAppointment.revoked_at > clock,
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        row = self.session.scalar(statement)
+        if row is None:
+            return None
+        return ExecutiveAppointmentSnapshot(
+            row.id,
+            row.membership_id,
+            row.member_user_id,
+            row.organization_id,
+            ExecutiveOffice(row.office),
+        )
 
 
 def _authorize(

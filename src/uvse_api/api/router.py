@@ -8,6 +8,7 @@ from uvse_api.api.journeys.community import router as community_router
 from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
 from uvse_api.api.journeys.finance import router as finance_router
+from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
 from uvse_api.api.journeys.resend_webhook import router as resend_webhook_router
@@ -27,6 +28,7 @@ api_router.include_router(kyc_router)
 api_router.include_router(completion_router)
 api_router.include_router(factor_recovery_router)
 api_router.include_router(finance_router)
+api_router.include_router(identity_links_router)
 api_router.include_router(authentication_router)
 api_router.include_router(sessions_router)
 api_router.include_router(workspace_router)
