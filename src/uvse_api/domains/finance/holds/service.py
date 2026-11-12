@@ -139,3 +139,38 @@ def release_hold(session: Session, *, hold_id: UUID, state: str = "released") ->
     balance.version += 1
     session.flush()
     return True
+
+
+def consume_hold(session: Session, *, hold_id: UUID) -> bool:
+    """Finalize a posted debit by removing its reservation after journal projection updates."""
+    require_transaction(session)
+    probe = session.get(FinanceHold, hold_id)
+    if probe is None:
+        raise LookupError("finance_hold_not_found")
+    session.scalar(
+        select(FinanceWallet.id).where(FinanceWallet.id == probe.wallet_id).with_for_update()
+    )
+    balance = session.scalar(
+        select(FinanceWalletBalance)
+        .where(FinanceWalletBalance.wallet_id == probe.wallet_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    hold = session.scalar(
+        select(FinanceHold)
+        .where(FinanceHold.id == hold_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if hold is None or balance is None:
+        raise LookupError("finance_hold_not_found")
+    if hold.state == "consumed":
+        return False
+    if hold.state != "active" or balance.held_minor < hold.amount_minor:
+        raise ValueError("finance_hold_transition_invalid")
+    now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    hold.state, hold.finalized_at = "consumed", now
+    balance.held_minor -= hold.amount_minor
+    balance.version += 1
+    session.flush()
+    return True

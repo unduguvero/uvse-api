@@ -248,6 +248,38 @@ class SqlOrganizationAuthority:
             return None
         return self.assignment(assignment_id, user_id, now=clock)
 
+    def assignments_for_scope(
+        self,
+        organization_id: UUID,
+        role: ScopedRole,
+        *,
+        now: datetime,
+        lock: bool = False,
+    ) -> tuple[AssignmentSnapshot, ...]:
+        clock = _aware(now)
+        statement = (
+            select(AdminAssignment.id)
+            .where(
+                AdminAssignment.organization_id == organization_id,
+                AdminAssignment.role == role.value,
+                AdminAssignment.state == "active",
+                AdminAssignment.starts_at <= clock,
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > clock),
+            )
+            .order_by(AdminAssignment.id)
+        )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        snapshots: list[AssignmentSnapshot] = []
+        for assignment_id in self.session.scalars(statement):
+            row = self.session.get(AdminAssignment, assignment_id)
+            if row is None:
+                continue
+            snapshot = self.assignment(assignment_id, row.user_id, now=clock, lock=lock)
+            if snapshot is not None and snapshot.scope.organization_id == organization_id:
+                snapshots.append(snapshot)
+        return tuple(snapshots)
+
     def executive_appointment(
         self,
         membership_id: UUID,

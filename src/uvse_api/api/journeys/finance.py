@@ -520,7 +520,7 @@ def _quote_command(
             or destination.organization_id is None
         ):
             raise JourneyError("finance_destination_invalid", 422)
-        if source.identity_id is not None or destination.id == source.id:
+        if destination.id == source.id:
             raise JourneyError("finance_destination_invalid", 422)
         destination_scope = workflow.organizations.scope(destination.organization_id, lock=True)
         if destination_scope is None or destination_scope.kind not in {
@@ -528,6 +528,10 @@ def _quote_command(
             OrganizationKind.GROUP,
         }:
             raise JourneyError("finance_destination_invalid", 422)
+        source_is_personal_to_membership = (
+            source.identity_id == actor.user_id
+            and destination_scope.organization_id in {membership.cbo_id, membership.group_id}
+        )
         source_is_group_to_cbo = (
             source_scope is not None
             and source_scope.kind == OrganizationKind.GROUP
@@ -538,7 +542,9 @@ def _quote_command(
             and source_scope.kind == OrganizationKind.CBO
             and destination_scope.organization_id == membership.group_id
         )
-        if not (source_is_group_to_cbo or source_is_cbo_to_group):
+        if not (
+            source_is_personal_to_membership or source_is_group_to_cbo or source_is_cbo_to_group
+        ):
             raise JourneyError("finance_destination_invalid", 422)
 
     fee_policy, approval_policy = _active_policies(session, now=now)
@@ -568,18 +574,21 @@ def _quote_command(
             )
             approvals = required_source_approvals(amount, tiers)
     else:
-        if source.identity_id is not None or destination is None:
+        if destination is None:
             raise JourneyError("finance_transfer_wallet_invalid", 422)
-        tiers = tuple(
-            ApprovalTierValue(row.minimum_amount_minor, row.additional_approvals)
-            for row in session.scalars(
-                select(FinanceApprovalTier)
-                .where(FinanceApprovalTier.policy_id == approval_policy.id)
-                .order_by(FinanceApprovalTier.minimum_amount_minor)
+        if source.identity_id is not None:
+            approvals = 0
+        else:
+            tiers = tuple(
+                ApprovalTierValue(row.minimum_amount_minor, row.additional_approvals)
+                for row in session.scalars(
+                    select(FinanceApprovalTier)
+                    .where(FinanceApprovalTier.policy_id == approval_policy.id)
+                    .order_by(FinanceApprovalTier.minimum_amount_minor)
+                )
             )
-        )
+            approvals = required_source_approvals(amount, tiers)
         fee_minor, provider_minor, total = 0, 0, amount
-        approvals = required_source_approvals(amount, tiers)
 
     stable = {
         "operation": body.operation,

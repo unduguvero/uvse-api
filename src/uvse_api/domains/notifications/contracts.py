@@ -118,6 +118,16 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Transfer request declined",
         "Your request was declined. Sign in to review the decision.",
     ),
+    "finance.transfer.cancelled": NotificationCopy(
+        "finance",
+        "Transfer request cancelled",
+        "Your transfer request was cancelled and its funds were released.",
+    ),
+    "finance.transfer.expired": NotificationCopy(
+        "finance",
+        "Transfer request expired",
+        "Your transfer request expired and its funds were released.",
+    ),
     "finance.transfer.posted": NotificationCopy(
         "finance",
         "Transfer completed",

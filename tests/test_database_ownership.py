@@ -63,6 +63,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_approval_policy",
             "uvse_finance_approval_tier",
             "uvse_finance_quote",
+            "uvse_finance_request",
+            "uvse_finance_approval_decision",
             "uvse_finance_reconciliation_finding",
             "uvse_verified_person",
             "uvse_identity_person_binding",

@@ -56,6 +56,12 @@ def test_explicit_role_matrix_prevents_peer_and_platform_escalation() -> None:
     assert "placements.review" not in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert "placements.review" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
     assert "memberships.approve" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "finance.organization.request.approve" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "finance.organization.request.approve" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "finance.organization.request.approve" not in ROLE_PERMISSIONS[ScopedRole.BRANCH_ADMIN]
+    assert (
+        "finance.organization.request.approve" not in ROLE_PERMISSIONS[ScopedRole.FOUNDATION_ADMIN]
+    )
     assert not any(
         action.startswith("assignments.grant")
         for action in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]

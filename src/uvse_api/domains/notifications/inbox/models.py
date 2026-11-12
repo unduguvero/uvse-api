@@ -31,6 +31,7 @@ class NotificationInboxItem(Base):
             "'wallet_pin.reset','onboarding.completed','finance.transfer.approval_requested',"
             "'finance.transfer.request_submitted','finance.transfer.approved',"
             "'finance.transfer.rejected','finance.transfer.posted',"
+            "'finance.transfer.cancelled','finance.transfer.expired',"
             "'finance.withdrawal.processing','finance.withdrawal.completed',"
             "'finance.withdrawal.failed','finance.withdrawal.reconciliation',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"

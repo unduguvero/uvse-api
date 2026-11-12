@@ -83,6 +83,15 @@ class OrganizationAuthority(Protocol):
         self, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> AssignmentSnapshot | None: ...
 
+    def assignments_for_scope(
+        self,
+        organization_id: UUID,
+        role: ScopedRole,
+        *,
+        now: datetime,
+        lock: bool = False,
+    ) -> tuple[AssignmentSnapshot, ...]: ...
+
     def executive_appointment(
         self,
         membership_id: UUID,
@@ -168,10 +177,12 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _MEMBERSHIP_LIFECYCLE
     | _MEMBERSHIP_APPROVAL
     | _EXECUTIVE_MANAGEMENT
+    | frozenset({"finance.organization.request.approve", "finance.organization.request.read"})
     | _delegation((ScopedRole.GROUP_LEADER,)),
     ScopedRole.GROUP_LEADER: _SCOPED_READ
     | _MEMBER_MANAGEMENT
     | _EXECUTIVE_MANAGEMENT
+    | frozenset({"finance.organization.request.approve", "finance.organization.request.read"})
     | _ORGANIZATION_UPDATE[ScopedRole.GROUP_LEADER]
     | _ORGANIZATION_ARCHIVE[ScopedRole.GROUP_LEADER]
     | _GROUP_PLACEMENT_REVIEW,

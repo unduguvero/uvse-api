@@ -29,3 +29,13 @@ class SqlPersonLinkAuthority(PersonLinkAuthority):
             )
         )
         return first_person if second_person == first_person else None
+
+    def person_key(self, identity_id: UUID) -> UUID:
+        return (
+            self.session.scalar(
+                select(IdentityPersonBinding.person_id).where(
+                    IdentityPersonBinding.identity_id == identity_id
+                )
+            )
+            or identity_id
+        )

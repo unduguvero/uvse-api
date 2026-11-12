@@ -22,6 +22,7 @@ dependencies = [
 [project.scripts]
 uvse-prune-rate-limits = "uvse_api.infrastructure.security.prune:main"
 uvse-dispatch-email = "uvse_api.domains.notifications.delivery.dispatch:main"
+uvse-expire-finance-requests = "uvse_api.api.journeys.finance_request_expiry_cli:main"
 uvse-publish-legal = "uvse_api.domains.compliance.publish_file:main"
 uvse-bootstrap-admin = "uvse_api.domains.iam.grants.bootstrap:main"
 

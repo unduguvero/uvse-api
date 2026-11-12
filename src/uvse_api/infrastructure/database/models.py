@@ -16,6 +16,7 @@ from uvse_api.domains.finance.policies.models import (
     FinanceQuote,
 )
 from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
+from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
@@ -121,4 +122,6 @@ __all__ = [
     "FinanceApprovalPolicy",
     "FinanceApprovalTier",
     "FinanceQuote",
+    "FinanceRequest",
+    "FinanceApprovalDecision",
 ]

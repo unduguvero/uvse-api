@@ -1904,6 +1904,438 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
         )
 
 
+def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hmac
+    import time
+
+    from pydantic import SecretStr
+
+    from uvse_api.api.journeys import finance_requests
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import (
+        ensure_organization_wallet,
+        ensure_personal_wallet,
+    )
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+    from uvse_api.domains.organizations.models import ExecutiveAppointment
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    settings = Settings(
+        environment="test",
+        proof_encryption_key=SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode()),
+        proof_integrity_key=SecretStr("i" * 64),
+        wallet_pin_peppers={"v1": SecretStr("p" * 64)},
+        private_asset_encryption_key=SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode()),
+    )
+    monkeypatch.setattr(finance_requests, "get_settings", lambda: settings)
+    original_budget = finance_requests.RequestWorkflow.budget
+
+    def test_budget(
+        workflow: finance_requests.RequestWorkflow,
+        operation: str,
+        subject: str,
+        *,
+        limit: int = 10,
+    ) -> None:
+        original_budget(workflow, operation, subject, limit=20)
+
+    monkeypatch.setattr(finance_requests.RequestWorkflow, "budget", test_budget)
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="finance-request-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        client_session = IdentitySession(
+            user_id=member.id,
+            token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+            audience="client",
+            purpose="business",
+            membership_id=membership.id,
+            security_version=1,
+            created_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+        session.add(client_session)
+        session.flush()
+        client_factor = MfaFactor(
+            user_id=member.id,
+            enrollment_session_id=client_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
+            verified_at=now,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(client_factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=client_session.id,
+                user_id=member.id,
+                factor_id=client_factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="client",
+                method="totp",
+                verified_at=now,
+            )
+        )
+        pin_digest = hmac.new(
+            b"p" * 64,
+            b"uvse.wallet-pin.v1\0" + member.id.bytes + b"\0" + b"123456",
+            hashlib.sha256,
+        ).hexdigest()
+        session.add(
+            WalletPin(
+                user_id=member.id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        assert session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        session.add(
+            ExecutiveAppointment(
+                membership_id=membership.id,
+                member_user_id=member.id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="secretary",
+                state="active",
+                appointed_by=session.scalar(
+                    select(Identity.id).where(Identity.email == "admin@example.com")
+                ),
+                appointed_at=now,
+                version=1,
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        group_scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        cbo_scope = SqlOrganizationAuthority(session).scope(setup.cbo_id)
+        assert group_scope is not None and cbo_scope is not None
+        group_wallet = ensure_organization_wallet(session, scope=group_scope)
+        cbo_wallet = ensure_organization_wallet(session, scope=cbo_scope)
+        personal_wallet = ensure_personal_wallet(session, identity_id=member.id)
+        cash = ensure_account(
+            session,
+            code="finance:test:transfer-request-cash",
+            name="Finance request test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.funded",
+            resource_type="finance_wallet",
+            resource_id=group_wallet.id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.funding",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash, "debit", 30_000),
+                JournalLine(group_wallet.ledger_account_id, "credit", 30_000),
+            ),
+        )
+        personal_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.funded",
+            resource_type="finance_wallet",
+            resource_id=personal_wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.personal_funding",
+            source_id=uuid4(),
+            audit_record_id=personal_audit.id,
+            lines=(
+                JournalLine(cash, "debit", 2_000),
+                JournalLine(personal_wallet.ledger_account_id, "credit", 2_000),
+            ),
+        )
+        group_wallet_id, cbo_wallet_id, personal_wallet_id = (
+            group_wallet.id,
+            cbo_wallet.id,
+            personal_wallet.id,
+        )
+
+    approver_headers, assignment_id = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    assert assignment_id is not None
+    with Session(pg_engine) as session, session.begin():
+        approver_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(
+                    approver_headers["Authorization"].split(" ", 1)[1].encode()
+                ).hexdigest()
+            )
+        )
+        assert approver_session is not None
+        approver = session.get(Identity, approver_session.user_id)
+        assert approver is not None
+        approver.email = f"finance-approver-{approver.id}@example.com"
+        clock = session.scalar(select(func.clock_timestamp()))
+        assert clock is not None
+        factor = MfaFactor(
+            user_id=approver_session.user_id,
+            enrollment_session_id=approver_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=clock - timedelta(days=1),
+            expires_at=clock + timedelta(days=1),
+            verified_at=clock,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=approver_session.id,
+                user_id=approver_session.user_id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="admin",
+                method="totp",
+                verified_at=clock,
+            )
+        )
+
+    member_headers = {"Authorization": f"Bearer {member_token}"}
+    destinations = setup.client.get(
+        "/api/v1/client/finance/transfer-destinations", headers=member_headers
+    )
+    assert destinations.status_code == 200, destinations.text
+    assert {item["organization_id"] for item in destinations.json()["items"]} == {
+        str(setup.cbo_id),
+        str(setup.group_id),
+    }
+    assert (
+        next(
+            item
+            for item in destinations.json()["items"]
+            if item["organization_id"] == str(setup.group_id)
+        )["can_initiate"]
+        is True
+    )
+    quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(group_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "10000",
+        },
+    )
+    assert quote.status_code == 201, quote.text
+    quote_id = quote.json()["quote_id"]
+    create_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
+    created = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers=create_headers,
+        json={"quote_id": quote_id, "wallet_pin": "123456", "justification": "Group transfer"},
+    )
+    assert created.status_code == 201, created.text
+    request_json = created.json()
+    assert request_json["state"] == "pending_approval"
+    assert request_json["required_approvals"] == 1
+    assert request_json["platform_fee_minor"] == "0"
+    replay = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers=create_headers,
+        json={"quote_id": quote_id, "wallet_pin": "123456", "justification": "Group transfer"},
+    )
+    assert replay.status_code == 201 and replay.json()["request_id"] == request_json["request_id"]
+    with Session(pg_engine) as session:
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert group_balance is not None
+        assert (group_balance.posted_minor, group_balance.held_minor) == (30_000, 10_000)
+
+    request_id = request_json["request_id"]
+    decision_key = token_urlsafe(24)
+    decision_headers = {**approver_headers, "Idempotency-Key": decision_key}
+    decision = setup.client.post(
+        f"/api/v1/admin/finance/requests/{request_id}/decision",
+        headers=decision_headers,
+        json={"approve": True},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["request"]["state"] == "posted"
+    duplicate = setup.client.post(
+        f"/api/v1/admin/finance/requests/{request_id}/decision",
+        headers=decision_headers,
+        json={"approve": True},
+    )
+    assert duplicate.status_code == 200 and duplicate.json() == decision.json()
+    with Session(pg_engine) as session:
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        cbo_balance = session.get(FinanceWalletBalance, cbo_wallet_id)
+        request_row = session.get(FinanceRequest, UUID(request_id))
+        assert group_balance is not None and cbo_balance is not None and request_row is not None
+        assert (group_balance.posted_minor, group_balance.held_minor) == (20_000, 0)
+        assert (cbo_balance.posted_minor, cbo_balance.held_minor) == (10_000, 0)
+        assert request_row.state == "posted" and request_row.journal_batch_id is not None
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceApprovalDecision)
+                .where(FinanceApprovalDecision.request_id == UUID(request_id))
+            )
+            == 1
+        )
+
+    member_headers = {"Authorization": f"Bearer {member_token}"}
+
+    def request_transfer(amount_minor: str) -> str:
+        next_quote = setup.client.post(
+            "/api/v1/client/finance/quotes",
+            headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+            json={
+                "operation": "internal_transfer",
+                "source_wallet_id": str(group_wallet_id),
+                "destination_wallet_id": str(cbo_wallet_id),
+                "amount_minor": amount_minor,
+            },
+        )
+        assert next_quote.status_code == 201, next_quote.text
+        next_request = setup.client.post(
+            "/api/v1/client/finance/requests",
+            headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"quote_id": next_quote.json()["quote_id"], "wallet_pin": "123456"},
+        )
+        assert next_request.status_code == 201, next_request.text
+        return next_request.json()["request_id"]
+
+    rejected_request_id = request_transfer("4000")
+    rejected = setup.client.post(
+        f"/api/v1/admin/finance/requests/{rejected_request_id}/decision",
+        headers={**approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"approve": False, "reason": "Recipient details need correction"},
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["request"]["state"] == "rejected"
+
+    cancelled_request_id = request_transfer("3000")
+    cancelled = setup.client.post(
+        f"/api/v1/client/finance/requests/{cancelled_request_id}/cancel",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["state"] == "cancelled"
+    with Session(pg_engine) as session:
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert group_balance is not None
+        assert (group_balance.posted_minor, group_balance.held_minor) == (20_000, 0)
+
+    monkeypatch.setattr(finance_requests, "FINANCE_REQUEST_TTL", timedelta(seconds=2))
+    expiring_request_id = request_transfer("2500")
+    time.sleep(2.1)
+    from uvse_api.api.journeys.finance_request_expiry import expire_pending_finance_requests
+    from uvse_api.infrastructure.security.proofs import ProofProtector
+
+    assert settings.proof_encryption_key is not None
+    assert settings.proof_integrity_key is not None
+    expired_count = expire_pending_finance_requests(
+        pg_engine,
+        ProofProtector(
+            settings.proof_encryption_key.get_secret_value(),
+            settings.proof_integrity_key.get_secret_value(),
+        ),
+    )
+    assert expired_count == 1
+    expired_page = setup.client.get("/api/v1/client/finance/requests", headers=member_headers)
+    assert expired_page.status_code == 200, expired_page.text
+    assert (
+        next(
+            item
+            for item in expired_page.json()["items"]
+            if item["request_id"] == expiring_request_id
+        )["state"]
+        == "expired"
+    )
+    with Session(pg_engine) as session:
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert group_balance is not None
+        assert (group_balance.posted_minor, group_balance.held_minor) == (20_000, 0)
+
+    personal_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(personal_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "2000",
+        },
+    )
+    assert personal_quote.status_code == 201, personal_quote.text
+    assert personal_quote.json()["required_source_approvals"] == 0
+    personal_transfer = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": personal_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert personal_transfer.status_code == 201, personal_transfer.text
+    assert personal_transfer.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
+        cbo_balance = session.get(FinanceWalletBalance, cbo_wallet_id)
+        assert personal_balance is not None and cbo_balance is not None
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (0, 0)
+        assert (cbo_balance.posted_minor, cbo_balance.held_minor) == (12_000, 0)
+
+
 def test_finance_policy_changes_require_platform_grant_and_recent_totp(
     setup: Setup, pg_engine: Engine
 ) -> None:
