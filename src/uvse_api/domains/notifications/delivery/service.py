@@ -1,5 +1,6 @@
 """Private durable email resources with reference-only outbox messages."""
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -8,13 +9,22 @@ from uuid import UUID, uuid4
 from email_validator import EmailNotValidError, validate_email
 from pydantic import SecretStr
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.contracts import (
+    append_audit,
+    audit_matches_resource,
+    get_audit_reference,
+)
 from uvse_api.domains.iam.contracts import Audience
-from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
+from uvse_api.domains.notifications.contracts import (
+    NOTIFICATION_COPY,
+    SECURITY_NOTICE_TEXT,
+    NotificationEvent,
+)
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
-from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.security.proofs import ProofProtector
@@ -118,6 +128,98 @@ class SqlEmailQueue:
         self.session.flush()
         return delivery_id
 
+    def enqueue_event_email(
+        self,
+        *,
+        recipient: str,
+        event: NotificationEvent,
+        audit_record_id: UUID,
+    ) -> UUID:
+        """Queue safe template copy linked to a committed-in-the-same-UOW audit event."""
+        require_transaction(self.session)
+        if event.notice_kind not in NOTIFICATION_COPY or event.audience not in {
+            Audience.CLIENT,
+            Audience.ADMIN,
+        }:
+            raise ValueError("invalid_notification_email")
+        if not audit_matches_resource(
+            self.session,
+            audit_record_id=audit_record_id,
+            resource_type=event.resource_type,
+            resource_id=event.resource_id,
+            scope_id=event.organization_id,
+        ):
+            raise ValueError("notification_email_audit_mismatch")
+        audit = get_audit_reference(self.session, audit_record_id)
+        if audit is None:
+            raise ValueError("notification_email_audit_mismatch")
+        try:
+            email = validate_email(
+                recipient, check_deliverability=False, allow_smtputf8=False
+            ).ascii_email
+        except EmailNotValidError:
+            raise ValueError("invalid_email_recipient") from None
+        if email is None:
+            raise ValueError("invalid_email_recipient")
+        dedupe_key = hashlib.sha256(
+            b"uvse.notification-email.v1\0"
+            + event.event_id.bytes
+            + event.recipient_id.bytes
+            + event.audience.value.encode("ascii")
+            + event.notice_kind.encode("ascii")
+        ).hexdigest()
+        existing = self.session.scalar(
+            select(EmailDelivery).where(EmailDelivery.dedupe_key == dedupe_key)
+        )
+        if existing is not None:
+            if existing.resource_id != event.resource_id or existing.template != "notification":
+                raise ValueError("notification_email_idempotency_conflict")
+            return existing.id
+        clock: datetime = self.session.execute(select(func.clock_timestamp())).scalar_one()
+        delivery_id = uuid4()
+        sealed = self.protector.seal(
+            json.dumps({"recipient": email, "notice_kind": event.notice_kind}),
+            f"email:{delivery_id}",
+        )
+        try:
+            with self.session.begin_nested():
+                outbox_event = enqueue(
+                    self.session,
+                    audit=audit,
+                    event_type="email.deliver",
+                    resource_type="email_delivery",
+                    resource_id=delivery_id,
+                )
+                self.session.add(
+                    EmailDelivery(
+                        id=delivery_id,
+                        outbox_id=outbox_event.id,
+                        resource_type=event.resource_type,
+                        resource_id=event.resource_id,
+                        template="notification",
+                        audience=event.audience.value,
+                        sealed_payload=sealed,
+                        state="queued",
+                        attempts=0,
+                        created_at=clock,
+                        valid_until=clock + timedelta(days=7),
+                        dedupe_key=dedupe_key,
+                    )
+                )
+                self.session.flush()
+        except IntegrityError:
+            existing = self.session.scalar(
+                select(EmailDelivery).where(EmailDelivery.dedupe_key == dedupe_key)
+            )
+            if (
+                existing is None
+                or existing.resource_id != event.resource_id
+                or existing.template != "notification"
+            ):
+                raise ValueError("notification_email_idempotency_conflict") from None
+            return existing.id
+        return delivery_id
+
     def enqueue_notice(
         self,
         *,
@@ -165,14 +267,17 @@ class SqlEmailQueue:
             resource_type="email_delivery",
             resource_id=delivery_id,
         )
-        self.session.add(
-            NotificationInboxItem(
+        NotificationInboxService(self.session).enqueue(
+            NotificationEvent(
+                event_id=request_id,
                 recipient_id=resource_id,
-                audit_record_id=audit.id,
-                audience=audience.value,
+                audience=audience,
                 notice_kind=notice_kind,
-                created_at=clock,
-            )
+                resource_type=resource_type,
+                resource_id=resource_id,
+            ),
+            audit_record_id=audit.id,
+            require_matching_resource=False,
         )
         self.session.add(
             EmailDelivery(

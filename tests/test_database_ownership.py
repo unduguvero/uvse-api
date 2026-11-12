@@ -33,6 +33,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_registration_receipt",
             "uvse_email_verification_challenge",
             "uvse_email_delivery",
+            "uvse_resend_webhook_event",
             "uvse_rate_limit_bucket",
             "uvse_profile",
             "uvse_onboarding_progress",

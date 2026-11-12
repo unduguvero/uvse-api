@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     proof_encryption_key: SecretStr | None = None
     proof_integrity_key: SecretStr | None = None
     private_asset_encryption_key: SecretStr | None = None
+    resend_webhook_signing_secret: SecretStr | None = None
     wallet_pin_peppers: dict[str, SecretStr] = Field(default_factory=dict)
     wallet_pin_active_pepper_version: str = "v1"
 

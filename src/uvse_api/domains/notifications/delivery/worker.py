@@ -11,8 +11,9 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
+from uvse_api.domains.notifications.contracts import NOTIFICATION_COPY, SECURITY_NOTICE_TEXT
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.delivery.webhooks import correlate_resend_events
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.outbox.service import (
     EventLease,
@@ -71,6 +72,22 @@ def _message(
             "Undugu account security update",
             SECURITY_NOTICE_TEXT[payload["notice_kind"]]
             + "\nIf you did not make this change, contact your administrator immediately.",
+        )
+    if row.template == "notification":
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"recipient", "notice_kind"}
+            or not isinstance(payload["recipient"], str)
+            or not isinstance(payload["notice_kind"], str)
+            or payload["notice_kind"] not in NOTIFICATION_COPY
+        ):
+            raise ValueError("Invalid private notification payload")
+        content = NOTIFICATION_COPY[payload["notice_kind"]]
+        return OutgoingEmail(
+            row.id,
+            payload["recipient"],
+            f"Undugu: {content.title}",
+            f"{content.message}\nSign in to the matching app to review details.",
         )
     if (
         not isinstance(payload, dict)
@@ -213,8 +230,15 @@ def _deliver(
                 # retry with the same Message-ID; never assert exactly-once SMTP.
                 return False
             row.state, row.sealed_payload = receipt.state, None
-            row.provider_message_id, row.completed_at = receipt.message_id, _clock(session)
+            accepted_at = _clock(session)
+            row.provider_message_id, row.completed_at = receipt.message_id, accepted_at
             row.last_error_code = None
+            correlate_resend_events(
+                session,
+                delivery=row,
+                request_id=uuid4(),
+                correlated_at=accepted_at,
+            )
             _evidence(session, row, action="email.accepted", outcome="success")
             return True
         if retry_event(session, lease, error_code=error_code, max_attempts=max_attempts):

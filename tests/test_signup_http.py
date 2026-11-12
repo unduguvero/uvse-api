@@ -1624,6 +1624,19 @@ def test_notification_inbox_isolated_by_identity_and_audience(
     assert marked_all.json() == {"updated_count": 1}
     final = setup.client.get("/api/v1/admin/notifications", headers=setup.admin_headers)
     assert final.json()["unread_count"] == 0
+    archived = setup.client.post(
+        f"/api/v1/admin/notifications/{own_admin_notice}/archive", headers=setup.admin_headers
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["id"] == str(own_admin_notice)
+    assert (
+        setup.client.post(
+            f"/api/v1/admin/notifications/{other_notice}/archive", headers=setup.admin_headers
+        ).status_code
+        == 404
+    )
+    remaining = setup.client.get("/api/v1/admin/notifications", headers=setup.admin_headers)
+    assert own_admin_notice not in {item["id"] for item in remaining.json()["items"]}
 
 
 def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_review(

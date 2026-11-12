@@ -12,7 +12,6 @@ from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.iam.contracts import Audience
-from uvse_api.domains.notifications.contracts import SECURITY_NOTICE_TEXT
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 
 router = APIRouter(
@@ -24,7 +23,10 @@ router = APIRouter(
 class NotificationItemView(Contract):
     id: UUID
     notice_kind: str
+    category: str
+    title: str
     message: str
+    severity: str
     created_at: datetime
     read_at: datetime | None
 
@@ -44,6 +46,11 @@ class NotificationReadAllResponse(Contract):
     updated_count: int
 
 
+class NotificationArchiveResponse(Contract):
+    id: UUID
+    archived_at: datetime
+
+
 def _list(
     request: Request, audience: Audience, limit: int
 ) -> NotificationInboxResponse | JSONResponse:
@@ -61,7 +68,10 @@ def _list(
                     NotificationItemView(
                         id=item.id,
                         notice_kind=item.notice_kind,
-                        message=SECURITY_NOTICE_TEXT[item.notice_kind],
+                        category=item.category,
+                        title=item.title,
+                        message=item.message,
+                        severity=item.severity,
                         created_at=item.created_at,
                         read_at=item.read_at,
                     )
@@ -109,6 +119,28 @@ def _mark_all_read(
     return execute(request, run)
 
 
+def _archive(
+    request: Request, audience: Audience, notification_id: UUID
+) -> NotificationArchiveResponse | JSONResponse:
+    def run(session: Session) -> NotificationArchiveResponse | JSONResponse:
+        workflow = Workflow(session, request)
+        actor = workflow.actor(audience, business=True)
+        workflow.budget("notification_read", str(actor.user_id), limit=120)
+
+        def update_archive() -> NotificationArchiveResponse:
+            try:
+                archived_at = NotificationInboxService(session).archive(
+                    actor, notification_id=notification_id
+                )
+            except LookupError:
+                raise JourneyError("notification_not_found", 404) from None
+            return NotificationArchiveResponse(id=notification_id, archived_at=archived_at)
+
+        return command(request, session, update_archive)
+
+    return execute(request, run)
+
+
 @router.get("/client/notifications", response_model=NotificationInboxResponse)
 def list_client_notifications(
     request: Request, limit: Annotated[int, Query(ge=1, le=100)] = 50
@@ -151,3 +183,21 @@ def mark_admin_notification_read(
     notification_id: UUID, request: Request
 ) -> NotificationReadResponse | JSONResponse:
     return _mark_read(request, Audience.ADMIN, notification_id)
+
+
+@router.post(
+    "/client/notifications/{notification_id}/archive", response_model=NotificationArchiveResponse
+)
+def archive_client_notification(
+    notification_id: UUID, request: Request
+) -> NotificationArchiveResponse | JSONResponse:
+    return _archive(request, Audience.CLIENT, notification_id)
+
+
+@router.post(
+    "/admin/notifications/{notification_id}/archive", response_model=NotificationArchiveResponse
+)
+def archive_admin_notification(
+    notification_id: UUID, request: Request
+) -> NotificationArchiveResponse | JSONResponse:
+    return _archive(request, Audience.ADMIN, notification_id)

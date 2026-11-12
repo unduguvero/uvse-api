@@ -3,6 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -50,3 +51,28 @@ def append_audit(
     session.add(record)
     session.flush()
     return record
+
+
+def audit_matches_resource(
+    session: Session,
+    *,
+    audit_record_id: UUID,
+    resource_type: str,
+    resource_id: UUID,
+    scope_id: UUID | None,
+) -> bool:
+    """Check whether an audit reference binds to the supplied resource scope."""
+    row = session.execute(
+        select(AuditRecord.id).where(
+            AuditRecord.id == audit_record_id,
+            AuditRecord.resource_type == resource_type,
+            AuditRecord.resource_id == resource_id,
+            AuditRecord.scope_id == scope_id,
+        )
+    ).scalar_one_or_none()
+    return row is not None
+
+
+def get_audit_reference(session: Session, audit_record_id: UUID) -> AuditRecord | None:
+    """Load an audit reference for transactional outbox linkage."""
+    return session.get(AuditRecord, audit_record_id)

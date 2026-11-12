@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -27,11 +28,26 @@ class NotificationInboxItem(Base):
             "'sessions.refresh_reused','sessions.logged_out_all','sessions.signed_in',"
             "'sessions.recovered','mfa.verified','mfa.recovery_generated',"
             "'mfa.recovery_consumed','wallet_pin.created','wallet_pin.changed',"
-            "'wallet_pin.reset','onboarding.completed')",
+            "'wallet_pin.reset','onboarding.completed','finance.transfer.approval_requested',"
+            "'finance.transfer.request_submitted','finance.transfer.approved',"
+            "'finance.transfer.rejected','finance.transfer.posted',"
+            "'finance.withdrawal.processing','finance.withdrawal.completed',"
+            "'finance.withdrawal.failed','finance.withdrawal.reconciliation',"
+            "'finance.policy.changed','finance.wallet.frozen')",
             name="notice_kind",
         ),
         CheckConstraint("read_at IS NULL OR read_at >= created_at", name="read_time"),
-        UniqueConstraint("audit_record_id", name="uq_uvse_notification_inbox_audit_record"),
+        CheckConstraint("archived_at IS NULL OR archived_at >= created_at", name="archive_time"),
+        CheckConstraint(
+            "category IN ('security','finance','organization','system')", name="category"
+        ),
+        CheckConstraint("severity IN ('info','action_required','security')", name="severity"),
+        UniqueConstraint(
+            "recipient_id",
+            "audience",
+            "dedupe_key",
+            name="uq_uvse_notification_inbox_recipient_dedupe",
+        ),
         Index(
             "ix_uvse_notification_inbox_owner_audience_created",
             "recipient_id",
@@ -54,5 +70,20 @@ class NotificationInboxItem(Base):
     audit_record_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_audit_record.id"))
     audience: Mapped[str] = mapped_column(String(16))
     notice_kind: Mapped[str] = mapped_column(String(64))
+    category: Mapped[str] = mapped_column(String(24))
+    title: Mapped[str] = mapped_column(String(120))
+    message: Mapped[str] = mapped_column(Text)
+    severity: Mapped[str] = mapped_column(String(24))
+    resource_type: Mapped[str | None] = mapped_column(String(80))
+    resource_id: Mapped[UUID | None]
+    organization_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_organization.id",
+            ondelete="RESTRICT",
+            name="fk_uvse_notification_inbox_organization",
+        )
+    )
+    dedupe_key: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

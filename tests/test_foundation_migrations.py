@@ -59,6 +59,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_registration_receipt",
         "uvse_email_verification_challenge",
         "uvse_email_delivery",
+        "uvse_resend_webhook_event",
         "uvse_rate_limit_bucket",
         "uvse_profile",
         "uvse_onboarding_progress",

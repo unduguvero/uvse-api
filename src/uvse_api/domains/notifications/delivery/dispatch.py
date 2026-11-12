@@ -1,10 +1,12 @@
 """Run one bounded mail batch; schedule this command in a dedicated worker."""
 
+from __future__ import annotations
+
 import argparse
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, ValidationError
+from pydantic import Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -12,7 +14,12 @@ from uvse_api.core.config import get_settings
 from uvse_api.domains.notifications.delivery.worker import dispatch_once
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.security.proofs import ProofProtector
-from uvse_api.integrations.email.providers import EmailProvider, LocalEmailSink, SMTPEmailProvider
+from uvse_api.integrations.email.providers import (
+    EmailProvider,
+    LocalEmailSink,
+    ResendEmailProvider,
+    SMTPEmailProvider,
+)
 
 
 class EmailWorkerSettings(BaseSettings):
@@ -25,11 +32,33 @@ class EmailWorkerSettings(BaseSettings):
     smtp_password: SecretStr | None = None
     smtp_tls: Literal["ssl", "starttls"] = "ssl"
     smtp_timeout_seconds: int = Field(default=10, ge=1, le=30)
+    resend_enabled: bool = False
+    resend_api_key: SecretStr | None = None
+    resend_sender: str | None = None
+    resend_timeout_seconds: int = Field(default=10, ge=1, le=30)
+
+    @model_validator(mode="after")
+    def require_resend_configuration_when_enabled(self) -> EmailWorkerSettings:
+        if self.resend_enabled and (self.resend_api_key is None or self.resend_sender is None):
+            raise ValueError("resend_configuration_required")
+        return self
+
+
+def build_resend_provider(settings: EmailWorkerSettings) -> ResendEmailProvider:
+    if not settings.resend_enabled:
+        raise ValueError("resend_provider_disabled")
+    if settings.resend_api_key is None or settings.resend_sender is None:
+        raise ValueError("resend_configuration_required")
+    return ResendEmailProvider(
+        api_key=settings.resend_api_key,
+        sender=settings.resend_sender,
+        timeout_seconds=settings.resend_timeout_seconds,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("local", "smtp"), required=True)
+    parser.add_argument("--provider", choices=("local", "smtp", "resend"), required=True)
     parser.add_argument("--local-directory", type=Path)
     parser.add_argument("--limit", type=int, default=25)
     parser.add_argument("--lease-seconds", type=int, default=60)
@@ -54,7 +83,7 @@ def main() -> None:
             if settings.environment not in {"local", "test"} or args.local_directory is None:
                 parser.error("local_mail_requires_local_environment_and_explicit_directory")
             provider = LocalEmailSink(args.local_directory)
-        else:
+        elif args.provider == "smtp":
             worker = EmailWorkerSettings()
             if worker.smtp_host is None or worker.smtp_sender is None:
                 parser.error("smtp_worker_configuration_required")
@@ -70,6 +99,8 @@ def main() -> None:
                 starttls=worker.smtp_tls == "starttls",
                 timeout_seconds=worker.smtp_timeout_seconds,
             )
+        else:
+            provider = build_resend_provider(EmailWorkerSettings())
         result = dispatch_once(
             get_engine(),
             protector,

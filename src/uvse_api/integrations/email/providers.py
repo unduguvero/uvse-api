@@ -2,16 +2,21 @@
 
 import json
 import os
+import re
 import smtplib
 import ssl
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Literal, Protocol
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from uuid import UUID
 
+from email_validator import EmailNotValidError, validate_email
 from pydantic import SecretStr
 
 
@@ -169,3 +174,100 @@ class SMTPEmailProvider:
         except (OSError, smtplib.SMTPException):
             raise EmailProviderError("provider_unavailable") from None
         return ProviderReceipt("provider_accepted", message_id)
+
+
+class ResendEmailProvider:
+    """Bounded Resend API transport with a stable per-delivery idempotency key."""
+
+    def __init__(
+        self,
+        *,
+        api_key: SecretStr,
+        sender: str,
+        timeout_seconds: int = 10,
+        open_request: Callable[[Request, float], tuple[int, bytes]] | None = None,
+    ) -> None:
+        key = api_key.get_secret_value()
+        if (
+            not key.startswith("re_")
+            or len(key) > 512
+            or not sender
+            or len(sender) > 320
+            or any(character in sender for character in "\r\n")
+            or "@" not in sender
+            or not 1 <= timeout_seconds <= 30
+        ):
+            raise ValueError("Invalid Resend configuration")
+        self._api_key = api_key
+        self.sender = sender
+        self.timeout_seconds = timeout_seconds
+        self._open_request = open_request or _open_resend_request
+
+    def send(self, message: OutgoingEmail) -> ProviderReceipt:
+        try:
+            recipient = validate_email(
+                message.recipient, check_deliverability=False, allow_smtputf8=False
+            ).ascii_email
+        except EmailNotValidError:
+            raise EmailProviderError("provider_rejected") from None
+        if (
+            recipient is None
+            or not message.subject
+            or len(message.subject) > 200
+            or any(character in message.subject for character in "\r\n")
+            or len(message.text) > 20_000
+        ):
+            raise EmailProviderError("provider_rejected")
+
+        body = json.dumps(
+            {
+                "from": self.sender,
+                "to": [recipient],
+                "subject": message.subject,
+                "text": message.text,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        request = Request(
+            "https://api.resend.com/emails",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self._api_key.get_secret_value()}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": str(message.delivery_id),
+            },
+            method="POST",
+        )
+        try:
+            status, response_body = self._open_request(request, self.timeout_seconds)
+        except HTTPError as error:
+            raise _resend_http_error(error.code) from None
+        except (URLError, TimeoutError, OSError):
+            raise EmailProviderError("provider_unavailable") from None
+        if status < 200 or status >= 300:
+            raise _resend_http_error(status)
+        try:
+            payload = json.loads(response_body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise EmailProviderError("provider_unavailable") from None
+        message_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", message_id):
+            raise EmailProviderError("provider_unavailable")
+        return ProviderReceipt("provider_accepted", message_id)
+
+
+def _open_resend_request(request: Request, timeout_seconds: float) -> tuple[int, bytes]:
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            return response.status, response.read(65_537)
+    except HTTPError:
+        raise
+    except (URLError, TimeoutError, OSError):
+        raise EmailProviderError("provider_unavailable") from None
+
+
+def _resend_http_error(status: int) -> EmailProviderError:
+    if status == 408 or status == 429 or status >= 500:
+        return EmailProviderError("provider_unavailable")
+    return EmailProviderError("provider_rejected")

@@ -9,6 +9,7 @@ from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
+from uvse_api.api.journeys.resend_webhook import router as resend_webhook_router
 from uvse_api.api.journeys.router import router as journeys_router
 from uvse_api.api.journeys.security import router as security_router
 from uvse_api.api.journeys.sessions import router as sessions_router
@@ -31,4 +32,5 @@ api_router.include_router(workspace_switch_router)
 api_router.include_router(community_router)
 api_router.include_router(audit_router)
 api_router.include_router(notifications_router)
+api_router.include_router(resend_webhook_router)
 register_domain_routers(api_router)
