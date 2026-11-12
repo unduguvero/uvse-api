@@ -3,6 +3,14 @@
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
+from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
+from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
@@ -86,4 +94,11 @@ __all__ = [
     "OutboxEvent",
     "PasswordCredential",
     "PlatformGrant",
+    "FinanceAccount",
+    "FinanceJournalBatch",
+    "FinanceJournalEntry",
+    "FinanceWallet",
+    "FinanceWalletBalance",
+    "FinanceHold",
+    "FinanceReconciliationFinding",
 ]

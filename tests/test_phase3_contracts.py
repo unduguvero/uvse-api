@@ -41,6 +41,27 @@ def test_signup_exports_restricted_setup_and_separate_returning_proofs() -> None
     assert "/api/v1/auth/refresh" in paths
 
 
+def test_finance_contract_exports_audience_scoped_minor_unit_reads() -> None:
+    with TestClient(create_app()) as client:
+        schema = client.get("/openapi.json").json()
+    paths = schema["paths"]
+    assert "/api/v1/client/finance" in paths
+    assert "/api/v1/admin/finance" in paths
+    client_parameters = {
+        parameter["name"] for parameter in paths["/api/v1/client/finance"]["get"]["parameters"]
+    }
+    admin_parameters = {
+        parameter["name"] for parameter in paths["/api/v1/admin/finance"]["get"]["parameters"]
+    }
+    assert {"cursor", "limit"} <= client_parameters
+    assert {"organization_id", "cursor", "limit"} <= admin_parameters
+    models = schema["components"]["schemas"]
+    wallet = models["FinanceWalletView"]["properties"]
+    assert wallet["currency"]["const"] == "KES"
+    for field in ("posted_minor", "held_minor", "available_minor"):
+        assert wallet[field]["type"] == "string"
+
+
 def test_registration_validation_never_echoes_password_or_proof() -> None:
     password = "private-unvalidated-password"
     proof = "private-unvalidated-proof"

@@ -1522,6 +1522,190 @@ def test_admin_notification_inbox_is_owned_by_the_current_business_actor(setup: 
     assert response.json() == {"audience": "admin", "unread_count": 0, "items": []}
 
 
+def test_finance_reads_are_audience_scoped_and_wallets_are_server_owned(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="finance-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                membership_id=membership.id,
+                security_version=1,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        member_id = member.id
+
+    client_response = setup.client.get(
+        "/api/v1/client/finance?limit=10",
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert client_response.status_code == 200, client_response.text
+    client_json = client_response.json()
+    assert client_json["wallet"]["owner_kind"] == "personal"
+    assert client_json["wallet"]["organization_id"] is None
+    assert client_json["wallet"]["available_minor"] == "0"
+    assert client_json["metrics"] == {
+        "period_days": 30,
+        "inflow_minor": "0",
+        "outflow_minor": "0",
+    }
+    assert client_response.headers["cache-control"] == "no-store"
+
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.wallets.models import FinanceWallet
+
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.scalar(select(FinanceWallet).where(FinanceWallet.identity_id == member_id))
+        assert wallet is not None
+        clearing = ensure_account(
+            session,
+            code="test:finance:http-clearing",
+            name="Finance HTTP test clearing",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.posted",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.transfer",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(account_id=clearing, direction="debit", amount_minor=2_500),
+                JournalLine(
+                    account_id=wallet.ledger_account_id,
+                    direction="credit",
+                    amount_minor=2_500,
+                ),
+            ),
+        )
+
+    searched = setup.client.get(
+        "/api/v1/client/finance",
+        params={"search": "test.transfer", "direction": "credit", "limit": 10},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert searched.status_code == 200, searched.text
+    assert searched.json()["wallet"]["available_minor"] == "2500"
+    assert searched.json()["metrics"]["inflow_minor"] == "2500"
+    assert searched.json()["metrics"]["outflow_minor"] == "0"
+    assert searched.json()["items"][0]["operation"] == "test.transfer"
+    assert searched.json()["items"][0]["amount_minor"] == "2500"
+    assert searched.json()["items"][0]["direction"] == "credit"
+
+    admin_response = setup.client.get(
+        "/api/v1/admin/finance",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert admin_response.status_code == 200, admin_response.text
+    assert admin_response.json()["wallet"]["owner_kind"] == "cbo"
+    assert admin_response.json()["wallet"]["organization_id"] == str(setup.cbo_id)
+
+    assert (
+        setup.client.get(
+            "/api/v1/admin/finance",
+            params={"organization_id": str(setup.cbo_id)},
+            headers={"Authorization": f"Bearer {member_token}"},
+        ).status_code
+        == 401
+    )
+
+
+def test_admin_finance_wallet_selection_stays_within_assigned_cbo(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+    )
+    with Session(pg_engine) as session, session.begin():
+        branch_id = session.scalar(
+            select(Organization.parent_id).where(Organization.id == setup.cbo_id)
+        )
+        assert branch_id is not None
+        sibling = Organization(
+            kind="cbo",
+            name="Out of Scope CBO",
+            parent_id=branch_id,
+            parent_kind="branch",
+        )
+        session.add(sibling)
+        session.flush()
+        sibling_id = sibling.id
+
+    own = setup.client.get("/api/v1/admin/finance", headers=headers)
+    assert own.status_code == 200, own.text
+    assert own.json()["wallet"]["organization_id"] == str(setup.cbo_id)
+    denied = setup.client.get(
+        "/api/v1/admin/finance",
+        params={"organization_id": str(sibling_id)},
+        headers=headers,
+    )
+    assert denied.status_code == 403
+    assert (
+        setup.client.get(
+            "/api/v1/client/finance",
+            headers=setup.admin_headers,
+        ).status_code
+        == 401
+    )
+
+
 def test_notification_inbox_isolated_by_identity_and_audience(
     setup: Setup, pg_engine: Engine
 ) -> None:

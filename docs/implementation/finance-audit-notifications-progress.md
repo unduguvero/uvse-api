@@ -1,8 +1,8 @@
 # Finance, Audit and Notifications implementation progress
 
 **Updated:** 2026-11-12
-**API branch:** `feat/finance-audit-notifications` (base `fab1993`)
-**Mobile branch:** `feat/finance-audit-notifications` (base `eb04841`)
+**API branch:** `feat/finance-audit-notifications` (Phase 1 base `f73b934`)
+**Mobile branch:** `feat/finance-audit-notifications` (Phase 1 base `7e64858`)
 **Live services:** Resend and M-Pesa disabled; no production database or real customer delivery used.
 
 ## Phase status
@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | 0. Source audit, contracts and decisions | Complete | Current API/mobile source, graph, offline legacy reference, `_local/docs/uvse` and `uvse.zip` inspected; decision ADR and traceability matrix added; baseline recorded. |
 | 1. Audit and Notifications foundations | Complete | Resend adapter (disabled by default), signed webhook ingestion with replay protection and late-event correlation, generic audience-scoped inbox/archive API, safe finance copy, outbox email delivery and migrations 0021–0022 implemented. API and mobile gates passed on the final phase changes. |
-| 2. KES ledger, wallets, holds, reconciliation base | Not started | Finance-owned tables, migrations, wallet/ledger invariants and read APIs absent. |
+| 2. KES ledger, wallets, holds, reconciliation base | Complete | Exact KES minor-unit helpers; Finance-owned account/journal/wallet/balance/hold/reconciliation tables and migration 0023; balanced source-idempotent append-only postings; concurrent hold reservation; posted and held projection reconciliation; authenticated Client self-wallet and scoped Admin CBO/Group reads; metrics, statement search/filter/pagination; Client/Admin Finance UI and Grow product boundary. Money movement remains disabled. See phase plan for evidence. |
 | 3. Authorization, fee policy and quote workflows | Not started | Finance policy and versioned quotes absent; identity linking required for person-level self-approval prevention. |
 | 4. Internal transfers and organization approvals | Not started | No transfer/approval endpoints or mobile request/approval UI. |
 | 5. Withdrawals and M-Pesa sandbox | Not started | No payment adapter; real rails remain off. |
@@ -50,11 +50,12 @@ For this phase, a separate disposable PostgreSQL 17 container (`uvse-finance-tes
 - 2026-11-12: Started Phase 0 on feature branches. Read the current implementation prompt, API/mobile source, local reference docs and offline legacy source. No code was modified before the baseline was captured.
 - 2026-11-12: Completed Phase 0. Added the UVSE-specific finance/audit/notifications ADR, requirements traceability and phase status. Product decisions preserve Client/Admin personas while requiring a verified person link for separation-of-duties checks; identity similarity alone is insufficient.
 - 2026-11-12: Completed Phase 1. The provider worker correlates signed Resend events that arrive before the send receipt; audit records preserve both receipt and later correlation. Full API suite passed with PostgreSQL enabled (771 passed); the final focused notification/provider/webhook and inbox isolation tests passed (14 passed), including a transactional webhook rollback case added after the full run. Ruff, formatting, mypy, Pyright, architecture checks and diff checks passed. Mobile OpenAPI generation, lint, typecheck, complete tests and web exports passed; notification-specific Admin/Client navigation tests each passed.
+- 2026-11-12: Implemented Phase 2 ledger and wallet reads on both feature branches. API now uses KES integer minor units with exact string JSON representation, an immutable double-entry journal and wallet projections, audited idempotent provisioning, holds that lock wallet balances, and non-repairing reconciliation for posted/held drift. Client reads only its personal wallet; Admin selects only current or authorized descendant CBO/Group wallets. Mobile Finance now shows available/posted/reserved values, 30-day in/out metrics, transaction search, direction filters and transaction detail expansion. Transfer/deposit/withdrawal actions remain disabled until the later approved transfer and provider phases. Savings, loans, investments and merry-go-round are assigned to Grow.
+- 2026-11-12: Completed Phase 2 verification. API `uv lock --check`, Ruff lint/format, strict mypy, Pyright, architecture checks and `git diff --check` passed; PostgreSQL-backed `uv run pytest -q` passed (808 tests). Mobile contracts, lint, typecheck, tests and Client/Admin web exports passed. Graph review identified high impact across the Client/Admin finance read paths; source review and direct tenant-scope, balance, idempotency, rollback, append-only, hold and reconciliation tests passed. The graph index remained anchored to the last commit and did not index staged changes, so its reported test gaps were checked against source/test coverage directly. No native device screenshots were captured for this phase.
 
 ## Next implementation work
 
-1. Finance persistence: exact KES money type, wallet ownership, immutable balanced ledger, holds, projection reconciliation, guarded Alembic migration and PostgreSQL invariants.
-2. Finance authorization and product policy: verified person linking, source-scope request rights, separation of duties, versioned fee and approval policies, quote lifecycle.
-3. Internal transfer request/approval/posting and notifications using the completed inbox/outbox foundation.
-4. Withdrawals, provider-neutral payment boundary, M-Pesa sandbox callbacks and reconciliation. Live rails remain disabled.
-5. Later contribution, merry-go-round and regulated product slices only after their accounting, security and legal gates.
+1. Finance authorization and product policy: verified person linking, source-scope request rights, separation of duties, versioned fee and approval policies, and quote lifecycle. Internal KES transfers have zero fee; withdrawals use the editable 0-KES-free then 2% fee rule.
+2. Internal transfer request, approval, posting and notifications. Equal executive offices can initiate; configured thresholds may require additional approvals; one approval is sufficient by default; Group Leaders can approve Group-to-CBO transfers; destination approval is not required.
+3. Withdrawals, provider-neutral payment boundary, M-Pesa sandbox callbacks and reconciliation. Live rails remain disabled.
+4. Implement savings, loans, investments and merry-go-round products on Grow, after their accounting, security and legal gates.
