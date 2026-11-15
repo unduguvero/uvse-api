@@ -140,6 +140,45 @@ class ContributionCycle(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ContributionExtensionRequest(Base):
+    """Auditable request to move a contribution cycle deadline."""
+
+    __tablename__ = "uvse_finance_contribution_extension_request"
+    __table_args__ = (
+        CheckConstraint("state IN ('pending','approved','declined')", name="state"),
+        CheckConstraint("length(trim(reason)) BETWEEN 10 AND 500", name="reason"),
+        CheckConstraint("version > 0", name="version"),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["requester_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["reviewed_by"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["created_audit_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["decision_audit_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        Index(
+            "uq_uvse_contribution_extension_pending_cycle",
+            "cycle_id",
+            unique=True,
+            postgresql_where="state = 'pending'",
+        ),
+        Index("ix_uvse_contribution_extension_cycle_created", "cycle_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_id: Mapped[UUID]
+    requester_identity_id: Mapped[UUID]
+    previous_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    requested_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str] = mapped_column(String(500))
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    reviewed_by: Mapped[UUID | None]
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_audit_id: Mapped[UUID]
+    decision_audit_id: Mapped[UUID | None]
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ContributionEscrowAccount(Base):
     """Restricted liability account; no wallet means ordinary transfer routes cannot spend it."""
 

@@ -310,6 +310,21 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             ),
         )
         idempotency_key = uuid4()
+        cycle.due_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.flush()
+        with pytest.raises(ValueError, match="contribution_cycle_deadline_elapsed"):
+            post_contribution_payment(
+                session,
+                payer_identity_id=identity.id,
+                source_wallet_id=wallet.id,
+                participation_id=participation.id,
+                cycle_id=cycle.id,
+                amount_minor=100,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+            )
+        cycle.due_at = datetime.now(UTC) + timedelta(days=7)
+        session.flush()
         payment = post_contribution_payment(
             session,
             payer_identity_id=identity.id,

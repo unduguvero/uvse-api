@@ -62,6 +62,23 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "finance.contribution.program_approved": NotificationCopy(
         "finance", "Contribution approved", "Your contribution is approved and ready in Grow."
     ),
+    "finance.contribution.extension_requested": NotificationCopy(
+        "finance",
+        "Deadline extension requested",
+        "A contribution goal deadline extension is waiting for your review.",
+        "action_required",
+    ),
+    "finance.contribution.extension_approved": NotificationCopy(
+        "finance",
+        "Deadline extension approved",
+        "Your contribution goal has a new approved deadline.",
+    ),
+    "finance.contribution.extension_declined": NotificationCopy(
+        "finance",
+        "Deadline extension declined",
+        "Your contribution goal deadline request was declined. Check Grow for next steps.",
+        "action_required",
+    ),
     "sessions.refresh_reused": NotificationCopy(
         "security",
         "Account security update",

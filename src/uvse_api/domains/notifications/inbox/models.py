@@ -45,7 +45,8 @@ class NotificationInboxItem(Base):
             "'finance.contribution.deadline_24h','finance.contribution.deadline_6h',"
             "'finance.contribution.deadline_1h',"
             "'finance.contribution.program_submitted','finance.contribution.program_approved',"
-            "'finance.contribution.program_review_required',"
+            "'finance.contribution.program_review_required','finance.contribution.extension_requested',"
+            "'finance.contribution.extension_approved','finance.contribution.extension_declined',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
             "'identity.link.unlinked','identity.link.declined',"
             "'finance.policy.changed','finance.wallet.frozen')",

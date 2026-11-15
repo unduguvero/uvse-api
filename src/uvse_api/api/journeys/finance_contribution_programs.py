@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
@@ -18,6 +18,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionExtensionRequest,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
@@ -88,6 +89,11 @@ class ProgramView(Contract):
     participation_id: UUID | None = None
     participation_state: str | None = None
     assigned_minor: str | None = None
+    cycle_state: str | None = None
+    extension_request_id: UUID | None = None
+    extension_requested_due_at: datetime | None = None
+    extension_reason: str | None = None
+    can_request_extension: bool = False
 
 
 class ProgramPage(Contract):
@@ -128,6 +134,25 @@ class ParticipationPage(Contract):
 
 class ParticipationDecision(Contract):
     decision: Literal["accept", "decline"]
+
+
+class ExtensionRequestBody(Contract):
+    requested_due_at: datetime
+    reason: Annotated[str, Field(min_length=10, max_length=500)]
+
+
+class ExtensionDecisionBody(Contract):
+    decision: Literal["approve", "decline"]
+
+
+class ExtensionView(Contract):
+    extension_id: UUID
+    cycle_id: UUID
+    state: str
+    previous_due_at: datetime
+    requested_due_at: datetime
+    reason: str
+    reviewed_at: datetime | None = None
 
 
 class ParticipationAssignment(Contract):
@@ -278,6 +303,8 @@ def _view(
     program: ContributionProgram,
     cycle: ContributionCycle | None = None,
     participation: ContributionParticipation | None = None,
+    extension: ContributionExtensionRequest | None = None,
+    can_request_extension: bool = False,
 ) -> ProgramView:
     target = cycle.target_minor if cycle is not None else program.proposed_target_minor
     due = cycle.due_at if cycle is not None else program.proposed_due_at
@@ -304,6 +331,11 @@ def _view(
             if participation and participation.assigned_minor is not None
             else None
         ),
+        cycle_state=cycle.state if cycle else None,
+        extension_request_id=extension.id if extension else None,
+        extension_requested_due_at=extension.requested_due_at if extension else None,
+        extension_reason=extension.reason if extension else None,
+        can_request_extension=can_request_extension,
     )
 
 
@@ -312,6 +344,22 @@ def _latest_cycle(session: Session, program_id: UUID) -> ContributionCycle | Non
         select(ContributionCycle)
         .where(ContributionCycle.program_id == program_id)
         .order_by(ContributionCycle.cycle_number.desc())
+        .limit(1)
+    )
+
+
+def _pending_extension(
+    session: Session, cycle_id: UUID | None
+) -> ContributionExtensionRequest | None:
+    if cycle_id is None:
+        return None
+    return session.scalar(
+        select(ContributionExtensionRequest)
+        .where(
+            ContributionExtensionRequest.cycle_id == cycle_id,
+            ContributionExtensionRequest.state == "pending",
+        )
+        .order_by(ContributionExtensionRequest.created_at.desc())
         .limit(1)
     )
 
@@ -1171,7 +1219,21 @@ def list_client_programs(
                         ContributionParticipation.identity_id == actor.user_id,
                     )
                 )
-                items.append(_view(row, _latest_cycle(session, row.id), participation))
+                cycle = _latest_cycle(session, row.id)
+                is_initiator = row.initiator_identity_id == actor.user_id
+                items.append(
+                    _view(
+                        row,
+                        cycle,
+                        participation,
+                        (
+                            _pending_extension(session, cycle.id if cycle else None)
+                            if is_initiator
+                            else None
+                        ),
+                        is_initiator,
+                    )
+                )
             return ProgramPage(items=items)
 
         return command(request, session, read)
@@ -1199,7 +1261,17 @@ def list_admin_programs(
                     .limit(limit)
                 )
             )
-            return ProgramPage(items=[_view(row, _latest_cycle(session, row.id)) for row in rows])
+            items: list[ProgramView] = []
+            for row in rows:
+                cycle = _latest_cycle(session, row.id)
+                items.append(
+                    _view(
+                        row,
+                        cycle,
+                        extension=_pending_extension(session, cycle.id if cycle else None),
+                    )
+                )
+            return ProgramPage(items=items)
 
         return command(request, session, read)
 
@@ -1938,5 +2010,338 @@ def reconcile_admin_contribution_cycle(
             )
 
         return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-cycles/{cycle_id}/extensions",
+    response_model=ExtensionView,
+    status_code=201,
+)
+def request_client_contribution_extension(
+    cycle_id: UUID,
+    body: ExtensionRequestBody,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ExtensionView | JSONResponse:
+    def operation(session: Session) -> ExtensionView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ExtensionView:
+            actor, membership = _business_member(workflow)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+            )
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_id,
+                    ContributionCycle.program_id == cycle_ref.program_id,
+                )
+                .with_for_update()
+            )
+            if (
+                program is None
+                or cycle is None
+                or program.state != "active"
+                or program.initiator_identity_id != actor.user_id
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            scope = workflow.organizations.scope(program.scope_organization_id)
+            if scope is None or program.scope_organization_id not in {
+                membership.cbo_id,
+                membership.group_id,
+            }:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if program.owner_type == "organization":
+                appointment = workflow.organizations.executive_appointment(
+                    membership.id,
+                    actor.user_id,
+                    scope.organization_id,
+                    now=_now(workflow),
+                    lock=True,
+                )
+                if appointment is None:
+                    raise JourneyError("contribution_executive_appointment_required", 403)
+            if body.requested_due_at.tzinfo is None or body.requested_due_at.utcoffset() is None:
+                raise JourneyError("contribution_deadline_timezone_required", 422)
+            reason = body.reason.strip()
+            if not 10 <= len(reason) <= 500:
+                raise JourneyError("contribution_extension_reason_invalid", 422)
+            now = _now(workflow)
+            if body.requested_due_at <= cycle.due_at or body.requested_due_at <= now:
+                raise JourneyError("contribution_extension_deadline_invalid", 422)
+            existing = session.scalar(
+                select(ContributionExtensionRequest)
+                .where(
+                    ContributionExtensionRequest.cycle_id == cycle.id,
+                    ContributionExtensionRequest.state == "pending",
+                )
+                .with_for_update()
+            )
+            if existing is not None:
+                raise JourneyError("contribution_extension_already_pending", 409)
+            if (
+                cycle.state not in {"active", "expired"}
+                or cycle.collected_minor >= cycle.target_minor
+            ):
+                raise JourneyError("contribution_extension_not_requestable", 409)
+            extension_id = uuid4()
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.extension_requested",
+                resource_type="contribution_extension_request",
+                resource_id=extension_id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_extension",
+                    "state": "pending",
+                    "version": cycle.version + 1,
+                },
+            )
+            extension = ContributionExtensionRequest(
+                id=extension_id,
+                cycle_id=cycle.id,
+                requester_identity_id=actor.user_id,
+                previous_due_at=cycle.due_at,
+                requested_due_at=body.requested_due_at,
+                reason=reason,
+                state="pending",
+                reviewed_by=None,
+                reviewed_at=None,
+                created_audit_id=audit.id,
+                decision_audit_id=None,
+            )
+            session.add(extension)
+            cycle.state = "extension_requested"
+            cycle.version += 1
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="contribution_extension_request",
+                resource_id=extension.id,
+            )
+            _notify_scope_reviewers(
+                workflow,
+                scope=scope,
+                notice_kind="finance.contribution.extension_requested",
+                resource_type="contribution_extension_request",
+                resource_id=extension.id,
+                audit_id=audit.id,
+            )
+            session.flush()
+            return ExtensionView(
+                extension_id=extension.id,
+                cycle_id=cycle.id,
+                state=extension.state,
+                previous_due_at=extension.previous_due_at,
+                requested_due_at=extension.requested_due_at,
+                reason=extension.reason,
+            )
+
+        def save_once() -> ExtensionView:
+            actor, membership = _business_member(workflow)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program_ref = session.get(
+                ContributionProgram, cycle_ref.program_id, populate_existing=True
+            )
+            if (
+                program_ref is None
+                or program_ref.state != "active"
+                or program_ref.initiator_identity_id != actor.user_id
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            scope_ref = workflow.organizations.scope(program_ref.scope_organization_id)
+            if scope_ref is None or program_ref.scope_organization_id not in {
+                membership.cbo_id,
+                membership.group_id,
+            }:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if (
+                program_ref.owner_type == "organization"
+                and workflow.organizations.executive_appointment(
+                    membership.id,
+                    actor.user_id,
+                    scope_ref.organization_id,
+                    now=_now(workflow),
+                    lock=False,
+                )
+                is None
+            ):
+                raise JourneyError("contribution_executive_appointment_required", 403)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.extension.request",
+                    key=idempotency_key,
+                    payload={"cycle_id": str(cycle_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(201, run().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return ExtensionView.model_validate(result.body)
+
+        return command(request, session, save_once)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-extensions/{extension_id}/decision",
+    response_model=ExtensionView,
+)
+def decide_admin_contribution_extension(
+    extension_id: UUID,
+    body: ExtensionDecisionBody,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ExtensionView | JSONResponse:
+    def operation(session: Session) -> ExtensionView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ExtensionView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            extension_ref = session.get(
+                ContributionExtensionRequest, extension_id, populate_existing=True
+            )
+            if extension_ref is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            cycle_ref = session.get(
+                ContributionCycle, extension_ref.cycle_id, populate_existing=True
+            )
+            if cycle_ref is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+            )
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_ref.id,
+                    ContributionCycle.program_id == cycle_ref.program_id,
+                )
+                .with_for_update()
+            )
+            extension = session.scalar(
+                select(ContributionExtensionRequest)
+                .where(ContributionExtensionRequest.id == extension_id)
+                .with_for_update()
+            )
+            if program is None or cycle is None or extension is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            if extension.state != "pending" or cycle.state != "extension_requested":
+                raise JourneyError("contribution_extension_not_pending", 409)
+            now = _now(workflow)
+            if body.decision == "approve" and extension.requested_due_at <= now:
+                raise JourneyError("contribution_extension_deadline_invalid", 409)
+            extension.state = "approved" if body.decision == "approve" else "declined"
+            extension.reviewed_by = actor.user_id
+            extension.reviewed_at = now
+            extension.version += 1
+            if body.decision == "approve":
+                cycle.due_at = extension.requested_due_at
+                cycle.state = "active"
+            else:
+                cycle.state = "active" if extension.previous_due_at > now else "expired"
+            cycle.version += 1
+            action = (
+                "finance.contribution.extension_approved"
+                if body.decision == "approve"
+                else "finance.contribution.extension_declined"
+            )
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action=action,
+                resource_type="contribution_extension_request",
+                resource_id=extension.id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_extension",
+                    "state": extension.state,
+                    "version": extension.version,
+                },
+            )
+            extension.decision_audit_id = audit.id
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="contribution_extension_request",
+                resource_id=extension.id,
+            )
+            _notify(
+                workflow,
+                recipient_id=extension.requester_identity_id,
+                audience=Audience.CLIENT,
+                notice_kind=action,
+                resource_type="contribution_extension_request",
+                resource_id=extension.id,
+                scope_id=scope.organization_id,
+                audit_id=audit.id,
+            )
+            session.flush()
+            return ExtensionView(
+                extension_id=extension.id,
+                cycle_id=cycle.id,
+                state=extension.state,
+                previous_due_at=extension.previous_due_at,
+                requested_due_at=extension.requested_due_at,
+                reason=extension.reason,
+                reviewed_at=extension.reviewed_at,
+            )
+
+        def save_once() -> ExtensionView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            extension_ref = session.get(
+                ContributionExtensionRequest, extension_id, populate_existing=True
+            )
+            if extension_ref is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            cycle_ref = session.get(
+                ContributionCycle, extension_ref.cycle_id, populate_existing=True
+            )
+            if cycle_ref is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            program_ref = session.get(
+                ContributionProgram, cycle_ref.program_id, populate_existing=True
+            )
+            if program_ref is None:
+                raise JourneyError("contribution_extension_unavailable", 404)
+            _admin_scope(workflow, actor, program_ref.scope_organization_id)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.extension.decide",
+                    key=idempotency_key,
+                    payload={"extension_id": str(extension_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(200, run().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return ExtensionView.model_validate(result.body)
+
+        return command(request, session, save_once)
 
     return execute(request, operation)

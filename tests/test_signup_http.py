@@ -5168,3 +5168,219 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         headers=member_headers,
     )
     assert wrong_audience_admin_route.status_code == 401
+
+    extension_key = token_urlsafe(24)
+    extension_due_at = (datetime.now(UTC) + timedelta(days=28)).isoformat()
+    extension = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**member_headers, "Idempotency-Key": extension_key},
+        json={
+            "requested_due_at": extension_due_at,
+            "reason": "The school fee payment date changed.",
+        },
+    )
+    assert extension.status_code == 201, extension.text
+    assert extension.json()["state"] == "pending"
+    assert datetime.fromisoformat(
+        extension.json()["requested_due_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(extension_due_at)
+    other_member_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=invitee_headers
+    )
+    other_member_program = next(
+        row
+        for row in other_member_programs.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert other_member_program["extension_request_id"] is None
+    assert other_member_program["extension_reason"] is None
+    assert other_member_program["can_request_extension"] is False
+    wrong_member_extension = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**invitee_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "requested_due_at": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+            "reason": "The school fee payment date changed.",
+        },
+    )
+    assert wrong_member_extension.status_code == 404
+    duplicate_pending_extension = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "requested_due_at": (datetime.now(UTC) + timedelta(days=31)).isoformat(),
+            "reason": "The school fee payment date changed again.",
+        },
+    )
+    assert duplicate_pending_extension.status_code == 409
+    assert (
+        duplicate_pending_extension.json()["error"]["code"]
+        == "contribution_extension_already_pending"
+    )
+    extension_programs = setup.client.get(
+        "/api/v1/admin/grow/contribution-programs",
+        headers=admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    extension_program = next(
+        row
+        for row in extension_programs.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert extension_program["extension_request_id"] == extension.json()["extension_id"]
+    assert extension_program["extension_reason"] == "The school fee payment date changed."
+    foundation_decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{extension.json()['extension_id']}/decision",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "approve"},
+    )
+    assert foundation_decision.status_code == 403
+    decision_key = token_urlsafe(24)
+    decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{extension.json()['extension_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": decision_key},
+        json={"decision": "approve"},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["state"] == "approved"
+    assert datetime.fromisoformat(
+        decision.json()["previous_due_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(approved.json()["due_at"].replace("Z", "+00:00"))
+    assert datetime.fromisoformat(
+        decision.json()["requested_due_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(extension_due_at)
+    replayed_decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{extension.json()['extension_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": decision_key},
+        json={"decision": "approve"},
+    )
+    assert replayed_decision.status_code == 200
+    assert replayed_decision.json() == decision.json()
+    with Session(pg_engine) as session:
+        extension_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.resource_id == UUID(extension.json()["extension_id"]),
+                    NotificationInboxItem.notice_kind.in_(
+                        (
+                            "finance.contribution.extension_requested",
+                            "finance.contribution.extension_approved",
+                        )
+                    ),
+                )
+            )
+        )
+        assert {row.notice_kind for row in extension_notices} == {
+            "finance.contribution.extension_requested",
+            "finance.contribution.extension_approved",
+        }
+        extension_emails = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_id == UUID(extension.json()["extension_id"]),
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        assert len(extension_emails) >= 2
+    declined_extension_request = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "requested_due_at": (datetime.now(UTC) + timedelta(days=35)).isoformat(),
+            "reason": "The school fee payment date changed once more.",
+        },
+    )
+    assert declined_extension_request.status_code == 201, declined_extension_request.text
+    declined_extension = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{declined_extension_request.json()['extension_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "decline"},
+    )
+    assert declined_extension.status_code == 200, declined_extension.text
+    assert declined_extension.json()["state"] == "declined"
+    declined_cycle = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    declined_program = next(
+        row
+        for row in declined_cycle.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert declined_program["cycle_state"] == "active"
+    member_programs_after_extension = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    extended_program = next(
+        row
+        for row in member_programs_after_extension.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert datetime.fromisoformat(
+        extended_program["due_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(extension_due_at)
+    assert extended_program["state"] == "active"
+    from uvse_api.domains.finance.contribution_programs.models import ContributionCycle
+
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, UUID(approved.json()["cycle_id"]))
+        assert cycle is not None
+        cycle.due_at = datetime.now(UTC) - timedelta(days=1)
+    expired_extension_request = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "requested_due_at": (datetime.now(UTC) + timedelta(days=5)).isoformat(),
+            "reason": "We need a few more days to finish this goal.",
+        },
+    )
+    assert expired_extension_request.status_code == 201, expired_extension_request.text
+    expired_extension = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{expired_extension_request.json()['extension_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "decline"},
+    )
+    assert expired_extension.status_code == 200, expired_extension.text
+    after_expired_decline = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    expired_program = next(
+        row
+        for row in after_expired_decline.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert expired_program["cycle_state"] == "expired"
+    with Session(pg_engine) as session, session.begin():
+        member = session.get(Identity, member_id)
+        assert member is not None
+        membership = session.scalar(select(Membership).where(Membership.user_id == member.id))
+        assert membership is not None
+        membership.state = "revoked"
+        membership.revoked_at = datetime.now(UTC)
+        scoped_admin = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert scoped_admin is not None
+        assignment = session.scalar(
+            select(AdminAssignment).where(
+                AdminAssignment.user_id == scoped_admin.id,
+                AdminAssignment.organization_id == setup.cbo_id,
+                AdminAssignment.role == "cbo_admin",
+            )
+        )
+        assert assignment is not None
+        assignment.state = "revoked"
+        assignment.revoked_at = datetime.now(UTC)
+    denied_request_replay = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/extensions",
+        headers={**member_headers, "Idempotency-Key": extension_key},
+        json={
+            "requested_due_at": extension_due_at,
+            "reason": "The school fee payment date changed.",
+        },
+    )
+    assert denied_request_replay.status_code == 403
+    denied_decision_replay = setup.client.post(
+        f"/api/v1/admin/grow/contribution-extensions/{extension.json()['extension_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": decision_key},
+        json={"decision": "approve"},
+    )
+    assert denied_decision_replay.status_code == 403

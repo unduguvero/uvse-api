@@ -116,6 +116,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "finance_transfer_allocation_sum_invalid": 422,
             "finance_transfer_basis_points_invalid": 422,
             "finance_transfer_basis_points_sum_invalid": 422,
+            "contribution_cycle_deadline_elapsed": 409,
             "verification_cooldown": 429,
         }
         code = str(error)

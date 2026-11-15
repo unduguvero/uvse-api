@@ -103,6 +103,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_contribution_reminder",
         "uvse_finance_contribution_program",
         "uvse_finance_contribution_cycle",
+        "uvse_finance_contribution_extension_request",
         "uvse_finance_contribution_escrow",
         "uvse_finance_contribution_participation",
         "uvse_finance_contribution_payment_allocation",

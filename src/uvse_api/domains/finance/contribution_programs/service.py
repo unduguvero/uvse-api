@@ -165,6 +165,11 @@ def post_contribution_payment(
         or cycle.program_version != program.version
     ):
         raise ValueError("contribution_cycle_unavailable")
+    deadline_clock = session.scalar(select(func.clock_timestamp()))
+    if deadline_clock is None:
+        raise RuntimeError("contribution_cycle_clock_unavailable")
+    if cycle.due_at <= deadline_clock:
+        raise ValueError("contribution_cycle_deadline_elapsed")
     participation = session.scalar(
         select(ContributionParticipation)
         .where(
