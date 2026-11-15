@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import Field, JsonValue
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionParticipation,
+    ContributionPaymentAllocation,
     ContributionPaymentCommand,
     ContributionProgram,
 )
@@ -43,6 +44,7 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationScope,
     ScopedRole,
 )
+from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
@@ -80,6 +82,8 @@ class ProgramView(Contract):
     version: int
     cycle_id: UUID | None = None
     participation_id: UUID | None = None
+    participation_state: str | None = None
+    assigned_minor: str | None = None
 
 
 class ProgramPage(Contract):
@@ -101,6 +105,34 @@ class CycleCommandView(Contract):
 class ApprovalView(Contract):
     record_id: UUID
     state: str
+
+
+class ParticipationView(Contract):
+    program_id: UUID
+    participation_id: UUID
+    membership_id: UUID | None = None
+    title: str
+    state: str
+    assigned_minor: str | None = None
+    program_version: int
+    participation_version: int
+
+
+class ParticipationPage(Contract):
+    items: list[ParticipationView]
+
+
+class ParticipationDecision(Contract):
+    decision: Literal["accept", "decline"]
+
+
+class ParticipationAssignment(Contract):
+    assigned_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
+    expected_program_version: Annotated[int, Field(ge=1)]
+
+
+class ParticipationSuggestion(Contract):
+    membership_id: UUID
 
 
 def _amount(raw: str) -> int:
@@ -229,6 +261,12 @@ def _view(
         version=program.version,
         cycle_id=cycle.id if cycle else None,
         participation_id=participation.id if participation else None,
+        participation_state=participation.state if participation else None,
+        assigned_minor=(
+            str(participation.assigned_minor)
+            if participation and participation.assigned_minor is not None
+            else None
+        ),
     )
 
 
@@ -239,6 +277,759 @@ def _latest_cycle(session: Session, program_id: UUID) -> ContributionCycle | Non
         .order_by(ContributionCycle.cycle_number.desc())
         .limit(1)
     )
+
+
+def _participation_view(
+    participation: ContributionParticipation,
+    program: ContributionProgram,
+    *,
+    membership_id: UUID | None = None,
+) -> ParticipationView:
+    return ParticipationView(
+        program_id=program.id,
+        participation_id=participation.id,
+        membership_id=membership_id,
+        title=program.title,
+        state=participation.state,
+        assigned_minor=(
+            str(participation.assigned_minor) if participation.assigned_minor is not None else None
+        ),
+        program_version=program.version,
+        participation_version=participation.version,
+    )
+
+
+def _member_belongs_to_scope(
+    workflow: CompletionWorkflow, identity_id: UUID, organization_id: UUID
+) -> bool:
+    identity = workflow.session.get(Identity, identity_id, populate_existing=True)
+    if identity is None or identity.status != "active":
+        return False
+    membership = workflow.organizations.current_membership(
+        # Program commands lock the Program before child Participation rows.
+        # This is an eligibility lookup for another member, so avoid taking a
+        # Membership row lock here: that member's own payment path locks their
+        # Membership before their Program, which would invert the lock order.
+        identity_id,
+        now=_now(workflow),
+        lock=False,
+    )
+    if membership is None:
+        return False
+    scope = workflow.organizations.scope(organization_id)
+    if scope is None:
+        return False
+    return (
+        membership.cbo_id == organization_id
+        if scope.kind is OrganizationKind.CBO
+        else membership.group_id == organization_id
+    )
+
+
+def _identity_for_member_scope(
+    workflow: CompletionWorkflow, membership_id: UUID, organization_id: UUID
+) -> UUID | None:
+    membership_row = workflow.session.get(Membership, membership_id, populate_existing=True)
+    if membership_row is None or not _member_belongs_to_scope(
+        workflow, membership_row.user_id, organization_id
+    ):
+        return None
+    return membership_row.user_id
+
+
+def _notify_scope_reviewers(
+    workflow: CompletionWorkflow,
+    *,
+    scope: OrganizationScope,
+    notice_kind: str,
+    resource_type: str,
+    resource_id: UUID,
+    audit_id: UUID,
+) -> None:
+    review_role = (
+        ScopedRole.GROUP_LEADER if scope.kind is OrganizationKind.GROUP else ScopedRole.CBO_ADMIN
+    )
+    for assignment in workflow.organizations.assignments_for_scope(
+        scope.organization_id, review_role, now=_now(workflow)
+    ):
+        _notify(
+            workflow,
+            recipient_id=assignment.user_id,
+            audience=Audience.ADMIN,
+            notice_kind=notice_kind,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            scope_id=scope.organization_id,
+            audit_id=audit_id,
+        )
+
+
+def _participation_once(
+    session: Session,
+    *,
+    actor_id: UUID,
+    operation: str,
+    key: str,
+    payload: dict[str, JsonValue],
+    callback: Callable[[], ParticipationView],
+) -> ParticipationView:
+    try:
+        result = execute_once(
+            session,
+            principal_id=actor_id,
+            operation=operation,
+            key=key,
+            payload=payload,
+            command=lambda _session: StoredResult(200, callback().model_dump(mode="json")),
+        )
+    except IdempotencyConflict:
+        raise JourneyError("idempotency_payload_conflict", 409) from None
+    return ParticipationView.model_validate(result.body)
+
+
+@router.get("/client/grow/contribution-invitations", response_model=ParticipationPage)
+def list_client_contribution_invitations(
+    request: Request, limit: Annotated[int, Query(ge=1, le=100)] = 50
+) -> ParticipationPage | JSONResponse:
+    def operation(session: Session) -> ParticipationPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ParticipationPage:
+            actor, membership = _business_member(workflow)
+            visible_scopes = [membership.cbo_id]
+            if membership.group_id is not None:
+                visible_scopes.append(membership.group_id)
+            rows = list(
+                session.execute(
+                    select(ContributionParticipation, ContributionProgram)
+                    .join(
+                        ContributionProgram,
+                        ContributionProgram.id == ContributionParticipation.program_id,
+                    )
+                    .where(
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == actor.user_id,
+                        ContributionParticipation.state == "invited",
+                        ContributionProgram.scope_organization_id.in_(visible_scopes),
+                        ContributionProgram.state == "active",
+                    )
+                    .order_by(ContributionParticipation.created_at.desc())
+                    .limit(limit)
+                )
+            )
+            return ParticipationPage(
+                items=[
+                    _participation_view(participation, program) for participation, program in rows
+                ]
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-programs/{program_id}/participation/request",
+    response_model=ParticipationView,
+    status_code=201,
+)
+def request_client_participation(
+    program_id: UUID, request: Request, idempotency_key: IdempotencyKey
+) -> ParticipationView | JSONResponse:
+    def operation(session: Session) -> ParticipationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ParticipationView:
+            actor, _membership = _business_member(workflow)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if program is None or program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
+            if not _member_belongs_to_scope(workflow, actor.user_id, program.scope_organization_id):
+                raise JourneyError("contribution_program_unavailable", 404)
+
+            def persist() -> ParticipationView:
+                participation = session.scalar(
+                    select(ContributionParticipation)
+                    .where(
+                        ContributionParticipation.program_id == program.id,
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == actor.user_id,
+                    )
+                    .with_for_update()
+                )
+                if participation is None:
+                    participation = ContributionParticipation(
+                        program_id=program.id,
+                        target_type="member",
+                        identity_id=actor.user_id,
+                        state="requested",
+                    )
+                    session.add(participation)
+                    session.flush()
+                elif participation.state in {"declined", "removed"}:
+                    participation.state = "requested"
+                    participation.version += 1
+                elif participation.state not in {"requested", "invited", "accepted", "approved"}:
+                    raise JourneyError("contribution_participation_conflict", 409)
+                scope = workflow.organizations.scope(program.scope_organization_id)
+                if scope is None:
+                    raise JourneyError("contribution_scope_unavailable", 404)
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.contribution.participation_requested",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"purpose": "contribution_program", "state": participation.state},
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                )
+                _notify_scope_reviewers(
+                    workflow,
+                    scope=scope,
+                    notice_kind="finance.contribution.join_requested",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    audit_id=audit.id,
+                )
+                return _participation_view(participation, program)
+
+            return _participation_once(
+                session,
+                actor_id=actor.user_id,
+                operation="finance.contribution.participation.request",
+                key=idempotency_key,
+                payload={"program_id": str(program.id)},
+                callback=persist,
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-programs/{program_id}/participation/suggestions",
+    response_model=ParticipationView,
+    status_code=201,
+)
+def suggest_client_participant(
+    program_id: UUID,
+    body: ParticipationSuggestion,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ParticipationView | JSONResponse:
+    def operation(session: Session) -> ParticipationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ParticipationView:
+            actor, _membership = _business_member(workflow)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if program is None or program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
+            identity_id = _identity_for_member_scope(
+                workflow, body.membership_id, program.scope_organization_id
+            )
+            if identity_id is None or identity_id == actor.user_id:
+                raise JourneyError("contribution_invitee_unavailable", 404)
+            scope = workflow.organizations.scope(program.scope_organization_id)
+            if scope is None:
+                raise JourneyError("contribution_scope_unavailable", 404)
+
+            def persist() -> ParticipationView:
+                participation = session.scalar(
+                    select(ContributionParticipation)
+                    .where(
+                        ContributionParticipation.program_id == program.id,
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == identity_id,
+                    )
+                    .with_for_update()
+                )
+                if participation is None:
+                    participation = ContributionParticipation(
+                        program_id=program.id,
+                        target_type="member",
+                        identity_id=identity_id,
+                        state="suggested",
+                    )
+                    session.add(participation)
+                    session.flush()
+                elif participation.state in {"declined", "removed"}:
+                    participation.state = "suggested"
+                    participation.version += 1
+                elif participation.state != "suggested":
+                    raise JourneyError("contribution_participation_conflict", 409)
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.contribution.participant_suggested",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"purpose": "contribution_program", "state": "suggested"},
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                )
+                _notify_scope_reviewers(
+                    workflow,
+                    scope=scope,
+                    notice_kind="finance.contribution.join_requested",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    audit_id=audit.id,
+                )
+                return _participation_view(participation, program)
+
+            return _participation_once(
+                session,
+                actor_id=actor.user_id,
+                operation="finance.contribution.participation.suggest",
+                key=idempotency_key,
+                payload={"program_id": str(program.id), "membership_id": str(body.membership_id)},
+                callback=persist,
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-programs/{program_id}/participation/respond",
+    response_model=ParticipationView,
+)
+def respond_to_participation_invitation(
+    program_id: UUID,
+    body: ParticipationDecision,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ParticipationView | JSONResponse:
+    def operation(session: Session) -> ParticipationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ParticipationView:
+            actor, _membership = _business_member(workflow)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if (
+                program is None
+                or program.state != "active"
+                or not _member_belongs_to_scope(
+                    workflow, actor.user_id, program.scope_organization_id
+                )
+            ):
+                raise JourneyError("contribution_program_unavailable", 404)
+
+            def persist() -> ParticipationView:
+                participation = session.scalar(
+                    select(ContributionParticipation)
+                    .where(
+                        ContributionParticipation.program_id == program.id,
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == actor.user_id,
+                    )
+                    .with_for_update()
+                )
+                if participation is None:
+                    raise JourneyError("contribution_invitation_unavailable", 404)
+                target_state = "accepted" if body.decision == "accept" else "declined"
+                if participation.state == target_state:
+                    return _participation_view(participation, program)
+                if participation.state != "invited":
+                    raise JourneyError("contribution_invitation_unavailable", 404)
+                participation.state = target_state
+                participation.accepted_at = _now(workflow) if body.decision == "accept" else None
+                participation.version += 1
+                scope = workflow.organizations.scope(program.scope_organization_id)
+                if scope is None:
+                    raise JourneyError("contribution_scope_unavailable", 404)
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action=(
+                        "finance.contribution.participation_invitation_accepted"
+                        if body.decision == "accept"
+                        else "finance.contribution.participation_invitation_declined"
+                    ),
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"purpose": "contribution_program", "state": target_state},
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                )
+                _notify_scope_reviewers(
+                    workflow,
+                    scope=scope,
+                    notice_kind=(
+                        "finance.contribution.invitation_accepted"
+                        if body.decision == "accept"
+                        else "finance.contribution.invitation_declined"
+                    ),
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    audit_id=audit.id,
+                )
+                return _participation_view(participation, program)
+
+            return _participation_once(
+                session,
+                actor_id=actor.user_id,
+                operation="finance.contribution.participation.respond",
+                key=idempotency_key,
+                payload={"program_id": str(program.id), "decision": body.decision},
+                callback=persist,
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/admin/grow/contribution-programs/{program_id}/participants",
+    response_model=ParticipationPage,
+)
+def list_admin_contribution_participants(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> ParticipationPage | JSONResponse:
+    def operation(session: Session) -> ParticipationPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ParticipationPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, program.scope_organization_id)
+            rows = list(
+                session.scalars(
+                    select(ContributionParticipation)
+                    .where(ContributionParticipation.program_id == program.id)
+                    .order_by(ContributionParticipation.created_at, ContributionParticipation.id)
+                    .limit(limit)
+                )
+            )
+            items: list[ParticipationView] = []
+            for row in rows:
+                membership_id = None
+                if row.identity_id is not None and _member_belongs_to_scope(
+                    workflow, row.identity_id, program.scope_organization_id
+                ):
+                    membership = workflow.organizations.current_membership(
+                        row.identity_id, now=_now(workflow)
+                    )
+                    membership_id = membership.id if membership else None
+                items.append(_participation_view(row, program, membership_id=membership_id))
+            return ParticipationPage(items=items)
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-programs/{program_id}/participants/{membership_id}/invite",
+    response_model=ParticipationView,
+    status_code=201,
+)
+def invite_admin_contribution_participant(
+    program_id: UUID,
+    membership_id: UUID,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ParticipationView | JSONResponse:
+    def operation(session: Session) -> ParticipationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ParticipationView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if program is None or program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            identity_id = _identity_for_member_scope(workflow, membership_id, scope.organization_id)
+            if identity_id is None:
+                raise JourneyError("contribution_invitee_unavailable", 404)
+
+            def persist() -> ParticipationView:
+                participation = session.scalar(
+                    select(ContributionParticipation)
+                    .where(
+                        ContributionParticipation.program_id == program.id,
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == identity_id,
+                    )
+                    .with_for_update()
+                )
+                if participation is None:
+                    participation = ContributionParticipation(
+                        program_id=program.id,
+                        target_type="member",
+                        identity_id=identity_id,
+                        state="invited",
+                    )
+                    session.add(participation)
+                    session.flush()
+                elif participation.state == "invited":
+                    return _participation_view(participation, program, membership_id=membership_id)
+                elif participation.state in {"suggested", "declined", "removed"}:
+                    participation.state = "invited"
+                    participation.assigned_minor = None
+                    participation.accepted_at = None
+                    participation.version += 1
+                else:
+                    raise JourneyError("contribution_participation_conflict", 409)
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.contribution.participant_invited",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"purpose": "contribution_program", "state": "invited"},
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                )
+                _notify(
+                    workflow,
+                    recipient_id=identity_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.contribution.invited",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    audit_id=audit.id,
+                )
+                return _participation_view(participation, program, membership_id=membership_id)
+
+            return _participation_once(
+                session,
+                actor_id=actor.user_id,
+                operation="finance.contribution.participation.invite",
+                key=idempotency_key,
+                payload={"program_id": str(program.id), "membership_id": str(membership_id)},
+                callback=persist,
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-programs/{program_id}/participants/{membership_id}/approve",
+    response_model=ParticipationView,
+)
+def approve_admin_contribution_participant(
+    program_id: UUID,
+    membership_id: UUID,
+    body: ParticipationAssignment,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ParticipationView | JSONResponse:
+    def operation(session: Session) -> ParticipationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ParticipationView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if program is None or program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(ContributionCycle.program_id == program.id)
+                .order_by(ContributionCycle.cycle_number.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            if cycle is None or cycle.state != "active":
+                raise JourneyError("contribution_cycle_unavailable", 409)
+            identity_id = _identity_for_member_scope(workflow, membership_id, scope.organization_id)
+            if identity_id is None:
+                raise JourneyError("contribution_participant_unavailable", 404)
+            assigned = _amount(body.assigned_minor)
+
+            def persist() -> ParticipationView:
+                participation = session.scalar(
+                    select(ContributionParticipation)
+                    .where(
+                        ContributionParticipation.program_id == program.id,
+                        ContributionParticipation.target_type == "member",
+                        ContributionParticipation.identity_id == identity_id,
+                    )
+                    .with_for_update()
+                )
+                if program.version != body.expected_program_version:
+                    raise JourneyError("contribution_program_version_conflict", 409)
+                if participation is None or participation.state not in {"accepted", "requested"}:
+                    raise JourneyError("contribution_participation_not_approvable", 409)
+                if program.funding_mode == "fixed_total":
+                    prior = list(
+                        session.scalars(
+                            select(ContributionParticipation)
+                            .where(
+                                ContributionParticipation.program_id == program.id,
+                                ContributionParticipation.state == "approved",
+                                ContributionParticipation.id != participation.id,
+                            )
+                            .order_by(
+                                ContributionParticipation.created_at, ContributionParticipation.id
+                            )
+                            .with_for_update()
+                        )
+                    )
+                    reducible = 0
+                    paid_by_id: dict[UUID, int] = {}
+                    for row in prior:
+                        paid = int(
+                            session.scalar(
+                                select(
+                                    func.coalesce(
+                                        func.sum(ContributionPaymentAllocation.amount_minor), 0
+                                    )
+                                ).where(
+                                    ContributionPaymentAllocation.cycle_id == cycle.id,
+                                    ContributionPaymentAllocation.participation_id == row.id,
+                                )
+                            )
+                            or 0
+                        )
+                        paid_by_id[row.id] = paid
+                        reducible += max(0, (row.assigned_minor or 0) - paid)
+                    if reducible < assigned:
+                        raise JourneyError("contribution_fixed_total_capacity_unavailable", 409)
+                    remaining_to_reassign = assigned
+                    for row in prior:
+                        reduction = min(
+                            remaining_to_reassign,
+                            max(0, (row.assigned_minor or 0) - paid_by_id[row.id]),
+                        )
+                        if reduction:
+                            row.assigned_minor = (row.assigned_minor or 0) - reduction
+                            row.version += 1
+                            remaining_to_reassign -= reduction
+                        if remaining_to_reassign == 0:
+                            break
+                else:
+                    cycle.target_minor += assigned
+                    cycle.version += 1
+                participation.state = "approved"
+                participation.assigned_minor = assigned
+                participation.approved_by = actor.user_id
+                participation.approved_at = _now(workflow)
+                participation.version += 1
+                program.version += 1
+                cycle.program_version = program.version
+                cycle.version += 1
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.contribution.participant_approved",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={
+                        "purpose": "contribution_program",
+                        "state": "approved",
+                        "version": program.version,
+                    },
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                )
+                _notify(
+                    workflow,
+                    recipient_id=identity_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.contribution.join_approved",
+                    resource_type="finance_contribution_participation",
+                    resource_id=participation.id,
+                    scope_id=scope.organization_id,
+                    audit_id=audit.id,
+                )
+                return _participation_view(participation, program, membership_id=membership_id)
+
+            return _participation_once(
+                session,
+                actor_id=actor.user_id,
+                operation="finance.contribution.participation.approve",
+                key=idempotency_key,
+                payload={
+                    "program_id": str(program.id),
+                    "membership_id": str(membership_id),
+                    "assigned_minor": body.assigned_minor,
+                    "expected_program_version": body.expected_program_version,
+                },
+                callback=persist,
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
 
 
 @router.get("/client/grow/contribution-programs", response_model=ProgramPage)
@@ -655,9 +1446,7 @@ def request_payout(
 
         def run() -> ApprovalView:
             actor = workflow.actor(Audience.ADMIN, business=True)
-            cycle = session.scalar(
-                select(ContributionCycle).where(ContributionCycle.id == cycle_id).with_for_update()
-            )
+            cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
             if cycle is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
             program = session.get(ContributionProgram, cycle.program_id)
@@ -762,9 +1551,7 @@ def request_refunds(
 
         def run() -> list[ApprovalView]:
             actor = workflow.actor(Audience.ADMIN, business=True)
-            cycle = session.scalar(
-                select(ContributionCycle).where(ContributionCycle.id == cycle_id).with_for_update()
-            )
+            cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
             if cycle is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
             program = session.get(ContributionProgram, cycle.program_id)

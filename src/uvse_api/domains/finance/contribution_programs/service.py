@@ -129,18 +129,15 @@ def post_contribution_payment(
             raise ValueError("contribution_payment_idempotency_conflict")
         return allocation
 
-    participation = session.scalar(
-        select(ContributionParticipation)
-        .where(ContributionParticipation.id == participation_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    # Keep the row-lock order aligned with Admin assignment and fixed-total
+    # rebalancing: program -> cycle -> participation. Locking participation
+    # first can deadlock when an Admin holds the program/cycle and waits to
+    # adjust that participant's outstanding amount.
+    participation = session.get(ContributionParticipation, participation_id, populate_existing=True)
     if (
         participation is None
         or participation.target_type != "member"
         or participation.identity_id != payer_identity_id
-        or participation.state != "approved"
-        or participation.assigned_minor is None
     ):
         raise PermissionError("contribution_participation_unavailable")
 
@@ -168,6 +165,23 @@ def post_contribution_payment(
         or cycle.program_version != program.version
     ):
         raise ValueError("contribution_cycle_unavailable")
+    participation = session.scalar(
+        select(ContributionParticipation)
+        .where(
+            ContributionParticipation.id == participation_id,
+            ContributionParticipation.program_id == program.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        participation is None
+        or participation.target_type != "member"
+        or participation.identity_id != payer_identity_id
+        or participation.state != "approved"
+        or participation.assigned_minor is None
+    ):
+        raise PermissionError("contribution_participation_unavailable")
     escrow = session.scalar(
         select(ContributionEscrowAccount)
         .where(
@@ -364,13 +378,25 @@ def request_contribution_payout(
 ) -> ContributionPayout:
     """Create a beneficiary-locked payout request for a fully funded cycle."""
     require_transaction(session)
-    cycle = session.scalar(
-        select(ContributionCycle)
-        .where(ContributionCycle.id == cycle_id)
+    cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+    if cycle_ref is None:
+        raise ValueError("contribution_cycle_not_releasable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if cycle is None:
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(
+            ContributionCycle.id == cycle_id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if cycle is None or program is None:
         raise ValueError("contribution_cycle_not_releasable")
     existing = session.scalar(
         select(ContributionPayout).where(ContributionPayout.cycle_id == cycle.id)
@@ -379,13 +405,7 @@ def request_contribution_payout(
         return existing
     if cycle.state != "active" or cycle.collected_minor < cycle.target_minor:
         raise ValueError("contribution_cycle_not_releasable")
-    program = session.scalar(
-        select(ContributionProgram)
-        .where(ContributionProgram.id == cycle.program_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if program is None or program.state != "active":
+    if program.state != "active":
         raise ValueError("contribution_program_unavailable")
     if reconcile_contribution_cycle(session, cycle_id=cycle.id) != cycle.collected_minor:
         raise ValueError("contribution_cycle_not_reconciled")
@@ -461,35 +481,38 @@ def approve_contribution_payout(
     require_transaction(session)
     if approval_side not in {"branch_custodian", "owner_admin"}:
         raise ValueError("contribution_approval_side_invalid")
-    payout = session.scalar(
-        select(ContributionPayout)
-        .where(ContributionPayout.id == payout_id)
+    payout_ref = session.get(ContributionPayout, payout_id, populate_existing=True)
+    if payout_ref is None:
+        raise ValueError("contribution_payout_unavailable")
+    cycle_ref = session.get(ContributionCycle, payout_ref.cycle_id, populate_existing=True)
+    if cycle_ref is None:
+        raise ValueError("contribution_payout_unavailable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if payout is None:
-        raise ValueError("contribution_payout_unavailable")
-    if payout.state not in {"pending_approval", "approved", "posted"}:
-        raise ValueError("contribution_payout_unavailable")
     cycle = session.scalar(
         select(ContributionCycle)
-        .where(ContributionCycle.id == payout.cycle_id)
+        .where(
+            ContributionCycle.id == cycle_ref.id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    program = (
-        session.scalar(
-            select(ContributionProgram)
-            .where(ContributionProgram.id == cycle.program_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if cycle is not None
-        else None
+    payout = session.scalar(
+        select(ContributionPayout)
+        .where(ContributionPayout.id == payout_id, ContributionPayout.cycle_id == cycle_ref.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if (
         cycle is None
         or program is None
+        or payout is None
+        or payout.state not in {"pending_approval", "approved", "posted"}
         or (payout.state != "posted" and cycle.state != "release_pending")
     ):
         raise ValueError("contribution_payout_unavailable")
@@ -589,13 +612,25 @@ def request_contribution_refunds(
 ) -> list[ContributionRefund]:
     """Create one full payer-source refund for every paid allocation in an under-target cycle."""
     require_transaction(session)
-    cycle = session.scalar(
-        select(ContributionCycle)
-        .where(ContributionCycle.id == cycle_id)
+    cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+    if cycle_ref is None:
+        raise ValueError("contribution_cycle_unavailable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if cycle is None:
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(
+            ContributionCycle.id == cycle_id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if cycle is None or program is None:
         raise ValueError("contribution_cycle_unavailable")
     existing = list(
         session.scalars(
@@ -614,13 +649,7 @@ def request_contribution_refunds(
         raise ValueError("contribution_cycle_not_refundable")
     if cycle.collected_minor >= cycle.target_minor:
         raise ValueError("contribution_cycle_target_met")
-    program = session.scalar(
-        select(ContributionProgram)
-        .where(ContributionProgram.id == cycle.program_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if program is None or program.state not in {"active", "paused"}:
+    if program.state not in {"active", "paused"}:
         raise ValueError("contribution_program_unavailable")
     reconcile_contribution_cycle(session, cycle_id=cycle.id)
     payments = list(
@@ -705,46 +734,61 @@ def approve_contribution_refund(
     require_transaction(session)
     if approval_side not in {"branch_custodian", "owner_admin"}:
         raise ValueError("contribution_approval_side_invalid")
+    refund_ref = session.get(ContributionRefund, refund_id, populate_existing=True)
+    if refund_ref is None:
+        raise ValueError("contribution_refund_unavailable")
+    payment_ref = session.get(
+        ContributionPaymentAllocation,
+        refund_ref.payment_allocation_id,
+        populate_existing=True,
+    )
+    cycle_ref = (
+        session.get(ContributionCycle, payment_ref.cycle_id, populate_existing=True)
+        if payment_ref is not None
+        else None
+    )
+    if cycle_ref is None:
+        raise ValueError("contribution_refund_unavailable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(
+            ContributionCycle.id == cycle_ref.id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     refund = session.scalar(
         select(ContributionRefund)
         .where(ContributionRefund.id == refund_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if refund is None:
-        raise ValueError("contribution_refund_unavailable")
-    if refund.state not in {"pending_approval", "approved", "posted"}:
-        raise ValueError("contribution_refund_unavailable")
-    payment = session.scalar(
-        select(ContributionPaymentAllocation)
-        .where(ContributionPaymentAllocation.id == refund.payment_allocation_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    cycle = (
+    payment = (
         session.scalar(
-            select(ContributionCycle)
-            .where(ContributionCycle.id == payment.cycle_id)
+            select(ContributionPaymentAllocation)
+            .where(
+                ContributionPaymentAllocation.id == refund.payment_allocation_id,
+                ContributionPaymentAllocation.cycle_id == cycle.id,
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if payment is not None
-        else None
-    )
-    program = (
-        session.scalar(
-            select(ContributionProgram)
-            .where(ContributionProgram.id == cycle.program_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if cycle is not None
+        if refund is not None and cycle is not None
         else None
     )
     if (
         payment is None
         or cycle is None
         or program is None
+        or refund is None
+        or refund.state not in {"pending_approval", "approved", "posted"}
         or (refund.state != "posted" and cycle.state != "refund_pending")
         or refund.destination_wallet_id != payment.source_wallet_id
         or (

@@ -4634,7 +4634,16 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
 
     token = token_urlsafe(32)
     scoped_admin_token = token_urlsafe(32)
+    invited_member_token = token_urlsafe(32)
+    suggested_member_token = token_urlsafe(32)
+    outside_member_token = token_urlsafe(32)
     member_id = uuid4()
+    invited_member_id = uuid4()
+    suggested_member_id = uuid4()
+    outside_member_id = uuid4()
+    invited_membership_id = uuid4()
+    suggested_membership_id = uuid4()
+    outside_membership_id = uuid4()
     with Session(pg_engine) as session, session.begin():
         now = datetime.now(UTC) - timedelta(seconds=1)
         member = Identity(
@@ -4671,6 +4680,142 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         legal = get_legal_policy(session)
         legal.record_consents(
             member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        invited_member = Identity(
+            id=invited_member_id,
+            email="grow-invitee@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(invited_member)
+        session.flush()
+        invited_membership = Membership(
+            id=invited_membership_id,
+            user_id=invited_member.id,
+            cbo_id=setup.cbo_id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(invited_membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=invited_member.id,
+                token_digest=hashlib.sha256(invited_member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=invited_membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal.record_consents(
+            invited_member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        suggested_member = Identity(
+            id=suggested_member_id,
+            email="grow-suggested@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(suggested_member)
+        session.flush()
+        suggested_membership = Membership(
+            id=suggested_membership_id,
+            user_id=suggested_member.id,
+            cbo_id=setup.cbo_id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(suggested_membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=suggested_member.id,
+                token_digest=hashlib.sha256(suggested_member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=suggested_membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal.record_consents(
+            suggested_member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        outside_member = Identity(
+            id=outside_member_id,
+            email="outside-grow-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(outside_member)
+        session.flush()
+        branch = session.get(Organization, setup.cbo_id)
+        assert branch is not None and branch.parent_id is not None
+        outside_cbo = Organization(
+            kind="cbo",
+            name="Outside CBO",
+            parent_id=branch.parent_id,
+            parent_kind="branch",
+        )
+        session.add(outside_cbo)
+        session.flush()
+        outside_membership = Membership(
+            id=outside_membership_id,
+            user_id=outside_member.id,
+            cbo_id=outside_cbo.id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(outside_membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=outside_member.id,
+                token_digest=hashlib.sha256(outside_member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=outside_membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal.record_consents(
+            outside_member.id,
             tuple(
                 AcceptedLegalReference(
                     doc.id, doc.document_type, doc.version, doc.content_hash, True
@@ -4726,7 +4871,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     payload = {
         "scope_organization_id": str(setup.cbo_id),
         "program_type": "personal_goal",
-        "funding_mode": "fixed_total",
+        "funding_mode": "matched_per_participant",
         "title": "School fees goal",
         "description": "Save toward term fees",
         "target_minor": "25000",
@@ -4784,6 +4929,200 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     assert approved.status_code == 200, approved.text
     assert approved.json()["state"] == "active"
     assert approved.json()["cycle_id"]
+    platform_cannot_invite = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{invited_membership_id}/invite",
+        headers=setup.admin_headers,
+    )
+    assert platform_cannot_invite.status_code == 403
+    outside_scope_invitation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{outside_membership_id}/invite",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert outside_scope_invitation.status_code == 404
+    invited = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{invited_membership_id}/invite",
+        headers=admin_headers,
+    )
+    assert invited.status_code == 201, invited.text
+    assert invited.json()["state"] == "invited"
+    invitee_headers = {"Authorization": f"Bearer {invited_member_token}"}
+    invitations = setup.client.get(
+        "/api/v1/client/grow/contribution-invitations", headers=invitee_headers
+    )
+    assert invitations.status_code == 200, invitations.text
+    assert [row["program_id"] for row in invitations.json()["items"]] == [
+        approved.json()["program_id"]
+    ]
+    accepted = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{approved.json()['program_id']}"
+        "/participation/respond",
+        headers={**invitee_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "accept"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "accepted"
+    assignment_key = token_urlsafe(24)
+    assignment_payload = {
+        "assigned_minor": "5000",
+        "expected_program_version": approved.json()["version"],
+    }
+    assigned = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{invited_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": assignment_key},
+        json=assignment_payload,
+    )
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["state"] == "approved"
+    assert assigned.json()["assigned_minor"] == "5000"
+    replayed_assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{invited_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": assignment_key},
+        json=assignment_payload,
+    )
+    assert replayed_assignment.status_code == 200, replayed_assignment.text
+    assert replayed_assignment.json()["participation_id"] == assigned.json()["participation_id"]
+    stale_assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{invited_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=assignment_payload,
+    )
+    assert stale_assignment.status_code == 409
+    assert stale_assignment.json()["error"]["code"] == "contribution_program_version_conflict"
+    updated_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=invitee_headers
+    )
+    assert updated_programs.status_code == 200, updated_programs.text
+    matched_program = next(
+        row
+        for row in updated_programs.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert matched_program["target_minor"] == "30000"
+    suggestion = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{approved.json()['program_id']}"
+        "/participation/suggestions",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"membership_id": str(suggested_membership_id)},
+    )
+    assert suggestion.status_code == 201, suggestion.text
+    assert suggestion.json()["state"] == "suggested"
+    suggested_invitation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{suggested_membership_id}/invite",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert suggested_invitation.status_code == 201, suggested_invitation.text
+    assert suggested_invitation.json()["state"] == "invited"
+    suggested_headers = {"Authorization": f"Bearer {suggested_member_token}"}
+    suggested_acceptance = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{approved.json()['program_id']}"
+        "/participation/respond",
+        headers={**suggested_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "accept"},
+    )
+    assert suggested_acceptance.status_code == 200, suggested_acceptance.text
+    suggested_assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
+        f"/participants/{suggested_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "assigned_minor": "2000",
+            "expected_program_version": matched_program["version"],
+        },
+    )
+    assert suggested_assignment.status_code == 200, suggested_assignment.text
+    expanded_page = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=suggested_headers
+    )
+    expanded_program = next(
+        row
+        for row in expanded_page.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert expanded_program["target_minor"] == "32000"
+
+    fixed_goal_payload = {
+        **payload,
+        "funding_mode": "fixed_total",
+        "title": "Shared school fees goal",
+        "target_minor": "12000",
+    }
+    fixed_goal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=fixed_goal_payload,
+    )
+    assert fixed_goal.status_code == 201, fixed_goal.text
+    active_fixed_goal = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{fixed_goal.json()['program_id']}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert active_fixed_goal.status_code == 200, active_fixed_goal.text
+    fixed_join_request = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{fixed_goal.json()['program_id']}"
+        "/participation/request",
+        headers={**suggested_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert fixed_join_request.status_code == 201, fixed_join_request.text
+    assert fixed_join_request.json()["state"] == "requested"
+    fixed_request_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{fixed_goal.json()['program_id']}"
+        f"/participants/{suggested_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "assigned_minor": "2000",
+            "expected_program_version": active_fixed_goal.json()["version"],
+        },
+    )
+    assert fixed_request_approval.status_code == 200, fixed_request_approval.text
+    fixed_invitation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{fixed_goal.json()['program_id']}"
+        f"/participants/{invited_membership_id}/invite",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert fixed_invitation.status_code == 201, fixed_invitation.text
+    accepted_fixed = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{fixed_goal.json()['program_id']}"
+        "/participation/respond",
+        headers={**invitee_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "accept"},
+    )
+    assert accepted_fixed.status_code == 200, accepted_fixed.text
+    fixed_assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{fixed_goal.json()['program_id']}"
+        f"/participants/{invited_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "assigned_minor": "2000",
+            "expected_program_version": fixed_request_approval.json()["program_version"],
+        },
+    )
+    assert fixed_assignment.status_code == 200, fixed_assignment.text
+    assert fixed_assignment.json()["assigned_minor"] == "2000"
+    fixed_page = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=invitee_headers
+    )
+    fixed_program_view = next(
+        row
+        for row in fixed_page.json()["items"]
+        if row["program_id"] == fixed_goal.json()["program_id"]
+    )
+    assert fixed_program_view["target_minor"] == "12000"
+    fixed_participants = setup.client.get(
+        f"/api/v1/admin/grow/contribution-programs/{fixed_goal.json()['program_id']}/participants",
+        headers=admin_headers,
+    )
+    assert fixed_participants.status_code == 200, fixed_participants.text
+    assert (
+        sum(int(row["assigned_minor"] or "0") for row in fixed_participants.json()["items"])
+        == 12000
+    )
     wrong_audience_admin_route = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{approved.json()['cycle_id']}/payout",
         headers=member_headers,
