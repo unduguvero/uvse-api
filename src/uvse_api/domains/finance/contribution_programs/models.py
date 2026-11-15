@@ -1,0 +1,422 @@
+"""Program, cycle, participant and escrow command records owned by Finance."""
+
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from uvse_api.infrastructure.database.base import Base
+
+
+class ContributionProgram(Base):
+    __tablename__ = "uvse_finance_contribution_program"
+    __table_args__ = (
+        CheckConstraint("owner_type IN ('member','organization')", name="owner_type"),
+        CheckConstraint(
+            "(owner_type = 'member' AND owner_identity_id IS NOT NULL AND owner_organization_id IS NULL) OR "
+            "(owner_type = 'organization' AND owner_identity_id IS NULL AND owner_organization_id IS NOT NULL)",
+            name="owner",
+        ),
+        CheckConstraint(
+            "program_type IN ('personal_goal','organization_goal','welfare','merry_go_round')",
+            name="program_type",
+        ),
+        CheckConstraint(
+            "funding_mode IN ('fixed_total','matched_per_participant','rotation')",
+            name="funding_mode",
+        ),
+        CheckConstraint(
+            "state IN ('proposed','pending_admin_approval','approved','active','paused','completed','cancelled','declined')",
+            name="state",
+        ),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(
+            "proposed_target_minor IS NULL OR proposed_target_minor > 0", name="proposed_target"
+        ),
+        CheckConstraint("version > 0", name="version"),
+        CheckConstraint(
+            "(beneficiary_type = 'member' AND beneficiary_identity_id IS NOT NULL AND beneficiary_organization_id IS NULL) OR "
+            "(beneficiary_type = 'organization' AND beneficiary_identity_id IS NULL AND beneficiary_organization_id IS NOT NULL)",
+            name="beneficiary",
+        ),
+        ForeignKeyConstraint(
+            ["owner_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["scope_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["beneficiary_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        Index("ix_uvse_contribution_program_scope_state", "scope_organization_id", "state"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    owner_type: Mapped[str] = mapped_column(String(16))
+    owner_identity_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    owner_organization_id: Mapped[UUID | None]
+    scope_organization_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
+    initiator_identity_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    program_type: Mapped[str] = mapped_column(String(24))
+    funding_mode: Mapped[str] = mapped_column(String(32))
+    title: Mapped[str] = mapped_column(String(160))
+    description: Mapped[str] = mapped_column(String(2000), default="", server_default="")
+    category: Mapped[str] = mapped_column(String(48), default="general", server_default="general")
+    beneficiary_type: Mapped[str] = mapped_column(String(16))
+    beneficiary_identity_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    beneficiary_organization_id: Mapped[UUID | None]
+    recurrence: Mapped[str | None] = mapped_column(String(16))
+    proposed_target_minor: Mapped[int | None] = mapped_column(BigInteger)
+    proposed_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    state: Mapped[str] = mapped_column(String(32), default="proposed", server_default="proposed")
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    approved_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ContributionCycle(Base):
+    __tablename__ = "uvse_finance_contribution_cycle"
+    __table_args__ = (
+        CheckConstraint("cycle_number > 0", name="cycle_number"),
+        CheckConstraint("target_minor > 0", name="target"),
+        CheckConstraint(
+            "collected_minor >= 0 AND collected_minor <= target_minor", name="collected"
+        ),
+        CheckConstraint(
+            "state IN ('enrolling','active','extension_requested','release_pending','completed','refund_pending','cancelled','expired')",
+            name="state",
+        ),
+        UniqueConstraint(
+            "program_id", "cycle_number", name="uq_uvse_finance_contribution_cycle_number"
+        ),
+        ForeignKeyConstraint(
+            ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["escrow_account_id"], ["uvse_finance_contribution_escrow.id"], ondelete="RESTRICT"
+        ),
+        Index("ix_uvse_contribution_cycle_due", "state", "due_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    cycle_number: Mapped[int]
+    program_version: Mapped[int]
+    target_minor: Mapped[int] = mapped_column(BigInteger)
+    collected_minor: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    state: Mapped[str] = mapped_column(String(24), default="enrolling", server_default="enrolling")
+    escrow_account_id: Mapped[UUID | None]
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionEscrowAccount(Base):
+    """Restricted liability account; no wallet means ordinary transfer routes cannot spend it."""
+
+    __tablename__ = "uvse_finance_contribution_escrow"
+    __table_args__ = (
+        CheckConstraint("state IN ('active','frozen','closed')", name="state"),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint("branch_organization_kind = 'branch'", name="branch_kind"),
+        ForeignKeyConstraint(
+            ["branch_organization_id", "branch_organization_kind"],
+            ["uvse_organization.id", "uvse_organization.kind"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["ledger_account_id"], ["uvse_finance_account.id"], ondelete="RESTRICT"
+        ),
+        UniqueConstraint("branch_organization_id", name="uq_uvse_contribution_escrow_branch"),
+        UniqueConstraint("ledger_account_id", name="uq_uvse_contribution_escrow_ledger"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    branch_organization_id: Mapped[UUID]
+    branch_organization_kind: Mapped[str] = mapped_column(
+        String(16), default="branch", server_default="branch"
+    )
+    ledger_account_id: Mapped[UUID]
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionParticipation(Base):
+    __tablename__ = "uvse_finance_contribution_participation"
+    __table_args__ = (
+        CheckConstraint("target_type IN ('member','organization')", name="target_type"),
+        CheckConstraint(
+            "(target_type = 'member' AND identity_id IS NOT NULL AND organization_id IS NULL) OR "
+            "(target_type = 'organization' AND identity_id IS NULL AND organization_id IS NOT NULL)",
+            name="target",
+        ),
+        CheckConstraint(
+            "state IN ('suggested','invited','accepted','requested','approved','declined','removed')",
+            name="state",
+        ),
+        CheckConstraint("assigned_minor IS NULL OR assigned_minor > 0", name="assigned"),
+        ForeignKeyConstraint(
+            ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["approved_by"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        Index(
+            "uq_uvse_contribution_participant_member",
+            "program_id",
+            "identity_id",
+            unique=True,
+            postgresql_where="target_type = 'member'",
+        ),
+        Index(
+            "uq_uvse_contribution_participant_org",
+            "program_id",
+            "organization_id",
+            unique=True,
+            postgresql_where="target_type = 'organization'",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    target_type: Mapped[str] = mapped_column(String(16))
+    identity_id: Mapped[UUID | None]
+    organization_id: Mapped[UUID | None]
+    state: Mapped[str] = mapped_column(String(16), default="requested", server_default="requested")
+    assigned_minor: Mapped[int | None] = mapped_column(BigInteger)
+    approved_by: Mapped[UUID | None]
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionPaymentCommand(Base):
+    """Idempotent Client payment intent posted directly to the restricted escrow ledger."""
+
+    __tablename__ = "uvse_finance_contribution_payment_command"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint("state IN ('pending','posted','cancelled')", name="state"),
+        CheckConstraint(
+            "(state = 'posted' AND journal_batch_id IS NOT NULL) OR "
+            "(state <> 'posted' AND journal_batch_id IS NULL)",
+            name="settlement",
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["participation_id"],
+            ["uvse_finance_contribution_participation.id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(["payer_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["source_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["audit_record_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        UniqueConstraint(
+            "payer_identity_id", "idempotency_key", name="uq_uvse_contribution_payment_idempotency"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_id: Mapped[UUID]
+    participation_id: Mapped[UUID]
+    payer_identity_id: Mapped[UUID]
+    source_wallet_id: Mapped[UUID]
+    idempotency_key: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    journal_batch_id: Mapped[UUID | None]
+    audit_record_id: Mapped[UUID]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionPaymentAllocation(Base):
+    __tablename__ = "uvse_finance_contribution_payment_allocation"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("refunded_minor >= 0 AND refunded_minor <= amount_minor", name="refunded"),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        ForeignKeyConstraint(
+            ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["participation_id"],
+            ["uvse_finance_contribution_participation.id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(["payer_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["source_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["escrow_account_id"], ["uvse_finance_contribution_escrow.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["payment_command_id"],
+            ["uvse_finance_contribution_payment_command.id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        UniqueConstraint("payment_command_id", name="uq_uvse_contribution_payment_command"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    cycle_id: Mapped[UUID]
+    participation_id: Mapped[UUID]
+    payer_identity_id: Mapped[UUID]
+    source_wallet_id: Mapped[UUID]
+    escrow_account_id: Mapped[UUID]
+    payment_command_id: Mapped[UUID]
+    journal_batch_id: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    refunded_minor: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionPayout(Base):
+    __tablename__ = "uvse_finance_contribution_payout"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint(
+            "state IN ('pending_approval','approved','posted','rejected')", name="state"
+        ),
+        CheckConstraint(
+            "(beneficiary_identity_id IS NOT NULL AND beneficiary_organization_id IS NULL) OR "
+            "(beneficiary_identity_id IS NULL AND beneficiary_organization_id IS NOT NULL)",
+            name="beneficiary",
+        ),
+        CheckConstraint(
+            "branch_approved_by IS NULL OR owner_approved_by IS NULL OR branch_approved_by <> owner_approved_by",
+            name="distinct_approvers",
+        ),
+        CheckConstraint(
+            "(state = 'posted' AND journal_batch_id IS NOT NULL) OR "
+            "(state <> 'posted' AND journal_batch_id IS NULL)",
+            name="settlement",
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["beneficiary_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["beneficiary_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["destination_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        UniqueConstraint("cycle_id", name="uq_uvse_contribution_payout_cycle"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_id: Mapped[UUID]
+    beneficiary_identity_id: Mapped[UUID | None]
+    beneficiary_organization_id: Mapped[UUID | None]
+    destination_wallet_id: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(
+        String(24), default="pending_approval", server_default="pending_approval"
+    )
+    branch_approved_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    owner_approved_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ContributionRefund(Base):
+    __tablename__ = "uvse_finance_contribution_refund"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint(
+            "state IN ('pending_approval','approved','posted','rejected')", name="state"
+        ),
+        CheckConstraint(
+            "branch_approved_by IS NULL OR owner_approved_by IS NULL OR branch_approved_by <> owner_approved_by",
+            name="distinct_approvers",
+        ),
+        CheckConstraint(
+            "(state = 'posted' AND journal_batch_id IS NOT NULL) OR "
+            "(state <> 'posted' AND journal_batch_id IS NULL)",
+            name="settlement",
+        ),
+        ForeignKeyConstraint(
+            ["payment_allocation_id"],
+            ["uvse_finance_contribution_payment_allocation.id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["destination_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        UniqueConstraint("payment_allocation_id", name="uq_uvse_contribution_refund_allocation"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    payment_allocation_id: Mapped[UUID]
+    destination_wallet_id: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(
+        String(24), default="pending_approval", server_default="pending_approval"
+    )
+    branch_approved_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    owner_approved_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

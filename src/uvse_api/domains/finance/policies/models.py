@@ -137,6 +137,11 @@ class FinanceQuote(Base):
             "(operation = 'withdrawal' AND destination_wallet_id IS NULL)",
             name="destination",
         ),
+        CheckConstraint(
+            "(operation = 'internal_transfer' AND recipient_ciphertext IS NULL AND recipient_digest IS NULL AND recipient_last_four IS NULL) OR "
+            "(operation = 'withdrawal' AND recipient_ciphertext IS NOT NULL AND length(recipient_digest) = 64 AND recipient_last_four ~ '^[0-9]{4}$')",
+            name="recipient",
+        ),
         Index("ix_finance_quote_actor_created", "actor_id", "created_at"),
         Index("ix_finance_quote_expiry", "state", "expires_at"),
     )
@@ -149,6 +154,9 @@ class FinanceQuote(Base):
     destination_wallet_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
     )
+    recipient_ciphertext: Mapped[str | None] = mapped_column(String(2048))
+    recipient_digest: Mapped[str | None] = mapped_column(String(64))
+    recipient_last_four: Mapped[str | None] = mapped_column(String(4))
     operation: Mapped[str] = mapped_column(String(24))
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     amount_minor: Mapped[int] = mapped_column(BigInteger)
@@ -172,3 +180,25 @@ class FinanceQuote(Base):
     invalidation_reason: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceQuoteAllocation(Base):
+    """Immutable conserved destination legs for a split or bulk transfer quote."""
+
+    __tablename__ = "uvse_finance_quote_allocation"
+    __table_args__ = (
+        UniqueConstraint("quote_id", "leg_number", name="uq_finance_quote_allocation_leg"),
+        UniqueConstraint(
+            "quote_id", "destination_wallet_id", name="uq_finance_quote_allocation_wallet"
+        ),
+        CheckConstraint("leg_number BETWEEN 0 AND 99", name="leg_number"),
+        CheckConstraint("amount_minor > 0", name="amount"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    quote_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_finance_quote.id", ondelete="RESTRICT"))
+    destination_wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    leg_number: Mapped[int] = mapped_column(Integer)
+    amount_minor: Mapped[int] = mapped_column(BigInteger)

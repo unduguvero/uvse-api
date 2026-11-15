@@ -1,0 +1,377 @@
+"""Member initiated M-Pesa STK deposits with callback-authoritative crediting."""
+
+from datetime import datetime
+from secrets import token_urlsafe
+from typing import Annotated, Literal, cast
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Header, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from uvse_api.api.journeys.application import Workflow
+from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.transport import JourneyError, execute
+from uvse_api.core.config import get_settings
+from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.requests.models import FinanceDepositIntent
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.notifications.contracts import NotificationEvent
+from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
+from uvse_api.infrastructure.database.session import get_engine
+from uvse_api.infrastructure.idempotency.service import (
+    IdempotencyConflict,
+    StoredResult,
+    execute_once,
+)
+from uvse_api.infrastructure.security.proofs import ProofProtector
+from uvse_api.integrations.payments.providers import (
+    ProviderOperationError,
+    StkDepositAcceptance,
+    StkDepositInstruction,
+    StkDepositProvider,
+    configured_daraja_stk_provider,
+)
+
+router = APIRouter(
+    tags=["Finance deposits"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
+)
+DepositKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
+
+
+class DepositCreate(Contract):
+    amount_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,8}$")]
+    payer_phone: Annotated[str, Field(pattern=r"^\+254[17][0-9]{8}$", max_length=13)]
+
+
+class DepositView(Contract):
+    deposit_id: UUID
+    wallet_id: UUID
+    amount_minor: str
+    currency: Literal["KES"] = "KES"
+    state: Literal[
+        "ready", "dispatching", "processing", "needs_reconciliation", "settled", "failed"
+    ]
+    provider_receipt_id: str | None
+    created_at: datetime
+    settled_at: datetime | None
+
+
+def _view(row: FinanceDepositIntent) -> DepositView:
+    return DepositView(
+        deposit_id=row.id,
+        wallet_id=row.wallet_id,
+        amount_minor=str(row.amount_minor),
+        state=cast(
+            Literal[
+                "ready", "dispatching", "processing", "needs_reconciliation", "settled", "failed"
+            ],
+            row.state,
+        ),
+        provider_receipt_id=row.provider_receipt_id,
+        created_at=row.created_at,
+        settled_at=row.settled_at,
+    )
+
+
+def _protect(workflow: Workflow) -> ProofProtector:
+    return workflow.protector
+
+
+def _notify(
+    session: Session,
+    protector: ProofProtector,
+    *,
+    row: FinanceDepositIntent,
+    audit_id: UUID,
+    kind: str,
+) -> None:
+    event = NotificationEvent(
+        event_id=audit_id,
+        recipient_id=row.member_id,
+        audience=Audience.CLIENT,
+        notice_kind=kind,
+        resource_type="finance_deposit",
+        resource_id=row.id,
+    )
+    NotificationInboxService(session).enqueue(event, audit_record_id=audit_id)
+    identity = session.get(Identity, row.member_id, populate_existing=True)
+    if identity is None:
+        raise ValueError("finance_notification_recipient_unavailable")
+    SqlEmailQueue(session, protector).enqueue_event_email(
+        recipient=identity.email,
+        event=event,
+        audit_record_id=audit_id,
+    )
+
+
+def _transition_after_dispatch(
+    sessions: sessionmaker[Session],
+    protector: ProofProtector,
+    *,
+    deposit_id: UUID,
+    acceptance: StkDepositAcceptance | None,
+    error: ProviderOperationError | None,
+) -> None:
+    with sessions() as session, session.begin():
+        row = session.scalar(
+            select(FinanceDepositIntent)
+            .where(FinanceDepositIntent.id == deposit_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None or row.state != "dispatching":
+            return
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("finance_clock_unavailable")
+        failure_code: str | None = None
+        if acceptance is not None:
+            row.state = "processing"
+            row.merchant_request_id = acceptance.merchant_request_id
+            row.checkout_request_id = acceptance.checkout_request_id
+            action = "finance.deposit.prompt_sent"
+            notice = "finance.deposit.requested"
+            outcome: Literal["success", "failure"] = "success"
+            failure_code = None
+        elif error is not None and error.code == "provider_rejected":
+            row.state = "failed"
+            action = "finance.deposit.failed"
+            notice = "finance.deposit.failed"
+            outcome = "failure"
+            failure_code = error.code
+        else:
+            row.state = "needs_reconciliation"
+            action = "finance.deposit.reconciliation_required"
+            notice = "finance.deposit.reconciliation"
+            outcome = "success"
+            failure_code = "provider_ambiguous"
+        row.failure_code = failure_code
+        row.revision += 1
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action=action,
+            resource_type="finance_deposit",
+            resource_id=row.id,
+            request_id=row.id,
+            outcome=outcome,
+            details={"purpose": "mpesa_stk_deposit", "state": row.state},
+        )
+        session.flush()
+        _notify(session, protector, row=row, audit_id=audit.id, kind=notice)
+
+
+def dispatch_stk_deposit(
+    sessions: sessionmaker[Session],
+    provider: StkDepositProvider,
+    protector: ProofProtector,
+    *,
+    deposit_id: UUID,
+) -> None:
+    """Claim once, call Daraja outside the transaction and persist acceptance safely."""
+    with sessions() as session, session.begin():
+        row = session.scalar(
+            select(FinanceDepositIntent)
+            .where(FinanceDepositIntent.id == deposit_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None or row.state != "ready" or row.dispatch_attempts != 0:
+            return
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("finance_clock_unavailable")
+        phone_context = f"finance.deposit.payer:{row.id}"
+        token_context = f"finance.deposit.callback:{row.id}"
+        phone = protector.open(row.payer_ciphertext, phone_context)
+        token = protector.open(row.callback_token_ciphertext, token_context)
+        if (
+            protector.digest(phone, phone_context) != row.payer_digest
+            or protector.digest(token, "finance.deposit.callback") != row.callback_token_digest
+        ):
+            raise RuntimeError("finance_deposit_snapshot_invalid")
+        row.state = "dispatching"
+        row.dispatch_attempts = 1
+        row.dispatch_started_at = now
+        row.revision += 1
+        amount_minor = row.amount_minor
+        row_id = str(row.id)
+
+    try:
+        acceptance = provider.initiate_deposit(
+            StkDepositInstruction(
+                deposit_id=row_id,
+                amount_minor=amount_minor,
+                phone_number=phone,
+                callback_token=token,
+            )
+        )
+    except ProviderOperationError as error:
+        _transition_after_dispatch(
+            sessions, protector, deposit_id=deposit_id, acceptance=None, error=error
+        )
+        return
+    except Exception:
+        _transition_after_dispatch(
+            sessions,
+            protector,
+            deposit_id=deposit_id,
+            acceptance=None,
+            error=ProviderOperationError("provider_ambiguous"),
+        )
+        return
+    _transition_after_dispatch(
+        sessions, protector, deposit_id=deposit_id, acceptance=acceptance, error=None
+    )
+
+
+@router.post("/client/finance/deposits", response_model=DepositView, status_code=202)
+def create_client_deposit(
+    body: DepositCreate, request: Request, response: Response, key: DepositKey
+) -> DepositView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    settings = get_settings()
+    try:
+        provider = configured_daraja_stk_provider(settings)
+    except ValueError:
+        return JSONResponse(
+            status_code=503,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            content={"error": {"code": "provider_unavailable"}},
+        )
+    maximum_amount_minor = settings.daraja_maximum_amount_minor
+    if provider is None or maximum_amount_minor is None:
+        return JSONResponse(
+            status_code=503,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            content={"error": {"code": "provider_unavailable"}},
+        )
+
+    def run(session: Session) -> DepositView | JSONResponse:
+        workflow = Workflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        try:
+            amount = int(body.amount_minor)
+        except ValueError:
+            raise JourneyError("finance_deposit_amount_invalid", 422) from None
+        if amount < 100 or amount % 100 != 0 or amount > maximum_amount_minor:
+            raise JourneyError("finance_deposit_amount_invalid", 422)
+        wallet = session.scalar(
+            select(FinanceWallet)
+            .where(
+                FinanceWallet.identity_id == actor.user_id,
+                FinanceWallet.purpose == "personal",
+                FinanceWallet.state == "active",
+            )
+            .with_for_update()
+        )
+        if wallet is None:
+            wallet = ensure_personal_wallet(session, identity_id=actor.user_id)
+        balance = session.get(FinanceWalletBalance, wallet.id)
+        if balance is None or wallet.identity_id != actor.user_id:
+            raise JourneyError("finance_wallet_unavailable", 409)
+        protector = _protect(workflow)
+        phone = body.payer_phone
+        payer_digest = protector.digest(phone, "finance.deposit.idempotency")
+
+        def create() -> DepositView:
+            deposit_id = uuid4()
+            callback_token = token_urlsafe(32)
+            phone_context = f"finance.deposit.payer:{deposit_id}"
+            token_context = f"finance.deposit.callback:{deposit_id}"
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.deposit.requested",
+                resource_type="finance_wallet",
+                resource_id=wallet.id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"purpose": "mpesa_stk_deposit"},
+            )
+            row = FinanceDepositIntent(
+                id=deposit_id,
+                provider_key=provider.provider_key,
+                member_id=actor.user_id,
+                wallet_id=wallet.id,
+                amount_minor=amount,
+                payer_ciphertext=protector.seal(phone, phone_context),
+                payer_digest=protector.digest(phone, phone_context),
+                callback_token_ciphertext=protector.seal(callback_token, token_context),
+                callback_token_digest=protector.digest(callback_token, "finance.deposit.callback"),
+                created_audit_id=audit.id,
+            )
+            session.add(row)
+            session.flush()
+            return _view(row)
+
+        try:
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="finance.deposit.create",
+                key=key,
+                payload={
+                    "amount_minor": amount,
+                    "wallet_id": str(wallet.id),
+                    "payer_digest": payer_digest,
+                },
+                command=lambda _current: StoredResult(202, create().model_dump(mode="json")),
+            )
+        except IdempotencyConflict:
+            raise JourneyError("idempotency_payload_conflict", 409) from None
+        return DepositView.model_validate(stored.body)
+
+    result = execute(request, run)
+    if isinstance(result, JSONResponse):
+        return result
+
+    protector_settings = get_settings()
+    if (
+        protector_settings.proof_encryption_key is None
+        or protector_settings.proof_integrity_key is None
+    ):
+        return result
+    protector = ProofProtector(
+        protector_settings.proof_encryption_key.get_secret_value(),
+        protector_settings.proof_integrity_key.get_secret_value(),
+    )
+    dispatch_stk_deposit(
+        sessionmaker(get_engine()), provider, protector, deposit_id=result.deposit_id
+    )
+    with Session(get_engine()) as session:
+        current = session.get(FinanceDepositIntent, result.deposit_id)
+        return _view(current) if current is not None else result
+
+
+@router.get("/client/finance/deposits/{deposit_id}", response_model=DepositView)
+def get_client_deposit(
+    deposit_id: UUID, request: Request, response: Response
+) -> DepositView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> DepositView:
+        workflow = Workflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        row = session.scalar(
+            select(FinanceDepositIntent).where(
+                FinanceDepositIntent.id == deposit_id,
+                FinanceDepositIntent.member_id == actor.user_id,
+            )
+        )
+        if row is None:
+            raise JourneyError("finance_deposit_unavailable", 404)
+        return _view(row)
+
+    return execute(request, run)

@@ -13,13 +13,19 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys import application, security, transport
 from uvse_api.core.config import Settings
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionPayment,
+    ContributionSubscription,
+)
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
@@ -28,6 +34,7 @@ from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.infrastructure.security.proofs import ProofProtector
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
@@ -1665,6 +1672,337 @@ def test_finance_reads_are_audience_scoped_and_wallets_are_server_owned(
     )
 
 
+def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hmac
+
+    from uvse_api.api.journeys import finance_requests
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.requests.models import FinanceRequestAllocation
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.profiles.models import Profile
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+
+    sender_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        sender = Identity(
+            email="member-transfer-sender@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        recipient = Identity(
+            email="member-transfer-recipient@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all((sender, recipient))
+        session.flush()
+        sender_membership = Membership(
+            user_id=sender.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        recipient_membership = Membership(
+            user_id=recipient.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add_all((sender_membership, recipient_membership))
+        session.flush()
+        session.add_all(
+            (
+                Profile(
+                    user_id=sender.id,
+                    first_name="Sender",
+                    middle_name=None,
+                    last_name="Member",
+                    phone="+254711111111",
+                    revision=1,
+                ),
+                Profile(
+                    user_id=recipient.id,
+                    first_name="Recipient",
+                    middle_name="Greek",
+                    last_name="Member",
+                    phone="+254722222222",
+                    revision=1,
+                ),
+                IdentitySession(
+                    user_id=sender.id,
+                    token_digest=hashlib.sha256(sender_token.encode()).hexdigest(),
+                    audience="client",
+                    purpose="business",
+                    membership_id=sender_membership.id,
+                    security_version=1,
+                    created_at=now,
+                    expires_at=now + timedelta(hours=1),
+                ),
+            )
+        )
+        sender_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == hashlib.sha256(sender_token.encode()).hexdigest()
+            )
+        )
+        assert sender_session is not None
+        factor = MfaFactor(
+            user_id=sender.id,
+            enrollment_session_id=sender_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
+            verified_at=now,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=sender_session.id,
+                user_id=sender.id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="client",
+                method="totp",
+                verified_at=now,
+            )
+        )
+        source_wallet = ensure_personal_wallet(session, identity_id=sender.id)
+        pin_digest = hmac.new(
+            b"p" * 64,
+            b"uvse.wallet-pin.v1\0" + sender.id.bytes + b"\0" + b"123456",
+            hashlib.sha256,
+        ).hexdigest()
+        session.add(
+            WalletPin(
+                user_id=sender.id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        cash = ensure_account(
+            session,
+            code="finance:test:member-split-cash",
+            name="Member split test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.funded",
+            resource_type="finance_wallet",
+            resource_id=source_wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.member_split_funding",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash, "debit", 5_000),
+                JournalLine(source_wallet.ledger_account_id, "credit", 5_000),
+            ),
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            sender.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        sender_id, recipient_id, source_wallet_id = sender.id, recipient.id, source_wallet.id
+
+    headers = {"Authorization": f"Bearer {sender_token}"}
+    recipients = setup.client.get("/api/v1/client/finance/recipients", headers=headers)
+    assert recipients.status_code == 200, recipients.text
+    assert recipients.json()["items"] == [
+        {
+            "member_id": str(recipient_id),
+            "display_name": "Recipient Greek Member",
+            "group_id": str(setup.group_id),
+        }
+    ]
+    assert "@example.com" not in recipients.text
+    assert "+254" not in recipients.text
+
+    destinations = setup.client.get("/api/v1/client/finance/transfer-destinations", headers=headers)
+    assert destinations.status_code == 200, destinations.text
+    branch_destination = next(
+        item for item in destinations.json()["items"] if item["organization_kind"] == "branch"
+    )
+    assert branch_destination["organization_id"]
+    branch_admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=UUID(branch_destination["organization_id"]),
+        kind="branch",
+    )
+    branch_overview = setup.client.get(
+        "/api/v1/admin/finance",
+        params={"organization_id": branch_destination["organization_id"]},
+        headers=branch_admin_headers,
+    )
+    assert branch_overview.status_code == 200, branch_overview.text
+    assert branch_overview.json()["wallet"]["owner_kind"] == "branch"
+    branch_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_wallet_id": branch_destination["wallet_id"],
+            "amount_minor": "1000",
+        },
+    )
+    assert branch_quote.status_code == 201, branch_quote.text
+    assert branch_quote.json()["platform_fee_minor"] == "0"
+    split_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "amount_minor": "2500",
+            "allocations": [
+                {"destination_member_id": str(recipient_id), "amount_minor": 1000},
+                {
+                    "destination_wallet_id": branch_destination["wallet_id"],
+                    "amount_minor": 1500,
+                },
+            ],
+        },
+    )
+    assert split_quote.status_code == 201, split_quote.text
+    assert [leg["amount_minor"] for leg in split_quote.json()["allocations"]] == [
+        "1000",
+        "1500",
+    ]
+    transfer = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": split_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert transfer.status_code == 201, transfer.text
+    assert transfer.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        request_id = UUID(transfer.json()["request_id"])
+        persisted_legs = list(
+            session.scalars(
+                select(FinanceRequestAllocation)
+                .where(FinanceRequestAllocation.request_id == request_id)
+                .order_by(FinanceRequestAllocation.leg_number)
+            )
+        )
+        assert [leg.amount_minor for leg in persisted_legs] == [1_000, 1_500]
+        recipient_wallet = session.scalar(
+            select(FinanceWallet).where(FinanceWallet.identity_id == recipient_id)
+        )
+        assert recipient_wallet is not None
+        recipient_balance = session.get(FinanceWalletBalance, recipient_wallet.id)
+        branch_balance = session.get(FinanceWalletBalance, UUID(branch_destination["wallet_id"]))
+        assert recipient_balance is not None and recipient_balance.posted_minor == 1_000
+        assert branch_balance is not None and branch_balance.posted_minor == 1_500
+        with pytest.raises(DBAPIError):
+            with session.begin_nested():
+                session.execute(
+                    update(FinanceRequestAllocation)
+                    .where(FinanceRequestAllocation.request_id == request_id)
+                    .values(amount_minor=1)
+                )
+        inbox_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == recipient_id,
+                    NotificationInboxItem.notice_kind == "finance.transfer.posted",
+                )
+            )
+        )
+        assert len(inbox_notices) == 1
+    percentage_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "amount_minor": "2500",
+            "allocations": [
+                {"destination_member_id": str(recipient_id), "basis_points": 5000},
+                {
+                    "destination_wallet_id": branch_destination["wallet_id"],
+                    "basis_points": 5000,
+                },
+            ],
+        },
+    )
+    assert percentage_quote.status_code == 201, percentage_quote.text
+    assert [leg["amount_minor"] for leg in percentage_quote.json()["allocations"]] == [
+        "1250",
+        "1250",
+    ]
+
+    quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_member_id": str(recipient_id),
+            "amount_minor": "2500",
+        },
+    )
+    assert quote.status_code == 201, quote.text
+    assert quote.json()["destination_wallet_id"]
+    assert quote.json()["platform_fee_minor"] == "0"
+    assert quote.json()["required_source_approvals"] == 0
+
+    invalid = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_member_id": str(sender_id),
+            "amount_minor": "2500",
+        },
+    )
+    assert invalid.status_code == 422
+
+
 def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
     setup: Setup, pg_engine: Engine
 ) -> None:
@@ -1765,6 +2103,7 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             "operation": "withdrawal",
             "source_wallet_id": str(personal_wallet_id),
             "amount_minor": "20100",
+            "recipient_phone": "+254712345678",
         },
     )
     assert withdrawal.status_code == 201, withdrawal.text
@@ -1774,6 +2113,8 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
     assert withdrawal_json["provider_charge_minor"] == "0"
     assert withdrawal_json["total_debit_minor"] == "20502"
     assert withdrawal_json["required_source_approvals"] == 0
+    assert withdrawal_json["recipient_preview"] == "••••••5678"
+    assert "+254712345678" not in withdrawal.text
     replay = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers=headers,
@@ -1781,6 +2122,7 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             "operation": "withdrawal",
             "source_wallet_id": str(personal_wallet_id),
             "amount_minor": "20100",
+            "recipient_phone": "+254712345678",
         },
     )
     assert replay.status_code == 201
@@ -1792,6 +2134,7 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             "operation": "withdrawal",
             "source_wallet_id": str(personal_wallet_id),
             "amount_minor": "20101",
+            "recipient_phone": "+254712345678",
         },
     )
     assert conflict.status_code == 409
@@ -1803,6 +2146,7 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             "operation": "withdrawal",
             "source_wallet_id": str(group_wallet_id),
             "amount_minor": "20100",
+            "recipient_phone": "+254712345678",
         },
     )
     assert organization_withdrawal.status_code == 201, organization_withdrawal.text
@@ -1855,6 +2199,7 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             "operation": "withdrawal",
             "source_wallet_id": str(personal_wallet_id),
             "amount_minor": "100",
+            "recipient_phone": "+254712345678",
         },
     )
     assert admin_audience.status_code == 401
@@ -1913,17 +2258,20 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     from pydantic import SecretStr
 
     from uvse_api.api.journeys import finance_requests
+    from uvse_api.api.journeys.completion import CompletionWorkflow
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.ledger.models import FinanceAccount
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
     from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
-    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import (
         ensure_organization_wallet,
         ensure_personal_wallet,
     )
     from uvse_api.domains.iam.credentials.passwords import hash_password
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.profiles.models import Profile
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
     from uvse_api.domains.organizations.models import ExecutiveAppointment
     from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -1934,7 +2282,16 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         proof_integrity_key=SecretStr("i" * 64),
         wallet_pin_peppers={"v1": SecretStr("p" * 64)},
         private_asset_encryption_key=SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode()),
+        daraja_sandbox_enabled=True,
+        daraja_consumer_key=SecretStr("sandbox-consumer"),
+        daraja_consumer_secret=SecretStr("sandbox-secret"),
+        daraja_initiator_name="sandbox-initiator",
+        daraja_security_credential=SecretStr("sandbox-credential"),
+        daraja_business_shortcode="600000",
+        daraja_callback_base_url="https://api.example.test",
+        daraja_maximum_amount_minor=10_000_000,
     )
+    monkeypatch.setattr(application, "get_settings", lambda: settings)
     monkeypatch.setattr(finance_requests, "get_settings", lambda: settings)
     original_budget = finance_requests.RequestWorkflow.budget
 
@@ -1948,6 +2305,18 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         original_budget(workflow, operation, subject, limit=20)
 
     monkeypatch.setattr(finance_requests.RequestWorkflow, "budget", test_budget)
+    original_completion_budget = CompletionWorkflow.budget
+
+    def expanded_budget(
+        workflow: CompletionWorkflow,
+        operation: str,
+        subject: str,
+        *,
+        limit: int = 10,
+    ) -> None:
+        original_completion_budget(workflow, operation, subject, limit=100)
+
+    monkeypatch.setattr(CompletionWorkflow, "budget", expanded_budget)
     member_token = token_urlsafe(32)
     now = datetime.now(UTC) - timedelta(seconds=1)
     with Session(pg_engine) as session, session.begin():
@@ -1959,6 +2328,16 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         )
         session.add(member)
         session.flush()
+        session.add(
+            Profile(
+                user_id=member.id,
+                first_name="Finance",
+                middle_name=None,
+                last_name="Member",
+                phone="+254733333333",
+                revision=1,
+            )
+        )
         membership = Membership(
             user_id=member.id,
             cbo_id=setup.cbo_id,
@@ -2100,10 +2479,12 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
                 JournalLine(personal_wallet.ledger_account_id, "credit", 2_000),
             ),
         )
-        group_wallet_id, cbo_wallet_id, personal_wallet_id = (
+        group_wallet_id, cbo_wallet_id, personal_wallet_id, member_user_id, member_membership_id = (
             group_wallet.id,
             cbo_wallet.id,
             personal_wallet.id,
+            member.id,
+            membership.id,
         )
 
     approver_headers, assignment_id = kyc_reviewer(
@@ -2156,7 +2537,12 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         "/api/v1/client/finance/transfer-destinations", headers=member_headers
     )
     assert destinations.status_code == 200, destinations.text
+    with Session(pg_engine) as session:
+        cbo = session.get(Organization, setup.cbo_id)
+        assert cbo is not None and cbo.parent_id is not None
+        branch_id = cbo.parent_id
     assert {item["organization_id"] for item in destinations.json()["items"]} == {
+        str(branch_id),
         str(setup.cbo_id),
         str(setup.group_id),
     }
@@ -2309,6 +2695,297 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         assert group_balance is not None
         assert (group_balance.posted_minor, group_balance.held_minor) == (20_000, 0)
 
+    obligation_response = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations",
+        headers=setup.admin_headers,
+        json={
+            "organization_id": str(setup.cbo_id),
+            "title": "Verified member contribution",
+            "target_minor": "4000",
+            "due_at": (datetime.now(UTC) + timedelta(days=4)).isoformat(),
+        },
+    )
+    assert obligation_response.status_code == 201, obligation_response.text
+    obligation_id = obligation_response.json()["obligation_id"]
+    member_id = member_user_id
+    invitation = setup.client.post(
+        f"/api/v1/admin/finance/contributions/{obligation_id}/subscriptions",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"membership_id": str(member_membership_id)},
+    )
+    assert invitation.status_code == 201, invitation.text
+    assert invitation.json()["state"] == "invited"
+    client_invitation = setup.client.post(
+        f"/api/v1/client/finance/contributions/{obligation_id}/invitation",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"accept": True},
+    )
+    assert client_invitation.status_code == 200, client_invitation.text
+    assert client_invitation.json()["state"] == "requested"
+    pending_summary = setup.client.get(
+        "/api/v1/client/finance/contributions", headers=member_headers
+    )
+    pending_item = next(
+        item for item in pending_summary.json()["items"] if item["obligation_id"] == obligation_id
+    )
+    assert pending_item["subscription_state"] == "requested"
+    assert pending_item["assigned_minor"] is None
+    assert pending_item["can_pay"] is False
+    approved = setup.client.post(
+        f"/api/v1/admin/finance/contribution-subscriptions/{invitation.json()['subscription_id']}/decision",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"action": "approve", "assigned_amount_minor": "3000"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "active"
+    from uvse_api.api.journeys.finance_contribution_reminders import (
+        dispatch_contribution_reminders,
+    )
+    from uvse_api.infrastructure.security.proofs import ProofProtector
+
+    reminder_protector = ProofProtector(
+        settings.proof_encryption_key.get_secret_value(),
+        settings.proof_integrity_key.get_secret_value(),
+    )
+    with Session(pg_engine) as session, session.begin():
+        from uvse_api.domains.finance.contributions.models import ContributionReminder
+
+        reminder_rows = list(
+            session.scalars(
+                select(ContributionReminder)
+                .where(ContributionReminder.obligation_id == UUID(obligation_id))
+                .order_by(ContributionReminder.lead_time_seconds.desc())
+            )
+        )
+        assert [row.lead_time_seconds for row in reminder_rows] == [259200, 86400, 21600, 3600]
+        assert all(row.state == "pending" for row in reminder_rows)
+        subscription_id = session.scalar(
+            select(ContributionSubscription.id).where(
+                ContributionSubscription.obligation_id == UUID(obligation_id),
+                ContributionSubscription.member_id == member_id,
+            )
+        )
+        assert subscription_id is not None
+        email_count_before_reminder = session.scalar(
+            select(func.count()).where(
+                EmailDelivery.resource_id == subscription_id,
+                EmailDelivery.template == "notification",
+                EmailDelivery.audience == "client",
+            )
+        )
+        assert email_count_before_reminder is not None
+        reminder_now = session.scalar(select(func.clock_timestamp()))
+        assert reminder_now is not None
+        reminder_rows[0].scheduled_at = reminder_now - timedelta(seconds=1)
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start_together = Barrier(2)
+
+    def dispatch_after_barrier() -> int:
+        start_together.wait(timeout=10)
+        return dispatch_contribution_reminders(pg_engine, reminder_protector)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        concurrent_results = list(executor.map(lambda _: dispatch_after_barrier(), range(2)))
+    assert sum(concurrent_results) == 1
+    assert dispatch_contribution_reminders(pg_engine, reminder_protector) == 0
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id == member_id,
+                    NotificationInboxItem.notice_kind == "finance.contribution.deadline_72h",
+                )
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    EmailDelivery.resource_id == subscription_id,
+                    EmailDelivery.template == "notification",
+                    EmailDelivery.audience == "client",
+                )
+            )
+            == email_count_before_reminder + 1
+        )
+    limited_assignment = setup.client.post(
+        f"/api/v1/admin/finance/contribution-subscriptions/{invitation.json()['subscription_id']}/decision",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"action": "approve", "assigned_amount_minor": "1500"},
+    )
+    assert limited_assignment.status_code == 200, limited_assignment.text
+    over_assignment_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(personal_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "2000",
+        },
+    )
+    assert over_assignment_quote.status_code == 201, over_assignment_quote.text
+    over_assignment = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "quote_id": over_assignment_quote.json()["quote_id"],
+            "wallet_pin": "123456",
+            "contribution_obligation_id": obligation_id,
+        },
+    )
+    assert over_assignment.status_code == 409, over_assignment.text
+    assert (
+        over_assignment.json()["error"]["code"]
+        == "finance_contribution_member_amount_exceeds_remaining"
+    )
+    full_assignment = setup.client.post(
+        f"/api/v1/admin/finance/contribution-subscriptions/{invitation.json()['subscription_id']}/decision",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"action": "approve", "assigned_amount_minor": "3000"},
+    )
+    assert full_assignment.status_code == 200, full_assignment.text
+
+    join_obligation = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "organization_id": str(setup.cbo_id),
+            "title": "Member requested contribution",
+            "target_minor": "1000",
+            "due_at": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+        },
+    )
+    assert join_obligation.status_code == 201, join_obligation.text
+    join_id = join_obligation.json()["obligation_id"]
+    join_key = token_urlsafe(24)
+    join_request = setup.client.post(
+        f"/api/v1/client/finance/contributions/{join_id}/join",
+        headers={**member_headers, "Idempotency-Key": join_key},
+    )
+    assert join_request.status_code == 201, join_request.text
+    assert join_request.json()["state"] == "requested"
+    join_replay = setup.client.post(
+        f"/api/v1/client/finance/contributions/{join_id}/join",
+        headers={**member_headers, "Idempotency-Key": join_key},
+    )
+    assert join_replay.status_code == 201
+    assert join_replay.json() == join_request.json()
+    subscriber_page = setup.client.get(
+        f"/api/v1/admin/finance/contributions/{join_id}/subscriptions",
+        headers={"Authorization": f"Bearer {setup.admin_token}"},
+    )
+    assert subscriber_page.status_code == 200, subscriber_page.text
+    assert [item["member_id"] for item in subscriber_page.json()["items"]] == [str(member_id)]
+    assert subscriber_page.json()["items"][0]["display_name"] == "Finance Member"
+    join_approval = setup.client.post(
+        f"/api/v1/admin/finance/contribution-subscriptions/{join_request.json()['subscription_id']}/decision",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"action": "approve", "assigned_amount_minor": "1000"},
+    )
+    assert join_approval.status_code == 200, join_approval.text
+    assert join_approval.json()["state"] == "active"
+
+    decline_obligation = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "organization_id": str(setup.cbo_id),
+            "title": "Declined contribution invitation",
+            "target_minor": "1000",
+            "due_at": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+        },
+    )
+    assert decline_obligation.status_code == 201, decline_obligation.text
+    decline_id = decline_obligation.json()["obligation_id"]
+    decline_invitation = setup.client.post(
+        f"/api/v1/admin/finance/contributions/{decline_id}/subscriptions",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"membership_id": str(member_membership_id)},
+    )
+    assert decline_invitation.status_code == 201, decline_invitation.text
+    declined = setup.client.post(
+        f"/api/v1/client/finance/contributions/{decline_id}/invitation",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"accept": False},
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["state"] == "declined"
+
+    split_contribution_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "1000",
+            "allocations": [
+                {"destination_wallet_id": str(cbo_wallet_id), "amount_minor": 600},
+                {"destination_wallet_id": str(group_wallet_id), "amount_minor": 400},
+            ],
+        },
+    )
+    assert split_contribution_quote.status_code == 201, split_contribution_quote.text
+    with Session(pg_engine) as session:
+        from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+        from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+
+        before_balances: dict[UUID, tuple[int, int]] = {}
+        for wallet_id in (personal_wallet_id, cbo_wallet_id, group_wallet_id):
+            balance = session.get(FinanceWalletBalance, wallet_id)
+            assert balance is not None
+            before_balances[wallet_id] = (balance.posted_minor, balance.held_minor)
+        before_journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+    split_contribution_payload = {
+        "quote_id": split_contribution_quote.json()["quote_id"],
+        "wallet_pin": "123456",
+        "contribution_obligation_id": obligation_id,
+    }
+    split_contribution = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=split_contribution_payload,
+    )
+    assert split_contribution.status_code == 409, split_contribution.text
+    assert split_contribution.json()["error"]["code"] == "finance_contribution_split_not_allowed"
+    with Session(pg_engine) as session:
+        from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+        from uvse_api.domains.finance.policies.models import FinanceQuote
+        from uvse_api.domains.finance.requests.models import FinanceRequest
+        from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+
+        rejected_quote_id = UUID(split_contribution_quote.json()["quote_id"])
+        rejected_quote = session.get(FinanceQuote, rejected_quote_id)
+        assert rejected_quote is not None and rejected_quote.state == "issued"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceRequest)
+                .where(FinanceRequest.quote_id == rejected_quote_id)
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContributionPayment)
+                .where(ContributionPayment.obligation_id == UUID(obligation_id))
+            )
+            == 0
+        )
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == before_journal_count
+        )
+        actual_balances: dict[UUID, tuple[int, int]] = {}
+        for wallet_id in before_balances:
+            balance = session.get(FinanceWalletBalance, wallet_id)
+            assert balance is not None
+            actual_balances[wallet_id] = (balance.posted_minor, balance.held_minor)
+        assert actual_balances == before_balances
+
     personal_quote = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
@@ -2321,19 +2998,740 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     )
     assert personal_quote.status_code == 201, personal_quote.text
     assert personal_quote.json()["required_source_approvals"] == 0
+    personal_transfer_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
+    personal_transfer_payload = {
+        "quote_id": personal_quote.json()["quote_id"],
+        "wallet_pin": "123456",
+        "contribution_obligation_id": obligation_id,
+    }
     personal_transfer = setup.client.post(
         "/api/v1/client/finance/requests",
-        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"quote_id": personal_quote.json()["quote_id"], "wallet_pin": "123456"},
+        headers=personal_transfer_headers,
+        json=personal_transfer_payload,
     )
     assert personal_transfer.status_code == 201, personal_transfer.text
     assert personal_transfer.json()["state"] == "posted"
+    replayed_contribution = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers=personal_transfer_headers,
+        json=personal_transfer_payload,
+    )
+    assert replayed_contribution.status_code == 201
+    assert replayed_contribution.json() == personal_transfer.json()
+    with Session(pg_engine) as session:
+        obligation = session.get(ContributionObligation, UUID(obligation_id))
+        payment = session.scalar(
+            select(ContributionPayment).where(
+                ContributionPayment.request_id == UUID(personal_transfer.json()["request_id"])
+            )
+        )
+        assert obligation is not None and obligation.state == "open"
+        assert obligation.version == 2
+        assert payment is not None and payment.amount_minor == 2_000
+        assert payment.journal_batch_id == UUID(personal_transfer.json()["journal_batch_id"])
+        payment_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == payment.payer_id,
+                NotificationInboxItem.notice_kind == "finance.contribution.paid",
+                NotificationInboxItem.resource_id == payment.id,
+            )
+        )
+        assert payment_notice is not None and payment_notice.audience == "client"
+
+    overpayment_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(personal_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "2000",
+        },
+    )
+    assert overpayment_quote.status_code == 201, overpayment_quote.text
+    overpayment = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "quote_id": overpayment_quote.json()["quote_id"],
+            "wallet_pin": "123456",
+            "contribution_obligation_id": obligation_id,
+        },
+    )
+    assert overpayment.status_code == 409, overpayment.text
+    assert (
+        overpayment.json()["error"]["code"]
+        == "finance_contribution_member_amount_exceeds_remaining"
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        cash = ensure_account(
+            session,
+            code="finance:test:transfer-request-cash",
+            name="Finance request test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.funded",
+            resource_type="finance_wallet",
+            resource_id=personal_wallet_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        personal_wallet = session.scalar(
+            select(FinanceWallet).where(FinanceWallet.id == personal_wallet_id)
+        )
+        assert personal_wallet is not None
+        post_journal(
+            session,
+            source_type="finance.test.personal_funding",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash, "debit", 1_000),
+                JournalLine(personal_wallet.ledger_account_id, "credit", 1_000),
+            ),
+        )
+    final_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(personal_wallet_id),
+            "destination_wallet_id": str(cbo_wallet_id),
+            "amount_minor": "1000",
+        },
+    )
+    assert final_quote.status_code == 201, final_quote.text
+    final_payment = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "quote_id": final_quote.json()["quote_id"],
+            "wallet_pin": "123456",
+            "contribution_obligation_id": obligation_id,
+        },
+    )
+    assert final_payment.status_code == 201, final_payment.text
+    assert final_payment.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        obligation = session.get(ContributionObligation, UUID(obligation_id))
+        assert obligation is not None and obligation.state == "open"
+        assert obligation.target_minor == 4_000
+        assert (
+            session.scalar(
+                select(func.sum(ContributionPayment.amount_minor)).where(
+                    ContributionPayment.obligation_id == UUID(obligation_id)
+                )
+            )
+            == 3_000
+        )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id
+                    == session.scalar(
+                        select(Identity.id).where(
+                            Identity.email == "finance-request-member@example.com"
+                        )
+                    ),
+                    NotificationInboxItem.notice_kind == "finance.contribution.paid",
+                )
+            )
+            == 2
+        )
+    with Session(pg_engine) as session, session.begin():
+        from uvse_api.domains.finance.contributions.models import ContributionReminder
+
+        reminder_now = session.scalar(select(func.clock_timestamp()))
+        assert reminder_now is not None
+        other_member = Identity(
+            email="finance-reminder-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=reminder_now,
+        )
+        session.add(other_member)
+        session.flush()
+        other_member_id = other_member.id
+        session.add(
+            Profile(
+                user_id=other_member.id,
+                first_name="Reminder",
+                middle_name=None,
+                last_name="Member",
+                phone="+254733333334",
+                revision=1,
+            )
+        )
+        other_membership = Membership(
+            user_id=other_member.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=reminder_now,
+        )
+        session.add(other_membership)
+        other_subscription_id = uuid4()
+        decision_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.test.approved",
+            resource_type="finance_contribution_subscription",
+            resource_id=other_subscription_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"purpose": "contribution_subscription", "state": "active"},
+        )
+        session.add(
+            ContributionSubscription(
+                id=other_subscription_id,
+                obligation_id=UUID(obligation_id),
+                member_id=other_member.id,
+                state="active",
+                assigned_amount_minor=1_000,
+                invited_by=None,
+                invitation_audit_id=None,
+                decision_audit_id=decision_audit.id,
+                invited_at=None,
+                requested_at=reminder_now,
+                responded_at=reminder_now,
+                decided_at=reminder_now,
+            )
+        )
+
+        next_reminder = session.scalar(
+            select(ContributionReminder)
+            .where(
+                ContributionReminder.obligation_id == UUID(obligation_id),
+                ContributionReminder.lead_time_seconds == 86400,
+            )
+            .with_for_update()
+        )
+        assert next_reminder is not None
+        reminder_now = session.scalar(select(func.clock_timestamp()))
+        assert reminder_now is not None
+        next_reminder.scheduled_at = reminder_now - timedelta(seconds=1)
+    assert dispatch_contribution_reminders(pg_engine, reminder_protector) == 1
+    with Session(pg_engine) as session:
+        next_reminder = session.scalar(
+            select(ContributionReminder).where(
+                ContributionReminder.obligation_id == UUID(obligation_id),
+                ContributionReminder.lead_time_seconds == 86400,
+            )
+        )
+        assert next_reminder is not None and next_reminder.state == "completed"
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id == member_id,
+                    NotificationInboxItem.notice_kind == "finance.contribution.deadline_24h",
+                )
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id == other_member_id,
+                    NotificationInboxItem.notice_kind == "finance.contribution.deadline_24h",
+                )
+            )
+            == 1
+        )
+    member_contributions = setup.client.get(
+        "/api/v1/client/finance/contributions", headers=member_headers
+    )
+    assert member_contributions.status_code == 200, member_contributions.text
+    member_obligation = next(
+        item
+        for item in member_contributions.json()["items"]
+        if item["obligation_id"] == obligation_id
+    )
+    assert member_obligation["paid_minor"] == "3000"
+    assert member_obligation["remaining_minor"] == "1000"
+    assert member_obligation["member_remaining_minor"] == "0"
+    assert member_obligation["can_pay"] is False
+    assert member_obligation["state"] == "open"
     with Session(pg_engine) as session:
         personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
         cbo_balance = session.get(FinanceWalletBalance, cbo_wallet_id)
         assert personal_balance is not None and cbo_balance is not None
         assert (personal_balance.posted_minor, personal_balance.held_minor) == (0, 0)
-        assert (cbo_balance.posted_minor, cbo_balance.held_minor) == (12_000, 0)
+        assert (cbo_balance.posted_minor, cbo_balance.held_minor) == (13_000, 0)
+
+    from sqlalchemy.orm import sessionmaker
+
+    from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
+    from uvse_api.domains.finance.requests.models import (
+        FinancePayoutIntent,
+        FinanceProviderEvent,
+        FinanceRequest,
+        FinanceStatusQuery,
+    )
+    from uvse_api.infrastructure.security.proofs import ProofProtector
+    from uvse_api.integrations.payments.providers import PayoutAcceptance
+
+    withdrawal_crypto = ProofProtector(
+        settings.proof_encryption_key.get_secret_value(),
+        settings.proof_integrity_key.get_secret_value(),
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        cash = session.scalar(
+            select(FinanceAccount).where(
+                FinanceAccount.code == "finance:test:transfer-request-cash"
+            )
+        )
+        personal_wallet = session.get(FinanceWallet, personal_wallet_id)
+        assert cash is not None and personal_wallet is not None
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.withdrawal_funding",
+            resource_type="finance_wallet",
+            resource_id=personal_wallet_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.withdrawal_funding",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash.id, "debit", 10_000),
+                JournalLine(personal_wallet.ledger_account_id, "credit", 10_000),
+            ),
+        )
+
+    withdrawal_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(personal_wallet_id),
+            "amount_minor": "1000",
+            "recipient_phone": "+254712345678",
+        },
+    )
+    assert withdrawal_quote.status_code == 201, withdrawal_quote.text
+    assert withdrawal_quote.json()["recipient_preview"] == "••••••5678"
+    withdrawal_response = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": withdrawal_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert withdrawal_response.status_code == 201, withdrawal_response.text
+    withdrawal_json = withdrawal_response.json()
+    assert withdrawal_json["operation"] == "withdrawal"
+    assert withdrawal_json["state"] == "approved"
+    assert withdrawal_json["destination_wallet_id"] is None
+    assert withdrawal_json["platform_fee_minor"] == "0"
+    assert "+254712345678" not in withdrawal_response.text
+
+    with Session(pg_engine) as session:
+        request_row = session.get(FinanceRequest, UUID(withdrawal_json["request_id"]))
+        assert request_row is not None
+        payout = session.scalar(
+            select(FinancePayoutIntent).where(FinancePayoutIntent.request_id == request_row.id)
+        )
+        assert payout is not None and payout.state == "ready"
+        payout_id = payout.id
+        callback_token = withdrawal_crypto.open(
+            payout.callback_token_ciphertext,
+            f"finance.payout.callback:{request_row.id}",
+        )
+
+    class AcceptedSandboxProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def initiate_payout(self, instruction):
+            assert instruction.phone_number == "254712345678"
+            assert instruction.amount_minor == 1000
+            return PayoutAcceptance(
+                state="processing",
+                originator_conversation_id="originator-123",
+                conversation_id="conversation-456",
+            )
+
+    sessions = sessionmaker(pg_engine, expire_on_commit=False)
+    dispatched_id = dispatch_next_payout(sessions, AcceptedSandboxProvider(), withdrawal_crypto)
+    assert dispatched_id == payout_id
+    callback_body = {
+        "Result": {
+            "ResultType": 0,
+            "ResultCode": 0,
+            "ResultDesc": "The service request is processed successfully.",
+            "OriginatorConversationID": "originator-123",
+            "ConversationID": "conversation-456",
+            "TransactionID": "QKA81LK5CY",
+            "ResultParameters": {
+                "ResultParameter": [
+                    {"Key": "Amount", "Value": "10.00"},
+                    {"Key": "ReceiptNo", "Value": "QKA81LK5CY"},
+                ]
+            },
+        }
+    }
+    callback_path = f"/api/v1/integrations/payments/mpesa/callback/{callback_token}/result"
+    callback = setup.client.post(callback_path, json=callback_body)
+    assert callback.status_code == 200
+    duplicate_callback = setup.client.post(callback_path, json=callback_body)
+    assert duplicate_callback.status_code == 200
+    with Session(pg_engine) as session:
+        request_row = session.get(FinanceRequest, UUID(withdrawal_json["request_id"]))
+        payout = session.get(FinancePayoutIntent, payout_id)
+        personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
+        assert request_row is not None and payout is not None and personal_balance is not None
+        assert request_row.state == "posted" and request_row.journal_batch_id is not None
+        assert payout.state == "settled" and payout.provider_receipt_id == "QKA81LK5CY"
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (9_000, 0)
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceProviderEvent)
+                .where(FinanceProviderEvent.payout_intent_id == payout_id)
+            )
+            == 1
+        )
+
+    organization_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(group_wallet_id),
+            "amount_minor": "1000",
+            "recipient_phone": "+254799000111",
+        },
+    )
+    assert organization_quote.status_code == 201, organization_quote.text
+    organization_request = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": organization_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert organization_request.status_code == 201, organization_request.text
+    organization_request_id = organization_request.json()["request_id"]
+    assert organization_request.json()["state"] == "pending_approval"
+    organization_approval = setup.client.post(
+        f"/api/v1/admin/finance/requests/{organization_request_id}/decision",
+        headers={**approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"approve": True},
+    )
+    assert organization_approval.status_code == 200, organization_approval.text
+
+    organization_payout_id: UUID
+    organization_callback_token: str
+    organization_originator = f"originator-{organization_request_id[:8]}"
+    organization_conversation = f"conversation-{organization_request_id[:8]}"
+    with Session(pg_engine) as session:
+        payout_request = session.get(FinanceRequest, UUID(organization_request_id))
+        assert payout_request is not None
+        payout_intent = session.scalar(
+            select(FinancePayoutIntent).where(FinancePayoutIntent.request_id == payout_request.id)
+        )
+        assert payout_intent is not None
+        organization_payout_id = payout_intent.id
+        organization_callback_token = withdrawal_crypto.open(
+            payout_intent.callback_token_ciphertext,
+            f"finance.payout.callback:{payout_request.id}",
+        )
+
+    class AcceptedOrganizationSandboxProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def initiate_payout(self, instruction):
+            assert instruction.phone_number == "254799000111"
+            assert instruction.amount_minor == 1000
+            return PayoutAcceptance(
+                state="processing",
+                originator_conversation_id=organization_originator,
+                conversation_id=organization_conversation,
+            )
+
+    assert (
+        dispatch_next_payout(sessions, AcceptedOrganizationSandboxProvider(), withdrawal_crypto)
+        == organization_payout_id
+    )
+    timeout_path = (
+        f"/api/v1/integrations/payments/mpesa/callback/{organization_callback_token}/timeout"
+    )
+    assert setup.client.post(timeout_path, content=b"provider callback timeout").status_code == 200
+
+    reconciliation_path = "/api/v1/admin/finance/reconciliation"
+    reconciliation = setup.client.get(
+        reconciliation_path,
+        params={"organization_id": str(setup.group_id)},
+        headers=approver_headers,
+    )
+    assert reconciliation.status_code == 200, reconciliation.text
+    assert len(reconciliation.json()["items"]) == 1
+    reconciliation_item = reconciliation.json()["items"][0]
+    assert reconciliation_item["request"]["request_id"] == organization_request_id
+    assert "+254799000111" not in reconciliation.text
+
+    status_query = setup.client.post(
+        f"{reconciliation_path}/{organization_request_id}/status-query",
+        headers={**approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"organization_id": str(setup.group_id)},
+    )
+    assert status_query.status_code == 202, status_query.text
+    status_query_id = UUID(status_query.json()["query_id"])
+
+    from uvse_api.api.journeys.finance_payouts import dispatch_next_status_query
+    from uvse_api.integrations.payments.providers import StatusQueryAcceptance
+
+    class AcceptedStatusQueryProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def query_status(self, instruction):
+            assert instruction.original_conversation_id == organization_originator
+            return StatusQueryAcceptance(
+                originator_conversation_id="status-originator",
+                conversation_id="status-conversation",
+            )
+
+    assert (
+        dispatch_next_status_query(sessions, AcceptedStatusQueryProvider(), withdrawal_crypto)
+        == status_query_id
+    )
+    status_result = {
+        "Result": {
+            "ResultType": 0,
+            "ResultCode": 0,
+            "OriginatorConversationID": "status-originator",
+            "ConversationID": "status-conversation",
+            "ResultParameters": {
+                "ResultParameter": [
+                    {"Key": "TransactionStatus", "Value": "Completed"},
+                    {"Key": "OriginatorConversationID", "Value": organization_originator},
+                    {"Key": "ConversationID", "Value": organization_conversation},
+                    {"Key": "Amount", "Value": "10.00"},
+                    {"Key": "ReceiptNo", "Value": "RCP723411"},
+                ]
+            },
+        }
+    }
+    status_callback_path = (
+        f"/api/v1/integrations/payments/mpesa/callback/{organization_callback_token}/status-result"
+    )
+    original_success = {
+        "Result": {
+            "ResultType": 0,
+            "ResultCode": 0,
+            "OriginatorConversationID": organization_originator,
+            "ConversationID": organization_conversation,
+            "TransactionID": "RCP723411",
+            "ResultParameters": {
+                "ResultParameter": [
+                    {"Key": "Amount", "Value": "10.00"},
+                    {"Key": "ReceiptNo", "Value": "RCP723411"},
+                ]
+            },
+        }
+    }
+    assert (
+        setup.client.post(
+            f"/api/v1/integrations/payments/mpesa/callback/{organization_callback_token}/result",
+            json=original_success,
+        ).status_code
+        == 200
+    )
+    status_callback = setup.client.post(status_callback_path, json=status_result)
+    assert status_callback.status_code == 200
+    duplicate_status_callback = setup.client.post(status_callback_path, json=status_result)
+    assert duplicate_status_callback.status_code == 200
+    with Session(pg_engine) as session:
+        organization_row = session.get(FinanceRequest, UUID(organization_request_id))
+        payout = session.get(FinancePayoutIntent, organization_payout_id)
+        status_query_row = session.get(FinanceStatusQuery, status_query_id)
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert (
+            organization_row is not None
+            and payout is not None
+            and status_query_row is not None
+            and group_balance is not None
+        )
+        assert organization_row.state == "posted"
+        assert payout.state == "settled" and payout.provider_receipt_id == "RCP723411"
+        assert status_query_row.state == "result_received"
+        assert status_query_row.provider_status == "completed"
+        assert (group_balance.posted_minor, group_balance.held_minor) == (19_000, 0)
+        status_events = session.scalars(
+            select(FinanceProviderEvent).where(
+                FinanceProviderEvent.payout_intent_id == organization_payout_id,
+                FinanceProviderEvent.event_kind == "status_result",
+            )
+        ).all()
+        assert len(status_events) == 1
+        assert status_events[0].provider_receipt_id is None
+
+
+def test_client_stk_deposit_credits_only_after_matching_callback(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uvse_api.api.journeys import finance_deposits
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.requests.models import FinanceDepositIntent, FinanceProviderEvent
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+    from uvse_api.domains.iam.sessions.models import IdentitySession
+    from uvse_api.infrastructure.security.proofs import ProofProtector
+    from uvse_api.integrations.payments.providers import StkDepositAcceptance
+
+    settings = Settings(
+        environment="test",
+        proof_encryption_key=SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode()),
+        proof_integrity_key=SecretStr("i" * 64),
+        daraja_sandbox_enabled=True,
+        daraja_stk_enabled=True,
+        daraja_maximum_amount_minor=10_000,
+        daraja_stk_shortcode="174379",
+        daraja_stk_passkey=SecretStr("test-passkey"),
+        daraja_consumer_key=SecretStr("test-consumer"),
+        daraja_consumer_secret=SecretStr("test-secret"),
+        daraja_callback_base_url="https://api.example.test",
+    )
+    monkeypatch.setattr(application, "get_settings", lambda: settings)
+    monkeypatch.setattr(finance_deposits, "get_settings", lambda: settings)
+    monkeypatch.setattr(finance_deposits, "get_engine", lambda: pg_engine)
+    assert settings.proof_encryption_key is not None
+    assert settings.proof_integrity_key is not None
+    finance_crypto = ProofProtector(
+        settings.proof_encryption_key.get_secret_value(),
+        settings.proof_integrity_key.get_secret_value(),
+    )
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="stk-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        wallet = ensure_personal_wallet(session, identity_id=member.id)
+        wallet_id, member_id = wallet.id, member.id
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+
+    class FakeStkProvider:
+        provider_key = "mpesa_daraja_stk"
+
+        def initiate_deposit(self, instruction):
+            assert instruction.amount_minor == 1_000
+            assert instruction.phone_number == "+254712345678"
+            return StkDepositAcceptance("merchant-123", "checkout-456")
+
+    monkeypatch.setattr(
+        finance_deposits,
+        "configured_daraja_stk_provider",
+        lambda _settings: FakeStkProvider(),
+    )
+    member_headers = {"Authorization": f"Bearer {member_token}"}
+    unauthorized = setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+    )
+    assert unauthorized.status_code == 401
+
+    created = setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+    )
+    assert created.status_code == 202, created.text
+    deposit_id = UUID(created.json()["deposit_id"])
+    assert created.json()["state"] == "processing"
+    with Session(pg_engine) as session:
+        intent = session.get(FinanceDepositIntent, deposit_id)
+        assert (
+            intent is not None and intent.wallet_id == wallet_id and intent.member_id == member_id
+        )
+        assert "+254712345678" not in intent.payer_ciphertext
+        callback_token = finance_crypto.open(
+            intent.callback_token_ciphertext, f"finance.deposit.callback:{intent.id}"
+        )
+        pending_balance = session.get(FinanceWalletBalance, wallet_id)
+        assert pending_balance is not None
+        assert pending_balance.posted_minor == 0
+
+    callback_path = f"/api/v1/integrations/payments/mpesa/stk/callback/{callback_token}"
+    callback_body = {
+        "Body": {
+            "stkCallback": {
+                "MerchantRequestID": "merchant-123",
+                "CheckoutRequestID": "checkout-456",
+                "ResultCode": 0,
+                "CallbackMetadata": {
+                    "Item": [
+                        {"Name": "Amount", "Value": 10},
+                        {"Name": "MpesaReceiptNumber", "Value": "QAB123XYZ"},
+                    ]
+                },
+            }
+        }
+    }
+
+    callback = setup.client.post(callback_path, json=callback_body)
+    duplicate = setup.client.post(callback_path, json=callback_body)
+    assert callback.status_code == duplicate.status_code == 200
+    with Session(pg_engine) as session:
+        intent = session.get(FinanceDepositIntent, deposit_id)
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert intent is not None and intent.state == "settled"
+        assert intent.provider_receipt_id == "QAB123XYZ"
+        assert balance is not None and balance.posted_minor == 1_000
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceProviderEvent)
+                .where(FinanceProviderEvent.deposit_intent_id == deposit_id)
+            )
+            == 1
+        )
 
 
 def test_finance_policy_changes_require_platform_grant_and_recent_totp(
@@ -2872,3 +4270,522 @@ def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_r
         assert (
             session.scalar(select(KycReview).where(KycReview.user_id == UUID(subject_id))) is None
         )
+
+
+def test_admin_contribution_obligation_is_idempotent_and_reports_exact_remaining(
+    setup: Setup,
+) -> None:
+    key = token_urlsafe(24)
+    payload = {
+        "organization_id": str(setup.group_id),
+        "title": "Monthly group contribution",
+        "description": "April group contribution obligation",
+        "target_minor": "10001",
+        "due_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+    }
+    headers = {**setup.admin_headers, "Idempotency-Key": key}
+    first = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations", headers=headers, json=payload
+    )
+    assert first.status_code == 201, first.text
+    result = first.json()
+    assert result["organization_id"] == str(setup.group_id)
+    assert result["organization_kind"] == "group"
+    assert result["currency"] == "KES"
+    assert result["target_minor"] == "10001"
+    assert result["paid_minor"] == "0"
+    assert result["remaining_minor"] == "10001"
+
+    replay = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations", headers=headers, json=payload
+    )
+    assert replay.status_code == 201
+    assert replay.json() == result
+
+    conflict = setup.client.post(
+        "/api/v1/admin/finance/contributions/obligations",
+        headers=headers,
+        json={**payload, "target_minor": "10002"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_payload_conflict"
+
+    listed = setup.client.get(
+        "/api/v1/admin/finance/contributions",
+        params={"organization_id": str(setup.group_id)},
+        headers={"Authorization": f"Bearer {setup.admin_token}"},
+    )
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["items"] == [result]
+
+
+def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engine: Engine) -> None:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import (
+        ensure_organization_wallet,
+        ensure_personal_wallet,
+    )
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.profiles.models import Profile
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    with Session(pg_engine) as session:
+        branch_id = session.scalar(
+            select(Organization.parent_id).where(Organization.id == setup.cbo_id)
+        )
+    assert branch_id is not None
+    admin_headers, assignment_id = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=branch_id, kind="branch"
+    )
+    assert assignment_id is not None
+    branch_token = admin_headers["Authorization"].split(" ", 1)[1]
+    recipient_id = uuid4()
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        admin_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == hashlib.sha256(branch_token.encode()).hexdigest()
+            )
+        )
+        assert admin_session is not None
+        branch_admin = session.get(Identity, admin_session.user_id)
+        assert branch_admin is not None
+        branch_admin.email = "branch-admin-transfer@example.com"
+        factor = MfaFactor(
+            user_id=admin_session.user_id,
+            enrollment_session_id=admin_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
+            verified_at=now,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=admin_session.id,
+                user_id=admin_session.user_id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="admin",
+                method="totp",
+                verified_at=now,
+            )
+        )
+        member = Identity(
+            id=recipient_id,
+            email="branch-transfer-recipient@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        session.add_all(
+            [
+                Membership(
+                    user_id=recipient_id,
+                    cbo_id=setup.cbo_id,
+                    cbo_kind="cbo",
+                    group_id=setup.group_id,
+                    group_parent_id=setup.cbo_id,
+                    state="active",
+                    starts_at=now,
+                ),
+                Profile(
+                    user_id=recipient_id,
+                    first_name="Member",
+                    middle_name=None,
+                    last_name="Recipient",
+                    phone="+254700123456",
+                    revision=1,
+                ),
+            ]
+        )
+        authority = SqlOrganizationAuthority(session)
+        branch_scope = authority.scope(branch_id)
+        cbo_scope = authority.scope(setup.cbo_id)
+        assert branch_scope is not None and cbo_scope is not None
+        branch_wallet = ensure_organization_wallet(session, scope=branch_scope)
+        cbo_wallet = ensure_organization_wallet(session, scope=cbo_scope)
+        recipient_wallet = ensure_personal_wallet(session, identity_id=recipient_id)
+        cash = ensure_account(
+            session,
+            code="finance:test:branch-admin-transfer-cash",
+            name="Branch transfer test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.funded",
+            resource_type="finance_wallet",
+            resource_id=branch_wallet.id,
+            scope_id=branch_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.branch_funding",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash, "debit", 5_000),
+                JournalLine(branch_wallet.ledger_account_id, "credit", 5_000),
+            ),
+        )
+        branch_wallet_id, cbo_wallet_id, recipient_wallet_id = (
+            branch_wallet.id,
+            cbo_wallet.id,
+            recipient_wallet.id,
+        )
+
+    headers = {**admin_headers, "Idempotency-Key": token_urlsafe(24)}
+    destinations = setup.client.get(
+        "/api/v1/admin/finance/branch-transfer-destinations", headers=admin_headers
+    )
+    assert destinations.status_code == 200, destinations.text
+    assert any(
+        item["wallet_id"] == str(cbo_wallet_id) for item in destinations.json()["organizations"]
+    )
+    listed_member = next(
+        item for item in destinations.json()["members"] if item["member_id"] == str(recipient_id)
+    )
+    assert listed_member["display_name"] == "Member Recipient"
+    assert "phone" not in listed_member and "email" not in listed_member
+    payload = {
+        "source_wallet_id": str(branch_wallet_id),
+        "amount_minor": "1000",
+        "allocations": [
+            {"destination_wallet_id": str(cbo_wallet_id), "basis_points": 5000},
+            {"destination_member_id": str(recipient_id), "basis_points": 5000},
+        ],
+        "justification": "Branch support allocation",
+    }
+    created = setup.client.post(
+        "/api/v1/admin/finance/branch-transfers", headers=headers, json=payload
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["state"] == "posted"
+    assert created.json()["required_approvals"] == 0
+    assert [leg["amount_minor"] for leg in created.json()["allocations"]] == ["500", "500"]
+    replay = setup.client.post(
+        "/api/v1/admin/finance/branch-transfers", headers=headers, json=payload
+    )
+    assert replay.status_code == 201 and replay.json() == created.json()
+    with Session(pg_engine) as session:
+        from uvse_api.domains.notifications.delivery.models import EmailDelivery
+
+        row = session.get(FinanceRequest, UUID(created.json()["request_id"]))
+        assert row is not None and row.requester_audience == "admin"
+        assert row.requester_assignment_id == assignment_id
+        assert row.requester_appointment_id is None and row.required_approvals == 0
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceApprovalDecision)
+                .where(FinanceApprovalDecision.request_id == row.id)
+            )
+            == 0
+        )
+        branch_balance = session.get(FinanceWalletBalance, branch_wallet_id)
+        cbo_balance = session.get(FinanceWalletBalance, cbo_wallet_id)
+        recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
+        assert (
+            branch_balance is not None and cbo_balance is not None and recipient_balance is not None
+        )
+        assert branch_balance.posted_minor == 4_000
+        assert branch_balance.held_minor == 0
+        assert cbo_balance.posted_minor == 500
+        assert recipient_balance.posted_minor == 500
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceJournalBatch)
+                .where(FinanceJournalBatch.source_id == row.id)
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(NotificationInboxItem)
+                .where(
+                    NotificationInboxItem.recipient_id == row.requester_id,
+                    NotificationInboxItem.audience == "admin",
+                    NotificationInboxItem.resource_id == row.id,
+                )
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(NotificationInboxItem)
+                .where(
+                    NotificationInboxItem.recipient_id == recipient_id,
+                    NotificationInboxItem.audience == "client",
+                    NotificationInboxItem.resource_id == row.id,
+                )
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(EmailDelivery)
+                .where(
+                    EmailDelivery.resource_type == "finance_request",
+                    EmailDelivery.resource_id == row.id,
+                    EmailDelivery.state == "queued",
+                )
+            )
+            == 2
+        )
+
+
+def test_branch_transfer_fails_closed_without_recent_mfa_or_exact_branch_source(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.requests.models import FinanceRequest
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    with Session(pg_engine) as session:
+        branch_id = session.scalar(
+            select(Organization.parent_id).where(Organization.id == setup.cbo_id)
+        )
+    assert branch_id is not None
+    headers, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=branch_id, kind="branch"
+    )
+    with Session(pg_engine) as session, session.begin():
+        authority = SqlOrganizationAuthority(session)
+        source_scope = authority.scope(branch_id)
+        destination_scope = authority.scope(setup.cbo_id)
+        assert source_scope is not None and destination_scope is not None
+        source = ensure_organization_wallet(session, scope=source_scope)
+        destination = ensure_organization_wallet(session, scope=destination_scope)
+        sibling_branch = Organization(
+            kind="branch",
+            name="Sibling Branch",
+            parent_id=setup.foundation_id,
+            parent_kind="foundation",
+        )
+        session.add(sibling_branch)
+        session.flush()
+        sibling_scope = authority.scope(sibling_branch.id)
+        assert sibling_scope is not None
+        sibling_source = ensure_organization_wallet(session, scope=sibling_scope)
+        source_id, destination_id, sibling_source_id = source.id, destination.id, sibling_source.id
+
+    payload = {
+        "source_wallet_id": str(source_id),
+        "destination_wallet_id": str(destination_id),
+        "amount_minor": "100",
+    }
+    missing_mfa = setup.client.post(
+        "/api/v1/admin/finance/branch-transfers",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json=payload,
+    )
+    assert missing_mfa.status_code == 403
+    assert missing_mfa.json()["error"]["code"] == "mfa_recent_proof_required"
+    wrong_source = setup.client.post(
+        "/api/v1/admin/finance/branch-transfers",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={**payload, "source_wallet_id": str(sibling_source_id)},
+    )
+    assert wrong_source.status_code == 403
+    assert wrong_source.json()["error"]["code"] == "finance_branch_source_unavailable"
+    assert (
+        setup.client.post(
+            "/api/v1/admin/finance/branch-transfers",
+            headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+            json=payload,
+        ).status_code
+        == 403
+    )
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceRequest)) == 0
+        source_balance = session.get(FinanceWalletBalance, source_id)
+        sibling_balance = session.get(FinanceWalletBalance, sibling_source_id)
+        assert source_balance is not None and source_balance.held_minor == 0
+        assert sibling_balance is not None and sibling_balance.held_minor == 0
+
+
+@pytest.mark.postgres
+def test_member_grow_proposal_requires_client_membership_and_admin_approval(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+    token = token_urlsafe(32)
+    scoped_admin_token = token_urlsafe(32)
+    member_id = uuid4()
+    with Session(pg_engine) as session, session.begin():
+        now = datetime.now(UTC) - timedelta(seconds=1)
+        member = Identity(
+            id=member_id,
+            email="grow-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        scoped_admin = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert scoped_admin is not None
+        assignment = AdminAssignment(
+            user_id=scoped_admin.id,
+            organization_id=setup.cbo_id,
+            scope_kind="cbo",
+            role="cbo_admin",
+            state="active",
+            starts_at=now,
+        )
+        session.add(assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=scoped_admin.id,
+                token_digest=hashlib.sha256(scoped_admin_token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=1,
+                assignment_id=assignment.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+
+    member_headers = {
+        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    executive_required = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "scope_organization_id": str(setup.cbo_id),
+            "program_type": "organization_goal",
+            "title": "CBO project",
+            "target_minor": "25000",
+            "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+        },
+    )
+    assert executive_required.status_code == 403
+    assert (
+        executive_required.json()["error"]["code"] == "contribution_executive_appointment_required"
+    )
+    payload = {
+        "scope_organization_id": str(setup.cbo_id),
+        "program_type": "personal_goal",
+        "funding_mode": "fixed_total",
+        "title": "School fees goal",
+        "description": "Save toward term fees",
+        "target_minor": "25000",
+        "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+    }
+    proposed = setup.client.post(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers, json=payload
+    )
+    assert proposed.status_code == 201, proposed.text
+    assert proposed.json()["state"] == "proposed"
+    assert proposed.json()["target_minor"] == "25000"
+    client_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    assert client_programs.status_code == 200, client_programs.text
+    assert [item["program_id"] for item in client_programs.json()["items"]] == [
+        proposed.json()["program_id"]
+    ]
+    replay = setup.client.post(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers, json=payload
+    )
+    assert replay.status_code == 201
+    assert replay.json()["program_id"] == proposed.json()["program_id"]
+    conflict = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers=member_headers,
+        json={**payload, "title": "Different goal"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_payload_conflict"
+
+    platform_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/approve",
+        headers=setup.admin_headers,
+    )
+    assert platform_approval.status_code == 403
+    admin_headers = {
+        "Authorization": f"Bearer {scoped_admin_token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    admin_programs = setup.client.get(
+        "/api/v1/admin/grow/contribution-programs",
+        headers=admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert admin_programs.status_code == 200, admin_programs.text
+    assert [item["program_id"] for item in admin_programs.json()["items"]] == [
+        proposed.json()["program_id"]
+    ]
+
+    approved = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/approve",
+        headers=admin_headers,
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "active"
+    assert approved.json()["cycle_id"]
+    wrong_audience_admin_route = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{approved.json()['cycle_id']}/payout",
+        headers=member_headers,
+    )
+    assert wrong_audience_admin_route.status_code == 401

@@ -185,6 +185,24 @@ class EmailVerificationService:
         if row.expires_at <= clock or row.attempts >= 5 or not same_contact:
             if row.attempts < 5:
                 row.invalidated_at = clock
+                audit = append_audit(
+                    self.session,
+                    actor_type="user",
+                    actor_id=user_id,
+                    action="email_verification.denied",
+                    resource_type="verification_challenge",
+                    resource_id=row.id,
+                    request_id=request_id,
+                    outcome="denied",
+                    details={"audience": audience.value, "count": row.attempts},
+                )
+                enqueue(
+                    self.session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="verification_challenge",
+                    resource_id=row.id,
+                )
             self.email_queue.cancel_email(
                 resource_type="verification_challenge", resource_id=row.id, request_id=request_id
             )

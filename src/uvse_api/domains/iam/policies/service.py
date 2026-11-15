@@ -28,6 +28,8 @@ _MEMBER_PERMISSIONS = frozenset(
         "memberships.read_self",
         "finance.quote.personal.create",
         "finance.quote.organization.create",
+        "finance.contribution.read",
+        "finance.contribution.propose",
     }
 )
 
@@ -110,6 +112,10 @@ class PersistedAuthorizationBackend:
                 return False
             if action == "organizations.read":
                 return resource.resource_type == "organization"
+            if action == "finance.contribution.propose":
+                return (
+                    resource.resource_type == "membership" and resource.resource_id == membership.id
+                )
             return resource.resource_type == "membership" and resource.resource_id == membership.id
         if actor.audience != Audience.ADMIN or record.membership_id is not None:
             return False

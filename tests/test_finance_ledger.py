@@ -31,6 +31,7 @@ def _scope(session: Session) -> OrganizationScope:
     branch = Organization(
         kind="branch", name="Finance Test Branch", parent_id=foundation.id, parent_kind="foundation"
     )
+
     session.add(branch)
     session.flush()
     cbo = Organization(
@@ -45,6 +46,30 @@ def _scope(session: Session) -> OrganizationScope:
         kind=OrganizationKind.CBO,
         name=cbo.name,
     )
+
+
+@pytest.mark.postgres
+def test_branch_wallet_is_distinct_and_idempotent(pg_engine) -> None:
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        cbo_scope = _scope(session)
+        branch_id = cbo_scope.ancestry[-2]
+        branch = session.get(Organization, branch_id)
+        assert branch is not None
+        branch_scope = OrganizationScope(
+            organization_id=branch.id,
+            foundation_id=cbo_scope.foundation_id,
+            ancestry=cbo_scope.ancestry[:-1],
+            kind=OrganizationKind.BRANCH,
+            name=branch.name,
+        )
+        first = ensure_organization_wallet(session, scope=branch_scope)
+        second = ensure_organization_wallet(session, scope=branch_scope)
+        cbo = ensure_organization_wallet(session, scope=cbo_scope)
+        assert first.id == second.id
+        assert first.organization_id == branch.id
+        assert first.organization_kind == OrganizationKind.BRANCH.value
+        assert first.id != cbo.id
+        assert first.ledger_account_id != cbo.ledger_account_id
 
 
 @pytest.mark.postgres

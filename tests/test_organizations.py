@@ -58,6 +58,14 @@ def test_explicit_role_matrix_prevents_peer_and_platform_escalation() -> None:
     assert "memberships.approve" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
     assert "finance.organization.request.approve" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
     assert "finance.organization.request.approve" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "finance.branch.transfer" in ROLE_PERMISSIONS[ScopedRole.BRANCH_ADMIN]
+    assert "finance.branch.transfer" not in ROLE_PERMISSIONS[ScopedRole.FOUNDATION_ADMIN]
+    assert "finance.branch.transfer" not in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "finance.branch.transfer" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert all(
+        {"finance.contribution.read", "finance.contribution.manage"}.issubset(permissions)
+        for permissions in ROLE_PERMISSIONS.values()
+    )
     assert "finance.organization.request.approve" not in ROLE_PERMISSIONS[ScopedRole.BRANCH_ADMIN]
     assert (
         "finance.organization.request.approve" not in ROLE_PERMISSIONS[ScopedRole.FOUNDATION_ADMIN]

@@ -115,6 +115,7 @@ _MEMBERSHIP_LIFECYCLE = frozenset({"memberships.end"})
 _MEMBERSHIP_APPROVAL = frozenset({"memberships.approve"})
 _EXECUTIVE_MANAGEMENT = frozenset({"executives.manage"})
 _GROUP_PLACEMENT_REVIEW = frozenset({"placements.review"})
+_FINANCE_CONTRIBUTIONS = frozenset({"finance.contribution.read", "finance.contribution.manage"})
 _ADMIN_OPERATIONS = _SCOPED_READ | _MEMBER_MANAGEMENT | frozenset({"audit.read", "kyc.review"})
 _RECOVERY_REVIEW = frozenset({"factor_recovery.review"})
 
@@ -154,6 +155,7 @@ def _delegation(roles: tuple[ScopedRole, ...]) -> frozenset[str]:
 
 ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     ScopedRole.FOUNDATION_ADMIN: _ADMIN_OPERATIONS
+    | _FINANCE_CONTRIBUTIONS
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.FOUNDATION_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.FOUNDATION_ADMIN]
@@ -162,6 +164,8 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _MEMBERSHIP_APPROVAL
     | _delegation(tuple(ScopedRole)),
     ScopedRole.BRANCH_ADMIN: _ADMIN_OPERATIONS
+    | _FINANCE_CONTRIBUTIONS
+    | frozenset({"finance.branch.transfer"})
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.BRANCH_ADMIN]
@@ -170,6 +174,7 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _MEMBERSHIP_APPROVAL
     | _delegation((ScopedRole.CBO_ADMIN, ScopedRole.GROUP_LEADER)),
     ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS
+    | _FINANCE_CONTRIBUTIONS
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.CBO_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.CBO_ADMIN]
@@ -177,12 +182,27 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _MEMBERSHIP_LIFECYCLE
     | _MEMBERSHIP_APPROVAL
     | _EXECUTIVE_MANAGEMENT
-    | frozenset({"finance.organization.request.approve", "finance.organization.request.read"})
+    | frozenset(
+        {
+            "finance.organization.request.approve",
+            "finance.organization.request.read",
+            "finance.organization.reconciliation.read",
+            "finance.organization.reconciliation.query",
+        }
+    )
     | _delegation((ScopedRole.GROUP_LEADER,)),
     ScopedRole.GROUP_LEADER: _SCOPED_READ
+    | _FINANCE_CONTRIBUTIONS
     | _MEMBER_MANAGEMENT
     | _EXECUTIVE_MANAGEMENT
-    | frozenset({"finance.organization.request.approve", "finance.organization.request.read"})
+    | frozenset(
+        {
+            "finance.organization.request.approve",
+            "finance.organization.request.read",
+            "finance.organization.reconciliation.read",
+            "finance.organization.reconciliation.query",
+        }
+    )
     | _ORGANIZATION_UPDATE[ScopedRole.GROUP_LEADER]
     | _ORGANIZATION_ARCHIVE[ScopedRole.GROUP_LEADER]
     | _GROUP_PLACEMENT_REVIEW,

@@ -1,18 +1,22 @@
 """Internal KES transfers with atomic holds, scoped source approvals and posting."""
 
+import hashlib
+import json
 from datetime import datetime, timedelta
+from secrets import token_urlsafe
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, SecretStr, StrictBool, field_validator
-from sqlalchemy import func, select
+from pydantic import Field, SecretStr, StrictBool, field_validator, model_validator
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import (
+    FinanceTransferAllocationInput,
     _active_policies,
     _authorize_quote_source,
     _selected_member_scope,
@@ -20,17 +24,38 @@ from uvse_api.api.journeys.finance import (
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionPayment,
+    ContributionSubscription,
+)
+from uvse_api.domains.finance.contributions.service import remaining_amount_minor
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import consume_hold, create_hold, release_hold
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
-from uvse_api.domains.finance.policies.models import FinanceQuote
-from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.models import FinanceQuote, FinanceQuoteAllocation
+from uvse_api.domains.finance.requests.models import (
+    FinanceApprovalDecision,
+    FinancePayoutIntent,
+    FinanceRequest,
+    FinanceRequestAllocation,
+    FinanceStatusQuery,
+)
+from uvse_api.domains.finance.transfers.allocation import (
+    allocate_by_amounts,
+    allocate_by_basis_points,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
-from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.finance.wallets.service import (
+    ensure_organization_wallet,
+    ensure_personal_wallet,
+)
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.service import MfaService
 from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
+from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.wallet_pin.service import PinService
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
@@ -42,12 +67,14 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationScope,
     ScopedRole,
 )
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
     execute_once,
 )
+from uvse_api.integrations.payments.providers import configured_daraja_sandbox_provider
 
 router = APIRouter(
     tags=["Finance requests"],
@@ -59,6 +86,7 @@ FINANCE_REQUEST_TTL = timedelta(hours=24)
 
 class FinanceRequestCreate(Contract):
     quote_id: UUID
+    contribution_obligation_id: UUID | None = None
     wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
     justification: Annotated[str | None, Field(max_length=240)] = None
 
@@ -77,14 +105,25 @@ class FinanceDecisionRequest(Contract):
 
 class FinanceRequestView(Contract):
     request_id: UUID
-    operation: Literal["internal_transfer"] = "internal_transfer"
+    operation: Literal["internal_transfer", "withdrawal"]
     source_wallet_id: UUID
-    destination_wallet_id: UUID
+    destination_wallet_id: UUID | None
+    allocations: list["FinanceRequestAllocationView"] = Field(default_factory=list)
     source_organization_id: UUID | None
     amount_minor: str
-    platform_fee_minor: str = "0"
+    platform_fee_minor: str
     total_debit_minor: str
-    state: Literal["pending_approval", "posted", "rejected", "cancelled", "expired"]
+    state: Literal[
+        "pending_approval",
+        "approved",
+        "processing",
+        "needs_reconciliation",
+        "posted",
+        "failed",
+        "rejected",
+        "cancelled",
+        "expired",
+    ]
     required_approvals: int
     completed_approvals: int
     approval_policy_version: int
@@ -95,6 +134,11 @@ class FinanceRequestView(Contract):
     settled_at: datetime | None
 
 
+class FinanceRequestAllocationView(Contract):
+    destination_wallet_id: UUID
+    amount_minor: str
+
+
 class FinanceRequestPage(Contract):
     items: list[FinanceRequestView]
     next_cursor: UUID | None
@@ -103,7 +147,7 @@ class FinanceRequestPage(Contract):
 class FinanceTransferDestination(Contract):
     wallet_id: UUID
     organization_id: UUID
-    organization_kind: Literal["cbo", "group"]
+    organization_kind: Literal["branch", "cbo", "group"]
     organization_name: str
     can_initiate: bool
     posted_minor: str
@@ -115,9 +159,89 @@ class FinanceTransferDestinations(Contract):
     items: list[FinanceTransferDestination]
 
 
+class BranchOrganizationDestination(Contract):
+    wallet_id: UUID
+    organization_id: UUID
+    organization_kind: Literal["cbo", "group"]
+    organization_name: str
+    available_minor: str
+
+
+class BranchFinanceTransferCreate(Contract):
+    source_wallet_id: UUID
+    destination_wallet_id: UUID | None = None
+    destination_member_id: UUID | None = None
+    allocations: Annotated[
+        list[FinanceTransferAllocationInput] | None, Field(min_length=2, max_length=100)
+    ] = None
+    amount_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
+    justification: Annotated[str | None, Field(max_length=240)] = None
+
+    @model_validator(mode="after")
+    def validate_destinations(self) -> "BranchFinanceTransferCreate":
+        destination_count = sum(
+            (
+                self.destination_wallet_id is not None,
+                self.destination_member_id is not None,
+                self.allocations is not None,
+            )
+        )
+        if destination_count != 1:
+            raise ValueError("finance_destination_invalid")
+        return self
+
+
+class FinanceRecipient(Contract):
+    member_id: UUID
+    display_name: str
+    group_id: UUID | None
+
+
+class FinanceRecipientPage(Contract):
+    items: list[FinanceRecipient]
+    next_cursor: UUID | None
+
+
+class BranchTransferDestinations(Contract):
+    organizations: list[BranchOrganizationDestination]
+    members: list[FinanceRecipient]
+    next_member_cursor: UUID | None
+
+
 class FinanceDecisionView(Contract):
     request: FinanceRequestView
     completed_approvals: int
+
+
+class FinanceReconciliationItem(Contract):
+    request: FinanceRequestView
+    provider_state: str
+    provider_code: str | None
+    latest_query_state: str | None
+    latest_query_at: datetime | None
+    query_pending: bool
+
+
+class FinanceReconciliationPage(Contract):
+    items: list[FinanceReconciliationItem]
+
+
+class FinanceStatusQueryRequest(Contract):
+    organization_id: UUID
+
+
+class FinanceStatusQueryView(Contract):
+    query_id: UUID
+    request_id: UUID
+    state: Literal[
+        "queued",
+        "dispatching",
+        "processing",
+        "result_received",
+        "needs_reconciliation",
+        "failed",
+    ]
+    created_at: datetime
 
 
 class RequestWorkflow(CompletionWorkflow):
@@ -152,6 +276,13 @@ class RequestWorkflow(CompletionWorkflow):
 
 
 def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
+    allocations = list(
+        session.scalars(
+            select(FinanceRequestAllocation)
+            .where(FinanceRequestAllocation.request_id == row.id)
+            .order_by(FinanceRequestAllocation.leg_number)
+        )
+    )
     count = (
         session.scalar(
             select(func.count())
@@ -165,13 +296,33 @@ def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
     )
     return FinanceRequestView(
         request_id=row.id,
+        operation=cast(Literal["internal_transfer", "withdrawal"], row.operation),
         source_wallet_id=row.source_wallet_id,
         destination_wallet_id=row.destination_wallet_id,
+        allocations=[
+            FinanceRequestAllocationView(
+                destination_wallet_id=leg.destination_wallet_id,
+                amount_minor=str(leg.amount_minor),
+            )
+            for leg in allocations
+        ],
         source_organization_id=row.source_organization_id,
         amount_minor=str(row.amount_minor),
+        platform_fee_minor=str(row.platform_fee_minor),
         total_debit_minor=str(row.total_debit_minor),
         state=cast(
-            Literal["pending_approval", "posted", "rejected", "cancelled", "expired"], row.state
+            Literal[
+                "pending_approval",
+                "approved",
+                "processing",
+                "needs_reconciliation",
+                "posted",
+                "failed",
+                "rejected",
+                "cancelled",
+                "expired",
+            ],
+            row.state,
         ),
         required_approvals=row.required_approvals,
         completed_approvals=count,
@@ -220,7 +371,7 @@ def _notify_requester(
     _notify(
         workflow,
         recipient_id=row.requester_id,
-        audience=Audience.CLIENT,
+        audience=Audience(row.requester_audience),
         notice_kind=notice_kind,
         row=row,
         audit_id=audit_id,
@@ -240,7 +391,11 @@ def _notify_source_approvers(
             workflow,
             recipient_id=assignment.user_id,
             audience=Audience.ADMIN,
-            notice_kind="finance.transfer.approval_requested",
+            notice_kind=(
+                "finance.withdrawal.approval_requested"
+                if row.operation == "withdrawal"
+                else "finance.transfer.approval_requested"
+            ),
             row=row,
             audit_id=audit_id,
         )
@@ -273,10 +428,11 @@ def _expire_pending_requests(
     )
     expired = 0
     for row in rows:
+        operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
         audit = append_audit(
             workflow.session,
             actor_type="system",
-            action="finance.transfer.expired",
+            action=f"finance.{operation_label}.expired",
             resource_type="finance_request",
             resource_id=row.id,
             scope_id=row.source_organization_id,
@@ -291,11 +447,25 @@ def _expire_pending_requests(
         )
         if hold is not None:
             release_hold(workflow.session, hold_id=hold.id, state="expired")
+        if row.operation == "withdrawal":
+            intent = workflow.session.scalar(
+                select(FinancePayoutIntent)
+                .where(FinancePayoutIntent.request_id == row.id)
+                .with_for_update()
+            )
+            if intent is not None and intent.state == "ready":
+                intent.state = "cancelled"
+                intent.revision += 1
         row.state = "expired"
         row.settled_audit_id = audit.id
         row.revision += 1
         workflow.session.flush()
-        _notify_requester(workflow, row, notice_kind="finance.transfer.expired", audit_id=audit.id)
+        _notify_requester(
+            workflow,
+            row,
+            notice_kind=f"finance.{operation_label}.expired",
+            audit_id=audit.id,
+        )
         expired += 1
     return expired
 
@@ -303,7 +473,10 @@ def _expire_pending_requests(
 def _revalidate_quote(
     workflow: RequestWorkflow, actor: AuthenticatedActor, quote: FinanceQuote, now: datetime
 ) -> tuple[
-    FinanceWallet, FinanceWallet, OrganizationScope | None, ExecutiveAppointmentSnapshot | None
+    FinanceWallet,
+    FinanceWallet | None,
+    OrganizationScope | None,
+    ExecutiveAppointmentSnapshot | None,
 ]:
     if quote.state != "issued" or quote.expires_at <= now:
         raise JourneyError("finance_quote_unavailable", 409)
@@ -327,24 +500,70 @@ def _revalidate_quote(
         if quote.destination_wallet_id is not None
         else None
     )
-    if source is None or destination is None or destination.state != "active":
-        raise JourneyError("finance_destination_invalid", 409)
+    if source is None:
+        raise JourneyError("finance_wallet_unavailable", 409)
     scope = _authorize_quote_source(workflow, actor, source, membership, now)
-    destination_scope = (
-        workflow.organizations.scope(destination.organization_id, lock=True)
-        if destination.organization_id
-        else None
-    )
-    if destination_scope is None or destination_scope.kind not in {
-        OrganizationKind.CBO,
-        OrganizationKind.GROUP,
-    }:
-        raise JourneyError("finance_destination_invalid", 409)
+    destination_membership = None
+    if quote.operation == "withdrawal":
+        if (
+            destination is not None
+            or quote.recipient_ciphertext is None
+            or quote.recipient_digest is None
+            or quote.recipient_last_four is None
+        ):
+            raise JourneyError("finance_withdrawal_recipient_invalid", 409)
+        destination_scope = None
+    else:
+        if destination is None or destination.state != "active":
+            raise JourneyError("finance_destination_invalid", 409)
+        destination_scope = None
+        if destination.identity_id is not None:
+            destination_membership = workflow.session.scalar(
+                select(Membership)
+                .where(
+                    Membership.user_id == destination.identity_id,
+                    Membership.cbo_id == membership.cbo_id,
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                )
+                .order_by(Membership.id)
+                .limit(1)
+                .with_for_update(read=True)
+            )
+            recipient = workflow.session.get(Identity, destination.identity_id)
+            if (
+                destination_membership is None
+                or recipient is None
+                or recipient.status != "active"
+                or workflow.session.get(Profile, destination.identity_id) is None
+            ):
+                raise JourneyError("finance_destination_invalid", 409)
+        else:
+            destination_scope = (
+                workflow.organizations.scope(destination.organization_id, lock=True)
+                if destination.organization_id
+                else None
+            )
+            if destination_scope is None or destination_scope.kind not in {
+                OrganizationKind.BRANCH,
+                OrganizationKind.CBO,
+                OrganizationKind.GROUP,
+            }:
+                raise JourneyError("finance_destination_invalid", 409)
     if source.identity_id is not None:
-        if source.identity_id != actor.user_id or destination_scope.organization_id not in {
-            membership.cbo_id,
-            membership.group_id,
-        }:
+        valid_personal_destination = (
+            destination_membership is not None
+            and destination_membership.cbo_id == membership.cbo_id
+        ) or (
+            destination_scope is not None
+            and destination_scope.foundation_id == membership.scope.foundation_id
+            and destination_scope.organization_id
+            in {*membership.scope.ancestry, membership.cbo_id, membership.group_id}
+        )
+        if source.identity_id != actor.user_id or (
+            quote.operation == "internal_transfer" and not valid_personal_destination
+        ):
             raise JourneyError("finance_destination_invalid", 409)
         appointment = None
     else:
@@ -355,6 +574,112 @@ def _revalidate_quote(
         )
         if appointment is None:
             raise JourneyError("finance_executive_required", 403)
+        if destination_membership is not None and scope is not None:
+            permitted = (
+                scope.kind == OrganizationKind.GROUP
+                and scope.organization_id == destination_membership.group_id
+            ) or (
+                scope.kind == OrganizationKind.CBO
+                and scope.organization_id == destination_membership.cbo_id
+            )
+            if not permitted:
+                raise JourneyError("finance_destination_invalid", 409)
+        if destination_scope is not None and scope is not None:
+            if (
+                destination_scope.foundation_id != scope.foundation_id
+                or scope.organization_id not in destination_scope.ancestry
+                and destination_scope.organization_id not in scope.ancestry
+            ):
+                raise JourneyError("finance_destination_invalid", 409)
+    if quote.operation == "internal_transfer":
+        quote_legs = list(
+            workflow.session.scalars(
+                select(FinanceQuoteAllocation)
+                .where(FinanceQuoteAllocation.quote_id == quote.id)
+                .order_by(FinanceQuoteAllocation.leg_number)
+            )
+        )
+        if not quote_legs and destination is not None:
+            quote_legs = [
+                FinanceQuoteAllocation(
+                    quote_id=quote.id,
+                    destination_wallet_id=destination.id,
+                    leg_number=0,
+                    amount_minor=quote.amount_minor,
+                )
+            ]
+        if (
+            not quote_legs
+            or sum(leg.amount_minor for leg in quote_legs) != quote.amount_minor
+            or len({leg.destination_wallet_id for leg in quote_legs}) != len(quote_legs)
+        ):
+            raise JourneyError("finance_quote_stale", 409)
+        for leg in quote_legs:
+            leg_wallet = workflow.session.scalar(
+                select(FinanceWallet)
+                .where(FinanceWallet.id == leg.destination_wallet_id)
+                .with_for_update(read=True)
+            )
+            if leg_wallet is None or leg_wallet.state != "active":
+                raise JourneyError("finance_destination_invalid", 409)
+            if leg_wallet.identity_id is not None:
+                leg_member = workflow.session.scalar(
+                    select(Membership)
+                    .where(
+                        Membership.user_id == leg_wallet.identity_id,
+                        Membership.cbo_id == membership.cbo_id,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    )
+                    .order_by(Membership.id)
+                    .limit(1)
+                )
+                recipient = workflow.session.get(Identity, leg_wallet.identity_id)
+                if (
+                    leg_wallet.identity_id == actor.user_id
+                    or leg_member is None
+                    or recipient is None
+                    or recipient.status != "active"
+                    or workflow.session.get(Profile, leg_wallet.identity_id) is None
+                ):
+                    raise JourneyError("finance_destination_invalid", 409)
+                if source.identity_id is None and (
+                    scope is None
+                    or not (
+                        (
+                            scope.kind == OrganizationKind.GROUP
+                            and scope.organization_id == leg_member.group_id
+                        )
+                        or (
+                            scope.kind == OrganizationKind.CBO
+                            and scope.organization_id == leg_member.cbo_id
+                        )
+                    )
+                ):
+                    raise JourneyError("finance_destination_invalid", 409)
+            else:
+                leg_scope = (
+                    workflow.organizations.scope(leg_wallet.organization_id, lock=True)
+                    if leg_wallet.organization_id
+                    else None
+                )
+                if (
+                    leg_scope is None
+                    or leg_scope.kind
+                    not in {OrganizationKind.BRANCH, OrganizationKind.CBO, OrganizationKind.GROUP}
+                    or leg_scope.foundation_id != membership.scope.foundation_id
+                ):
+                    raise JourneyError("finance_destination_invalid", 409)
+                if source.identity_id is not None:
+                    allowed = leg_scope.organization_id in membership.scope.ancestry
+                else:
+                    allowed = scope is not None and (
+                        scope.organization_id in leg_scope.ancestry
+                        or leg_scope.organization_id in scope.ancestry
+                    )
+                if not allowed:
+                    raise JourneyError("finance_destination_invalid", 409)
     return source, destination, scope, appointment
 
 
@@ -366,21 +691,40 @@ def _post_internal_transfer(
     request_id: UUID,
     now: datetime,
 ) -> UUID:
+    legs = list(
+        workflow.session.scalars(
+            select(FinanceRequestAllocation)
+            .where(FinanceRequestAllocation.request_id == row.id)
+            .order_by(FinanceRequestAllocation.leg_number)
+        )
+    )
+    if not legs and row.destination_wallet_id is not None:
+        legs = [
+            FinanceRequestAllocation(
+                request_id=row.id,
+                destination_wallet_id=row.destination_wallet_id,
+                leg_number=0,
+                amount_minor=row.amount_minor,
+            )
+        ]
+    if not legs or sum(leg.amount_minor for leg in legs) != row.amount_minor:
+        raise JourneyError("finance_transfer_destination_invalid", 409)
+    destination_ids = {leg.destination_wallet_id for leg in legs}
     wallets = {
         wallet.id: wallet
         for wallet in workflow.session.scalars(
             select(FinanceWallet)
-            .where(FinanceWallet.id.in_([row.source_wallet_id, row.destination_wallet_id]))
+            .where(FinanceWallet.id.in_({row.source_wallet_id, *destination_ids}))
             .order_by(FinanceWallet.id)
             .with_for_update()
         )
     }
-    source, destination = wallets.get(row.source_wallet_id), wallets.get(row.destination_wallet_id)
+    source = wallets.get(row.source_wallet_id)
+    destinations = [wallets.get(leg.destination_wallet_id) for leg in legs]
     if (
         source is None
-        or destination is None
         or source.state != "active"
-        or destination.state != "active"
+        or any(wallet is None or wallet.state != "active" for wallet in destinations)
     ):
         raise JourneyError("finance_wallet_unavailable", 409)
     audit = append_audit(
@@ -410,7 +754,14 @@ def _post_internal_transfer(
         audit_record_id=audit.id,
         lines=(
             JournalLine(source.ledger_account_id, "debit", row.amount_minor),
-            JournalLine(destination.ledger_account_id, "credit", row.amount_minor),
+            *(
+                JournalLine(
+                    wallets[leg.destination_wallet_id].ledger_account_id,
+                    "credit",
+                    leg.amount_minor,
+                )
+                for leg in legs
+            ),
         ),
     )
     row.state = "posted"
@@ -419,6 +770,20 @@ def _post_internal_transfer(
     row.settled_at = now
     row.revision += 1
     workflow.session.flush()
+    notified_ids: set[UUID] = set()
+    for destination in destinations:
+        if destination is not None and destination.identity_id is not None:
+            if destination.identity_id in notified_ids:
+                continue
+            _notify(
+                workflow,
+                recipient_id=destination.identity_id,
+                audience=Audience.CLIENT,
+                notice_kind="finance.transfer.posted",
+                row=row,
+                audit_id=audit.id,
+            )
+            notified_ids.add(destination.identity_id)
     return audit.id
 
 
@@ -444,11 +809,129 @@ def create_finance_request(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            if quote is None or quote.operation != "internal_transfer":
+            if quote is None or quote.operation not in {"internal_transfer", "withdrawal"}:
                 raise JourneyError("finance_quote_unavailable", 404)
             source, destination, scope, appointment = _revalidate_quote(workflow, actor, quote, now)
-            if quote.platform_fee_minor != 0 or quote.total_debit_minor != quote.amount_minor:
-                raise JourneyError("finance_quote_stale", 409)
+            contribution_obligation: ContributionObligation | None = None
+            contribution_remaining_minor: int | None = None
+            if body.contribution_obligation_id is not None:
+                session_view = workflow.session_view(actor)
+                membership_id = session_view.membership_id
+                membership = (
+                    workflow.organizations.membership(
+                        membership_id,
+                        actor.user_id,
+                        now=now,
+                    )
+                    if membership_id is not None
+                    else None
+                )
+                contribution_obligation = session.scalar(
+                    select(ContributionObligation)
+                    .where(ContributionObligation.id == body.contribution_obligation_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if (
+                    quote.operation != "internal_transfer"
+                    or source.identity_id != actor.user_id
+                    or destination is None
+                    or membership is None
+                    or contribution_obligation is None
+                    or contribution_obligation.state != "open"
+                    or contribution_obligation.organization_id != destination.organization_id
+                    or contribution_obligation.organization_id
+                    not in {
+                        membership.cbo_id,
+                        membership.group_id,
+                    }
+                ):
+                    raise JourneyError("finance_contribution_unavailable", 409)
+                contribution_allocations = list(
+                    session.scalars(
+                        select(FinanceQuoteAllocation)
+                        .where(FinanceQuoteAllocation.quote_id == quote.id)
+                        .order_by(FinanceQuoteAllocation.leg_number)
+                    )
+                )
+                if contribution_allocations and (
+                    len(contribution_allocations) != 1
+                    or contribution_allocations[0].destination_wallet_id != destination.id
+                    or contribution_allocations[0].amount_minor != quote.amount_minor
+                ):
+                    raise JourneyError("finance_contribution_split_not_allowed", 409)
+                paid_minor = int(
+                    session.scalar(
+                        select(func.coalesce(func.sum(ContributionPayment.amount_minor), 0)).where(
+                            ContributionPayment.obligation_id == contribution_obligation.id
+                        )
+                    )
+                    or 0
+                )
+                try:
+                    contribution_remaining_minor = remaining_amount_minor(
+                        target_minor=contribution_obligation.target_minor,
+                        paid_minor=paid_minor,
+                    )
+                except ValueError:
+                    raise JourneyError("finance_contribution_state_invalid", 503) from None
+                if quote.amount_minor > contribution_remaining_minor:
+                    raise JourneyError("finance_contribution_amount_exceeds_remaining", 409)
+                subscription_count = session.scalar(
+                    select(func.count())
+                    .select_from(ContributionSubscription)
+                    .where(ContributionSubscription.obligation_id == contribution_obligation.id)
+                )
+                if contribution_obligation.enrollment_required or subscription_count:
+                    subscription = session.scalar(
+                        select(ContributionSubscription)
+                        .where(
+                            ContributionSubscription.obligation_id == contribution_obligation.id,
+                            ContributionSubscription.member_id == actor.user_id,
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    if (
+                        subscription is None
+                        or subscription.state != "active"
+                        or subscription.assigned_amount_minor is None
+                    ):
+                        raise JourneyError("finance_contribution_subscription_required", 409)
+                    member_paid_minor = int(
+                        session.scalar(
+                            select(
+                                func.coalesce(func.sum(ContributionPayment.amount_minor), 0)
+                            ).where(
+                                ContributionPayment.obligation_id == contribution_obligation.id,
+                                ContributionPayment.payer_id == actor.user_id,
+                            )
+                        )
+                        or 0
+                    )
+                    member_remaining_minor = max(
+                        0, subscription.assigned_amount_minor - member_paid_minor
+                    )
+                    if quote.amount_minor > member_remaining_minor:
+                        raise JourneyError(
+                            "finance_contribution_member_amount_exceeds_remaining", 409
+                        )
+            if quote.operation == "internal_transfer":
+                if (
+                    destination is None
+                    or quote.platform_fee_minor != 0
+                    or quote.total_debit_minor != quote.amount_minor
+                ):
+                    raise JourneyError("finance_quote_stale", 409)
+            else:
+                provider = configured_daraja_sandbox_provider(workflow.settings)
+                if provider is None:
+                    raise JourneyError("finance_provider_unavailable", 503)
+                if (
+                    quote.amount_minor % 100
+                    or quote.amount_minor > provider.config.maximum_amount_minor
+                ):
+                    raise JourneyError("finance_provider_amount_unsupported", 422)
             approvers: tuple[AssignmentSnapshot, ...] = ()
             if scope is not None:
                 role = (
@@ -473,32 +956,42 @@ def create_finance_request(
                     raise JourneyError("finance_approval_unavailable", 409)
             request_id = uuid4()
             source_id = scope.organization_id if scope else None
+            is_withdrawal = quote.operation == "withdrawal"
+            initial_state = (
+                "approved"
+                if is_withdrawal and quote.required_source_approvals == 0
+                else "pending_approval"
+            )
+            action = (
+                "finance.withdrawal.requested" if is_withdrawal else "finance.transfer.requested"
+            )
             audit = append_audit(
                 session,
                 actor_type="user",
                 actor_id=actor.user_id,
-                action="finance.transfer.requested",
+                action=action,
                 resource_type="finance_request",
                 resource_id=request_id,
                 scope_id=source_id,
                 request_id=workflow.request_id,
                 outcome="success",
-                details={"purpose": "internal_transfer"},
+                details={"purpose": quote.operation},
             )
+            requester_person_key = workflow.person_links.person_key(actor.user_id)
             row = FinanceRequest(
                 id=request_id,
                 quote_id=quote.id,
-                operation="internal_transfer",
+                operation=quote.operation,
                 source_wallet_id=source.id,
-                destination_wallet_id=destination.id,
+                destination_wallet_id=destination.id if destination is not None else None,
                 currency="KES",
                 source_organization_id=source_id,
                 source_kind=scope.kind.value if scope else None,
                 requester_id=actor.user_id,
                 requester_appointment_id=appointment.id if appointment else None,
-                requester_person_key=workflow.person_links.person_key(actor.user_id),
+                requester_person_key=requester_person_key,
                 amount_minor=quote.amount_minor,
-                platform_fee_minor=0,
+                platform_fee_minor=quote.platform_fee_minor,
                 total_debit_minor=quote.total_debit_minor,
                 approval_policy_id=quote.approval_policy_id,
                 approval_policy_version=quote.approval_policy_version,
@@ -507,7 +1000,7 @@ def create_finance_request(
                 justification=body.justification.strip()
                 if body.justification and body.justification.strip()
                 else None,
-                state="pending_approval",
+                state=initial_state,
                 expires_at=now + FINANCE_REQUEST_TTL,
                 created_audit_id=audit.id,
                 created_at=now,
@@ -516,6 +1009,71 @@ def create_finance_request(
             )
             session.add(row)
             session.flush()
+            if quote.operation == "internal_transfer":
+                quote_legs = list(
+                    session.scalars(
+                        select(FinanceQuoteAllocation)
+                        .where(FinanceQuoteAllocation.quote_id == quote.id)
+                        .order_by(FinanceQuoteAllocation.leg_number)
+                    )
+                )
+                if not quote_legs and destination is not None:
+                    quote_legs = [
+                        FinanceQuoteAllocation(
+                            quote_id=quote.id,
+                            destination_wallet_id=destination.id,
+                            leg_number=0,
+                            amount_minor=quote.amount_minor,
+                        )
+                    ]
+                if (
+                    not quote_legs
+                    or sum(leg.amount_minor for leg in quote_legs) != quote.amount_minor
+                ):
+                    raise JourneyError("finance_quote_stale", 409)
+                session.add_all(
+                    FinanceRequestAllocation(
+                        request_id=row.id,
+                        destination_wallet_id=leg.destination_wallet_id,
+                        leg_number=leg.leg_number,
+                        amount_minor=leg.amount_minor,
+                    )
+                    for leg in quote_legs
+                )
+                session.flush()
+            if is_withdrawal:
+                if quote.recipient_ciphertext is None or quote.recipient_digest is None:
+                    raise JourneyError("finance_withdrawal_recipient_invalid", 409)
+                quote_context = f"finance.quote.recipient:{quote.id}"
+                recipient_phone = workflow.protector.open(quote.recipient_ciphertext, quote_context)
+                if (
+                    workflow.protector.digest(recipient_phone, quote_context)
+                    != quote.recipient_digest
+                ):
+                    raise JourneyError("finance_withdrawal_recipient_invalid", 409)
+                callback_token = token_urlsafe(32)
+                recipient_context = f"finance.payout.recipient:{request_id}"
+                callback_context = f"finance.payout.callback:{request_id}"
+                payout_intent = FinancePayoutIntent(
+                    request_id=request_id,
+                    provider_key="mpesa_daraja_b2c",
+                    state="ready",
+                    recipient_ciphertext=workflow.protector.seal(
+                        recipient_phone, recipient_context
+                    ),
+                    recipient_digest=workflow.protector.digest(recipient_phone, recipient_context),
+                    callback_token_ciphertext=workflow.protector.seal(
+                        callback_token, callback_context
+                    ),
+                    callback_token_digest=workflow.protector.digest(
+                        callback_token, "finance.payout.callback"
+                    ),
+                    dispatch_attempts=0,
+                    created_audit_id=audit.id,
+                    revision=1,
+                )
+                session.add(payout_intent)
+                session.flush()
             create_hold(
                 session,
                 wallet_id=source.id,
@@ -526,10 +1084,74 @@ def create_finance_request(
             )
             quote.state = "consumed"
             session.flush()
-            if scope is None:
+            if is_withdrawal:
+                notice_kind = "finance.withdrawal.request_submitted"
+                _notify_requester(workflow, row, notice_kind=notice_kind, audit_id=audit.id)
+                if scope is not None:
+                    _notify_source_approvers(
+                        workflow, row, scope, audit_id=audit.id, assignments=approvers
+                    )
+            elif scope is None:
+                if destination is None:
+                    raise JourneyError("finance_transfer_destination_invalid", 409)
                 posted_audit = _post_internal_transfer(
                     workflow, row, actor_id=actor.user_id, request_id=workflow.request_id, now=now
                 )
+                if contribution_obligation is not None:
+                    if row.journal_batch_id is None or destination is None:
+                        raise JourneyError("finance_contribution_settlement_unavailable", 503)
+                    payment_id = uuid4()
+                    payment_audit = append_audit(
+                        session,
+                        actor_type="user",
+                        actor_id=actor.user_id,
+                        action="finance.contribution.payment.posted",
+                        resource_type="finance_contribution_payment",
+                        resource_id=payment_id,
+                        scope_id=contribution_obligation.organization_id,
+                        request_id=workflow.request_id,
+                        outcome="success",
+                        details={"purpose": "contribution", "state": "posted"},
+                    )
+                    session.add(
+                        ContributionPayment(
+                            id=payment_id,
+                            obligation_id=contribution_obligation.id,
+                            request_id=row.id,
+                            payer_id=actor.user_id,
+                            amount_minor=row.amount_minor,
+                            currency="KES",
+                            journal_batch_id=row.journal_batch_id,
+                            audit_record_id=payment_audit.id,
+                        )
+                    )
+                    payment_event = NotificationEvent(
+                        event_id=payment_audit.id,
+                        recipient_id=actor.user_id,
+                        audience=Audience.CLIENT,
+                        notice_kind="finance.contribution.paid",
+                        resource_type="finance_contribution_payment",
+                        resource_id=payment_id,
+                        organization_id=contribution_obligation.organization_id,
+                    )
+                    NotificationInboxService(session).enqueue(
+                        payment_event, audit_record_id=payment_audit.id
+                    )
+                    identity = session.get(Identity, actor.user_id, populate_existing=True)
+                    if identity is None:
+                        raise JourneyError("finance_notification_recipient_unavailable", 503)
+                    workflow.request_email_queue.enqueue_event_email(
+                        recipient=identity.email,
+                        event=payment_event,
+                        audit_record_id=payment_audit.id,
+                    )
+                    contribution_obligation.version += 1
+                    if (
+                        contribution_remaining_minor is not None
+                        and row.amount_minor == contribution_remaining_minor
+                    ):
+                        contribution_obligation.state = "closed"
+                    session.flush()
                 _notify_requester(
                     workflow, row, notice_kind="finance.transfer.posted", audit_id=posted_audit
                 )
@@ -592,7 +1214,7 @@ def create_finance_request(
             stored = execute_once(
                 session,
                 principal_id=actor.user_id,
-                operation="finance.transfer.create",
+                operation=f"finance.{replay_quote.operation}.create",
                 key=key,
                 payload={"quote_id": str(body.quote_id), "justification": body.justification},
                 command=lambda current: StoredResult(
@@ -668,13 +1290,20 @@ def list_client_transfer_destinations(
             if now is None:
                 raise JourneyError("finance_clock_unavailable", 503)
             membership = _selected_member_scope(workflow, actor, now)
-            organization_ids = [membership.cbo_id]
+            organization_ids = [
+                organization_id
+                for organization_id in membership.scope.ancestry
+                if organization_id not in {membership.scope.foundation_id}
+            ]
+            organization_ids.extend([membership.cbo_id])
             if membership.group_id is not None:
                 organization_ids.append(membership.group_id)
+            organization_ids = list(dict.fromkeys(organization_ids))
             items: list[FinanceTransferDestination] = []
             for organization_id in organization_ids:
                 scope = workflow.organizations.scope(organization_id, lock=True)
                 if scope is None or scope.kind not in {
+                    OrganizationKind.BRANCH,
                     OrganizationKind.CBO,
                     OrganizationKind.GROUP,
                 }:
@@ -706,7 +1335,7 @@ def list_client_transfer_destinations(
                     FinanceTransferDestination(
                         wallet_id=wallet.id,
                         organization_id=scope.organization_id,
-                        organization_kind=cast(Literal["cbo", "group"], scope.kind.value),
+                        organization_kind=cast(Literal["branch", "cbo", "group"], scope.kind.value),
                         organization_name=scope.name,
                         can_initiate=workflow.organizations.executive_appointment(
                             membership.id,
@@ -721,6 +1350,556 @@ def list_client_transfer_destinations(
                     )
                 )
             return FinanceTransferDestinations(items=items)
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/admin/finance/branch-transfer-destinations",
+    response_model=BranchTransferDestinations,
+)
+def list_branch_transfer_destinations(
+    request: Request,
+    response: Response,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> BranchTransferDestinations | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> BranchTransferDestinations | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_destination_read", str(actor.user_id), limit=30)
+
+        def read() -> BranchTransferDestinations:
+            selected = workflow.session_view(actor)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            assignment = (
+                workflow.organizations.assignment(
+                    selected.assignment_id, actor.user_id, now=now, lock=True
+                )
+                if selected.assignment_id
+                else None
+            )
+            if assignment is None or assignment.role != ScopedRole.BRANCH_ADMIN:
+                raise JourneyError("finance_branch_transfer_denied", 403)
+            branch_scope = assignment.scope
+            if not workflow.authorizer.authorize(
+                actor,
+                "finance.branch.transfer",
+                ResourceScope(
+                    "finance_request",
+                    organization_id=branch_scope.organization_id,
+                    tenant_id=branch_scope.foundation_id,
+                ),
+            ):
+                raise JourneyError("finance_branch_transfer_denied", 403)
+
+            organization_destinations: list[BranchOrganizationDestination] = []
+            for organization in session.scalars(
+                select(Organization)
+                .where(Organization.state == "active", Organization.kind.in_(("cbo", "group")))
+                .order_by(Organization.id)
+            ):
+                scope = workflow.organizations.scope(organization.id, lock=True)
+                if scope is None or branch_scope.organization_id not in scope.ancestry:
+                    continue
+                wallet = session.scalar(
+                    select(FinanceWallet).where(
+                        FinanceWallet.organization_id == scope.organization_id,
+                        FinanceWallet.purpose == "general",
+                        FinanceWallet.state == "active",
+                    )
+                )
+                if wallet is None:
+                    continue
+                balance = session.get(FinanceWalletBalance, wallet.id)
+                if balance is None:
+                    raise JourneyError("finance_wallet_balance_unavailable", 503)
+                organization_destinations.append(
+                    BranchOrganizationDestination(
+                        wallet_id=wallet.id,
+                        organization_id=scope.organization_id,
+                        organization_kind=cast(Literal["cbo", "group"], scope.kind.value),
+                        organization_name=scope.name,
+                        available_minor=str(balance.posted_minor - balance.held_minor),
+                    )
+                )
+
+            member_statement = (
+                select(Membership, Profile, Identity)
+                .join(Profile, Profile.user_id == Membership.user_id)
+                .join(Identity, Identity.id == Membership.user_id)
+                .where(
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    Identity.status == "active",
+                )
+                .order_by(Membership.user_id, Membership.id)
+            )
+            if cursor is not None:
+                member_statement = member_statement.where(Membership.user_id > cursor)
+            members: list[FinanceRecipient] = []
+            rows = session.execute(member_statement.limit(limit + 1)).all()
+            has_more = len(rows) > limit
+            for membership, profile, _identity in rows[:limit]:
+                scope = workflow.organizations.scope(membership.group_id or membership.cbo_id)
+                if scope is None or branch_scope.organization_id not in scope.ancestry:
+                    continue
+                members.append(
+                    FinanceRecipient(
+                        member_id=membership.user_id,
+                        display_name=" ".join(
+                            part
+                            for part in (profile.first_name, profile.middle_name, profile.last_name)
+                            if part
+                        ),
+                        group_id=membership.group_id,
+                    )
+                )
+            next_cursor = rows[limit - 1][0].user_id if has_more and len(rows) >= limit else None
+            return BranchTransferDestinations(
+                organizations=organization_destinations,
+                members=members,
+                next_member_cursor=next_cursor,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/finance/branch-transfers",
+    response_model=FinanceRequestView,
+    status_code=201,
+)
+def create_branch_finance_transfer(
+    body: BranchFinanceTransferCreate,
+    request: Request,
+    response: Response,
+    key: RequestKey,
+) -> FinanceRequestView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceRequestView | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_request_create", str(actor.user_id), limit=5)
+
+        def create_authorized() -> FinanceRequestView:
+            selected = workflow.session_view(actor)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            assignment = (
+                workflow.organizations.assignment(
+                    selected.assignment_id, actor.user_id, now=now, lock=True
+                )
+                if selected.assignment_id
+                else None
+            )
+            if assignment is None or assignment.role != ScopedRole.BRANCH_ADMIN:
+                raise JourneyError("finance_branch_transfer_denied", 403)
+            branch_scope = assignment.scope
+            resource = ResourceScope(
+                "finance_request",
+                organization_id=branch_scope.organization_id,
+                tenant_id=branch_scope.foundation_id,
+            )
+            if not workflow.authorizer.authorize(actor, "finance.branch.transfer", resource):
+                raise JourneyError("finance_branch_transfer_denied", 403)
+            amount = int(body.amount_minor)
+            if amount > MAX_MINOR_UNITS:
+                raise JourneyError("finance_amount_invalid", 422)
+            source = session.scalar(
+                select(FinanceWallet)
+                .where(FinanceWallet.id == body.source_wallet_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            source_organization_id = source.organization_id if source is not None else None
+            if (
+                source is None
+                or source.state != "active"
+                or source.identity_id is not None
+                or source.purpose != "general"
+                or source_organization_id is None
+                or source_organization_id != branch_scope.organization_id
+            ):
+                raise JourneyError("finance_branch_source_unavailable", 403)
+            scope = workflow.organizations.scope(source_organization_id, lock=True)
+            if scope is None or scope.kind != OrganizationKind.BRANCH:
+                raise JourneyError("finance_branch_source_unavailable", 403)
+
+            allocations = body.allocations
+            amounts: tuple[int, ...]
+            if allocations is None:
+                one = FinanceTransferAllocationInput(
+                    destination_wallet_id=body.destination_wallet_id,
+                    destination_member_id=body.destination_member_id,
+                    amount_minor=amount,
+                )
+                allocation_rows: list[FinanceTransferAllocationInput] = [one]
+                amounts = (amount,)
+            else:
+                allocation_rows = allocations
+                by_amount = all(item.amount_minor is not None for item in allocations)
+                by_basis_points = all(item.basis_points is not None for item in allocations)
+                if not (by_amount or by_basis_points):
+                    raise JourneyError("finance_transfer_allocation_value_invalid", 422)
+                allocation_values = tuple(
+                    (
+                        str(item.destination_member_id or item.destination_wallet_id),
+                        cast(int, item.amount_minor if by_amount else item.basis_points),
+                    )
+                    for item in allocations
+                )
+                try:
+                    amounts = (
+                        allocate_by_amounts(amount, allocation_values)
+                        if by_amount
+                        else allocate_by_basis_points(amount, allocation_values)
+                    )
+                except ValueError as exc:
+                    raise JourneyError(str(exc), 422) from None
+
+            destinations: list[tuple[FinanceWallet, int]] = []
+            for item, leg_amount in zip(allocation_rows, amounts, strict=True):
+                if item.destination_wallet_id is not None:
+                    destination = session.scalar(
+                        select(FinanceWallet)
+                        .where(FinanceWallet.id == item.destination_wallet_id)
+                        .with_for_update(read=True)
+                    )
+                    if (
+                        destination is None
+                        or destination.state != "active"
+                        or destination.organization_id is None
+                        or destination.identity_id is not None
+                    ):
+                        raise JourneyError("finance_destination_invalid", 409)
+                    destination_scope = workflow.organizations.scope(
+                        destination.organization_id, lock=True
+                    )
+                    if (
+                        destination_scope is None
+                        or destination_scope.kind
+                        not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                        or branch_scope.organization_id not in destination_scope.ancestry
+                    ):
+                        raise JourneyError("finance_destination_invalid", 409)
+                else:
+                    member_id = item.destination_member_id
+                    if member_id is None or member_id == actor.user_id:
+                        raise JourneyError("finance_destination_invalid", 409)
+                    membership = session.scalar(
+                        select(Membership)
+                        .where(
+                            Membership.user_id == member_id,
+                            Membership.state == "active",
+                            Membership.starts_at <= now,
+                            or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        )
+                        .order_by(Membership.id)
+                        .limit(1)
+                        .with_for_update(read=True)
+                    )
+                    identity = session.scalar(
+                        select(Identity)
+                        .where(Identity.id == member_id, Identity.status == "active")
+                        .with_for_update(read=True)
+                    )
+                    profile = session.get(Profile, member_id)
+                    if membership is None or identity is None or profile is None:
+                        raise JourneyError("finance_destination_invalid", 409)
+                    member_scope = workflow.organizations.scope(
+                        membership.group_id or membership.cbo_id, lock=True
+                    )
+                    if (
+                        member_scope is None
+                        or branch_scope.organization_id not in member_scope.ancestry
+                    ):
+                        raise JourneyError("finance_destination_invalid", 409)
+                    destination = session.scalar(
+                        select(FinanceWallet)
+                        .where(FinanceWallet.identity_id == member_id)
+                        .with_for_update(read=True)
+                    )
+                    if destination is None:
+                        destination = ensure_personal_wallet(session, identity_id=member_id)
+                        append_audit(
+                            session,
+                            actor_type="user",
+                            actor_id=actor.user_id,
+                            action="finance.wallet.provisioned",
+                            resource_type="finance_wallet",
+                            resource_id=destination.id,
+                            scope_id=membership.cbo_id,
+                            request_id=workflow.request_id,
+                            outcome="success",
+                            details={"purpose": "branch_transfer_recipient"},
+                        )
+                destinations.append((destination, leg_amount))
+            if len({wallet.id for wallet, _ in destinations}) != len(destinations):
+                raise JourneyError("finance_transfer_allocation_key_invalid", 422)
+
+            fee_policy, approval_policy = _active_policies(session, now=now)
+            if fee_policy is None or approval_policy is None:
+                raise JourneyError("finance_policy_unavailable", 503)
+            legs_digest = [
+                {"wallet_id": str(wallet.id), "amount_minor": leg_amount}
+                for wallet, leg_amount in destinations
+            ]
+            snapshot = {
+                "operation": "internal_transfer",
+                "source_wallet_id": str(source.id),
+                "allocations": legs_digest,
+                "amount_minor": amount,
+                "platform_fee_minor": 0,
+                "provider_charge_minor": 0,
+                "total_debit_minor": amount,
+                "fee_policy_id": str(fee_policy.id),
+                "fee_policy_version": fee_policy.version,
+                "approval_policy_id": str(approval_policy.id),
+                "approval_policy_version": approval_policy.version,
+                "required_source_approvals": 0,
+                "requester_audience": Audience.ADMIN.value,
+                "requester_assignment_id": str(assignment.id),
+            }
+            digest = hashlib.sha256(
+                json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            quote_id = uuid4()
+            quote_audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.quote.created",
+                resource_type="finance_quote",
+                resource_id=quote_id,
+                scope_id=branch_scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"purpose": "branch_transfer_quote", "count": len(destinations)},
+            )
+            quote = FinanceQuote(
+                id=quote_id,
+                actor_id=actor.user_id,
+                source_wallet_id=source.id,
+                destination_wallet_id=destinations[0][0].id,
+                operation="internal_transfer",
+                amount_minor=amount,
+                platform_fee_minor=0,
+                provider_charge_minor=0,
+                total_debit_minor=amount,
+                fee_policy_id=fee_policy.id,
+                approval_policy_id=approval_policy.id,
+                fee_policy_version=fee_policy.version,
+                approval_policy_version=approval_policy.version,
+                required_source_approvals=0,
+                snapshot_digest=digest,
+                audit_record_id=quote_audit.id,
+                expires_at=now + timedelta(minutes=5),
+            )
+            session.add(quote)
+            session.flush()
+            session.add_all(
+                FinanceQuoteAllocation(
+                    quote_id=quote.id,
+                    destination_wallet_id=wallet.id,
+                    leg_number=index,
+                    amount_minor=leg_amount,
+                )
+                for index, (wallet, leg_amount) in enumerate(destinations)
+            )
+            session.flush()
+
+            request_id = uuid4()
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.transfer.requested",
+                resource_type="finance_request",
+                resource_id=request_id,
+                scope_id=branch_scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"purpose": "branch_internal_transfer"},
+            )
+            row = FinanceRequest(
+                id=request_id,
+                quote_id=quote.id,
+                operation="internal_transfer",
+                source_wallet_id=source.id,
+                destination_wallet_id=destinations[0][0].id,
+                source_organization_id=branch_scope.organization_id,
+                source_kind=OrganizationKind.BRANCH.value,
+                requester_id=actor.user_id,
+                requester_audience=Audience.ADMIN.value,
+                requester_assignment_id=assignment.id,
+                requester_person_key=workflow.person_links.person_key(actor.user_id),
+                amount_minor=amount,
+                platform_fee_minor=0,
+                total_debit_minor=amount,
+                approval_policy_id=approval_policy.id,
+                approval_policy_version=approval_policy.version,
+                required_approvals=0,
+                snapshot_digest=digest,
+                justification=body.justification.strip()
+                if body.justification and body.justification.strip()
+                else None,
+                state="pending_approval",
+                expires_at=now + FINANCE_REQUEST_TTL,
+                created_audit_id=audit.id,
+                created_at=now,
+                revision=1,
+            )
+            session.add(row)
+            session.flush()
+            session.add_all(
+                FinanceRequestAllocation(
+                    request_id=row.id,
+                    destination_wallet_id=wallet.id,
+                    leg_number=index,
+                    amount_minor=leg_amount,
+                )
+                for index, (wallet, leg_amount) in enumerate(destinations)
+            )
+            session.flush()
+            create_hold(
+                session,
+                wallet_id=source.id,
+                source_type="finance.request",
+                source_id=row.id,
+                amount_minor=amount,
+                expires_at=row.expires_at,
+            )
+            quote.state = "consumed"
+            session.flush()
+            posted_audit = _post_internal_transfer(
+                workflow, row, actor_id=actor.user_id, request_id=workflow.request_id, now=now
+            )
+            _notify_requester(
+                workflow, row, notice_kind="finance.transfer.posted", audit_id=posted_audit
+            )
+            return _view(session, row)
+
+        selected = workflow.session_view(actor)
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise JourneyError("finance_clock_unavailable", 503)
+        assignment = (
+            workflow.organizations.assignment(
+                selected.assignment_id, actor.user_id, now=now, lock=True
+            )
+            if selected.assignment_id
+            else None
+        )
+        if assignment is None or assignment.role != ScopedRole.BRANCH_ADMIN:
+            raise JourneyError("finance_branch_transfer_denied", 403)
+        source = session.scalar(
+            select(FinanceWallet)
+            .where(FinanceWallet.id == body.source_wallet_id)
+            .with_for_update(read=True)
+        )
+        if (
+            source is None
+            or source.state != "active"
+            or source.identity_id is not None
+            or source.purpose != "general"
+            or source.organization_id != assignment.scope.organization_id
+        ):
+            raise JourneyError("finance_branch_source_unavailable", 403)
+        if not workflow.mfa.require_recent(actor):
+            raise JourneyError("mfa_recent_proof_required", 403)
+        payload = body.model_dump(mode="json")
+        try:
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="finance.branch_transfer.create",
+                key=key,
+                payload=payload,
+                command=lambda _current: StoredResult(
+                    201, create_authorized().model_dump(mode="json")
+                ),
+            )
+        except IdempotencyConflict:
+            raise JourneyError("idempotency_payload_conflict", 409) from None
+        return FinanceRequestView.model_validate(stored.body)
+
+    return execute(request, run)
+
+
+@router.get("/client/finance/recipients", response_model=FinanceRecipientPage)
+def list_client_finance_recipients(
+    request: Request,
+    response: Response,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+) -> FinanceRecipientPage | JSONResponse:
+    """List active same-CBO Client recipients without exposing contact details."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceRecipientPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_recipient_read", str(actor.user_id), limit=30)
+
+        def read() -> FinanceRecipientPage:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_member_scope(workflow, actor, now)
+            statement = (
+                select(
+                    Membership.user_id,
+                    Membership.group_id,
+                    Profile.first_name,
+                    Profile.middle_name,
+                    Profile.last_name,
+                )
+                .join(Profile, Profile.user_id == Membership.user_id)
+                .join(Identity, Identity.id == Membership.user_id)
+                .where(
+                    Membership.cbo_id == membership.cbo_id,
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    Membership.user_id != actor.user_id,
+                    Identity.status == "active",
+                )
+            )
+            if cursor is not None:
+                statement = statement.where(Membership.user_id > cursor)
+            rows = list(session.execute(statement.order_by(Membership.user_id).limit(limit + 1)))
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            return FinanceRecipientPage(
+                items=[
+                    FinanceRecipient(
+                        member_id=row.user_id,
+                        display_name=" ".join(
+                            part
+                            for part in (row.first_name, row.middle_name, row.last_name)
+                            if part
+                        ),
+                        group_id=row.group_id,
+                    )
+                    for row in rows
+                ],
+                next_cursor=rows[-1].user_id if has_more and rows else None,
+            )
 
         return command(request, session, read)
 
@@ -799,6 +1978,260 @@ def list_admin_finance_requests(
     return execute(request, run)
 
 
+@router.get("/admin/finance/reconciliation", response_model=FinanceReconciliationPage)
+def list_admin_finance_reconciliation(
+    request: Request,
+    response: Response,
+    organization_id: UUID,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> FinanceReconciliationPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceReconciliationPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_reconciliation_read", str(actor.user_id), limit=30)
+
+        def read() -> FinanceReconciliationPage:
+            selected = workflow.session_view(actor)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            assignment = (
+                workflow.organizations.assignment(
+                    selected.assignment_id, actor.user_id, now=now, lock=True
+                )
+                if selected.assignment_id
+                else None
+            )
+            if (
+                assignment is None
+                or assignment.scope.organization_id != organization_id
+                or assignment.role not in {ScopedRole.GROUP_LEADER, ScopedRole.CBO_ADMIN}
+            ):
+                raise JourneyError("finance_request_access_denied", 403)
+            resource = ResourceScope(
+                "finance_request",
+                organization_id=organization_id,
+                tenant_id=assignment.scope.foundation_id,
+            )
+            if not workflow.authorizer.authorize(
+                actor, "finance.organization.reconciliation.read", resource
+            ):
+                raise JourneyError("finance_request_access_denied", 403)
+            rows = list(
+                session.scalars(
+                    select(FinanceRequest)
+                    .join(
+                        FinancePayoutIntent,
+                        FinancePayoutIntent.request_id == FinanceRequest.id,
+                    )
+                    .where(
+                        FinanceRequest.operation == "withdrawal",
+                        FinanceRequest.source_organization_id == organization_id,
+                        or_(
+                            FinanceRequest.state == "needs_reconciliation",
+                            FinancePayoutIntent.state == "needs_reconciliation",
+                        ),
+                    )
+                    .order_by(FinanceRequest.created_at.desc(), FinanceRequest.id.desc())
+                    .limit(limit)
+                )
+            )
+            if not rows:
+                return FinanceReconciliationPage(items=[])
+            intent_rows = list(
+                session.scalars(
+                    select(FinancePayoutIntent).where(
+                        FinancePayoutIntent.request_id.in_([row.id for row in rows])
+                    )
+                )
+            )
+            intents = {intent.request_id: intent for intent in intent_rows}
+            query_rows = list(
+                session.scalars(
+                    select(FinanceStatusQuery)
+                    .where(
+                        FinanceStatusQuery.payout_intent_id.in_([item.id for item in intent_rows])
+                    )
+                    .order_by(FinanceStatusQuery.created_at.desc(), FinanceStatusQuery.id.desc())
+                )
+            )
+            latest_by_intent: dict[UUID, FinanceStatusQuery] = {}
+            for query in query_rows:
+                latest_by_intent.setdefault(query.payout_intent_id, query)
+            items: list[FinanceReconciliationItem] = []
+            for row in rows:
+                intent = intents.get(row.id)
+                if intent is None:
+                    continue
+                latest = latest_by_intent.get(intent.id)
+                items.append(
+                    FinanceReconciliationItem(
+                        request=_view(session, row),
+                        provider_state=intent.state,
+                        provider_code=intent.failure_code,
+                        latest_query_state=latest.state if latest else None,
+                        latest_query_at=latest.created_at if latest else None,
+                        query_pending=latest is not None
+                        and latest.state in {"queued", "dispatching", "processing"},
+                    )
+                )
+            return FinanceReconciliationPage(items=items)
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/finance/reconciliation/{request_id}/status-query",
+    response_model=FinanceStatusQueryView,
+    status_code=202,
+)
+def request_admin_finance_status_query(
+    request_id: UUID,
+    body: FinanceStatusQueryRequest,
+    request: Request,
+    response: Response,
+    key: RequestKey,
+) -> FinanceStatusQueryView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceStatusQueryView | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_reconciliation_query", str(actor.user_id), limit=3)
+        if not workflow.mfa.require_recent(actor):
+            raise JourneyError("mfa_recent_proof_required", 403)
+
+        def create_query() -> FinanceStatusQueryView:
+            selected = workflow.session_view(actor)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            assignment = (
+                workflow.organizations.assignment(
+                    selected.assignment_id, actor.user_id, now=now, lock=True
+                )
+                if selected.assignment_id
+                else None
+            )
+            if (
+                assignment is None
+                or assignment.scope.organization_id != body.organization_id
+                or assignment.role not in {ScopedRole.GROUP_LEADER, ScopedRole.CBO_ADMIN}
+            ):
+                raise JourneyError("finance_request_access_denied", 403)
+            resource = ResourceScope(
+                "finance_request",
+                organization_id=body.organization_id,
+                tenant_id=assignment.scope.foundation_id,
+            )
+            if not workflow.authorizer.authorize(
+                actor, "finance.organization.reconciliation.query", resource
+            ):
+                raise JourneyError("finance_request_access_denied", 403)
+            row = session.scalar(
+                select(FinanceRequest)
+                .where(
+                    FinanceRequest.id == request_id,
+                    FinanceRequest.operation == "withdrawal",
+                    FinanceRequest.source_organization_id == body.organization_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if row is None:
+                raise JourneyError("finance_request_unavailable", 404)
+            intent = session.scalar(
+                select(FinancePayoutIntent)
+                .where(FinancePayoutIntent.request_id == row.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                intent is None
+                or intent.state != "needs_reconciliation"
+                or intent.originator_conversation_id is None
+                or row.state not in {"needs_reconciliation", "posted"}
+            ):
+                raise JourneyError("finance_status_query_unavailable", 409)
+            active = session.scalar(
+                select(FinanceStatusQuery).where(
+                    FinanceStatusQuery.payout_intent_id == intent.id,
+                    FinanceStatusQuery.state.in_(("queued", "dispatching", "processing")),
+                )
+            )
+            if active is not None:
+                return FinanceStatusQueryView(
+                    query_id=active.id,
+                    request_id=row.id,
+                    state=cast(
+                        Literal[
+                            "queued",
+                            "dispatching",
+                            "processing",
+                            "result_received",
+                            "needs_reconciliation",
+                            "failed",
+                        ],
+                        active.state,
+                    ),
+                    created_at=active.created_at,
+                )
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.withdrawal.status_query_requested",
+                resource_type="finance_request",
+                resource_id=row.id,
+                scope_id=body.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"purpose": "mpesa_withdrawal_status_query", "state": "queued"},
+            )
+            query = FinanceStatusQuery(
+                payout_intent_id=intent.id,
+                initiated_by=actor.user_id,
+                original_conversation_id=intent.originator_conversation_id,
+                state="queued",
+                dispatch_attempts=0,
+                requested_audit_id=audit.id,
+                created_at=now,
+                revision=1,
+            )
+            session.add(query)
+            session.flush()
+            return FinanceStatusQueryView(
+                query_id=query.id,
+                request_id=row.id,
+                state="queued",
+                created_at=query.created_at,
+            )
+
+        try:
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="finance.withdrawal.status_query.request",
+                key=key,
+                payload={
+                    "request_id": str(request_id),
+                    "organization_id": str(body.organization_id),
+                },
+                command=lambda current: StoredResult(202, create_query().model_dump(mode="json")),
+            )
+        except IdempotencyConflict:
+            raise JourneyError("idempotency_payload_conflict", 409) from None
+        return FinanceStatusQueryView.model_validate(stored.body)
+
+    return execute(request, run)
+
+
 @router.post("/admin/finance/requests/{request_id}/decision", response_model=FinanceDecisionView)
 def decide_finance_request(
     request_id: UUID,
@@ -863,11 +2296,12 @@ def decide_finance_request(
             if row.state != "pending_approval":
                 raise JourneyError("finance_request_not_pending", 409)
             if row.expires_at <= now:
+                operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
                 audit = append_audit(
                     session,
                     actor_type="user",
                     actor_id=actor.user_id,
-                    action="finance.transfer.expired",
+                    action=f"finance.{operation_label}.expired",
                     resource_type="finance_request",
                     resource_id=row.id,
                     scope_id=row.source_organization_id,
@@ -882,12 +2316,24 @@ def decide_finance_request(
                 )
                 if hold is not None:
                     release_hold(session, hold_id=hold.id, state="expired")
+                if row.operation == "withdrawal":
+                    intent = session.scalar(
+                        select(FinancePayoutIntent)
+                        .where(FinancePayoutIntent.request_id == row.id)
+                        .with_for_update()
+                    )
+                    if intent is not None and intent.state == "ready":
+                        intent.state = "cancelled"
+                        intent.revision += 1
                 row.state = "expired"
                 row.settled_audit_id = audit.id
                 row.revision += 1
                 session.flush()
                 _notify_requester(
-                    workflow, row, notice_kind="finance.transfer.expired", audit_id=audit.id
+                    workflow,
+                    row,
+                    notice_kind=f"finance.{operation_label}.expired",
+                    audit_id=audit.id,
                 )
                 return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
             if not body.approve and not (body.reason and body.reason.strip()):
@@ -909,11 +2355,12 @@ def decide_finance_request(
             if existing is not None:
                 raise JourneyError("finance_request_duplicate_approver", 409)
             decision = "approved" if body.approve else "rejected"
+            operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
                 session,
                 actor_type="user",
                 actor_id=actor.user_id,
-                action=f"finance.transfer.{decision}",
+                action=f"finance.{operation_label}.{decision}",
                 resource_type="finance_request",
                 resource_id=row.id,
                 scope_id=row.source_organization_id,
@@ -946,7 +2393,10 @@ def decide_finance_request(
                     release_hold(session, hold_id=hold.id)
                 session.flush()
                 _notify_requester(
-                    workflow, row, notice_kind="finance.transfer.rejected", audit_id=audit.id
+                    workflow,
+                    row,
+                    notice_kind=f"finance.{operation_label}.rejected",
+                    audit_id=audit.id,
                 )
             else:
                 count = (
@@ -961,23 +2411,41 @@ def decide_finance_request(
                     or 0
                 )
                 if count >= row.required_approvals:
-                    posted_audit = _post_internal_transfer(
-                        workflow,
-                        row,
-                        actor_id=actor.user_id,
-                        request_id=workflow.request_id,
-                        now=now,
-                    )
-                    _notify_requester(
-                        workflow, row, notice_kind="finance.transfer.posted", audit_id=posted_audit
-                    )
+                    if row.operation == "withdrawal":
+                        row.state = "approved"
+                        row.revision += 1
+                        session.flush()
+                        _notify_requester(
+                            workflow,
+                            row,
+                            notice_kind="finance.withdrawal.approved",
+                            audit_id=audit.id,
+                        )
+                    else:
+                        posted_audit = _post_internal_transfer(
+                            workflow,
+                            row,
+                            actor_id=actor.user_id,
+                            request_id=workflow.request_id,
+                            now=now,
+                        )
+                        _notify_requester(
+                            workflow,
+                            row,
+                            notice_kind="finance.transfer.posted",
+                            audit_id=posted_audit,
+                        )
                 else:
                     row.revision += 1
                     session.flush()
                     _notify_requester(
                         workflow,
                         row,
-                        notice_kind="finance.transfer.approved",
+                        notice_kind=(
+                            "finance.withdrawal.more_approvals_required"
+                            if row.operation == "withdrawal"
+                            else "finance.transfer.approved"
+                        ),
                         audit_id=audit.id,
                     )
             return FinanceDecisionView(
@@ -1078,13 +2546,29 @@ def cancel_finance_request(
             )
             if row is None:
                 raise JourneyError("finance_request_unavailable", 404)
-            if row.state != "pending_approval":
-                raise JourneyError("finance_request_not_pending", 409)
+            intent: FinancePayoutIntent | None = None
+            if row.operation == "withdrawal":
+                intent = session.scalar(
+                    select(FinancePayoutIntent)
+                    .where(FinancePayoutIntent.request_id == row.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            cancellable = row.state == "pending_approval" or (
+                row.operation == "withdrawal"
+                and row.state == "approved"
+                and intent is not None
+                and intent.state == "ready"
+                and intent.dispatch_attempts == 0
+            )
+            if not cancellable:
+                raise JourneyError("finance_request_not_cancellable", 409)
+            operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
                 session,
                 actor_type="user",
                 actor_id=actor.user_id,
-                action="finance.transfer.cancelled",
+                action=f"finance.{operation_label}.cancelled",
                 resource_type="finance_request",
                 resource_id=row.id,
                 scope_id=row.source_organization_id,
@@ -1098,12 +2582,18 @@ def cancel_finance_request(
             )
             if hold is not None:
                 release_hold(session, hold_id=hold.id)
+            if intent is not None and intent.state == "ready":
+                intent.state = "cancelled"
+                intent.revision += 1
             row.state = "cancelled"
             row.settled_audit_id = audit.id
             row.revision += 1
             session.flush()
             _notify_requester(
-                workflow, row, notice_kind="finance.transfer.cancelled", audit_id=audit.id
+                workflow,
+                row,
+                notice_kind=f"finance.{operation_label}.cancelled",
+                audit_id=audit.id,
             )
             return _view(session, row)
 
@@ -1111,7 +2601,7 @@ def cancel_finance_request(
             stored = execute_once(
                 session,
                 principal_id=actor.user_id,
-                operation="finance.transfer.cancel",
+                operation="finance.request.cancel",
                 key=key,
                 payload={"request_id": str(request_id)},
                 command=lambda current: StoredResult(200, cancel().model_dump(mode="json")),

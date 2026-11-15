@@ -49,6 +49,19 @@ class NotificationEvent:
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
+    "finance.contribution.program_submitted": NotificationCopy(
+        "finance",
+        "Contribution proposal submitted",
+        "Your contribution proposal is awaiting review.",
+    ),
+    "finance.contribution.program_review_required": NotificationCopy(
+        "finance",
+        "Contribution proposal review",
+        "A contribution proposal is ready for your review.",
+    ),
+    "finance.contribution.program_approved": NotificationCopy(
+        "finance", "Contribution approved", "Your contribution is approved and ready in Grow."
+    ),
     "sessions.refresh_reused": NotificationCopy(
         "security",
         "Account security update",
@@ -133,10 +146,113 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Transfer completed",
         "Your transfer is complete. Sign in to review the receipt.",
     ),
+    "finance.contribution.paid": NotificationCopy(
+        "finance",
+        "Contribution received",
+        "Your contribution payment was posted and applied to its obligation.",
+    ),
+    "finance.contribution.invited": NotificationCopy(
+        "finance",
+        "Contribution invitation",
+        "You were invited to join a contribution. Review it in Finance.",
+    ),
+    "finance.contribution.join_requested": NotificationCopy(
+        "finance",
+        "Contribution request",
+        "A member requested to join a contribution. Review it in Admin.",
+    ),
+    "finance.contribution.invitation_accepted": NotificationCopy(
+        "finance",
+        "Invitation accepted",
+        "A member accepted the contribution invitation. Assign their amount in Admin.",
+    ),
+    "finance.contribution.invitation_declined": NotificationCopy(
+        "finance", "Invitation declined", "A member declined the contribution invitation."
+    ),
+    "finance.contribution.join_approved": NotificationCopy(
+        "finance",
+        "Contribution approved",
+        "Your contribution subscription is approved. Review your assigned amount in Finance.",
+    ),
+    "finance.contribution.join_declined": NotificationCopy(
+        "finance",
+        "Contribution request declined",
+        "Your request to join the contribution was declined.",
+    ),
+    "finance.contribution.deadline_72h": NotificationCopy(
+        "finance", "Contribution deadline", "Your assigned contribution balance is due in 3 days."
+    ),
+    "finance.contribution.deadline_24h": NotificationCopy(
+        "finance", "Contribution deadline", "Your assigned contribution balance is due in 24 hours."
+    ),
+    "finance.contribution.deadline_6h": NotificationCopy(
+        "finance", "Contribution deadline", "Your assigned contribution balance is due in 6 hours."
+    ),
+    "finance.contribution.deadline_1h": NotificationCopy(
+        "finance", "Contribution deadline", "Your assigned contribution balance is due in 1 hour."
+    ),
     "finance.withdrawal.processing": NotificationCopy(
         "finance",
         "Withdrawal processing",
         "Your withdrawal is being processed. Sign in to check its status.",
+    ),
+    "finance.deposit.requested": NotificationCopy(
+        "finance",
+        "Deposit prompt sent",
+        "Approve the M-Pesa prompt on your phone to complete this wallet deposit.",
+    ),
+    "finance.deposit.completed": NotificationCopy(
+        "finance",
+        "Deposit completed",
+        "Your M-Pesa deposit was received and added to your wallet.",
+    ),
+    "finance.deposit.failed": NotificationCopy(
+        "finance",
+        "Deposit not completed",
+        "Your M-Pesa deposit was not completed. No funds were added to your wallet.",
+    ),
+    "finance.deposit.reconciliation": NotificationCopy(
+        "finance",
+        "Deposit under review",
+        "We are checking the M-Pesa deposit result. Do not retry until its status is resolved.",
+        "action_required",
+    ),
+    "finance.withdrawal.request_submitted": NotificationCopy(
+        "finance",
+        "Withdrawal request submitted",
+        "Your withdrawal request is recorded. Sign in to review its status.",
+    ),
+    "finance.withdrawal.approval_requested": NotificationCopy(
+        "finance",
+        "Withdrawal approval needed",
+        "An organization withdrawal request needs review in Admin.",
+        "action_required",
+    ),
+    "finance.withdrawal.approved": NotificationCopy(
+        "finance",
+        "Withdrawal request approved",
+        "Your withdrawal is approved and waiting for provider processing.",
+    ),
+    "finance.withdrawal.more_approvals_required": NotificationCopy(
+        "finance",
+        "More withdrawal approvals needed",
+        "Your withdrawal needs another authorized approval before it can be sent.",
+        "action_required",
+    ),
+    "finance.withdrawal.rejected": NotificationCopy(
+        "finance",
+        "Withdrawal request declined",
+        "Your withdrawal request was declined and its funds were released.",
+    ),
+    "finance.withdrawal.cancelled": NotificationCopy(
+        "finance",
+        "Withdrawal request cancelled",
+        "Your withdrawal request was cancelled and its funds were released.",
+    ),
+    "finance.withdrawal.expired": NotificationCopy(
+        "finance",
+        "Withdrawal request expired",
+        "Your withdrawal request expired and its funds were released.",
     ),
     "finance.withdrawal.completed": NotificationCopy(
         "finance",

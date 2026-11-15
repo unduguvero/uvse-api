@@ -3,6 +3,22 @@
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionEscrowAccount,
+    ContributionParticipation,
+    ContributionPaymentAllocation,
+    ContributionPaymentCommand,
+    ContributionPayout,
+    ContributionProgram,
+    ContributionRefund,
+)
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionPayment,
+    ContributionReminder,
+    ContributionSubscription,
+)
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
@@ -14,9 +30,18 @@ from uvse_api.domains.finance.policies.models import (
     FinanceApprovalTier,
     FinanceFeePolicy,
     FinanceQuote,
+    FinanceQuoteAllocation,
 )
 from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
-from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
+from uvse_api.domains.finance.requests.models import (
+    FinanceApprovalDecision,
+    FinanceDepositIntent,
+    FinancePayoutIntent,
+    FinanceProviderEvent,
+    FinanceRequest,
+    FinanceRequestAllocation,
+    FinanceStatusQuery,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
@@ -122,6 +147,24 @@ __all__ = [
     "FinanceApprovalPolicy",
     "FinanceApprovalTier",
     "FinanceQuote",
+    "FinanceQuoteAllocation",
     "FinanceRequest",
+    "FinanceRequestAllocation",
     "FinanceApprovalDecision",
+    "FinanceDepositIntent",
+    "FinancePayoutIntent",
+    "FinanceProviderEvent",
+    "FinanceStatusQuery",
+    "ContributionObligation",
+    "ContributionPayment",
+    "ContributionSubscription",
+    "ContributionReminder",
+    "ContributionProgram",
+    "ContributionCycle",
+    "ContributionParticipation",
+    "ContributionEscrowAccount",
+    "ContributionPaymentAllocation",
+    "ContributionPaymentCommand",
+    "ContributionPayout",
+    "ContributionRefund",
 ]

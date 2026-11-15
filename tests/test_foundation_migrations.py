@@ -89,8 +89,26 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_approval_policy",
         "uvse_finance_approval_tier",
         "uvse_finance_quote",
+        "uvse_finance_quote_allocation",
         "uvse_finance_request",
+        "uvse_finance_request_allocation",
         "uvse_finance_approval_decision",
+        "uvse_finance_payout_intent",
+        "uvse_finance_deposit_intent",
+        "uvse_finance_provider_event",
+        "uvse_finance_status_query",
+        "uvse_finance_contribution_obligation",
+        "uvse_finance_contribution_payment",
+        "uvse_finance_contribution_subscription",
+        "uvse_finance_contribution_reminder",
+        "uvse_finance_contribution_program",
+        "uvse_finance_contribution_cycle",
+        "uvse_finance_contribution_escrow",
+        "uvse_finance_contribution_participation",
+        "uvse_finance_contribution_payment_allocation",
+        "uvse_finance_contribution_payment_command",
+        "uvse_finance_contribution_payout",
+        "uvse_finance_contribution_refund",
         "uvse_verified_person",
         "uvse_identity_person_binding",
         "uvse_identity_link_request",
@@ -105,6 +123,51 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_contribution_enrollment_constraints_and_empty_downgrade(pg_engine: Engine) -> None:
+    inspector = inspect(pg_engine)
+    request_columns = {column["name"] for column in inspector.get_columns("uvse_finance_request")}
+    assert {"requester_audience", "requester_assignment_id"} <= request_columns
+    obligation_columns = {
+        column["name"] for column in inspector.get_columns("uvse_finance_contribution_obligation")
+    }
+    assert "enrollment_required" in obligation_columns
+
+    subscription_checks = {
+        constraint["name"]: constraint["sqltext"]
+        for constraint in inspector.get_check_constraints("uvse_finance_contribution_subscription")
+    }
+    assert "ck_uvse_finance_contribution_subscription_state" in subscription_checks
+    assert "ck_uvse_finance_contribution_subscription_active_assignment" in subscription_checks
+    assert "ck_uvse_finance_contribution_subscription_assigned_amount" in subscription_checks
+    assert {
+        tuple(constraint["column_names"])
+        for constraint in inspector.get_unique_constraints("uvse_finance_contribution_subscription")
+    } >= {("obligation_id", "member_id")}
+
+    reminder_checks = {
+        constraint["name"]: constraint["sqltext"]
+        for constraint in inspector.get_check_constraints("uvse_finance_contribution_reminder")
+    }
+    assert "ck_uvse_finance_contribution_reminder_lead_time" in reminder_checks
+    assert "ck_uvse_finance_contribution_reminder_completion" in reminder_checks
+    assert {
+        tuple(constraint["column_names"])
+        for constraint in inspector.get_unique_constraints("uvse_finance_contribution_reminder")
+    } >= {("obligation_id", "lead_time_seconds")}
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0033_transfer_legs")
+    assert "uvse_finance_contribution_subscription" not in inspect(pg_engine).get_table_names()
+    assert "uvse_finance_contribution_reminder" not in inspect(pg_engine).get_table_names()
+    assert "requester_audience" not in {
+        column["name"] for column in inspect(pg_engine).get_columns("uvse_finance_request")
+    }
+    migrate(pg_engine)
 
 
 @pytest.mark.postgres

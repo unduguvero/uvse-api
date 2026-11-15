@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.identities.service import create_identity
@@ -145,6 +146,15 @@ def test_expired_contact_changed_or_suspended_subject_cannot_verify(
             request_id=uuid4(),
         )
         assert identity.email_verified_at is None
+        if change in {"expiry", "contact"}:
+            denial = session.scalar(
+                select(AuditRecord).where(
+                    AuditRecord.action == "email_verification.denied",
+                    AuditRecord.resource_id == challenge.challenge_id,
+                )
+            )
+            assert denial is not None
+            assert denial.outcome == "denied"
 
 
 @pytest.mark.postgres

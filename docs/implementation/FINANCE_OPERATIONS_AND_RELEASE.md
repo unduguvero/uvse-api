@@ -1,0 +1,93 @@
+# Finance Operations and Release Runbook
+
+**State:** operational draft for sandbox/test use; production is **NO-GO**.
+**Owners:** Finance operations, API on-call, organization administrator.
+**Scope:** UVSE FastAPI Finance, audit, inbox/email delivery, Daraja sandbox and contribution obligations.
+
+This runbook describes safe response using current UVSE-owned APIs and data. Never repair balances by editing projections or journal rows, replay a provider request by resending it, or inspect a customer's full phone/identity value in logs. Use the immutable audit, request, provider-event, journal, inbox and delivery records as evidence. Escalate uncertain money states; preserve holds until reconciliation resolves them.
+
+## Feature and release matrix
+
+| Capability | Implemented | Automated tests | Sandbox/device verified | Production enabled | Release state |
+| --- | --- | --- | --- | --- | --- |
+| Audit, persisted inbox, email outbox | Yes | API and mobile suites | Existing provider/webhook tests; live delivery not part of this pass | No | Internal test use |
+| KES ledger, internal transfers, holds, reconciliation | Yes | PostgreSQL-backed suite | Prior native navigation evidence; current end-to-end transaction evidence is limited | No production ledger | No-go |
+| STK deposit | Yes | Callback, idempotency and ledger tests | No physical payment prompt or settlement evidence in this pass | No | Sandbox verification pending |
+| Withdrawal and B2C status/reconciliation | Yes | Provider, approval, callback and reconciliation tests | No B2C payout submitted | No | Sandbox verification pending; treasury gate |
+| Contribution obligations/partial funding | Implemented for enrolled obligations and legacy aggregate records | PostgreSQL enrollment, assignment, ledger and reminder-worker tests | Automated screens only in this pass | No | Scheduler and release checks pending |
+| Merry-go-round | No | None | No | No | Blocked on segregated funds and policy design |
+| Savings, fixed deposits, loans and investments | No | None | No | No | Blocked on product, risk and regulatory review |
+
+“Implemented” means code and contracts exist; it does not mean a provider settlement, customer delivery or production approval has occurred.
+
+## Money state and incident handling
+
+### Unknown or delayed provider result
+
+1. Keep the intent and source hold in its current state. Do not create a second request or manually release funds.
+2. Locate the Finance request by its public reference, then inspect linked provider dispatch, callback/status-query events, immutable audit event, hold and journal entries using authorized Admin reconciliation surfaces.
+3. Request a Daraja TransactionStatus query only through the assigned CBO/Group scoped endpoint and fresh TOTP. Never query another organization's source.
+4. Compare provider correlation and amount/currency/receipt against the request. A pending, missing, contradictory or mismatched result remains unresolved and must retain/freeze funds as the API dictates.
+5. If provider outcome and ledger disagree, open a reconciliation incident with request ID, provider correlation ID, masked destination, expected amount, observed status and audit IDs. Do not put credentials, callback capability URLs, raw MSISDN, raw callback bodies or PIN/TOTP material in the ticket.
+6. Release or settle only through the authorized idempotent state transition after authoritative evidence. Record operator, evidence reference, decision and follow-up audit event.
+
+### Callback replay or mismatch
+
+- Callback responses acknowledge only the protocol receipt; HTTP success is not settlement evidence.
+- Verify callback authenticity/capability, freshness, intent correlation, amount and currency using persisted event metadata and audit evidence.
+- Duplicate matching events must be idempotent. A late or contradictory event is retained as evidence and routed to reconciliation; never create a second journal posting.
+- Ensure API access logs redact the high-entropy callback capability path. Preserve digest-only callback bodies as designed; do not enable raw-body logging for diagnosis.
+
+### Ledger, hold or balance mismatch
+
+- Stop new money movement for the affected account/scope through the approved operational feature control. Do not patch wallet projection, hold or journal data directly.
+- Run the read-only Finance reconciliation operation against the exact owner/purpose and capture the discrepancy, related journal IDs and hold/request IDs.
+- Check for duplicate source event, incomplete transaction rollback, stale provider result or missing settlement reconciliation. The journal is accounting truth; projection repair requires a separately reviewed audited repair procedure (not currently exposed).
+- Escalate any negative available balance, unbalanced journal, unexplained hold or missing audit/outbox record as a severity-one money integrity incident.
+
+## Audit, inbox and email operations
+
+- Business mutation, audit and in-app notice/outbox intent are expected to commit in the caller's transaction. A failed provider email attempt must not reverse a committed financial event.
+- Check outbox status, attempt count, lease expiry, suppression reason and dead-letter state; distinguish `provider_accepted` from confirmed delivery. Do not claim inbox delivery based only on Resend acceptance.
+- Retry only via the existing idempotent worker/replay mechanism. Before any replay, verify the original event/delivery identity and recipient; never create a new financial command to make a notice retry.
+- Resend is opt-in and must remain disabled until sender/domain, webhook secret, suppression behavior, privacy review and recipient-safe templates are approved. Provider event webhook verification uses the raw request signature but stores no raw body.
+- Audit records are append-only. Use authorized scoped reads. If a required audit event is absent, do not infer the underlying action succeeded; investigate the transaction and raise an incident.
+
+## Contributions and deadline reminders
+
+- Admin creates an obligation with a deadline. For mobile entry, the selected Nairobi calendar date is converted to `23:59:59 Africa/Nairobi` and submitted as an offset-aware timestamp.
+- An Admin invitation must be accepted by the member before Admin approval and assigned amount. A member may also request to join; an Admin must approve and assign the amount. Pending, declined and unassigned subscribers cannot pay or receive reminders.
+- Client funding is limited to the member's assigned remainder and the obligation's total remainder. Multiple partial wallet payments are allowed. Contribution transfers use one organization wallet destination; split transfers cannot be recorded as one contribution payment.
+- Deadline rows are durable and created at obligation creation for 72-hour, 24-hour, 6-hour and 1-hour stages. The worker rechecks open/unfunded obligation, active membership and unpaid assignment before queueing in-app and email notices. Email is queued transactionally; Resend delivery is asynchronous.
+- An obligation or member that is fully paid receives no later reminder. Legacy obligations with no subscription rows preserve their aggregate payment behavior and do not produce individual reminders.
+- The worker must be scheduled every minute. Example cron entry (run as the API service user, from the API repository, with the production database and proof-encryption/integrity keys loaded into the environment):
+
+  ```cron
+  * * * * * cd /srv/uvse/uvse-api && uv run uvse-dispatch-contribution-reminders --limit 50 >> /var/log/uvse/contribution-reminders.log 2>&1
+  ```
+
+  Local one-batch invocation: `uv run uvse-dispatch-contribution-reminders --limit 50`. A successful invocation prints `processed=<count>`; it does not call Resend inline. Until a recurring scheduler is configured and monitored, reminders are implemented but not operationally active.
+
+## Disposable test database and migration verification
+
+Use only the workspace's guarded disposable PostgreSQL target for persistence tests. Check the target host/port/database before running migrations or cleanup. Never use production, historical Django databases or the reusable E2E dataset for destructive migration tests.
+
+```sh
+UVSE_TEST_DATABASE_URL='postgresql+psycopg://postgres@localhost:55432/uvse_foundation_test' uv run pytest -q
+```
+
+Run migration upgrade, downgrade and re-upgrade only against a newly created disposable database and confirm no unrelated containers or volumes will be removed. After migrations, run `alembic check` to detect metadata drift. Save test output and migration revision IDs with the release evidence.
+
+## Go/no-go checklist
+
+Before any real-money flow or customer email is enabled, require all of the following:
+
+- Written authorization for the exact production capability, account, amount limits, provider and audience.
+- Provider production onboarding, callback endpoint, credentials, settlement/funding/clearing model, reconciliation owner and tested exception path.
+- Approved Kenyan legal/regulatory and customer-protection analysis for the exact financial product and custody/credit model.
+- Independent review of authorization, tenant scope, MFA, PIN, idempotency, concurrency, audit immutability, webhook replay and reconciliation controls.
+- Green required API and mobile checks, disposable PostgreSQL migration rehearsal, failure-injection tests and cross-repo Client/Admin acceptance evidence.
+- Tested runbook, on-call owner, alert thresholds, provider outage procedure, notification delivery procedure and incident escalation path.
+- A reviewed release matrix explicitly distinguishes implemented, automated-tested, sandbox-verified and production-enabled states.
+
+Current decision: production money rails and customer email remain off. STK and B2C are pending sandbox transaction/device evidence; B2C additionally lacks an approved funded treasury/clearing model. MGR and regulated savings/loan/investment products remain disabled.

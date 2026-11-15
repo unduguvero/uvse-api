@@ -17,6 +17,20 @@ class Settings(BaseSettings):
     proof_integrity_key: SecretStr | None = None
     private_asset_encryption_key: SecretStr | None = None
     resend_webhook_signing_secret: SecretStr | None = None
+    daraja_sandbox_enabled: bool = False
+    daraja_stk_enabled: bool = False
+    daraja_consumer_key: SecretStr | None = None
+    daraja_consumer_secret: SecretStr | None = None
+    daraja_initiator_name: str | None = None
+    daraja_security_credential: SecretStr | None = None
+    daraja_business_shortcode: str | None = None
+    daraja_command_id: Literal["BusinessPayment", "SalaryPayment", "PromotionPayment"] = (
+        "BusinessPayment"
+    )
+    daraja_callback_base_url: str | None = None
+    daraja_maximum_amount_minor: int | None = None
+    daraja_stk_shortcode: str | None = None
+    daraja_stk_passkey: SecretStr | None = None
     wallet_pin_peppers: dict[str, SecretStr] = Field(default_factory=dict)
     wallet_pin_active_pepper_version: str = "v1"
 

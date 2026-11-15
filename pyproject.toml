@@ -23,6 +23,9 @@ dependencies = [
 uvse-prune-rate-limits = "uvse_api.infrastructure.security.prune:main"
 uvse-dispatch-email = "uvse_api.domains.notifications.delivery.dispatch:main"
 uvse-expire-finance-requests = "uvse_api.api.journeys.finance_request_expiry_cli:main"
+uvse-dispatch-finance-payouts = "uvse_api.api.journeys.finance_withdrawal_dispatch_cli:main"
+uvse-query-finance-withdrawal-status = "uvse_api.api.journeys.finance_status_query_cli:main"
+uvse-dispatch-contribution-reminders = "uvse_api.api.journeys.finance_contribution_reminders_cli:main"
 uvse-publish-legal = "uvse_api.domains.compliance.publish_file:main"
 uvse-bootstrap-admin = "uvse_api.domains.iam.grants.bootstrap:main"
 

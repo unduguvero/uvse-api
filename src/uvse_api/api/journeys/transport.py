@@ -111,6 +111,11 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "factor_recovery_review_invalid": 422,
             "factor_recovery_revision_conflict": 409,
             "factor_recovery_evidence_required": 409,
+            "finance_transfer_allocation_key_invalid": 422,
+            "finance_transfer_allocation_amount_invalid": 422,
+            "finance_transfer_allocation_sum_invalid": 422,
+            "finance_transfer_basis_points_invalid": 422,
+            "finance_transfer_basis_points_sum_invalid": 422,
             "verification_cooldown": 429,
         }
         code = str(error)
