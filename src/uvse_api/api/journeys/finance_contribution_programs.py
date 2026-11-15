@@ -21,13 +21,16 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
+    ContributionPayout,
     ContributionProgram,
+    ContributionRefund,
 )
 from uvse_api.domains.finance.contribution_programs.service import (
     approve_contribution_payout,
     approve_contribution_refund,
     ensure_branch_escrow,
     post_contribution_payment,
+    reconcile_contribution_cycle,
     request_contribution_payout,
     request_contribution_refunds,
 )
@@ -44,7 +47,7 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationScope,
     ScopedRole,
 )
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
@@ -77,6 +80,7 @@ class ProgramView(Contract):
     funding_mode: Literal["fixed_total", "matched_per_participant"]
     title: str
     target_minor: str
+    collected_minor: str
     due_at: datetime
     state: str
     version: int
@@ -133,6 +137,38 @@ class ParticipationAssignment(Contract):
 
 class ParticipationSuggestion(Contract):
     membership_id: UUID
+
+
+class ReleaseItemView(Contract):
+    release_id: UUID
+    release_type: Literal["payout", "refund"]
+    program_id: UUID
+    cycle_id: UUID
+    title: str
+    amount_minor: str
+    currency: Literal["KES"]
+    state: str
+    branch_approved: bool
+    owner_approved: bool
+    created_at: datetime
+
+
+class ReleaseQueuePage(Contract):
+    organization_id: UUID
+    approval_side: Literal["branch_custodian", "owner_admin"]
+    items: list[ReleaseItemView]
+
+
+class ReconciliationView(Contract):
+    cycle_id: UUID
+    program_id: UUID
+    title: str
+    currency: Literal["KES"]
+    cycle_state: str
+    collected_minor: str
+    ledger_balance_minor: str
+    status: Literal["balanced"]
+    checked_at: datetime
 
 
 def _amount(raw: str) -> int:
@@ -256,6 +292,7 @@ def _view(
         funding_mode=cast(Literal["fixed_total", "matched_per_participant"], program.funding_mode),
         title=program.title,
         target_minor=str(target),
+        collected_minor=str(cycle.collected_minor if cycle else 0),
         due_at=due,
         state=program.state,
         version=program.version,
@@ -385,6 +422,75 @@ def _participation_once(
     except IdempotencyConflict:
         raise JourneyError("idempotency_payload_conflict", 409) from None
     return ParticipationView.model_validate(result.body)
+
+
+def _admin_release_workspace(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    organization_id: UUID,
+) -> tuple[OrganizationScope, Literal["branch_custodian", "owner_admin"]]:
+    scope = workflow.organizations.scope(organization_id, lock=True)
+    if scope is None or scope.kind not in {
+        OrganizationKind.BRANCH,
+        OrganizationKind.CBO,
+        OrganizationKind.GROUP,
+    }:
+        raise JourneyError("contribution_release_scope_unavailable", 404)
+    session_record = workflow.session.scalar(
+        select(IdentitySession)
+        .where(IdentitySession.id == actor.session_id, IdentitySession.user_id == actor.user_id)
+        .with_for_update(read=True)
+    )
+    if session_record is None or session_record.assignment_id is None:
+        raise JourneyError("contribution_release_access_denied", 403)
+    assignment = workflow.organizations.assignment(
+        session_record.assignment_id, actor.user_id, now=_now(workflow), lock=True
+    )
+    required_role = {
+        OrganizationKind.BRANCH: ScopedRole.BRANCH_ADMIN,
+        OrganizationKind.CBO: ScopedRole.CBO_ADMIN,
+        OrganizationKind.GROUP: ScopedRole.GROUP_LEADER,
+    }[scope.kind]
+    if (
+        assignment is None
+        or assignment.scope.organization_id != scope.organization_id
+        or assignment.role is not required_role
+    ):
+        raise JourneyError("contribution_release_access_denied", 403)
+    resource = ResourceScope(
+        "organization",
+        resource_id=scope.organization_id,
+        organization_id=scope.organization_id,
+        tenant_id=scope.foundation_id,
+    )
+    if not workflow.authorizer.authorize(actor, "finance.contribution.manage", resource):
+        raise JourneyError("contribution_release_access_denied", 403)
+    approval_side: Literal["branch_custodian", "owner_admin"] = (
+        "branch_custodian" if scope.kind is OrganizationKind.BRANCH else "owner_admin"
+    )
+    return scope, approval_side
+
+
+def _reconciliation_once(
+    session: Session,
+    *,
+    actor_id: UUID,
+    key: str,
+    cycle_id: UUID,
+    callback: Callable[[], ReconciliationView],
+) -> ReconciliationView:
+    try:
+        result = execute_once(
+            session,
+            principal_id=actor_id,
+            operation="finance.contribution.escrow.reconcile",
+            key=key,
+            payload={"cycle_id": str(cycle_id)},
+            command=lambda _session: StoredResult(200, callback().model_dump(mode="json")),
+        )
+    except IdempotencyConflict:
+        raise JourneyError("idempotency_payload_conflict", 409) from None
+    return ReconciliationView.model_validate(result.body)
 
 
 @router.get("/client/grow/contribution-invitations", response_model=ParticipationPage)
@@ -1593,6 +1699,243 @@ def approve_refund(
                 request_id=workflow.request_id,
             )
             return ApprovalView(record_id=refund.id, state=refund.state)
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.get("/admin/grow/contribution-releases", response_model=ReleaseQueuePage)
+def list_admin_contribution_releases(
+    organization_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> ReleaseQueuePage | JSONResponse:
+    def operation(session: Session) -> ReleaseQueuePage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ReleaseQueuePage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            scope, approval_side = _admin_release_workspace(workflow, actor, organization_id)
+            scope_ids = [scope.organization_id]
+            if scope.kind is OrganizationKind.BRANCH:
+                cbo_ids = list(
+                    session.scalars(
+                        select(Organization.id).where(
+                            Organization.parent_id == scope.organization_id,
+                            Organization.kind == OrganizationKind.CBO,
+                        )
+                    )
+                )
+                group_ids = (
+                    list(
+                        session.scalars(
+                            select(Organization.id).where(
+                                Organization.parent_id.in_(cbo_ids),
+                                Organization.kind == OrganizationKind.GROUP,
+                            )
+                        )
+                    )
+                    if cbo_ids
+                    else []
+                )
+                scope_ids = [*cbo_ids, *group_ids]
+
+            items: list[ReleaseItemView] = []
+            if scope_ids:
+                payout_rows = list(
+                    session.execute(
+                        select(ContributionPayout, ContributionCycle, ContributionProgram)
+                        .join(
+                            ContributionCycle, ContributionCycle.id == ContributionPayout.cycle_id
+                        )
+                        .join(
+                            ContributionProgram,
+                            ContributionProgram.id == ContributionCycle.program_id,
+                        )
+                        .where(
+                            ContributionProgram.scope_organization_id.in_(scope_ids),
+                            ContributionPayout.state.in_(("pending_approval", "approved")),
+                            (
+                                ContributionPayout.branch_approved_by.is_(None)
+                                if approval_side == "branch_custodian"
+                                else ContributionPayout.owner_approved_by.is_(None)
+                            ),
+                        )
+                        .order_by(ContributionPayout.created_at.desc(), ContributionPayout.id)
+                        .limit(limit)
+                    )
+                )
+                refund_rows = list(
+                    session.execute(
+                        select(ContributionRefund, ContributionCycle, ContributionProgram)
+                        .join(
+                            ContributionPaymentAllocation,
+                            ContributionPaymentAllocation.id
+                            == ContributionRefund.payment_allocation_id,
+                        )
+                        .join(
+                            ContributionCycle,
+                            ContributionCycle.id == ContributionPaymentAllocation.cycle_id,
+                        )
+                        .join(
+                            ContributionProgram,
+                            ContributionProgram.id == ContributionCycle.program_id,
+                        )
+                        .where(
+                            ContributionProgram.scope_organization_id.in_(scope_ids),
+                            ContributionRefund.state.in_(("pending_approval", "approved")),
+                            (
+                                ContributionRefund.branch_approved_by.is_(None)
+                                if approval_side == "branch_custodian"
+                                else ContributionRefund.owner_approved_by.is_(None)
+                            ),
+                        )
+                        .order_by(ContributionRefund.created_at.desc(), ContributionRefund.id)
+                        .limit(limit)
+                    )
+                )
+                items.extend(
+                    ReleaseItemView(
+                        release_id=payout.id,
+                        release_type="payout",
+                        program_id=program.id,
+                        cycle_id=cycle.id,
+                        title=program.title,
+                        amount_minor=str(payout.amount_minor),
+                        currency="KES",
+                        state=payout.state,
+                        branch_approved=payout.branch_approved_by is not None,
+                        owner_approved=payout.owner_approved_by is not None,
+                        created_at=payout.created_at,
+                    )
+                    for payout, cycle, program in payout_rows
+                )
+                items.extend(
+                    ReleaseItemView(
+                        release_id=refund.id,
+                        release_type="refund",
+                        program_id=program.id,
+                        cycle_id=cycle.id,
+                        title=program.title,
+                        amount_minor=str(refund.amount_minor),
+                        currency="KES",
+                        state=refund.state,
+                        branch_approved=refund.branch_approved_by is not None,
+                        owner_approved=refund.owner_approved_by is not None,
+                        created_at=refund.created_at,
+                    )
+                    for refund, cycle, program in refund_rows
+                )
+            items.sort(key=lambda item: (item.created_at, item.release_id), reverse=True)
+            return ReleaseQueuePage(
+                organization_id=scope.organization_id,
+                approval_side=approval_side,
+                items=items[:limit],
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-cycles/{cycle_id}/reconcile",
+    response_model=ReconciliationView,
+)
+def reconcile_admin_contribution_cycle(
+    cycle_id: UUID,
+    organization_id: UUID,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ReconciliationView | JSONResponse:
+    def operation(session: Session) -> ReconciliationView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> ReconciliationView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_id,
+                    ContributionCycle.program_id == cycle_ref.program_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if program is None or cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            workspace, approval_side = _admin_release_workspace(workflow, actor, organization_id)
+            program_scope = workflow.organizations.scope(program.scope_organization_id)
+            if program_scope is None or (
+                (
+                    approval_side == "owner_admin"
+                    and workspace.organization_id != program.scope_organization_id
+                )
+                or (
+                    approval_side == "branch_custodian"
+                    and workspace.organization_id not in program_scope.ancestry
+                )
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+
+            def reconcile() -> ReconciliationView:
+                try:
+                    balance = reconcile_contribution_cycle(session, cycle_id=cycle.id)
+                except ValueError as error:
+                    raise JourneyError("contribution_cycle_reconciliation_failed", 409) from error
+                checked_at = _now(workflow)
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.contribution.escrow_reconciled",
+                    resource_type="contribution_cycle",
+                    resource_id=cycle.id,
+                    scope_id=program.scope_organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={
+                        "purpose": "contribution_escrow_reconciliation",
+                        "state": "balanced",
+                        "version": cycle.version,
+                    },
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="contribution_cycle",
+                    resource_id=cycle.id,
+                )
+                return ReconciliationView(
+                    cycle_id=cycle.id,
+                    program_id=program.id,
+                    title=program.title,
+                    currency="KES",
+                    cycle_state=cycle.state,
+                    collected_minor=str(cycle.collected_minor),
+                    ledger_balance_minor=str(balance),
+                    status="balanced",
+                    checked_at=checked_at,
+                )
+
+            return _reconciliation_once(
+                session,
+                actor_id=actor.user_id,
+                key=idempotency_key,
+                cycle_id=cycle.id,
+                callback=reconcile,
+            )
 
         return command(request, session, run)
 

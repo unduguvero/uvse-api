@@ -4929,6 +4929,46 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     assert approved.status_code == 200, approved.text
     assert approved.json()["state"] == "active"
     assert approved.json()["cycle_id"]
+    release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        headers=admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert release_queue.status_code == 200, release_queue.text
+    assert release_queue.json() == {
+        "organization_id": str(setup.cbo_id),
+        "approval_side": "owner_admin",
+        "items": [],
+    }
+    member_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        headers=member_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert member_release_queue.status_code == 401
+    platform_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        headers=setup.admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert platform_release_queue.status_code == 403
+    reconciliation_key = token_urlsafe(24)
+    reconciliation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{approved.json()['cycle_id']}/reconcile",
+        headers={**admin_headers, "Idempotency-Key": reconciliation_key},
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert reconciliation.status_code == 200, reconciliation.text
+    assert reconciliation.json()["status"] == "balanced"
+    assert reconciliation.json()["collected_minor"] == "0"
+    assert reconciliation.json()["ledger_balance_minor"] == "0"
+    replayed_reconciliation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{approved.json()['cycle_id']}/reconcile",
+        headers={**admin_headers, "Idempotency-Key": reconciliation_key},
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert replayed_reconciliation.status_code == 200, replayed_reconciliation.text
+    assert replayed_reconciliation.json() == reconciliation.json()
     platform_cannot_invite = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
         f"/participants/{invited_membership_id}/invite",
