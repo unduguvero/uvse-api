@@ -18,6 +18,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
     ContributionExtensionRequest,
     ContributionParticipation,
     ContributionPaymentAllocation,
@@ -67,6 +68,7 @@ class ProgramProposal(Contract):
     scope_organization_id: UUID
     program_type: Literal["personal_goal", "organization_goal", "welfare"]
     funding_mode: Literal["fixed_total", "matched_per_participant"] = "fixed_total"
+    recurrence: Literal["weekly", "monthly"] | None = None
     title: Annotated[str, Field(min_length=3, max_length=160)]
     description: Annotated[str, Field(max_length=2000)] = ""
     category: Annotated[str, Field(min_length=1, max_length=48)] = "general"
@@ -79,6 +81,7 @@ class ProgramView(Contract):
     scope_organization_id: UUID
     program_type: Literal["personal_goal", "organization_goal", "welfare"]
     funding_mode: Literal["fixed_total", "matched_per_participant"]
+    recurrence: Literal["weekly", "monthly"] | None = None
     title: str
     target_minor: str
     collected_minor: str
@@ -90,6 +93,10 @@ class ProgramView(Contract):
     participation_state: str | None = None
     assigned_minor: str | None = None
     cycle_state: str | None = None
+    cycle_number: int | None = None
+    cycle_starts_at: datetime | None = None
+    cycle_participation_state: str | None = None
+    cycle_assigned_minor: str | None = None
     extension_request_id: UUID | None = None
     extension_requested_due_at: datetime | None = None
     extension_reason: str | None = None
@@ -143,6 +150,10 @@ class ExtensionRequestBody(Contract):
 
 class ExtensionDecisionBody(Contract):
     decision: Literal["approve", "decline"]
+
+
+class ScheduleCycleRequest(Contract):
+    due_at: datetime | None = None
 
 
 class ExtensionView(Contract):
@@ -305,6 +316,7 @@ def _view(
     participation: ContributionParticipation | None = None,
     extension: ContributionExtensionRequest | None = None,
     can_request_extension: bool = False,
+    cycle_participation: ContributionCycleParticipation | None = None,
 ) -> ProgramView:
     target = cycle.target_minor if cycle is not None else program.proposed_target_minor
     due = cycle.due_at if cycle is not None else program.proposed_due_at
@@ -317,6 +329,7 @@ def _view(
             Literal["personal_goal", "organization_goal", "welfare"], program.program_type
         ),
         funding_mode=cast(Literal["fixed_total", "matched_per_participant"], program.funding_mode),
+        recurrence=cast(Literal["weekly", "monthly"] | None, program.recurrence),
         title=program.title,
         target_minor=str(target),
         collected_minor=str(cycle.collected_minor if cycle else 0),
@@ -332,6 +345,12 @@ def _view(
             else None
         ),
         cycle_state=cycle.state if cycle else None,
+        cycle_number=cycle.cycle_number if cycle else None,
+        cycle_starts_at=cycle.starts_at if cycle else None,
+        cycle_participation_state=cycle_participation.state if cycle_participation else None,
+        cycle_assigned_minor=(
+            str(cycle_participation.assigned_minor) if cycle_participation else None
+        ),
         extension_request_id=extension.id if extension else None,
         extension_requested_due_at=extension.requested_due_at if extension else None,
         extension_reason=extension.reason if extension else None,
@@ -1116,8 +1135,20 @@ def approve_admin_contribution_participant(
                             max(0, (row.assigned_minor or 0) - paid_by_id[row.id]),
                         )
                         if reduction:
-                            row.assigned_minor = (row.assigned_minor or 0) - reduction
+                            new_assignment = (row.assigned_minor or 0) - reduction
+                            row.assigned_minor = new_assignment
                             row.version += 1
+                            cycle_participation = session.scalar(
+                                select(ContributionCycleParticipation)
+                                .where(
+                                    ContributionCycleParticipation.cycle_id == cycle.id,
+                                    ContributionCycleParticipation.participation_id == row.id,
+                                )
+                                .with_for_update()
+                            )
+                            if cycle_participation is not None:
+                                cycle_participation.assigned_minor = new_assignment
+                                cycle_participation.version += 1
                             remaining_to_reassign -= reduction
                         if remaining_to_reassign == 0:
                             break
@@ -1129,6 +1160,26 @@ def approve_admin_contribution_participant(
                 participation.approved_by = actor.user_id
                 participation.approved_at = _now(workflow)
                 participation.version += 1
+                cycle_participation = session.scalar(
+                    select(ContributionCycleParticipation)
+                    .where(
+                        ContributionCycleParticipation.cycle_id == cycle.id,
+                        ContributionCycleParticipation.participation_id == participation.id,
+                    )
+                    .with_for_update()
+                )
+                if cycle_participation is None:
+                    cycle_participation = ContributionCycleParticipation(
+                        cycle_id=cycle.id,
+                        participation_id=participation.id,
+                        assigned_minor=assigned,
+                        state="enrolled",
+                    )
+                    session.add(cycle_participation)
+                else:
+                    cycle_participation.assigned_minor = assigned
+                    cycle_participation.state = "enrolled"
+                    cycle_participation.version += 1
                 program.version += 1
                 cycle.program_version = program.version
                 cycle.version += 1
@@ -1220,6 +1271,16 @@ def list_client_programs(
                     )
                 )
                 cycle = _latest_cycle(session, row.id)
+                cycle_participation = (
+                    session.scalar(
+                        select(ContributionCycleParticipation).where(
+                            ContributionCycleParticipation.cycle_id == cycle.id,
+                            ContributionCycleParticipation.participation_id == participation.id,
+                        )
+                    )
+                    if cycle is not None and participation is not None
+                    else None
+                )
                 is_initiator = row.initiator_identity_id == actor.user_id
                 items.append(
                     _view(
@@ -1232,6 +1293,7 @@ def list_client_programs(
                             else None
                         ),
                         is_initiator,
+                        cycle_participation,
                     )
                 )
             return ProgramPage(items=items)
@@ -1331,6 +1393,7 @@ def propose_program(
             beneficiary_organization_id=beneficiary_organization_id,
             proposed_target_minor=target,
             proposed_due_at=body.due_at,
+            recurrence=body.recurrence,
             state="proposed",
         )
         workflow.session.add(program)
@@ -1504,6 +1567,14 @@ def approve_program(
             participation.assigned_minor = program.proposed_target_minor
             participation.approved_by = actor.user_id
             participation.approved_at = clock
+            session.add(
+                ContributionCycleParticipation(
+                    cycle_id=cycle.id,
+                    participation_id=participation.id,
+                    assigned_minor=program.proposed_target_minor,
+                    state="enrolled",
+                )
+            )
             audit = append_audit(
                 session,
                 actor_type="user",
@@ -2343,5 +2414,342 @@ def decide_admin_contribution_extension(
             return ExtensionView.model_validate(result.body)
 
         return command(request, session, save_once)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-cycles/{cycle_id}/opt-out",
+    response_model=CycleCommandView,
+)
+def opt_out_client_contribution_cycle(
+    cycle_id: UUID, request: Request, idempotency_key: IdempotencyKey
+) -> CycleCommandView | JSONResponse:
+    def operation(session: Session) -> CycleCommandView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> CycleCommandView:
+            actor, membership = _business_member(workflow)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program_ref = session.get(
+                ContributionProgram, cycle_ref.program_id, populate_existing=True
+            )
+            if (
+                program_ref is None
+                or program_ref.recurrence is None
+                or program_ref.scope_organization_id not in {membership.cbo_id, membership.group_id}
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            now = _now(workflow)
+            if cycle_ref.starts_at is None or cycle_ref.starts_at <= now:
+                raise JourneyError("contribution_cycle_opt_out_window_closed", 409)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.cycle.opt_out",
+                    key=idempotency_key,
+                    payload={"cycle_id": str(cycle_id)},
+                    command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return CycleCommandView.model_validate(result.body)
+
+        def persist() -> CycleCommandView:
+            actor, membership = _business_member(workflow)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                program is None
+                or program.recurrence is None
+                or program.scope_organization_id not in {membership.cbo_id, membership.group_id}
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_id,
+                    ContributionCycle.program_id == program.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            now = _now(workflow)
+            if (
+                cycle.state not in {"enrolling", "scheduled"}
+                or cycle.starts_at is None
+                or cycle.starts_at <= now
+            ):
+                raise JourneyError("contribution_cycle_opt_out_window_closed", 409)
+            participation = session.scalar(
+                select(ContributionParticipation)
+                .where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.identity_id == actor.user_id,
+                    ContributionParticipation.state == "approved",
+                )
+                .with_for_update()
+            )
+            if participation is None:
+                raise JourneyError("contribution_cycle_participation_unavailable", 404)
+            snapshot = session.scalar(
+                select(ContributionCycleParticipation)
+                .where(
+                    ContributionCycleParticipation.cycle_id == cycle.id,
+                    ContributionCycleParticipation.participation_id == participation.id,
+                )
+                .with_for_update()
+            )
+            if snapshot is None or snapshot.state != "enrolled":
+                raise JourneyError("contribution_cycle_participation_unavailable", 409)
+            snapshot.state = "opted_out"
+            snapshot.version += 1
+            cycle.target_minor = max(1, cycle.target_minor - snapshot.assigned_minor)
+            if not session.scalar(
+                select(ContributionCycleParticipation.id)
+                .where(
+                    ContributionCycleParticipation.cycle_id == cycle.id,
+                    ContributionCycleParticipation.state == "enrolled",
+                )
+                .limit(1)
+            ):
+                cycle.state = "cancelled"
+                cycle.ended_at = now
+            cycle.version += 1
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.cycle_participant_opted_out",
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+                scope_id=program.scope_organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_cycle",
+                    "state": cycle.state,
+                    "version": cycle.version,
+                },
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+            )
+            _notify(
+                workflow,
+                recipient_id=actor.user_id,
+                audience=Audience.CLIENT,
+                notice_kind="finance.contribution.cycle_opt_out_confirmed",
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+                scope_id=program.scope_organization_id,
+                audit_id=audit.id,
+            )
+            scope = workflow.organizations.scope(program.scope_organization_id, lock=True)
+            if scope is None:
+                raise JourneyError("contribution_scope_unavailable", 404)
+            _notify_scope_reviewers(
+                workflow,
+                scope=scope,
+                notice_kind="finance.contribution.cycle_participant_opted_out",
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+                audit_id=audit.id,
+            )
+            return CycleCommandView(
+                cycle_id=cycle.id,
+                state=cycle.state,
+                collected_minor=str(cycle.collected_minor),
+                target_minor=str(cycle.target_minor),
+            )
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-cycles/{cycle_id}/schedule",
+    response_model=CycleCommandView,
+)
+def schedule_admin_contribution_cycle(
+    cycle_id: UUID,
+    body: ScheduleCycleRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> CycleCommandView | JSONResponse:
+    def operation(session: Session) -> CycleCommandView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> CycleCommandView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program_ref = session.get(
+                ContributionProgram, cycle_ref.program_id, populate_existing=True
+            )
+            if program_ref is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, program_ref.scope_organization_id)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.cycle.schedule",
+                    key=idempotency_key,
+                    payload={"cycle_id": str(cycle_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return CycleCommandView.model_validate(result.body)
+
+        def persist() -> CycleCommandView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if program is None or program.recurrence is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_id,
+                    ContributionCycle.program_id == program.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if cycle.state != "enrolling" or cycle.starts_at is None:
+                raise JourneyError("contribution_cycle_not_approvable", 409)
+            previous_cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.program_id == program.id,
+                    ContributionCycle.cycle_number == cycle.cycle_number - 1,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                cycle.cycle_number <= 1
+                or previous_cycle is None
+                or previous_cycle.state not in {"completed", "cancelled"}
+            ):
+                raise JourneyError("contribution_cycle_not_approvable", 409)
+            enrolled = list(
+                session.scalars(
+                    select(ContributionCycleParticipation)
+                    .where(
+                        ContributionCycleParticipation.cycle_id == cycle.id,
+                        ContributionCycleParticipation.state == "enrolled",
+                    )
+                    .with_for_update()
+                )
+            )
+            if (
+                not enrolled
+                or sum(participation.assigned_minor for participation in enrolled)
+                != cycle.target_minor
+            ):
+                raise JourneyError("contribution_cycle_participants_changed", 409)
+            now = _now(workflow)
+            due_at = body.due_at or cycle.due_at
+            approved_start = max(cycle.starts_at, now)
+            if (
+                due_at.tzinfo is None
+                or due_at.utcoffset() is None
+                or due_at <= now
+                or due_at <= approved_start
+            ):
+                raise JourneyError("contribution_deadline_invalid", 422)
+            if body.due_at is not None:
+                cycle.due_at = due_at
+            cycle.starts_at = approved_start
+            cycle.state = "scheduled"
+            cycle.version += 1
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.cycle_scheduled",
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_cycle",
+                    "state": cycle.state,
+                    "version": cycle.version,
+                },
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+            )
+            participants = list(
+                session.scalars(
+                    select(ContributionCycleParticipation)
+                    .where(
+                        ContributionCycleParticipation.cycle_id == cycle.id,
+                        ContributionCycleParticipation.state == "enrolled",
+                    )
+                    .with_for_update()
+                )
+            )
+            for snapshot in participants:
+                participation = session.get(
+                    ContributionParticipation, snapshot.participation_id, populate_existing=True
+                )
+                if participation is not None and participation.identity_id is not None:
+                    _notify(
+                        workflow,
+                        recipient_id=participation.identity_id,
+                        audience=Audience.CLIENT,
+                        notice_kind="finance.contribution.cycle_scheduled",
+                        resource_type="finance_contribution_cycle",
+                        resource_id=cycle.id,
+                        scope_id=scope.organization_id,
+                        audit_id=audit.id,
+                    )
+            return CycleCommandView(
+                cycle_id=cycle.id,
+                state=cycle.state,
+                collected_minor=str(cycle.collected_minor),
+                target_minor=str(cycle.target_minor),
+            )
+
+        return command(request, session, run)
 
     return execute(request, operation)

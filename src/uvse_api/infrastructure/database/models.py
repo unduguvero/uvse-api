@@ -5,6 +5,7 @@ from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
     ContributionEscrowAccount,
     ContributionExtensionRequest,
     ContributionParticipation,
@@ -163,6 +164,7 @@ __all__ = [
     "ContributionReminder",
     "ContributionProgram",
     "ContributionCycle",
+    "ContributionCycleParticipation",
     "ContributionParticipation",
     "ContributionEscrowAccount",
     "ContributionPaymentAllocation",

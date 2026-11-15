@@ -13,6 +13,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
     ContributionEscrowAccount,
     ContributionParticipation,
     ContributionPaymentAllocation,
@@ -45,6 +46,7 @@ def test_program_schema_is_registered_and_fastapi_owned() -> None:
     tables = {
         ContributionProgram.__tablename__,
         ContributionCycle.__tablename__,
+        ContributionCycleParticipation.__tablename__,
         ContributionParticipation.__tablename__,
         ContributionEscrowAccount.__tablename__,
         ContributionPaymentAllocation.__tablename__,
@@ -150,6 +152,13 @@ def test_concurrent_contribution_payment_replay_posts_once(pg_engine: Engine) ->
         )
         session.add_all((cycle, participation))
         session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participation.id,
+                assigned_minor=100,
+            )
+        )
         cash_account = ensure_account(
             session,
             code="finance:test:contribution:concurrent-cash",
@@ -283,6 +292,13 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
         )
         session.add_all((cycle, participation))
         session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participation.id,
+                assigned_minor=1_000,
+            )
+        )
         cash_account = ensure_account(
             session,
             code="finance:test:contribution:cash",
@@ -388,6 +404,13 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
         )
         session.add(rollback_cycle)
         session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=rollback_cycle.id,
+                participation_id=participation.id,
+                assigned_minor=100,
+            )
+        )
         rollback_key = uuid4()
 
         def fail_enqueue(*_args, **_kwargs):
@@ -542,6 +565,13 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
         )
         session.add_all((cycle_two, participation_two))
         session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=cycle_two.id,
+                participation_id=participation_two.id,
+                assigned_minor=500,
+            )
+        )
         post_contribution_payment(
             session,
             payer_identity_id=payer_two.id,

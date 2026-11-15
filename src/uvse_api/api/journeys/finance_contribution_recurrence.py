@@ -1,0 +1,453 @@
+"""Bounded, idempotent preparation of approved recurring contribution cycles."""
+
+import calendar
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import Engine, func, or_, select
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleParticipation,
+    ContributionParticipation,
+    ContributionProgram,
+)
+from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.notifications.contracts import NotificationEvent
+from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
+from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.outbox.service import enqueue
+from uvse_api.infrastructure.security.proofs import ProofProtector
+
+
+def _advance(value: datetime, recurrence: str) -> datetime:
+    if recurrence == "weekly":
+        return value + timedelta(days=7)
+    if recurrence != "monthly":
+        raise ValueError("contribution_recurrence_invalid")
+    month_index = value.year * 12 + value.month
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def next_cycle_window(
+    previous_start: datetime,
+    previous_due: datetime,
+    *,
+    recurrence: str,
+    now: datetime,
+) -> tuple[datetime, datetime]:
+    """Advance the anchored calendar cadence, skipping starts already elapsed."""
+    if any(
+        value.tzinfo is None or value.utcoffset() is None
+        for value in (previous_start, previous_due, now)
+    ):
+        raise ValueError("contribution_recurrence_timezone_required")
+    duration = previous_due - previous_start
+    if duration <= timedelta(0):
+        raise ValueError("contribution_cycle_duration_invalid")
+    next_start = _advance(previous_start, recurrence)
+    while next_start <= now:
+        next_start = _advance(next_start, recurrence)
+    return next_start, next_start + duration
+
+
+def _notify(
+    session: Session,
+    protector: ProofProtector,
+    *,
+    identity_id: UUID,
+    audience: Audience,
+    notice_kind: str,
+    cycle: ContributionCycle,
+    program: ContributionProgram,
+    audit_id: UUID,
+) -> None:
+    identity = session.get(Identity, identity_id, populate_existing=True)
+    if identity is None or identity.status != "active":
+        return
+    event = NotificationEvent(
+        event_id=audit_id,
+        recipient_id=identity.id,
+        audience=audience,
+        notice_kind=notice_kind,
+        resource_type="finance_contribution_cycle",
+        resource_id=cycle.id,
+        organization_id=program.scope_organization_id,
+    )
+    NotificationInboxService(session).enqueue(event, audit_record_id=audit_id)
+    SqlEmailQueue(session, protector).enqueue_event_email(
+        recipient=identity.email,
+        event=event,
+        audit_record_id=audit_id,
+    )
+
+
+def _active_membership(
+    session: Session, *, identity_id: UUID, scope_id: UUID, now: datetime
+) -> bool:
+    return (
+        session.scalar(
+            select(Membership.id)
+            .where(
+                Membership.user_id == identity_id,
+                Membership.state == "active",
+                Membership.starts_at <= now,
+                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                or_(Membership.cbo_id == scope_id, Membership.group_id == scope_id),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def prepare_recurring_cycles(
+    session: Session, *, protector: ProofProtector, now: datetime, limit: int = 50
+) -> int:
+    """Create one next cycle per eligible program; caller owns the transaction."""
+    require_transaction(session)
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("contribution_recurrence_limit_invalid")
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("contribution_recurrence_timezone_required")
+
+    program_ids = list(
+        session.scalars(
+            select(ContributionProgram.id)
+            .where(
+                ContributionProgram.state == "active",
+                ContributionProgram.recurrence.in_(("weekly", "monthly")),
+            )
+            .order_by(ContributionProgram.id)
+            .limit(limit)
+        )
+    )
+    prepared = 0
+    for program_id in program_ids:
+        program = session.scalar(
+            select(ContributionProgram)
+            .where(ContributionProgram.id == program_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if program is None or program.recurrence not in {"weekly", "monthly"}:
+            continue
+        previous = session.scalar(
+            select(ContributionCycle)
+            .where(ContributionCycle.program_id == program.id)
+            .order_by(ContributionCycle.cycle_number.desc())
+            .limit(1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            previous is None
+            or previous.state not in {"completed", "cancelled"}
+            or previous.starts_at is None
+        ):
+            continue
+        next_number = previous.cycle_number + 1
+        existing = session.scalar(
+            select(ContributionCycle.id).where(
+                ContributionCycle.program_id == program.id,
+                ContributionCycle.cycle_number == next_number,
+            )
+        )
+        if existing is not None:
+            continue
+
+        participation_rows = list(
+            session.scalars(
+                select(ContributionParticipation)
+                .join(Identity, Identity.id == ContributionParticipation.identity_id)
+                .join(Membership, Membership.user_id == Identity.id)
+                .where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.state == "approved",
+                    ContributionParticipation.assigned_minor.is_not(None),
+                    Identity.status == "active",
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    or_(
+                        Membership.cbo_id == program.scope_organization_id,
+                        Membership.group_id == program.scope_organization_id,
+                    ),
+                )
+                .order_by(ContributionParticipation.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        if not participation_rows:
+            continue
+        target_minor = sum(row.assigned_minor or 0 for row in participation_rows)
+        if target_minor <= 0:
+            continue
+        starts_at, due_at = next_cycle_window(
+            previous.starts_at,
+            previous.due_at,
+            recurrence=program.recurrence,
+            now=now,
+        )
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=next_number,
+            program_version=program.version,
+            target_minor=target_minor,
+            collected_minor=0,
+            state="enrolling",
+            escrow_account_id=previous.escrow_account_id,
+            starts_at=starts_at,
+            due_at=due_at,
+        )
+        session.add(cycle)
+        session.flush()
+        session.add_all(
+            ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participation.id,
+                assigned_minor=participation.assigned_minor,
+                state="enrolled",
+            )
+            for participation in participation_rows
+            if participation.assigned_minor is not None
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.cycle_prepared",
+            resource_type="finance_contribution_cycle",
+            resource_id=cycle.id,
+            scope_id=program.scope_organization_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "purpose": "contribution_cycle",
+                "state": cycle.state,
+                "version": cycle.version,
+                "count": len(participation_rows),
+            },
+        )
+        enqueue(
+            session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="finance_contribution_cycle",
+            resource_id=cycle.id,
+        )
+        reviewers = list(
+            session.scalars(
+                select(AdminAssignment.user_id)
+                .where(
+                    AdminAssignment.organization_id == program.scope_organization_id,
+                    AdminAssignment.role.in_(("cbo_admin", "group_leader")),
+                    AdminAssignment.state == "active",
+                    AdminAssignment.starts_at <= now,
+                    or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+                )
+                .order_by(AdminAssignment.user_id)
+            )
+        )
+        for reviewer_id in reviewers:
+            _notify(
+                session,
+                protector,
+                identity_id=reviewer_id,
+                audience=Audience.ADMIN,
+                notice_kind="finance.contribution.cycle_prepared",
+                cycle=cycle,
+                program=program,
+                audit_id=audit.id,
+            )
+        prepared += 1
+    return prepared
+
+
+def activate_scheduled_cycles(
+    session: Session, *, protector: ProofProtector, now: datetime, limit: int = 50
+) -> int:
+    """Open Admin-confirmed cycles at their start time, rechecking membership."""
+    require_transaction(session)
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("contribution_recurrence_limit_invalid")
+    cycle_refs = list(
+        session.execute(
+            select(ContributionCycle.id, ContributionCycle.program_id)
+            .where(
+                ContributionCycle.state == "scheduled",
+                ContributionCycle.starts_at <= now,
+            )
+            .order_by(ContributionCycle.starts_at, ContributionCycle.id)
+            .limit(limit)
+        )
+    )
+    activated = 0
+    for cycle_id, program_id in cycle_refs:
+        program = session.scalar(
+            select(ContributionProgram)
+            .where(ContributionProgram.id == program_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        cycle = session.scalar(
+            select(ContributionCycle)
+            .where(
+                ContributionCycle.id == cycle_id,
+                ContributionCycle.program_id == program_id,
+                ContributionCycle.state == "scheduled",
+                ContributionCycle.starts_at <= now,
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if program is None or cycle is None or program.state != "active":
+            continue
+        snapshots = list(
+            session.scalars(
+                select(ContributionCycleParticipation)
+                .where(
+                    ContributionCycleParticipation.cycle_id == cycle.id,
+                    ContributionCycleParticipation.state == "enrolled",
+                )
+                .order_by(ContributionCycleParticipation.id)
+                .with_for_update()
+            )
+        )
+        if cycle.due_at <= now:
+            cycle.state = "expired"
+            cycle.ended_at = now
+            cycle.version += 1
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="finance.contribution.cycle_expired",
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+                scope_id=program.scope_organization_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={
+                    "purpose": "contribution_cycle",
+                    "state": cycle.state,
+                    "version": cycle.version,
+                },
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_contribution_cycle",
+                resource_id=cycle.id,
+            )
+            for snapshot in snapshots:
+                participation = session.get(
+                    ContributionParticipation, snapshot.participation_id, populate_existing=True
+                )
+                if participation is not None and participation.identity_id is not None:
+                    _notify(
+                        session,
+                        protector,
+                        identity_id=participation.identity_id,
+                        audience=Audience.CLIENT,
+                        notice_kind="finance.contribution.cycle_expired",
+                        cycle=cycle,
+                        program=program,
+                        audit_id=audit.id,
+                    )
+            activated += 1
+            continue
+        enrolled = []
+        for snapshot in snapshots:
+            participation = session.get(
+                ContributionParticipation, snapshot.participation_id, populate_existing=True
+            )
+            if (
+                participation is None
+                or participation.state != "approved"
+                or participation.identity_id is None
+                or not _active_membership(
+                    session,
+                    identity_id=participation.identity_id,
+                    scope_id=program.scope_organization_id,
+                    now=now,
+                )
+            ):
+                snapshot.state = "opted_out"
+                snapshot.version += 1
+                continue
+            enrolled.append((snapshot, participation.identity_id))
+
+        if not enrolled:
+            cycle.state = "cancelled"
+            cycle.ended_at = now
+            action = "finance.contribution.cycle_cancelled"
+        else:
+            cycle.target_minor = sum(snapshot.assigned_minor for snapshot, _ in enrolled)
+            cycle.state = "active"
+            action = "finance.contribution.cycle_started"
+        cycle.version += 1
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action=action,
+            resource_type="finance_contribution_cycle",
+            resource_id=cycle.id,
+            scope_id=program.scope_organization_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "purpose": "contribution_cycle",
+                "state": cycle.state,
+                "version": cycle.version,
+            },
+        )
+        enqueue(
+            session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="finance_contribution_cycle",
+            resource_id=cycle.id,
+        )
+        for _, identity_id in enrolled:
+            _notify(
+                session,
+                protector,
+                identity_id=identity_id,
+                audience=Audience.CLIENT,
+                notice_kind=action,
+                cycle=cycle,
+                program=program,
+                audit_id=audit.id,
+            )
+        activated += 1
+    return activated
+
+
+def run_recurring_cycle_scheduler(
+    engine: Engine, protector: ProofProtector, *, limit: int = 50
+) -> int:
+    """Prepare eligible cycles and activate due, Admin-confirmed cycles."""
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("contribution_recurrence_limit_invalid")
+    processed = 0
+    with Session(engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("contribution_recurrence_clock_unavailable")
+        processed += prepare_recurring_cycles(session, protector=protector, now=now, limit=limit)
+    with Session(engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("contribution_recurrence_clock_unavailable")
+        processed += activate_scheduled_cycles(session, protector=protector, now=now, limit=limit)
+    return processed

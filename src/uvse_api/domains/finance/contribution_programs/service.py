@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
     ContributionEscrowAccount,
     ContributionParticipation,
     ContributionPaymentAllocation,
@@ -140,7 +141,6 @@ def post_contribution_payment(
         or participation.identity_id != payer_identity_id
     ):
         raise PermissionError("contribution_participation_unavailable")
-
     program = session.scalar(
         select(ContributionProgram)
         .where(ContributionProgram.id == participation.program_id)
@@ -187,6 +187,17 @@ def post_contribution_payment(
         or participation.assigned_minor is None
     ):
         raise PermissionError("contribution_participation_unavailable")
+    cycle_participation = session.scalar(
+        select(ContributionCycleParticipation)
+        .where(
+            ContributionCycleParticipation.cycle_id == cycle.id,
+            ContributionCycleParticipation.participation_id == participation.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if cycle_participation is None or cycle_participation.state != "enrolled":
+        raise PermissionError("contribution_cycle_participation_unavailable")
     escrow = session.scalar(
         select(ContributionEscrowAccount)
         .where(
@@ -219,7 +230,7 @@ def post_contribution_payment(
         )
     )
     next_participant_total = int(paid_minor or 0) + amount_minor
-    if next_participant_total > participation.assigned_minor:
+    if next_participant_total > cycle_participation.assigned_minor:
         raise ValueError("contribution_payment_assignment_exceeded")
     if cycle.collected_minor + amount_minor > cycle.target_minor:
         raise ValueError("contribution_cycle_target_exceeded")

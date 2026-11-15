@@ -5384,3 +5384,220 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         json={"decision": "approve"},
     )
     assert denied_decision_replay.status_code == 403
+
+
+def test_recurring_cycle_requires_scoped_admin_schedule_and_allows_member_opt_out(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCycle,
+        ContributionCycleParticipation,
+        ContributionParticipation,
+        ContributionProgram,
+    )
+    from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    admin_token = token_urlsafe(32)
+    member_token = token_urlsafe(32)
+    member_id = uuid4()
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        admin = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        cbo = session.get(Organization, setup.cbo_id)
+        assert admin is not None and cbo is not None and cbo.parent_id is not None
+        assignment = AdminAssignment(
+            user_id=admin.id,
+            organization_id=cbo.id,
+            scope_kind="cbo",
+            role="cbo_admin",
+            state="active",
+            starts_at=now,
+        )
+        session.add(assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=admin.id,
+                token_digest=hashlib.sha256(admin_token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=1,
+                assignment_id=assignment.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        member = Identity(
+            id=member_id,
+            email="recurring-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=cbo.id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        escrow = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=cbo.parent_id,
+        )
+        program = ContributionProgram(
+            owner_type="member",
+            owner_identity_id=member.id,
+            scope_organization_id=cbo.id,
+            initiator_identity_id=member.id,
+            program_type="personal_goal",
+            funding_mode="fixed_total",
+            title="Recurring school fund",
+            beneficiary_type="member",
+            beneficiary_identity_id=member.id,
+            recurrence="weekly",
+            state="active",
+            version=1,
+        )
+        session.add(program)
+        session.flush()
+        previous_cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=1,
+            target_minor=500,
+            collected_minor=500,
+            state="completed",
+            escrow_account_id=escrow.id,
+            starts_at=now - timedelta(days=9),
+            due_at=now - timedelta(days=2),
+            ended_at=now - timedelta(days=2),
+        )
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=2,
+            program_version=1,
+            target_minor=500,
+            state="enrolling",
+            escrow_account_id=escrow.id,
+            starts_at=now + timedelta(days=2),
+            due_at=now + timedelta(days=9),
+        )
+        participation = ContributionParticipation(
+            program_id=program.id,
+            target_type="member",
+            identity_id=member.id,
+            state="approved",
+            assigned_minor=500,
+        )
+        session.add_all((previous_cycle, cycle, participation))
+        session.flush()
+        snapshot = ContributionCycleParticipation(
+            cycle_id=cycle.id,
+            participation_id=participation.id,
+            assigned_minor=500,
+            state="enrolled",
+        )
+        session.add(snapshot)
+        cycle_id = cycle.id
+
+    admin_headers = {"Authorization": f"Bearer {admin_token}", "Idempotency-Key": token_urlsafe(24)}
+    scheduled = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{cycle_id}/schedule",
+        headers=admin_headers,
+        json={},
+    )
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json()["state"] == "scheduled"
+
+    invalid_next_cycle_id = uuid4()
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, cycle_id)
+        assert cycle is not None
+        next_cycle = ContributionCycle(
+            program_id=cycle.program_id,
+            cycle_number=3,
+            program_version=cycle.program_version,
+            target_minor=500,
+            state="enrolling",
+            escrow_account_id=cycle.escrow_account_id,
+            starts_at=now + timedelta(days=9),
+            due_at=now + timedelta(days=16),
+        )
+        session.add(next_cycle)
+        session.flush()
+        invalid_next_cycle_id = next_cycle.id
+    invalid_schedule = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{invalid_next_cycle_id}/schedule",
+        headers={"Authorization": f"Bearer {admin_token}", "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert invalid_schedule.status_code == 409
+    scheduled_replay = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{cycle_id}/schedule",
+        headers=admin_headers,
+        json={},
+    )
+    assert scheduled_replay.status_code == 200
+    assert scheduled_replay.json() == scheduled.json()
+
+    member_headers = {
+        "Authorization": f"Bearer {member_token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    opted_out = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/opt-out",
+        headers=member_headers,
+    )
+    assert opted_out.status_code == 200, opted_out.text
+    assert opted_out.json()["state"] == "cancelled"
+    opt_out_replay = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/opt-out",
+        headers=member_headers,
+    )
+    assert opt_out_replay.status_code == 200
+    assert opt_out_replay.json() == opted_out.json()
+    with Session(pg_engine) as session:
+        persisted = session.get(ContributionCycle, cycle_id)
+        assert persisted is not None and persisted.state == "cancelled"
+        persisted_snapshot = session.scalar(
+            select(ContributionCycleParticipation).where(
+                ContributionCycleParticipation.cycle_id == cycle_id
+            )
+        )
+        assert persisted_snapshot is not None and persisted_snapshot.state == "opted_out"

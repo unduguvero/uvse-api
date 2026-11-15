@@ -62,6 +62,44 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "finance.contribution.program_approved": NotificationCopy(
         "finance", "Contribution approved", "Your contribution is approved and ready in Grow."
     ),
+    "finance.contribution.cycle_prepared": NotificationCopy(
+        "finance",
+        "Recurring contribution cycle review",
+        "A recurring contribution cycle is ready for your review in Grow.",
+        "action_required",
+    ),
+    "finance.contribution.cycle_scheduled": NotificationCopy(
+        "finance",
+        "Next contribution cycle scheduled",
+        "The next cycle is scheduled. Review your participation in Grow before it starts.",
+    ),
+    "finance.contribution.cycle_started": NotificationCopy(
+        "finance",
+        "Contribution cycle started",
+        "A new contribution cycle is open. You can make payments in Grow.",
+    ),
+    "finance.contribution.cycle_cancelled": NotificationCopy(
+        "finance",
+        "Contribution cycle not opened",
+        "No active participants remained for this cycle. Review the program in Grow.",
+        "action_required",
+    ),
+    "finance.contribution.cycle_expired": NotificationCopy(
+        "finance",
+        "Contribution cycle deadline passed",
+        "This contribution cycle has expired. Review extension or closeout options in Grow.",
+        "action_required",
+    ),
+    "finance.contribution.cycle_opt_out_confirmed": NotificationCopy(
+        "finance",
+        "Cycle opt-out confirmed",
+        "You will not be included in this contribution cycle.",
+    ),
+    "finance.contribution.cycle_participant_opted_out": NotificationCopy(
+        "finance",
+        "Recurring cycle participation changed",
+        "A member opted out of the upcoming cycle. Review the updated total in Grow.",
+    ),
     "finance.contribution.extension_requested": NotificationCopy(
         "finance",
         "Deadline extension requested",

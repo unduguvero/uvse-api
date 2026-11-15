@@ -42,6 +42,9 @@ class ContributionProgram(Base):
         ),
         CheckConstraint("currency = 'KES'", name="currency"),
         CheckConstraint(
+            "recurrence IS NULL OR recurrence IN ('weekly','monthly')", name="recurrence"
+        ),
+        CheckConstraint(
             "proposed_target_minor IS NULL OR proposed_target_minor > 0", name="proposed_target"
         ),
         CheckConstraint("version > 0", name="version"),
@@ -109,7 +112,7 @@ class ContributionCycle(Base):
             "collected_minor >= 0 AND collected_minor <= target_minor", name="collected"
         ),
         CheckConstraint(
-            "state IN ('enrolling','active','extension_requested','release_pending','completed','refund_pending','cancelled','expired')",
+            "state IN ('enrolling','scheduled','active','extension_requested','release_pending','completed','refund_pending','cancelled','expired')",
             name="state",
         ),
         UniqueConstraint(
@@ -136,6 +139,35 @@ class ContributionCycle(Base):
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionCycleParticipation(Base):
+    """Immutable per-cycle assignment snapshot with a cycle-scoped opt-out."""
+
+    __tablename__ = "uvse_finance_contribution_cycle_participation"
+    __table_args__ = (
+        UniqueConstraint("cycle_id", "participation_id", name="uq_cycle_participation_member"),
+        CheckConstraint("assigned_minor > 0", name="assigned"),
+        CheckConstraint("state IN ('enrolled','opted_out')", name="state"),
+        CheckConstraint("version > 0", name="version"),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["participation_id"],
+            ["uvse_finance_contribution_participation.id"],
+            ondelete="RESTRICT",
+        ),
+        Index("ix_contribution_cycle_participation_state", "cycle_id", "state"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_id: Mapped[UUID]
+    participation_id: Mapped[UUID]
+    assigned_minor: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(16), default="enrolled", server_default="enrolled")
     version: Mapped[int] = mapped_column(default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
