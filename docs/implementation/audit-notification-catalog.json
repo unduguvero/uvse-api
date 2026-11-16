@@ -1,0 +1,1920 @@
+{
+  "catalog_version": 1,
+  "status": "source_inventory_complete_policy_review_in_progress",
+  "literal_action_count": 76,
+  "literal_call_site_count": 88,
+  "dynamic_call_site_count": 29,
+  "recipient_channel_policy_complete": false,
+  "entries": [
+    {
+      "action": "bootstrap.reserved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/grants/bootstrap.py",
+          "function": "bootstrap_first_admin",
+          "line": 61,
+          "actor_type": "'operator'",
+          "actor_id": "operator_id",
+          "resource_type": "'platform_grant'",
+          "resource_id": "grant.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_identity_foundation.py::test_first_admin_bootstrap_is_pending_attributed_and_permanently_reserved",
+        "tests/test_onboarding_activation.py::test_bootstrap_summary_has_truthful_null_invitation_scope_and_activates_reserved_grant",
+        "tests/test_onboarding_binding.py::test_bootstrap_source_has_exact_grant_and_truthful_absent_scope",
+        "tests/test_onboarding_binding.py::test_source_rechecks_session_or_grant_expiry_after_real_placement_lock"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "compliance.kyc.document_access_denied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/kyc.py",
+          "function": "download",
+          "line": 419,
+          "actor_type": "'user'",
+          "actor_id": "a.user_id",
+          "resource_type": "'kyc_asset'",
+          "resource_id": "asset_id",
+          "scope_id": "None",
+          "outcome": "'denied'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation"
+      ],
+      "recipient_channel_policy": "verified: immutable audit only; no inbox or email notice for attacker-controlled denial"
+    },
+    {
+      "action": "credential.provisioned",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/credentials/service.py",
+          "function": "provision_password",
+          "line": 44,
+          "actor_type": "actor_type",
+          "actor_id": "actor_id",
+          "resource_type": "'identity'",
+          "resource_id": "identity_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email.cancelled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/notifications/delivery/service.py",
+          "function": "cancel_email",
+          "line": 317,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'email_delivery'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email.provider_event",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/notifications/delivery/webhooks.py",
+          "function": "record_resend_event",
+          "line": 123,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'email_delivery'",
+          "resource_id": "delivery.id if delivery else None",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_resend_webhooks.py::test_resend_events_are_correlated_when_delivery_receipt_arrives_later",
+        "tests/test_resend_webhooks.py::test_resend_webhook_event_and_audit_roll_back_together",
+        "tests/test_resend_webhooks.py::test_resend_webhook_replay_is_idempotent_and_payload_is_not_retained"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email.provider_event_correlated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/notifications/delivery/webhooks.py",
+          "function": "correlate_resend_events",
+          "line": 180,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'email_delivery'",
+          "resource_id": "delivery.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_resend_webhooks.py::test_resend_events_are_correlated_when_delivery_receipt_arrives_later"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email.queued",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/notifications/delivery/service.py",
+          "function": "enqueue_email",
+          "line": 96,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'email_delivery'",
+          "resource_id": "delivery_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/domains/notifications/delivery/service.py",
+          "function": "enqueue_notice",
+          "line": 253,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'email_delivery'",
+          "resource_id": "delivery_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_resend_webhooks.py::test_resend_events_are_correlated_when_delivery_receipt_arrives_later"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email_verification.denied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/verification/service.py",
+          "function": "confirm",
+          "line": 188,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'verification_challenge'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'denied'"
+        }
+      ],
+      "test_references": [
+        "tests/test_email_verification.py::test_expired_contact_changed_or_suspended_subject_cannot_verify"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "email_verification.issued",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/verification/service.py",
+          "function": "issue",
+          "line": 102,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'verification_challenge'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.cancelled_unfunded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+          "function": "request_contribution_refunds",
+          "line": 732,
+          "actor_type": "'user'",
+          "actor_id": "actor_id",
+          "resource_type": "'contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.cycle_expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+          "function": "activate_scheduled_cycles",
+          "line": 409,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.cycle_participant_opted_out",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 2625,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.cycle_prepared",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+          "function": "prepare_recurring_cycles",
+          "line": 285,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_contribution_recurrence.py::test_recurring_cycle_is_created_once_with_approved_member_snapshot"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.cycle_scheduled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 2791,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.escrow_reconciled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "reconcile",
+          "line": 2132,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.extension_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "run",
+          "line": 2259,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'contribution_extension_request'",
+          "resource_id": "extension_id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_member_grow_proposal_requires_client_membership_and_admin_approval"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.member.invited",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contributions.py",
+          "function": "invite",
+          "line": 707,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_subscription'",
+          "resource_id": "row.id",
+          "scope_id": "obligation.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.merry_go_round_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
+          "function": "persist",
+          "line": 317,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_merry_go_round_round'",
+          "resource_id": "round_row.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.merry_go_round_paused",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+          "function": "prepare_recurring_cycles",
+          "line": 214,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_program'",
+          "resource_id": "program.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.obligation.cancelled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contributions.py",
+          "function": "cancel",
+          "line": 1225,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_obligation'",
+          "resource_id": "row.id",
+          "scope_id": "row.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.obligation.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contributions.py",
+          "function": "persist",
+          "line": 363,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_obligation'",
+          "resource_id": "obligation_id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.participant_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 1225,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_participation'",
+          "resource_id": "participation.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.participant_invited",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 1037,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_participation'",
+          "resource_id": "participation.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.participant_suggested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 785,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_participation'",
+          "resource_id": "participation.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.participation_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "persist",
+          "line": 681,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_participation'",
+          "resource_id": "participation.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.payment.posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_authorized",
+          "line": 1104,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_payment'",
+          "resource_id": "payment_id",
+          "scope_id": "contribution_obligation.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.payment_posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+          "function": "post_contribution_payment",
+          "line": 245,
+          "actor_type": "'user'",
+          "actor_id": "payer_identity_id",
+          "resource_type": "'contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_contribution_programs_schema.py::test_contribution_payment_posts_once_and_caps_member_assignment"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.payout_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+          "function": "request_contribution_payout",
+          "line": 480,
+          "actor_type": "'user'",
+          "actor_id": "actor_id",
+          "resource_type": "'contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.program_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "run",
+          "line": 1625,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_program'",
+          "resource_id": "program.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.program_proposed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+          "function": "run",
+          "line": 1453,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_contribution_program'",
+          "resource_id": "program.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.refunds_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+          "function": "request_contribution_refunds",
+          "line": 756,
+          "actor_type": "'user'",
+          "actor_id": "actor_id",
+          "resource_type": "'contribution_cycle'",
+          "resource_id": "cycle.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.deposit.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_deposits.py",
+          "function": "create",
+          "line": 291,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.policy.draft.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "create_policy",
+          "line": 1374,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_policy'",
+          "resource_id": "policy_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "create_policy",
+          "line": 1469,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_policy'",
+          "resource_id": "policy_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.policy.published",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "publish_policy",
+          "line": 1586,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_policy'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.quote.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "_quote_command",
+          "line": 804,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_quote'",
+          "resource_id": "quote_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "_quote_allocations_command",
+          "line": 1029,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_quote'",
+          "resource_id": "quote_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_authorized",
+          "line": 1681,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_quote'",
+          "resource_id": "quote_id",
+          "scope_id": "branch_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.quote.invalidated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "_invalidate_quote",
+          "line": 1083,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_quote'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_client_finance_quotes_snapshot_fee_and_source_approval_policy"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_request_expiry.py",
+          "function": "expire_pending_finance_requests",
+          "line": 43,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "_post_internal_transfer",
+          "line": 730,
+          "actor_type": "'user'",
+          "actor_id": "actor_id",
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_member_transfer_quote_and_recipient_directory_are_cbo_scoped"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_authorized",
+          "line": 1726,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_request'",
+          "resource_id": "request_id",
+          "scope_id": "branch_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_event_notifications.py::test_event_notice_is_idempotent_per_recipient_and_shares_source_audit",
+        "tests/test_event_notifications.py::test_event_notice_rolls_back_with_caller_transaction"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.wallet.frozen",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 691,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_wallet'",
+          "resource_id": "source.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.wallet.provisioned",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "read",
+          "line": 255,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "read",
+          "line": 298,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "_quote_command",
+          "line": 632,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "destination.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "_quote_allocations_command",
+          "line": 928,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "destination.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "read",
+          "line": 1319,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": "scope.organization_id",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_authorized",
+          "line": 1638,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "destination.id",
+          "scope_id": "membership.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.dispatch_started",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "dispatch_next_payout",
+          "line": 215,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.late_provider_event",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 709,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.provider_event",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 633,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure' if receipt_conflict else 'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.provider_timeout",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "record_payout_timeout",
+          "line": 965,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.reconciliation_confirmed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 736,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.reconciliation_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 752,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/payment_callbacks.py",
+          "function": "_persist_status_event",
+          "line": 759,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "settle_verified_payout",
+          "line": 853,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.status_query_callback",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/payment_callbacks.py",
+          "function": "_persist_status_event",
+          "line": 639,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure' if normalized_state in {'query_unavailable', 'unknown'} else 'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.status_query_dispatched",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "_record_status_query_acceptance",
+          "line": 473,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.status_query_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_query",
+          "line": 2185,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "body.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.status_query_started",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "dispatch_next_status_query",
+          "line": 330,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.status_query_unavailable",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "_record_status_query_failure",
+          "line": 403,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_payouts.py",
+          "function": "_record_status_query_acceptance",
+          "line": 457,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "group_placement_request.cancelled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "revoke_membership",
+          "line": 808,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'group_placement_request'",
+          "resource_id": "placement_request.id",
+          "scope_id": "placement_request.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/identities/service.py",
+          "function": "create_identity",
+          "line": 48,
+          "actor_type": "actor_type",
+          "actor_id": "actor_id",
+          "resource_type": "'identity'",
+          "resource_id": "identity.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_foundation_effects.py::test_audit_refuses_sensitive_or_unknown_metadata",
+        "tests/test_foundation_migrations.py::test_audit_cannot_be_updated_deleted_or_truncated",
+        "tests/test_foundation_migrations.py::test_outbox_rejects_missing_audit_and_invalid_lifecycle",
+        "tests/test_outbox_email_filter.py::test_email_claim_filter_does_not_lease_other_business_events"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.link.accepted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/identity_links.py",
+          "function": "accept",
+          "line": 371,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'verified_person'",
+          "resource_id": "person_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.link.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/identity_links.py",
+          "function": "create",
+          "line": 165,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'identity_link_request'",
+          "resource_id": "request_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.link.unlink_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/identity_links.py",
+          "function": "create",
+          "line": 506,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'identity_link_request'",
+          "resource_id": "request_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.link.unlinked",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/identity_links.py",
+          "function": "accept",
+          "line": 596,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'verified_person'",
+          "resource_id": "person_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "identity.restricted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/identities/service.py",
+          "function": "restrict_identity_by_operator",
+          "line": 94,
+          "actor_type": "'operator'",
+          "actor_id": "operator_id",
+          "resource_type": "'identity'",
+          "resource_id": "identity.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "invitation.group_placement_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "accept_existing",
+          "line": 1329,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'group_placement_request'",
+          "resource_id": "placement_request.id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_client_invitations_http.py::test_existing_member_group_invite_acceptance_is_idempotent"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "invitation.placement_created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "enroll",
+          "line": 1241,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "placement_type",
+          "resource_id": "row.id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "accept_existing",
+          "line": 1370,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'membership'",
+          "resource_id": "row.id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_onboarding_binding.py::test_actual_migration_backfills_only_one_proved_original_source"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "legal.consent_recorded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/compliance/service.py",
+          "function": "record_consents",
+          "line": 263,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'consent_evidence'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "legal.published",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/compliance/service.py",
+          "function": "publish_document",
+          "line": 156,
+          "actor_type": "'operator'",
+          "actor_id": "operator_id",
+          "resource_type": "'legal_document'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "login.denied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/authentication_workflow.py",
+          "function": "denied",
+          "line": 38,
+          "actor_type": "'system'",
+          "actor_id": "None",
+          "resource_type": "'login_request'",
+          "resource_id": "self.request_id",
+          "scope_id": null,
+          "outcome": "'denied'"
+        }
+      ],
+      "test_references": [
+        "tests/test_returning_login_http.py::test_denied_login_is_generic_redacted_and_commits_peer_first_budgets"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "onboarding.completed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/onboarding/activation.py",
+          "function": "confirm",
+          "line": 406,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'identity'",
+          "resource_id": "actor.user_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_onboarding_activation.py::test_parallel_confirmation_activates_once_without_replaying_bearer"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "onboarding.placement_activated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "activate",
+          "line": 1604,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "placement_type",
+          "resource_id": "row.id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "onboarding.platform_grant_activated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/onboarding/activation.py",
+          "function": "_activate_source",
+          "line": 288,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'platform_grant'",
+          "resource_id": "grant.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "profile.saved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/profiles/service.py",
+          "function": "save_profile",
+          "line": 103,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'profile'",
+          "resource_id": "actor.user_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_profiles.py::test_parallel_profile_creates_have_one_revision_and_effect",
+        "tests/test_profiles.py::test_profile_exact_retry_has_one_effect_and_late_failure_rolls_back"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/sessions/service.py",
+          "function": "issue_onboarding_session",
+          "line": 146,
+          "actor_type": "'user'",
+          "actor_id": "user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.initial_issued",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/sessions/initial.py",
+          "function": "issue",
+          "line": 265,
+          "actor_type": "'user'",
+          "actor_id": "receipt.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_refresh_http.py::test_initial_proof_mutation_during_mandatory_effect_rolls_entire_activation_back"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.logged_out_all",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/sessions/management.py",
+          "function": "logout_all",
+          "line": 288,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'identity'",
+          "resource_id": "actor.user_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_session_management.py::test_logout_all_crosses_audiences_purposes_once_preserves_other_identity_and_lineage",
+        "tests/test_session_management.py::test_logout_all_final_effect_cannot_change_original_source_except_intended_transition",
+        "tests/test_session_management_concurrency.py::test_real_logout_all_effect_crosses_original_deadline_and_caught_denial_leaves_no_partial_writes",
+        "tests/test_session_management_http.py::test_logout_all_increments_once_and_retired_bearer_cannot_repeat"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.revoked",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/sessions/service.py",
+          "function": "revoke_own_session",
+          "line": 272,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'session'",
+          "resource_id": "target.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_session_management.py::test_historical_revoked_target_with_unmarked_family_closes_once_without_deleting_lineage"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.signed_in",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/authentication/workspaces.py",
+          "function": "issue",
+          "line": 345,
+          "actor_type": "'user'",
+          "actor_id": "proof.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_returning_login.py::test_mandatory_signin_effect_failure_rolls_back_consumption_and_bearer_even_if_caught",
+        "tests/test_signup_http.py::test_notification_inbox_isolated_by_identity_and_audience"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.workspace_switch_denied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/workspace_switch.py",
+          "function": "_denied",
+          "line": 162,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'session'",
+          "resource_id": "actor.session_id",
+          "scope_id": null,
+          "outcome": "'denied'"
+        }
+      ],
+      "test_references": [
+        "tests/test_returning_login_http.py::test_workspace_switch_rejects_cross_audience_and_foreign_contexts"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "sessions.workspace_switched",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/workspace_switch.py",
+          "function": "switch",
+          "line": 259,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    }
+  ],
+  "dynamic_call_sites": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+      "function": "persist",
+      "line": 881,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_contribution_participation'",
+      "resource_id": "participation.id",
+      "scope_id": "scope.organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.contribution.participation_invitation_accepted' if body.decision == 'accept' else 'finance.contribution.participation_invitation_declined'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
+      "function": "run",
+      "line": 2432,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'contribution_extension_request'",
+      "resource_id": "extension.id",
+      "scope_id": "scope.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+      "function": "activate_scheduled_cycles",
+      "line": 488,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_contribution_cycle'",
+      "resource_id": "cycle.id",
+      "scope_id": "program.scope_organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_contribution_reminders.py",
+      "function": "dispatch_contribution_reminders",
+      "line": 184,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_contribution_subscription'",
+      "resource_id": "subscription.id",
+      "scope_id": "obligation.organization_id",
+      "outcome": "'success'",
+      "action_expression": "notice_kind"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_contributions.py",
+      "function": "_write_subscription_audit",
+      "line": 618,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "'finance_contribution_subscription'",
+      "resource_id": "subscription.id",
+      "scope_id": "organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_deposits.py",
+      "function": "_transition_after_dispatch",
+      "line": 158,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_deposit'",
+      "resource_id": "row.id",
+      "scope_id": null,
+      "outcome": "outcome",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
+      "function": "persist",
+      "line": 756,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_contribution_program'",
+      "resource_id": "program.id",
+      "scope_id": "scope.organization_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.contribution.merry_go_round_{verb}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_payouts.py",
+      "function": "_failure_transition",
+      "line": 110,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.source_organization_id",
+      "outcome": "'success' if ambiguous else 'failure'",
+      "action_expression": "'finance.withdrawal.reconciliation_required' if ambiguous else 'finance.withdrawal.failed'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_requests.py",
+      "function": "_expire_pending_requests",
+      "line": 432,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.source_organization_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.{operation_label}.expired'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_requests.py",
+      "function": "create_authorized",
+      "line": 968,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_request'",
+      "resource_id": "request_id",
+      "scope_id": "source_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_requests.py",
+      "function": "decide",
+      "line": 2300,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.source_organization_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.{operation_label}.expired'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_requests.py",
+      "function": "decide",
+      "line": 2359,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.source_organization_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.{operation_label}.{decision}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_requests.py",
+      "function": "cancel",
+      "line": 2567,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.source_organization_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.{operation_label}.cancelled'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/identity_links.py",
+      "function": "decline",
+      "line": 441,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'identity_link_request'",
+      "resource_id": "row.id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "'identity.link.unlink_declined' if row.kind == 'unlink' else 'identity.link.declined'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/payment_callbacks.py",
+      "function": "persist",
+      "line": 437,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_deposit'",
+      "resource_id": "intent.id",
+      "scope_id": null,
+      "outcome": "outcome",
+      "action_expression": "audit_action"
+    },
+    {
+      "source": "src/uvse_api/domains/compliance/kyc/service.py",
+      "function": "_record",
+      "line": 205,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",
+      "resource_id": "asset_id or case.user_id",
+      "scope_id": "case.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+      "function": "approve_contribution_payout",
+      "line": 614,
+      "actor_type": "'user'",
+      "actor_id": "approver_id",
+      "resource_type": "'contribution_cycle'",
+      "resource_id": "cycle.id",
+      "scope_id": "scope_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.contribution.payout_posted' if complete else 'finance.contribution.payout_approved'"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
+      "function": "approve_contribution_refund",
+      "line": 905,
+      "actor_type": "'user'",
+      "actor_id": "approver_id",
+      "resource_type": "'contribution_cycle'",
+      "resource_id": "cycle.id",
+      "scope_id": "program.scope_organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.contribution.refund_posted' if complete else 'finance.contribution.refund_approved'"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/authentication/service.py",
+      "function": "_effects",
+      "line": 64,
+      "actor_type": "'user'",
+      "actor_id": "row.user_id",
+      "resource_type": "'login_challenge'",
+      "resource_id": "row.id",
+      "scope_id": null,
+      "outcome": "'success' if success else 'denied'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/invitations/service.py",
+      "function": "_effects",
+      "line": 468,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "'invitation'",
+      "resource_id": "row.id",
+      "scope_id": "row.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/mfa/service.py",
+      "function": "_effects",
+      "line": 181,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'mfa_factor'",
+      "resource_id": "resource_id",
+      "scope_id": null,
+      "outcome": "'success' if success else 'denied'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/onboarding/completion_recovery.py",
+      "function": "_effects",
+      "line": 196,
+      "actor_type": "'user'",
+      "actor_id": "user_id",
+      "resource_type": "'completion_recovery'",
+      "resource_id": "resource_id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/recovery/service.py",
+      "function": "_record",
+      "line": 138,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "'factor_recovery_case'",
+      "resource_id": "case.id",
+      "scope_id": "case.organization_id",
+      "outcome": "outcome",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/sessions/refresh.py",
+      "function": "_event",
+      "line": 91,
+      "actor_type": "'user'",
+      "actor_id": "record.user_id",
+      "resource_type": "'refresh_family'",
+      "resource_id": "family.id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/verification/service.py",
+      "function": "confirm",
+      "line": 222,
+      "actor_type": "'user'",
+      "actor_id": "user_id",
+      "resource_type": "'verification_challenge'",
+      "resource_id": "row.id",
+      "scope_id": null,
+      "outcome": "'success' if valid else 'denied'",
+      "action_expression": "'email_verification.confirmed' if valid else 'email_verification.denied'"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/wallet_pin/service.py",
+      "function": "_effects",
+      "line": 147,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'wallet_pin'",
+      "resource_id": "actor.user_id",
+      "scope_id": null,
+      "outcome": "'success' if success else 'denied'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/notifications/delivery/worker.py",
+      "function": "_evidence",
+      "line": 138,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'email_delivery'",
+      "resource_id": "row.id",
+      "scope_id": null,
+      "outcome": "'success' if outcome == 'success' else 'failure'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/organizations/service.py",
+      "function": "_effects",
+      "line": 365,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "resource_type",
+      "resource_id": "resource_id",
+      "scope_id": "scope_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/organizations/service.py",
+      "function": "decide_group_placement_request",
+      "line": 1149,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'group_placement_request'",
+      "resource_id": "row.id",
+      "scope_id": "row.group_id",
+      "outcome": "'success'",
+      "action_expression": "action_name"
+    }
+  ]
+}
