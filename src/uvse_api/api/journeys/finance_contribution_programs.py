@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -600,7 +600,13 @@ def list_client_contribution_invitations(
                         ContributionParticipation.identity_id == actor.user_id,
                         ContributionParticipation.state == "invited",
                         ContributionProgram.scope_organization_id.in_(visible_scopes),
-                        ContributionProgram.state == "active",
+                        or_(
+                            ContributionProgram.state == "active",
+                            and_(
+                                ContributionProgram.program_type == "merry_go_round",
+                                ContributionProgram.state == "proposed",
+                            ),
+                        ),
                     )
                     .order_by(ContributionParticipation.created_at.desc())
                     .limit(limit)
@@ -736,9 +742,13 @@ def suggest_client_participant(
                 .where(ContributionProgram.id == program_id)
                 .with_for_update()
             )
-            if program is None or program.state != "active":
+            if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program)
+            if program.program_type == "merry_go_round":
+                if program.state != "proposed":
+                    raise JourneyError("merry_go_round_roster_locked", 409)
+            elif program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
             identity_id = _identity_for_member_scope(
                 workflow, body.membership_id, program.scope_organization_id
             )
@@ -835,15 +845,15 @@ def respond_to_participation_invitation(
                 .where(ContributionProgram.id == program_id)
                 .with_for_update()
             )
-            if (
-                program is None
-                or program.state != "active"
-                or not _member_belongs_to_scope(
-                    workflow, actor.user_id, program.scope_organization_id
-                )
+            if program is None or not _member_belongs_to_scope(
+                workflow, actor.user_id, program.scope_organization_id
             ):
                 raise JourneyError("contribution_program_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program)
+            if program.program_type == "merry_go_round":
+                if program.state != "proposed":
+                    raise JourneyError("merry_go_round_roster_locked", 409)
+            elif program.state != "active":
+                raise JourneyError("contribution_program_unavailable", 404)
 
             def persist() -> ParticipationView:
                 participation = session.scalar(
@@ -984,10 +994,14 @@ def invite_admin_contribution_participant(
                 .where(ContributionProgram.id == program_id)
                 .with_for_update()
             )
-            if program is None or program.state != "active":
+            if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            if program.program_type == "merry_go_round":
+                if program.state != "proposed":
+                    raise JourneyError("merry_go_round_roster_locked", 409)
+            elif program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
-            _reject_generic_merry_go_round_transition(program)
             identity_id = _identity_for_member_scope(workflow, membership_id, scope.organization_id)
             if identity_id is None:
                 raise JourneyError("contribution_invitee_unavailable", 404)
@@ -1280,6 +1294,10 @@ def list_client_programs(
                     .where(
                         ContributionProgram.scope_organization_id.in_(visible_scopes),
                         (ContributionProgram.state == "active")
+                        | (
+                            (ContributionProgram.program_type == "merry_go_round")
+                            & (ContributionProgram.state == "proposed")
+                        )
                         | (ContributionProgram.initiator_identity_id == actor.user_id),
                     )
                     .order_by(ContributionProgram.created_at.desc(), ContributionProgram.id)

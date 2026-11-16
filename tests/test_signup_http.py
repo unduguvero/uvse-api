@@ -5800,15 +5800,6 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
             ),
             uuid4(),
         )
-    join_request = setup.client.post(
-        f"/api/v1/client/grow/contribution-programs/{proposed.json()['program_id']}/participation/request",
-        headers={
-            "Authorization": f"Bearer {joiner_token}",
-            "Idempotency-Key": token_urlsafe(24),
-        },
-    )
-    assert join_request.status_code == 201, join_request.text
-    assert join_request.json()["state"] == "requested"
     group_admin, _ = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -5816,6 +5807,31 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         kind="group",
         email="mgr-group-leader@example.com",
     )
+    invitation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/participants/{joiner_membership_id}/invite",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert invitation.status_code == 201, invitation.text
+    assert invitation.json()["state"] == "invited"
+    listed_invitation = setup.client.get(
+        "/api/v1/client/grow/contribution-invitations",
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert listed_invitation.status_code == 200, listed_invitation.text
+    assert (
+        listed_invitation.json()["items"][0]["participation_id"]
+        == invitation.json()["participation_id"]
+    )
+    join_request = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{proposed.json()['program_id']}/participation/respond",
+        headers={
+            "Authorization": f"Bearer {joiner_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={"decision": "accept"},
+    )
+    assert join_request.status_code == 200, join_request.text
+    assert join_request.json()["state"] == "accepted"
 
     approval_key = token_urlsafe(24)
     approval_body = {
@@ -5836,6 +5852,31 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert approval.json()["recipient_membership_id"] == str(executive_membership_id)
     assert approval.json()["cycle_target_minor"] == "100000"
     assert approval.json()["state"] == "collecting"
+    client_round_status = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{proposed.json()['program_id']}",
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert client_round_status.status_code == 200, client_round_status.text
+    assert client_round_status.json()["round_state"] == "collecting"
+    assert client_round_status.json()["recipient_membership_id"] == str(executive_membership_id)
+    admin_round_status = setup.client.get(
+        f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}",
+        headers=group_admin,
+    )
+    assert admin_round_status.status_code == 200, admin_round_status.text
+    assert len(admin_round_status.json()["participants"]) == 2
+    cbo_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="mgr-parent-cbo-admin@example.com",
+    )
+    denied_parent_scope = setup.client.get(
+        f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}",
+        headers=cbo_admin,
+    )
+    assert denied_parent_scope.status_code == 403, denied_parent_scope.text
     approval_replay = setup.client.post(
         f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}/approve",
         headers={**group_admin, "Idempotency-Key": approval_key},
@@ -5855,6 +5896,13 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         },
     )
     assert partial_payment.status_code == 201, partial_payment.text
+    participant_status = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{proposed.json()['program_id']}",
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert participant_status.status_code == 200, participant_status.text
+    assert participant_status.json()["paid_minor"] == "49999"
+    assert participant_status.json()["remaining_minor"] == "1"
     early_payout = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{approval.json()['cycle_id']}/payout",
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
@@ -5947,7 +5995,7 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
     )
     assert generic_invite.status_code == 409, generic_invite.text
-    assert generic_invite.json()["error"]["code"] == "merry_go_round_specialized_flow_required"
+    assert generic_invite.json()["error"]["code"] == "merry_go_round_roster_locked"
     generic_opt_out = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{approval.json()['cycle_id']}/opt-out",
         headers={
