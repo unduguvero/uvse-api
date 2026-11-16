@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
-from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
+from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.compliance.contracts import get_kyc_snapshot
 from uvse_api.domains.compliance.kyc.contracts import KycDocumentType, KycStatus
 from uvse_api.domains.compliance.kyc.service import KycService
@@ -408,9 +409,26 @@ def download_kyc(audience: Audience, asset_id: UUID, request: Request) -> Respon
         w.budget("kyc_download", str(a.user_id), limit=60)
 
         def download() -> Response:
-            document = w.kyc(private_bytes=True).download(
-                a, asset_id=asset_id, request_id=w.request_id
-            )
+            try:
+                document = w.kyc(private_bytes=True).download(
+                    a, asset_id=asset_id, request_id=w.request_id
+                )
+            except PermissionError:
+                # Commit a metadata-only security record while preserving the
+                # same denial response for missing and out-of-scope assets.
+                append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=a.user_id,
+                    action="compliance.kyc.document_access_denied",
+                    resource_type="kyc_asset",
+                    resource_id=asset_id,
+                    scope_id=None,
+                    request_id=w.request_id,
+                    outcome="denied",
+                    details={"reason_code": "access_denied"},
+                )
+                return error_response(request, JourneyError("access_denied", 403))
             return Response(
                 document.content,
                 media_type=document.media_type,

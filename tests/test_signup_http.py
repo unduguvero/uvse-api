@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys import application, security, transport
 from uvse_api.core.config import Settings
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
 from uvse_api.domains.finance.contributions.models import (
@@ -1381,10 +1382,15 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
     assert (
         setup.client.get("/api/v1/auth/session?audience=client", headers=member).status_code == 200
     )
-    assert (
-        setup.client.get("/api/v1/kyc/client/documents/" + asset_id, headers=member).status_code
-        == 403
+    member_denial = setup.client.get("/api/v1/kyc/client/documents/" + asset_id, headers=member)
+    assert member_denial.status_code == 403
+    assert member_denial.json()["error"]["code"] == "access_denied"
+    missing_asset_id = str(uuid4())
+    missing_asset = setup.client.get(
+        "/api/v1/kyc/client/documents/" + missing_asset_id, headers=member
     )
+    assert missing_asset.status_code == 403
+    assert missing_asset.json()["error"]["code"] == member_denial.json()["error"]["code"]
     leader, _ = kyc_reviewer(
         pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
     )
@@ -1411,10 +1417,9 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
             setup.client.get("/api/v1/auth/session?audience=admin", headers=actor).status_code
             == 200
         )
-        assert (
-            setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=actor).status_code
-            == 403
-        )
+        denied_document = setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=actor)
+        assert denied_document.status_code == 403
+        assert denied_document.json()["error"]["code"] == "access_denied"
         assert setup.client.get("/api/v1/admin/kyc/" + subject_id, headers=actor).status_code == 403
         assert (
             setup.client.get(
@@ -1465,10 +1470,35 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
         row.state = "revoked"
         row.revoked_at = clock
         row.version += 1
-    assert (
-        setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed).status_code
-        == 403
-    )
+    revoked_denial = setup.client.get("/api/v1/kyc/admin/documents/" + asset_id, headers=allowed)
+    assert revoked_denial.status_code == 403
+    assert revoked_denial.json()["error"]["code"] == "access_denied"
+    with Session(pg_engine) as session:
+        denied_reads = list(
+            session.scalars(
+                select(AuditRecord).where(
+                    AuditRecord.action == "compliance.kyc.document_access_denied",
+                    AuditRecord.resource_type == "kyc_asset",
+                    AuditRecord.resource_id == UUID(asset_id),
+                )
+            )
+        )
+        assert len(denied_reads) == 4
+        assert {record.outcome for record in denied_reads} == {"denied"}
+        assert all(
+            record.actor_type == "user" and record.actor_id is not None for record in denied_reads
+        )
+        assert all(record.scope_id is None for record in denied_reads)
+        assert all(record.details == {"reason_code": "access_denied"} for record in denied_reads)
+        missing_asset_audit = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.action == "compliance.kyc.document_access_denied",
+                AuditRecord.resource_type == "kyc_asset",
+                AuditRecord.resource_id == UUID(missing_asset_id),
+            )
+        ).one()
+        assert missing_asset_audit.actor_type == "user"
+        assert missing_asset_audit.scope_id is None
 
 
 def test_scoped_audit_reader_returns_only_safe_exact_scope_records(
