@@ -51,6 +51,20 @@ class StatusQueryAcceptance:
     conversation_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class ReversalInstruction:
+    reversal_id: str
+    original_transaction_id: str
+    amount_minor: int
+    callback_token: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReversalAcceptance:
+    originator_conversation_id: str
+    conversation_id: str
+
+
 class PayoutProvider(Protocol):
     provider_key: str
 
@@ -61,6 +75,12 @@ class StatusQueryProvider(Protocol):
     provider_key: str
 
     def query_status(self, instruction: StatusQueryInstruction) -> StatusQueryAcceptance: ...
+
+
+class ReversalProvider(Protocol):
+    provider_key: str
+
+    def initiate_reversal(self, instruction: ReversalInstruction) -> ReversalAcceptance: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +456,52 @@ class DarajaB2CPayoutProvider:
             raise ProviderOperationError("provider_ambiguous") from None
         acceptance = self.parse_acceptance(response)
         return StatusQueryAcceptance(
+            originator_conversation_id=acceptance.originator_conversation_id,
+            conversation_id=acceptance.conversation_id,
+        )
+
+    def initiate_reversal(self, instruction: ReversalInstruction) -> ReversalAcceptance:
+        if (
+            not _is_uuid(instruction.reversal_id)
+            or not _valid_provider_identifier(instruction.original_transaction_id)
+            or type(instruction.amount_minor) is not int
+            or not 100 <= instruction.amount_minor <= self.config.maximum_amount_minor
+            or instruction.amount_minor % 100 != 0
+            or not instruction.callback_token.isascii()
+            or not 43 <= len(instruction.callback_token) <= 128
+        ):
+            raise ProviderOperationError("provider_rejected")
+        token = self._access_token()
+        callback = (
+            f"{self.config.callback_base_url.rstrip('/')}/api/v1/integrations/payments/"
+            f"mpesa/reversal/callback/{instruction.callback_token}"
+        )
+        body: dict[str, object] = {
+            "Initiator": self.config.initiator_name,
+            "SecurityCredential": self.config.security_credential.get_secret_value(),
+            "CommandID": "TransactionReversal",
+            "TransactionID": instruction.original_transaction_id,
+            "Amount": instruction.amount_minor // 100,
+            "ReceiverParty": self.config.business_shortcode,
+            "RecieverIdentifierType": "4",
+            "ResultURL": f"{callback}/result",
+            "QueueTimeOutURL": f"{callback}/timeout",
+            "Remarks": "Undugu withdrawal reversal",
+            "Occasion": instruction.reversal_id,
+        }
+        try:
+            response = self._transport(
+                f"{self.config.base_url}/mpesa/reversal/v1/request",
+                "POST",
+                {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                body,
+            )
+        except ProviderOperationError:
+            raise
+        except Exception:
+            raise ProviderOperationError("provider_ambiguous") from None
+        acceptance = self.parse_acceptance(response)
+        return ReversalAcceptance(
             originator_conversation_id=acceptance.originator_conversation_id,
             conversation_id=acceptance.conversation_id,
         )

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run contribution cycle and reminder workers once per minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=10s
+Persistent=true
+Unit=uvse-contribution-workers.service
+
+[Install]
+WantedBy=timers.target

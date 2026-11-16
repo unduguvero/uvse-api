@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 77,
-  "literal_call_site_count": 89,
-  "dynamic_call_site_count": 30,
+  "literal_action_count": 82,
+  "literal_call_site_count": 95,
+  "dynamic_call_site_count": 32,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -514,7 +514,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1104,
+          "line": 1105,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -711,7 +711,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1681,
+          "line": 1682,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -767,7 +767,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 730,
+          "line": 731,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -787,7 +787,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1726,
+          "line": 1727,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -870,7 +870,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1319,
+          "line": 1320,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -881,7 +881,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1638,
+          "line": 1639,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1000,7 +1000,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 759,
+          "line": 840,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1011,6 +1011,106 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal.reversal.dispatch_started",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "dispatch_next_reversal",
+          "line": 500,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: owning Client receives in-app and queued email notice atomically with the one-shot dispatch claim"
+    },
+    {
+      "action": "finance.withdrawal.reversal.provider_event",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "record_reversal_callback",
+          "line": 618,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: audit-only for a late duplicate callback; normal callbacks use settled, failed or reconciliation actions and targeted owner notices"
+    },
+    {
+      "action": "finance.withdrawal.reversal.reconciliation_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "_record_dispatch_acceptance",
+          "line": 407,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: owning Client receives in-app and queued email notice after the correlated callback outcome"
+    },
+    {
+      "action": "finance.withdrawal.reversal.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "create",
+          "line": 285,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "reversal_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: owning Client receives in-app and queued email notice atomically with the audit and one-shot intent"
+    },
+    {
+      "action": "finance.withdrawal.reversal.settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "record_reversal_callback",
+          "line": 681,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: owner-only in-app and queued email notice; callback correlation and compensating journal commit atomically"
     },
     {
       "action": "finance.withdrawal.settled",
@@ -1036,7 +1136,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 639,
+          "line": 720,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1072,7 +1172,18 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2185,
+          "line": 2170,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "None",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "create_query",
+          "line": 2314,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1081,8 +1192,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_signup_http.py::test_group_transfer_request_holds_funds_and_group_leader_posts_once"
+      ],
+      "recipient_channel_policy": "verified: requester-only API response and immutable audit; recent TOTP is required; status outcomes use the payout owner's existing settlement/failure notices"
     },
     {
       "action": "finance.withdrawal.status_query_started",
@@ -1699,7 +1812,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "_expire_pending_requests",
-      "line": 432,
+      "line": 433,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -1711,7 +1824,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "create_authorized",
-      "line": 968,
+      "line": 969,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1723,7 +1836,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2300,
+      "line": 2429,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1735,7 +1848,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2359,
+      "line": 2488,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1747,7 +1860,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "cancel",
-      "line": 2567,
+      "line": 2696,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1755,6 +1868,30 @@
       "scope_id": "row.source_organization_id",
       "outcome": "'success'",
       "action_expression": "f'finance.{operation_label}.cancelled'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_reversals.py",
+      "function": "_record_dispatch_failure",
+      "line": 357,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_payout_reversal'",
+      "resource_id": "intent.id",
+      "scope_id": null,
+      "outcome": "'failure'",
+      "action_expression": "'finance.withdrawal.reversal.failed' if state == 'failed' else 'finance.withdrawal.reversal.reconciliation_required'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_reversals.py",
+      "function": "record_reversal_callback",
+      "line": 761,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_payout_reversal'",
+      "resource_id": "intent.id",
+      "scope_id": null,
+      "outcome": "'failure'",
+      "action_expression": "'finance.withdrawal.reversal.failed' if next_state == 'failed' else 'finance.withdrawal.reversal.reconciliation_required'"
     },
     {
       "source": "src/uvse_api/api/journeys/identity_links.py",
@@ -1771,7 +1908,7 @@
     {
       "source": "src/uvse_api/api/journeys/payment_callbacks.py",
       "function": "persist",
-      "line": 437,
+      "line": 518,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",

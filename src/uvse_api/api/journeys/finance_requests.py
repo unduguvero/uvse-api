@@ -82,6 +82,7 @@ router = APIRouter(
 )
 RequestKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 FINANCE_REQUEST_TTL = timedelta(hours=24)
+FINANCE_STATUS_QUERY_MINIMUM_AGE = timedelta(minutes=2)
 
 
 class FinanceRequestCreate(Contract):
@@ -2081,6 +2082,134 @@ def list_admin_finance_reconciliation(
             return FinanceReconciliationPage(items=items)
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/client/finance/withdrawals/{request_id}/status-query",
+    response_model=FinanceStatusQueryView,
+    status_code=202,
+)
+def request_client_finance_status_query(
+    request_id: UUID,
+    request: Request,
+    response: Response,
+    key: RequestKey,
+) -> FinanceStatusQueryView | JSONResponse:
+    """Let a member reconcile only their own delayed personal-wallet withdrawal."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceStatusQueryView | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_reconciliation_query", str(actor.user_id), limit=3)
+        if not workflow.mfa.require_recent(actor):
+            raise JourneyError("mfa_recent_proof_required", 403)
+
+        def create_query() -> FinanceStatusQueryView:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            row = session.scalar(
+                select(FinanceRequest)
+                .where(
+                    FinanceRequest.id == request_id,
+                    FinanceRequest.requester_id == actor.user_id,
+                    FinanceRequest.requester_audience == Audience.CLIENT.value,
+                    FinanceRequest.operation == "withdrawal",
+                    FinanceRequest.source_organization_id.is_(None),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if row is None:
+                raise JourneyError("finance_request_unavailable", 404)
+            intent = session.scalar(
+                select(FinancePayoutIntent)
+                .where(FinancePayoutIntent.request_id == row.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                intent is None
+                or intent.state not in {"processing", "needs_reconciliation"}
+                or row.state not in {"processing", "needs_reconciliation"}
+                or intent.originator_conversation_id is None
+            ):
+                raise JourneyError("finance_status_query_unavailable", 409)
+            if intent.state == "processing" and (
+                intent.dispatch_started_at is None
+                or now - intent.dispatch_started_at < FINANCE_STATUS_QUERY_MINIMUM_AGE
+            ):
+                raise JourneyError("finance_status_query_not_due", 409)
+            active = session.scalar(
+                select(FinanceStatusQuery).where(
+                    FinanceStatusQuery.payout_intent_id == intent.id,
+                    FinanceStatusQuery.state.in_(("queued", "dispatching", "processing")),
+                )
+            )
+            if active is not None:
+                return FinanceStatusQueryView(
+                    query_id=active.id,
+                    request_id=row.id,
+                    state=cast(
+                        Literal[
+                            "queued",
+                            "dispatching",
+                            "processing",
+                            "result_received",
+                            "needs_reconciliation",
+                            "failed",
+                        ],
+                        active.state,
+                    ),
+                    created_at=active.created_at,
+                )
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.withdrawal.status_query_requested",
+                resource_type="finance_request",
+                resource_id=row.id,
+                scope_id=None,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"purpose": "mpesa_withdrawal_status_query", "state": "queued"},
+            )
+            query = FinanceStatusQuery(
+                payout_intent_id=intent.id,
+                initiated_by=actor.user_id,
+                original_conversation_id=intent.originator_conversation_id,
+                state="queued",
+                dispatch_attempts=0,
+                requested_audit_id=audit.id,
+                created_at=now,
+                revision=1,
+            )
+            session.add(query)
+            session.flush()
+            return FinanceStatusQueryView(
+                query_id=query.id,
+                request_id=row.id,
+                state="queued",
+                created_at=query.created_at,
+            )
+
+        try:
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="finance.withdrawal.status_query.request",
+                key=key,
+                payload={"request_id": str(request_id)},
+                command=lambda current: StoredResult(202, create_query().model_dump(mode="json")),
+            )
+        except IdempotencyConflict:
+            raise JourneyError("idempotency_payload_conflict", 409) from None
+        return FinanceStatusQueryView.model_validate(stored.body)
 
     return execute(request, run)
 

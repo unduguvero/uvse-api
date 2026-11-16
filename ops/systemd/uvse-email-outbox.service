@@ -1,0 +1,27 @@
+[Unit]
+Description=Dispatch queued UVSE notification email through Resend
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=uvse-api
+Group=uvse-api
+WorkingDirectory=/srv/uvse/uvse-api
+EnvironmentFile=/etc/uvse/uvse-api.env
+ExecStart=/srv/uvse/uvse-api/.venv/bin/uvse-dispatch-email --provider resend --limit 100 --lease-seconds 60 --max-attempts 5
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

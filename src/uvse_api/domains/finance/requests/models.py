@@ -216,6 +216,114 @@ class FinancePayoutIntent(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
 
+class FinancePayoutReversalIntent(Base):
+    """One full, member-requested reversal of a settled Daraja B2C payout."""
+
+    __tablename__ = "uvse_finance_payout_reversal_intent"
+    __table_args__ = (
+        CheckConstraint("provider_key = 'mpesa_daraja_b2c'", name="provider"),
+        CheckConstraint(
+            "currency = 'KES' AND amount_minor > 0 AND platform_fee_minor >= 0 "
+            "AND total_debit_minor = amount_minor + platform_fee_minor",
+            name="amounts",
+        ),
+        CheckConstraint(
+            "state IN ('ready','dispatching','processing','needs_reconciliation','settled','failed')",
+            name="state",
+        ),
+        CheckConstraint("dispatch_attempts BETWEEN 0 AND 1", name="dispatch_attempts"),
+        CheckConstraint(
+            "(state = 'ready' AND dispatch_attempts = 0 AND dispatch_started_at IS NULL) OR "
+            "(state IN ('dispatching','processing','needs_reconciliation','settled','failed') "
+            "AND dispatch_attempts = 1 AND dispatch_started_at IS NOT NULL)",
+            name="dispatch_state",
+        ),
+        CheckConstraint(
+            "(state = 'settled' AND settled_at IS NOT NULL AND settled_audit_id IS NOT NULL "
+            "AND journal_batch_id IS NOT NULL) OR "
+            "(state <> 'settled' AND settled_at IS NULL AND journal_batch_id IS NULL)",
+            name="settlement",
+        ),
+        CheckConstraint("length(callback_token_digest) = 64", name="callback_token_digest"),
+        UniqueConstraint("request_id", name="uq_finance_payout_reversal_request"),
+        UniqueConstraint("payout_intent_id", name="uq_finance_payout_reversal_payout"),
+        UniqueConstraint(
+            "provider_key", "provider_receipt_id", name="uq_finance_payout_reversal_receipt"
+        ),
+        UniqueConstraint("callback_token_digest", name="uq_finance_payout_reversal_callback"),
+        Index("ix_finance_payout_reversal_state", "state", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    request_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_request.id", ondelete="RESTRICT")
+    )
+    payout_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_intent.id", ondelete="RESTRICT")
+    )
+    member_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
+    source_wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    provider_key: Mapped[str] = mapped_column(String(32), default="mpesa_daraja_b2c")
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    platform_fee_minor: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    total_debit_minor: Mapped[int] = mapped_column(BigInteger)
+    callback_token_ciphertext: Mapped[str] = mapped_column(String(2048))
+    callback_token_digest: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(32), default="ready", server_default="ready")
+    dispatch_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    originator_conversation_id: Mapped[str | None] = mapped_column(String(80))
+    conversation_id: Mapped[str | None] = mapped_column(String(80))
+    provider_receipt_id: Mapped[str | None] = mapped_column(String(40))
+    failure_code: Mapped[str | None] = mapped_column(String(40))
+    created_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    settled_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+
+
+class FinancePayoutReversalEvent(Base):
+    """Digest-only callback history for a payout reversal."""
+
+    __tablename__ = "uvse_finance_payout_reversal_event"
+    __table_args__ = (
+        CheckConstraint("provider_key = 'mpesa_daraja_b2c'", name="provider"),
+        CheckConstraint("event_kind IN ('result','timeout')", name="event_kind"),
+        CheckConstraint("length(event_digest) = 64", name="event_digest"),
+        CheckConstraint("length(body_digest) = 64", name="body_digest"),
+        UniqueConstraint("event_digest", name="uq_finance_payout_reversal_event_digest"),
+        Index("ix_finance_payout_reversal_event_intent", "reversal_intent_id", "received_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    reversal_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_reversal_intent.id", ondelete="RESTRICT")
+    )
+    provider_key: Mapped[str] = mapped_column(String(32), default="mpesa_daraja_b2c")
+    event_digest: Mapped[str] = mapped_column(String(64))
+    body_digest: Mapped[str] = mapped_column(String(64))
+    event_kind: Mapped[str] = mapped_column(String(16))
+    outcome_code: Mapped[str] = mapped_column(String(40))
+    provider_receipt_id: Mapped[str | None] = mapped_column(String(40))
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class FinanceDepositIntent(Base):
     __tablename__ = "uvse_finance_deposit_intent"
     __table_args__ = (

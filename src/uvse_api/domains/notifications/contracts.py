@@ -351,6 +351,28 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Withdrawal status pending",
         "We are confirming the withdrawal status. Sign in for updates.",
     ),
+    "finance.withdrawal.reversal.requested": NotificationCopy(
+        "finance",
+        "Withdrawal reversal requested",
+        "Your completed withdrawal reversal request is queued for Daraja processing.",
+    ),
+    "finance.withdrawal.reversal.failed": NotificationCopy(
+        "finance",
+        "Withdrawal reversal failed",
+        "Daraja did not complete the reversal. Review the transaction in Finance.",
+        "action_required",
+    ),
+    "finance.withdrawal.reversal.reconciliation": NotificationCopy(
+        "finance",
+        "Withdrawal reversal under review",
+        "We are checking the reversal result. Your wallet will update after confirmation.",
+        "action_required",
+    ),
+    "finance.withdrawal.reversal.completed": NotificationCopy(
+        "finance",
+        "Withdrawal reversed",
+        "The reversed withdrawal and fee have been restored to your wallet.",
+    ),
     "finance.policy.changed": NotificationCopy(
         "finance",
         "Finance policy updated",

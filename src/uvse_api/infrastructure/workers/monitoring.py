@@ -1,0 +1,134 @@
+"""Read-only health and backlog checks for scheduled contribution workers."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+from datetime import datetime
+
+from sqlalchemy import func, select
+
+from uvse_api.core.config import get_settings
+from uvse_api.domains.finance.contribution_programs.models import ContributionCycle
+from uvse_api.domains.finance.contributions.models import ContributionReminder
+from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.infrastructure.database.session import get_engine
+
+
+def _unit_state(unit: str) -> str:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", unit],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable"
+    return "active" if result.returncode == 0 else result.stdout.strip() or "inactive"
+
+
+def _database_backlog() -> dict[str, int]:
+    with get_engine().connect() as connection:
+        with connection.begin():
+            connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+            now = connection.scalar(select(func.clock_timestamp()))
+            if not isinstance(now, datetime):
+                raise RuntimeError("database_clock_unavailable")
+            reminders_due = connection.scalar(
+                select(func.count())
+                .select_from(ContributionReminder)
+                .where(
+                    ContributionReminder.state == "pending",
+                    ContributionReminder.scheduled_at <= now,
+                )
+            )
+            cycle_starts_due = connection.scalar(
+                select(func.count())
+                .select_from(ContributionCycle)
+                .where(
+                    ContributionCycle.state == "scheduled",
+                    ContributionCycle.starts_at.is_not(None),
+                    ContributionCycle.starts_at <= now,
+                )
+            )
+            active_cycles_past_deadline = connection.scalar(
+                select(func.count())
+                .select_from(ContributionCycle)
+                .where(
+                    ContributionCycle.state.in_(("active", "extension_requested")),
+                    ContributionCycle.due_at <= now,
+                )
+            )
+            queued_email_count = connection.scalar(
+                select(func.count())
+                .select_from(EmailDelivery)
+                .where(EmailDelivery.state == "queued")
+            )
+            oldest_email = connection.scalar(
+                select(func.min(EmailDelivery.created_at)).where(EmailDelivery.state == "queued")
+            )
+            age = int((now - oldest_email).total_seconds()) if oldest_email is not None else 0
+    return {
+        "reminders_due": int(reminders_due or 0),
+        "cycle_starts_due": int(cycle_starts_due or 0),
+        "active_cycles_past_deadline": int(active_cycles_past_deadline or 0),
+        "queued_email_count": int(queued_email_count or 0),
+        "oldest_queued_email_seconds": max(age, 0),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database-only", action="store_true")
+    parser.add_argument("--max-reminders-due", type=int, default=0)
+    parser.add_argument("--max-cycle-starts-due", type=int, default=0)
+    parser.add_argument("--max-past-deadline-cycles", type=int, default=0)
+    parser.add_argument("--max-oldest-email-seconds", type=int, default=900)
+    args = parser.parse_args()
+    if any(
+        value < 0
+        for value in (
+            args.max_reminders_due,
+            args.max_cycle_starts_due,
+            args.max_past_deadline_cycles,
+            args.max_oldest_email_seconds,
+        )
+    ):
+        parser.error("worker_monitor_threshold_invalid")
+
+    settings = get_settings()
+    if settings.database_url is None:
+        parser.error("worker_monitor_database_required")
+    try:
+        backlog = _database_backlog()
+    except Exception:
+        parser.error("worker_monitor_database_unavailable")
+
+    print("database=available")
+    for name, value in backlog.items():
+        print(f"{name}={value}")
+
+    unhealthy = (
+        backlog["reminders_due"] > args.max_reminders_due
+        or backlog["cycle_starts_due"] > args.max_cycle_starts_due
+        or backlog["active_cycles_past_deadline"] > args.max_past_deadline_cycles
+        or backlog["oldest_queued_email_seconds"] > args.max_oldest_email_seconds
+    )
+    if not args.database_only:
+        units = {
+            "contribution_timer": "uvse-contribution-workers.timer",
+            "email_timer": "uvse-email-outbox.timer",
+        }
+        states = {name: _unit_state(unit) for name, unit in units.items()}
+        for name, state in states.items():
+            print(f"{name}={state}")
+        unhealthy = unhealthy or any(state != "active" for state in states.values())
+    print(f"status={'unhealthy' if unhealthy else 'healthy'}")
+    if unhealthy:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

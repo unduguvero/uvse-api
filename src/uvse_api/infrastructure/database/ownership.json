@@ -63,6 +63,8 @@
     "uvse_finance_approval_decision",
     "uvse_finance_deposit_intent",
     "uvse_finance_payout_intent",
+    "uvse_finance_payout_reversal_intent",
+    "uvse_finance_payout_reversal_event",
     "uvse_finance_provider_event",
     "uvse_finance_status_query",
     "uvse_finance_contribution_obligation",

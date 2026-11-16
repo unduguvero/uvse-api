@@ -2786,6 +2786,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         settings.proof_encryption_key.get_secret_value(),
         settings.proof_integrity_key.get_secret_value(),
     )
+    other_member_token = token_urlsafe(32)
     with Session(pg_engine) as session, session.begin():
         from uvse_api.domains.finance.contributions.models import ContributionReminder
 
@@ -3216,6 +3217,62 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             starts_at=reminder_now,
         )
         session.add(other_membership)
+        session.flush()
+        other_client_session = IdentitySession(
+            user_id=other_member.id,
+            token_digest=hashlib.sha256(other_member_token.encode()).hexdigest(),
+            audience="client",
+            purpose="business",
+            security_version=1,
+            credential_generation=1,
+            created_at=reminder_now,
+            expires_at=reminder_now + timedelta(hours=1),
+            assignment_id=None,
+            platform_grant_id=None,
+            membership_id=other_membership.id,
+        )
+        session.add(other_client_session)
+        session.flush()
+        other_factor = MfaFactor(
+            user_id=other_member.id,
+            enrollment_session_id=other_client_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=reminder_now - timedelta(days=1),
+            expires_at=reminder_now + timedelta(days=1),
+            verified_at=reminder_now,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(other_factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=other_client_session.id,
+                user_id=other_member.id,
+                factor_id=other_factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="client",
+                method="totp",
+                verified_at=reminder_now,
+            )
+        )
+        other_legal = get_legal_policy(session)
+        other_legal.record_consents(
+            other_member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in other_legal.current_documents()
+            ),
+            uuid4(),
+        )
         other_subscription_id = uuid4()
         decision_audit = append_audit(
             session,
@@ -3345,8 +3402,8 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             source_id=uuid4(),
             audit_record_id=funding_audit.id,
             lines=(
-                JournalLine(cash.id, "debit", 10_000),
-                JournalLine(personal_wallet.ledger_account_id, "credit", 10_000),
+                JournalLine(cash.id, "debit", 100_000),
+                JournalLine(personal_wallet.ledger_account_id, "credit", 100_000),
             ),
         )
 
@@ -3356,7 +3413,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         json={
             "operation": "withdrawal",
             "source_wallet_id": str(personal_wallet_id),
-            "amount_minor": "1000",
+            "amount_minor": "20100",
             "recipient_phone": "+254712345678",
         },
     )
@@ -3372,7 +3429,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     assert withdrawal_json["operation"] == "withdrawal"
     assert withdrawal_json["state"] == "approved"
     assert withdrawal_json["destination_wallet_id"] is None
-    assert withdrawal_json["platform_fee_minor"] == "0"
+    assert withdrawal_json["platform_fee_minor"] == "402"
     assert "+254712345678" not in withdrawal_response.text
 
     with Session(pg_engine) as session:
@@ -3393,7 +3450,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
 
         def initiate_payout(self, instruction):
             assert instruction.phone_number == "254712345678"
-            assert instruction.amount_minor == 1000
+            assert instruction.amount_minor == 20_100
             return PayoutAcceptance(
                 state="processing",
                 originator_conversation_id="originator-123",
@@ -3403,26 +3460,73 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     sessions = sessionmaker(pg_engine, expire_on_commit=False)
     dispatched_id = dispatch_next_payout(sessions, AcceptedSandboxProvider(), withdrawal_crypto)
     assert dispatched_id == payout_id
+    callback_path = f"/api/v1/integrations/payments/mpesa/callback/{callback_token}"
+    timeout_callback = setup.client.post(f"{callback_path}/timeout")
+    assert timeout_callback.status_code == 200
+    query_url = f"/api/v1/client/finance/withdrawals/{withdrawal_json['request_id']}/status-query"
+    query_key = token_urlsafe(24)
+    owner_query_headers = {**member_headers, "Idempotency-Key": query_key}
+    queued_query = setup.client.post(query_url, headers=owner_query_headers)
+    assert queued_query.status_code == 202, queued_query.text
+    assert queued_query.json()["state"] == "queued"
+    replayed_query = setup.client.post(query_url, headers=owner_query_headers)
+    assert replayed_query.status_code == 202
+    assert replayed_query.json() == queued_query.json()
+    foreign_query = setup.client.post(
+        query_url,
+        headers={
+            "Authorization": f"Bearer {other_member_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert foreign_query.status_code == 404
+    admin_client_query = setup.client.post(
+        query_url,
+        headers={
+            "Authorization": f"Bearer {setup.admin_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert admin_client_query.status_code == 401
+
+    from uvse_api.api.journeys.finance_payouts import dispatch_next_status_query
+    from uvse_api.integrations.payments.providers import StatusQueryAcceptance
+
+    class AcceptedStatusSandboxProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def query_status(self, instruction):
+            assert instruction.original_conversation_id == "originator-123"
+            return StatusQueryAcceptance(
+                originator_conversation_id="status-originator-123",
+                conversation_id="status-conversation-456",
+            )
+
+    query_id = dispatch_next_status_query(
+        sessions, AcceptedStatusSandboxProvider(), withdrawal_crypto
+    )
+    assert query_id == UUID(queued_query.json()["query_id"])
     callback_body = {
         "Result": {
             "ResultType": 0,
             "ResultCode": 0,
             "ResultDesc": "The service request is processed successfully.",
-            "OriginatorConversationID": "originator-123",
-            "ConversationID": "conversation-456",
-            "TransactionID": "QKA81LK5CY",
+            "OriginatorConversationID": "status-originator-123",
+            "ConversationID": "status-conversation-456",
             "ResultParameters": {
                 "ResultParameter": [
-                    {"Key": "Amount", "Value": "10.00"},
+                    {"Key": "TransactionStatus", "Value": "Completed"},
+                    {"Key": "Amount", "Value": "201.00"},
                     {"Key": "ReceiptNo", "Value": "QKA81LK5CY"},
+                    {"Key": "OriginatorConversationID", "Value": "originator-123"},
+                    {"Key": "ConversationID", "Value": "conversation-456"},
                 ]
             },
         }
     }
-    callback_path = f"/api/v1/integrations/payments/mpesa/callback/{callback_token}/result"
-    callback = setup.client.post(callback_path, json=callback_body)
+    callback = setup.client.post(f"{callback_path}/status-result", json=callback_body)
     assert callback.status_code == 200
-    duplicate_callback = setup.client.post(callback_path, json=callback_body)
+    duplicate_callback = setup.client.post(f"{callback_path}/status-result", json=callback_body)
     assert duplicate_callback.status_code == 200
     with Session(pg_engine) as session:
         request_row = session.get(FinanceRequest, UUID(withdrawal_json["request_id"]))
@@ -3431,12 +3535,208 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         assert request_row is not None and payout is not None and personal_balance is not None
         assert request_row.state == "posted" and request_row.journal_batch_id is not None
         assert payout.state == "settled" and payout.provider_receipt_id == "QKA81LK5CY"
-        assert (personal_balance.posted_minor, personal_balance.held_minor) == (9_000, 0)
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (79_498, 0)
         assert (
             session.scalar(
                 select(func.count())
                 .select_from(FinanceProviderEvent)
                 .where(FinanceProviderEvent.payout_intent_id == payout_id)
+            )
+            == 2
+        )
+
+    from uvse_api.api.journeys import finance_reversals
+    from uvse_api.api.journeys.finance_reversals import dispatch_next_reversal
+    from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
+    from uvse_api.domains.finance.requests.models import FinancePayoutReversalIntent
+    from uvse_api.integrations.payments.providers import ProviderOperationError
+
+    reversal_headers = {
+        "Authorization": f"Bearer {member_token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    reversal_url = f"/api/v1/client/finance/withdrawals/{withdrawal_json['request_id']}/reversal"
+    eligibility = setup.client.get(reversal_url, headers=member_headers)
+    assert eligibility.status_code == 200, eligibility.text
+    assert eligibility.json() == {"eligible": True, "reason": "ready", "reversal": None}
+    foreign_member_headers, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
+    )
+    foreign_reversal = setup.client.post(
+        reversal_url,
+        headers={**foreign_member_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert foreign_reversal.status_code == 404
+    reversal_response = setup.client.post(reversal_url, headers=reversal_headers)
+    assert reversal_response.status_code == 201, reversal_response.text
+    reversal = reversal_response.json()
+    assert reversal["state"] == "ready"
+    assert reversal["amount_minor"] == "20100"
+    assert reversal["platform_fee_minor"] == "402"
+    assert reversal["total_debit_minor"] == "20502"
+    assert callback_token not in reversal_response.text
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id == member_user_id,
+                    NotificationInboxItem.notice_kind == "finance.withdrawal.reversal.requested",
+                )
+            )
+            == 1
+        )
+    replayed_reversal = setup.client.post(reversal_url, headers=reversal_headers)
+    assert replayed_reversal.status_code == 201
+    assert replayed_reversal.json() == reversal
+    duplicate_reversal = setup.client.post(
+        reversal_url,
+        headers={"Authorization": f"Bearer {member_token}", "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert duplicate_reversal.status_code == 409
+    admin_reversal = setup.client.post(
+        reversal_url,
+        headers={
+            "Authorization": f"Bearer {setup.admin_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert admin_reversal.status_code == 401
+
+    with Session(pg_engine) as session:
+        reversal_row = session.get(FinancePayoutReversalIntent, UUID(reversal["reversal_id"]))
+        assert reversal_row is not None
+        reversal_callback_token = withdrawal_crypto.open(
+            reversal_row.callback_token_ciphertext,
+            f"finance.payout.reversal.callback:{reversal_row.id}",
+        )
+
+    class AmbiguousReversalProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def initiate_reversal(self, instruction):
+            assert instruction.original_transaction_id == "QKA81LK5CY"
+            assert instruction.amount_minor == 20_100
+            raise ProviderOperationError("provider_ambiguous")
+
+    reversal_dispatch_id = dispatch_next_reversal(
+        sessions, AmbiguousReversalProvider(), withdrawal_crypto
+    )
+    assert reversal_dispatch_id == UUID(reversal["reversal_id"])
+    assert dispatch_next_reversal(sessions, AmbiguousReversalProvider(), withdrawal_crypto) is None
+    with Session(pg_engine) as session:
+        reversal_row = session.get(FinancePayoutReversalIntent, UUID(reversal["reversal_id"]))
+        assert reversal_row is not None
+        assert reversal_row.state == "needs_reconciliation"
+        assert reversal_row.dispatch_attempts == 1
+    invalid_reversal_callback_body = {
+        "Result": {
+            "ResultType": 0,
+            "ResultCode": 0,
+            "ResultDesc": "The service request is processed successfully.",
+            "OriginatorConversationID": "reversal-originator",
+            "ConversationID": "reversal-conversation",
+            "TransactionID": "REV123456",
+            "ResultParameters": {
+                "ResultParameter": [
+                    {"Key": "Amount", "Value": "200.00"},
+                    {"Key": "OriginalTransactionID", "Value": "QKA81LK5CY"},
+                ]
+            },
+        }
+    }
+    reversal_callback_url = (
+        f"/api/v1/integrations/payments/mpesa/reversal/callback/{reversal_callback_token}/result"
+    )
+    invalid_reversal_callback = setup.client.post(
+        reversal_callback_url, json=invalid_reversal_callback_body
+    )
+    assert invalid_reversal_callback.status_code == 200
+    invalid_capability_callback = setup.client.post(
+        reversal_callback_url.replace(reversal_callback_token, "X" * len(reversal_callback_token)),
+        json=invalid_reversal_callback_body,
+    )
+    assert invalid_capability_callback.status_code == 200
+    with Session(pg_engine) as session:
+        reversal_row = session.get(FinancePayoutReversalIntent, UUID(reversal["reversal_id"]))
+        personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
+        assert reversal_row is not None and personal_balance is not None
+        assert reversal_row.state == "needs_reconciliation"
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (79_498, 0)
+    reversal_callback_body = {
+        "Result": {
+            "ResultType": 0,
+            "ResultCode": 0,
+            "ResultDesc": "The service request is processed successfully.",
+            "OriginatorConversationID": "reversal-originator",
+            "ConversationID": "reversal-conversation",
+            "TransactionID": "REV123456",
+            "ResultParameters": {
+                "ResultParameter": [
+                    {"Key": "Amount", "Value": "201.00"},
+                    {"Key": "OriginalTransactionID", "Value": "QKA81LK5CY"},
+                ]
+            },
+        }
+    }
+    original_post_journal = finance_reversals.post_journal
+
+    def fail_reversal_journal(*_args, **_kwargs):
+        raise RuntimeError("fault_injected_reversal_journal_failure")
+
+    monkeypatch.setattr(finance_reversals, "post_journal", fail_reversal_journal)
+    failed_journal_callback = setup.client.post(reversal_callback_url, json=reversal_callback_body)
+    assert failed_journal_callback.status_code == 503
+    with Session(pg_engine) as session:
+        reversal_row = session.get(FinancePayoutReversalIntent, UUID(reversal["reversal_id"]))
+        personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
+        assert reversal_row is not None and personal_balance is not None
+        assert reversal_row.state == "needs_reconciliation"
+        assert reversal_row.journal_batch_id is None
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (79_498, 0)
+    monkeypatch.setattr(finance_reversals, "post_journal", original_post_journal)
+
+    reversal_callback = setup.client.post(reversal_callback_url, json=reversal_callback_body)
+    assert reversal_callback.status_code == 200
+    duplicate_reversal_callback = setup.client.post(
+        reversal_callback_url, json=reversal_callback_body
+    )
+    assert duplicate_reversal_callback.status_code == 200
+    with Session(pg_engine) as session:
+        reversal_row = session.get(FinancePayoutReversalIntent, UUID(reversal["reversal_id"]))
+        personal_balance = session.get(FinanceWalletBalance, personal_wallet_id)
+        assert reversal_row is not None and personal_balance is not None
+        assert reversal_row.state == "settled"
+        assert reversal_row.provider_receipt_id == "REV123456"
+        assert (personal_balance.posted_minor, personal_balance.held_minor) == (100_000, 0)
+        journal_lines = list(
+            session.scalars(
+                select(FinanceJournalEntry).where(
+                    FinanceJournalEntry.journal_batch_id == reversal_row.journal_batch_id
+                )
+            )
+        )
+        assert (
+            sum(line.amount_minor for line in journal_lines if line.direction == "credit") == 20_502
+        )
+        assert (
+            sum(line.amount_minor for line in journal_lines if line.direction == "debit") == 20_502
+        )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    AuditRecord.action == "finance.withdrawal.reversal.settled",
+                    AuditRecord.resource_id == reversal_row.id,
+                )
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    NotificationInboxItem.recipient_id == member_user_id,
+                    NotificationInboxItem.notice_kind == "finance.withdrawal.reversal.completed",
+                    NotificationInboxItem.resource_id == reversal_row.id,
+                )
             )
             == 1
         )
@@ -3526,7 +3826,6 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     status_query_id = UUID(status_query.json()["query_id"])
 
     from uvse_api.api.journeys.finance_payouts import dispatch_next_status_query
-    from uvse_api.integrations.payments.providers import StatusQueryAcceptance
 
     class AcceptedStatusQueryProvider:
         provider_key = "mpesa_daraja_b2c"

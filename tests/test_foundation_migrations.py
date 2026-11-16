@@ -94,6 +94,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_request_allocation",
         "uvse_finance_approval_decision",
         "uvse_finance_payout_intent",
+        "uvse_finance_payout_reversal_intent",
+        "uvse_finance_payout_reversal_event",
         "uvse_finance_deposit_intent",
         "uvse_finance_provider_event",
         "uvse_finance_status_query",
@@ -127,6 +129,41 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_finance_payout_reversal_schema_is_one_shot_and_auditable(pg_engine: Engine) -> None:
+    inspector = inspect(pg_engine)
+    intent_checks = {
+        constraint["name"]: constraint["sqltext"]
+        for constraint in inspector.get_check_constraints("uvse_finance_payout_reversal_intent")
+    }
+    assert "ck_uvse_finance_payout_reversal_intent_provider" in intent_checks
+    assert "ck_uvse_finance_payout_reversal_intent_amounts" in intent_checks
+    assert "ck_uvse_finance_payout_reversal_intent_state" in intent_checks
+    assert "ck_uvse_finance_payout_reversal_intent_dispatch_attempts" in intent_checks
+    assert "ck_uvse_finance_payout_reversal_intent_dispatch_state" in intent_checks
+    assert "ck_uvse_finance_payout_reversal_intent_settlement" in intent_checks
+    assert {
+        tuple(constraint["column_names"])
+        for constraint in inspector.get_unique_constraints("uvse_finance_payout_reversal_intent")
+    } >= {("payout_intent_id",), ("provider_key", "provider_receipt_id")}
+    foreign_keys = inspector.get_foreign_keys("uvse_finance_payout_reversal_intent")
+    payout_fk = next(
+        fk for fk in foreign_keys if fk["referred_table"] == "uvse_finance_payout_intent"
+    )
+    assert (payout_fk.get("options") or {}).get("ondelete") == "RESTRICT"
+
+    event_checks = {
+        constraint["name"]: constraint["sqltext"]
+        for constraint in inspector.get_check_constraints("uvse_finance_payout_reversal_event")
+    }
+    assert "ck_uvse_finance_payout_reversal_event_event_kind" in event_checks
+    assert "ck_uvse_finance_payout_reversal_event_event_digest" in event_checks
+    assert {
+        tuple(constraint["column_names"])
+        for constraint in inspector.get_unique_constraints("uvse_finance_payout_reversal_event")
+    } >= {("event_digest",)}
 
 
 @pytest.mark.postgres

@@ -24,6 +24,10 @@ from uvse_api.api.journeys.finance_payouts import (
     record_payout_timeout,
     settle_verified_payout,
 )
+from uvse_api.api.journeys.finance_reversals import (
+    ReversalCallbackResult,
+    record_reversal_callback,
+)
 from uvse_api.api.journeys.transport import execute, request_id
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
@@ -219,6 +223,43 @@ def _extract_status_result(payload: MpesaResultEnvelope) -> StatusCallbackResult
     )
 
 
+def _extract_reversal_result(payload: MpesaResultEnvelope) -> ReversalCallbackResult | None:
+    result = payload.Result
+    result_type = _integer_code(result.ResultType)
+    result_code = _integer_code(result.ResultCode)
+    originator = _clean_identifier(result.OriginatorConversationID)
+    conversation = _clean_identifier(result.ConversationID)
+    reversal_receipt = _clean_identifier(result.TransactionID)
+    if (
+        result_type not in {0, 1}
+        or result_code is None
+        or originator is None
+        or conversation is None
+    ):
+        return None
+    values: dict[str, object] = {}
+    if result.ResultParameters is not None:
+        for item in result.ResultParameters.ResultParameter:
+            if item.Key in {"Amount", "OriginalTransactionID"}:
+                if item.Key in values:
+                    return None
+                values[item.Key] = item.Value
+    original_transaction_id = values.get("OriginalTransactionID")
+    return ReversalCallbackResult(
+        result_type=result_type,
+        result_code=result_code,
+        originator_conversation_id=originator,
+        conversation_id=conversation,
+        reversal_receipt_id=reversal_receipt,
+        original_transaction_id=(
+            _clean_identifier(original_transaction_id)
+            if isinstance(original_transaction_id, str)
+            else None
+        ),
+        amount_minor=mpesa_amount_minor(values.get("Amount")) if "Amount" in values else None,
+    )
+
+
 def _status_event_digest(query_id: UUID, result: StatusCallbackResult) -> str:
     canonical = {
         "query_id": str(query_id),
@@ -240,6 +281,46 @@ def _status_event_digest(query_id: UUID, result: StatusCallbackResult) -> str:
 
 def _protector(workflow: Workflow) -> ProofProtector:
     return workflow.protector
+
+
+@router.post(
+    "/integrations/payments/mpesa/reversal/callback/{callback_token}/{event_kind}",
+    status_code=200,
+)
+async def mpesa_reversal_callback(
+    callback_token: Annotated[str, Path(min_length=43, max_length=128)],
+    event_kind: Literal["result", "timeout"],
+    request: Request,
+) -> Response:
+    """Record a capability-protected reversal callback without storing its raw body."""
+    response = Response(_CALLBACK_ACK, status_code=200, media_type="application/json")
+    raw_body = await request.body()
+    body_digest = hashlib.sha256(raw_body).hexdigest()
+    payload: MpesaResultEnvelope | None = None
+    if event_kind == "result" and _TOKEN_PATTERN.fullmatch(callback_token):
+        try:
+            payload = MpesaResultEnvelope.model_validate_json(raw_body)
+        except ValidationError:
+            payload = None
+
+    def persist(session: Session) -> Response:
+        workflow = Workflow(session, request)
+        if not _TOKEN_PATTERN.fullmatch(callback_token):
+            return response
+        protector = _protector(workflow)
+        token_digest = protector.digest(callback_token, "finance.payout.reversal.callback")
+        record_reversal_callback(
+            session,
+            protector=protector,
+            token_digest=token_digest,
+            body_digest=body_digest,
+            result=_extract_reversal_result(payload) if payload is not None else None,
+            timed_out=event_kind == "timeout",
+            request_id=request_id(request),
+        )
+        return response
+
+    return execute(request, persist)
 
 
 @router.post("/integrations/payments/mpesa/callback/{callback_token}/{event_kind}", status_code=200)

@@ -68,6 +68,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_request_allocation",
             "uvse_finance_approval_decision",
             "uvse_finance_payout_intent",
+            "uvse_finance_payout_reversal_intent",
+            "uvse_finance_payout_reversal_event",
             "uvse_finance_deposit_intent",
             "uvse_finance_provider_event",
             "uvse_finance_status_query",

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the UVSE email outbox worker once per minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=10s
+Persistent=true
+Unit=uvse-email-outbox.service
+
+[Install]
+WantedBy=timers.target

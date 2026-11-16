@@ -13,6 +13,7 @@ from uvse_api.api.journeys.finance_contributions import router as finance_contri
 from uvse_api.api.journeys.finance_deposits import router as finance_deposits_router
 from uvse_api.api.journeys.finance_merry_go_round import router as merry_go_round_router
 from uvse_api.api.journeys.finance_requests import router as finance_requests_router
+from uvse_api.api.journeys.finance_reversals import router as finance_reversals_router
 from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
@@ -35,6 +36,7 @@ api_router.include_router(completion_router)
 api_router.include_router(factor_recovery_router)
 api_router.include_router(finance_router)
 api_router.include_router(finance_requests_router)
+api_router.include_router(finance_reversals_router)
 api_router.include_router(finance_deposits_router)
 api_router.include_router(finance_contributions_router)
 api_router.include_router(finance_programs_router)

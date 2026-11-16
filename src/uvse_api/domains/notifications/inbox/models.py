@@ -34,6 +34,8 @@ class NotificationInboxItem(Base):
             "'finance.transfer.cancelled','finance.transfer.expired',"
             "'finance.withdrawal.processing','finance.withdrawal.completed',"
             "'finance.withdrawal.failed','finance.withdrawal.reconciliation',"
+            "'finance.withdrawal.reversal.requested','finance.withdrawal.reversal.failed',"
+            "'finance.withdrawal.reversal.reconciliation','finance.withdrawal.reversal.completed',"
             "'finance.withdrawal.request_submitted','finance.withdrawal.approval_requested',"
             "'finance.withdrawal.approved','finance.withdrawal.rejected',"
             "'finance.withdrawal.more_approvals_required','finance.withdrawal.cancelled','finance.withdrawal.expired',"

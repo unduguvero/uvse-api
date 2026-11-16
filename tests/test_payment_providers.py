@@ -13,6 +13,7 @@ from uvse_api.integrations.payments.providers import (
     DarajaStkConfig,
     DarajaStkDepositProvider,
     ProviderOperationError,
+    ReversalInstruction,
     StatusQueryInstruction,
     StkDepositInstruction,
     WithdrawalInstruction,
@@ -201,6 +202,89 @@ def test_status_query_uses_original_payout_correlation_and_separate_callback() -
         "Remarks": "Undugu withdrawal status reconciliation",
         "Occasion": "00000000-0000-4000-8000-000000000002",
     }
+
+
+def test_reversal_uses_exact_original_receipt_and_capability_callback() -> None:
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def transport(url, method, headers, body):
+        del headers
+        calls.append((url, method, body))
+        if method == "GET":
+            return {"access_token": "sandbox-access-token"}
+        return {
+            "OriginatorConversationID": "reversal-originator",
+            "ConversationID": "reversal-conversation",
+            "ResponseCode": "0",
+        }
+
+    adapter = DarajaB2CPayoutProvider(provider().config, transport=transport)
+    accepted = adapter.initiate_reversal(
+        ReversalInstruction(
+            reversal_id="00000000-0000-4000-8000-000000000004",
+            original_transaction_id="QHX7ABC123",
+            amount_minor=12_300,
+            callback_token="R" * 43,
+        )
+    )
+
+    assert accepted.originator_conversation_id == "reversal-originator"
+    assert accepted.conversation_id == "reversal-conversation"
+    url, method, body = calls[1]
+    assert url == "https://sandbox.safaricom.co.ke/mpesa/reversal/v1/request"
+    assert method == "POST"
+    assert body == {
+        "Initiator": "sandbox-initiator",
+        "SecurityCredential": "sandbox-security-credential",
+        "CommandID": "TransactionReversal",
+        "TransactionID": "QHX7ABC123",
+        "Amount": 123,
+        "ReceiverParty": "600000",
+        "RecieverIdentifierType": "4",
+        "ResultURL": "https://api.example.test/api/v1/integrations/payments/mpesa/reversal/callback/"
+        + "R" * 43
+        + "/result",
+        "QueueTimeOutURL": "https://api.example.test/api/v1/integrations/payments/mpesa/reversal/callback/"
+        + "R" * 43
+        + "/timeout",
+        "Remarks": "Undugu withdrawal reversal",
+        "Occasion": "00000000-0000-4000-8000-000000000004",
+    }
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        ReversalInstruction("bad-id", "QHX7ABC123", 12_300, "R" * 43),
+        ReversalInstruction("00000000-0000-4000-8000-000000000004", "", 12_300, "R" * 43),
+        ReversalInstruction("00000000-0000-4000-8000-000000000004", "QHX7ABC123", 12_301, "R" * 43),
+        ReversalInstruction("00000000-0000-4000-8000-000000000004", "QHX7ABC123", 12_300, "short"),
+    ],
+)
+def test_reversal_rejects_missing_receipt_unsupported_amount_and_invalid_correlation(
+    instruction: ReversalInstruction,
+) -> None:
+    with pytest.raises(ProviderOperationError, match="provider_rejected"):
+        provider().initiate_reversal(instruction)
+
+
+def test_reversal_malformed_acceptance_is_ambiguous() -> None:
+    def transport(url, method, headers, body):
+        del url, headers, body
+        if method == "GET":
+            return {"access_token": "sandbox-access-token"}
+        return {"ResponseCode": "0"}
+
+    adapter = DarajaB2CPayoutProvider(provider().config, transport=transport)
+    with pytest.raises(ProviderOperationError, match="provider_ambiguous"):
+        adapter.initiate_reversal(
+            ReversalInstruction(
+                reversal_id="00000000-0000-4000-8000-000000000004",
+                original_transaction_id="QHX7ABC123",
+                amount_minor=12_300,
+                callback_token="R" * 43,
+            )
+        )
 
 
 @pytest.mark.parametrize(
