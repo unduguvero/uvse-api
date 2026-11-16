@@ -23,14 +23,26 @@ The most important blockers are:
 6. Web Client/Admin remain informational shells with only a process-health bridge. Their README/architecture docs incorrectly describe Django as the current system of record, which conflicts with the approved FastAPI-owned boundary.
 7. Several current-facing docs are stale or contradict the latest API source and evidence. Operational decisions must not be made from the older status tables.
 
+## Implementation progress addendum
+
+**Updated:** 17 November 2026 (Africa/Nairobi). The audit findings below remain a dated readiness snapshot; this addendum tracks work started from the audit and the mobile design references.
+
+| Work item | Status | Evidence / next check |
+| --- | --- | --- |
+| Client launcher branding | Verified on device. `apps/client/app.json` selects the supplied light logo and matching adaptive background. | Expo public config resolved both icon assets. A fresh Android debug build succeeded and installed on Samsung SM_A165F. The App info icon is captured in [`2026-11-17-client-launcher`](../../../_local/evidence/screenshots/mobile/2026-11-17-client-launcher/README.md). |
+| Welcome-screen frontend slice | Implemented in the shared mobile UI kit; Client rendering verified on Samsung SM_A165F. The Admin reuses the component but still needs device verification. | The Client capture in [`2026-11-17-client-launcher`](../../../_local/evidence/screenshots/mobile/2026-11-17-client-launcher/README.md) shows the community hero and styled Join/sign-in actions. Focused component tests cover copy, destinations and visible button styles. Login/onboarding and all post-login screens have not been visually migrated in this slice. |
+| Broader Client/Admin visual refresh | Open. | Continue with login and the four separate onboarding screens, then authenticated Home, Finance, Grow, Community, Settings and Notifications. Keep API-backed state authoritative; do not copy demo amounts/actions as product behavior. |
+| NativeKit adoption | Gated, not started. | The migration plan and this audit identify Expo/Android compatibility as unverified. Keep the existing mobile UI kit and tokens until a packed consumer/device smoke test passes. |
+| API production-readiness closure | Open; the overall decision remains **NO-GO**. | Continue the P0/P1 checklist and record fresh test, device and operational evidence here. |
+
 ## Scope, method and evidence limits
 
 ### Repositories reviewed
 
-| Repository | Current branch / HEAD at audit | Role in the workspace | Readiness finding |
+| Repository | Current branch / HEAD at latest clean sync | Role in the workspace | Readiness finding |
 | --- | --- | --- | --- |
-| `uvse-api` | `feat/finance-audit-notifications` / `3376d31` | Authoritative FastAPI API, database, migrations and domain rules | Main application surface; latest recorded checks pass, production operations and some policies remain open. |
-| `uvse-mobile` | `feat/finance-audit-notifications` / `f1d1eb9` | Expo Client and Admin apps, shared runtime/API contracts | Current native delivery surface; reported checks pass; live financial journeys remain unverified. |
+| `uvse-api` | `main` / `d5ddc2c` | Authoritative FastAPI API, database, migrations and domain rules | Main application surface; latest recorded checks pass, production operations and some policies remain open. The post-audit commit adds documentation only. |
+| `uvse-mobile` | `main` / `15dd825` | Expo Client and Admin apps, shared runtime/API contracts | Current native delivery surface; reported checks pass; live financial journeys remain unverified. The post-audit commit adds docs/assets; the launcher config change is tracked in the addendum above. |
 | `uvse-web` | `main` / `204114a` | Future web Client/Admin and Sanity Studio | Client/Admin are placeholder pages; no login or business workflow is connected. |
 | `undugufcms` | `main` / `f7a7589` | Historical Django reference only | Must not be used as runtime API, auth, table, fallback or migration infrastructure. |
 | `uvse-nativekit` | `main` / `afe9a19` | Standalone pre-release component library | Not consumed by `uvse-mobile`; Android/Expo compatibility and visual acceptance are not complete. |
@@ -38,7 +50,7 @@ The most important blockers are:
 | `uvse-surfacekit` | `main` / `b735469` | Planned UVSE web component library | README-only foundation; package/build/components do not exist. |
 | `surfacekit` | `main` / `db22aad` | Generic React component library | No evidence of use by UVSE apps. Keep distinct from UVSE product policy. |
 
-All eight Git worktrees were clean and tracked their named remote branches when checked. `_local` is a workspace evidence/docs area, not a Git repository. No source, test, configuration, database, provider or credential files were changed. No test suite, migration, app build, provider call or database mutation was run for this audit.
+At the latest clean sync, `uvse-api` and `uvse-mobile` were on `main` and matched `origin/main`; their post-audit documentation commits are reflected in the repository table. The original audit review itself did not change source, test, configuration, database, provider or credential files and did not run a test suite, migration, app build, provider call or database mutation. Subsequent implementation work is recorded separately in the addendum. `_local` is a workspace evidence/docs area, not a Git repository.
 
 Code Review Graph was used to narrow architecture and dependencies for the eight workspace repositories; source and contracts were then checked directly. The UVSE SurfaceKit graph contains no code nodes because it is only a README repository. Graph findings are architectural hints, not security findings.
 
