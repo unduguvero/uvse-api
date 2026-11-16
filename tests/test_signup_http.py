@@ -6205,3 +6205,222 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         )
         assert active_cycle is not None and active_cycle.state == "active"
         assert active_round is not None and active_round.state == "collecting"
+
+
+@pytest.mark.postgres
+def test_child_organization_must_accept_program_invitation_before_members_join(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.audit.records.models import AuditRecord
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
+
+    member_id = uuid4()
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        owner = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert owner is not None
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.cbo_id,
+            scope_organization_id=setup.cbo_id,
+            initiator_identity_id=owner.id,
+            program_type="organization_goal",
+            funding_mode="fixed_total",
+            title="Ithaca community project",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.cbo_id,
+            proposed_target_minor=10_000,
+            proposed_due_at=now + timedelta(days=20),
+            state="active",
+            version=1,
+        )
+        session.add(program)
+        member = Identity(
+            id=member_id,
+            email="invited-child-group-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        session.add(
+            Membership(
+                id=UUID(int=1),
+                user_id=member.id,
+                cbo_id=setup.cbo_id,
+                group_id=None,
+                group_parent_id=None,
+                state="active",
+                starts_at=now,
+            )
+        )
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        program_id = program.id
+
+    member_headers = {
+        "Authorization": f"Bearer {member_token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    denied_join = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{program_id}/participation/request",
+        headers=member_headers,
+    )
+    assert denied_join.status_code == 404
+    assert denied_join.json()["error"]["code"] == "contribution_program_unavailable"
+
+    cbo_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="contribution-owner-admin@example.com",
+    )
+    group_leader, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="contribution-target-leader@example.com",
+    )
+    invite_key = token_urlsafe(24)
+    invite = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{program_id}/organizations/{setup.group_id}/invite",
+        headers={**cbo_admin, "Idempotency-Key": invite_key},
+    )
+    assert invite.status_code == 201, invite.text
+    assert invite.json()["state"] == "invited"
+    invited_org_id = invite.json()["participation_id"]
+    invite_replay = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{program_id}/organizations/{setup.group_id}/invite",
+        headers={**cbo_admin, "Idempotency-Key": invite_key},
+    )
+    assert invite_replay.status_code == 201
+    assert invite_replay.json() == invite.json()
+    invitations = setup.client.get(
+        "/api/v1/admin/grow/contribution-organization-invitations",
+        headers=group_leader,
+        params={"organization_id": str(setup.group_id)},
+    )
+    assert invitations.status_code == 200, invitations.text
+    assert [item["participation_id"] for item in invitations.json()["items"]] == [invited_org_id]
+
+    declined = setup.client.post(
+        f"/api/v1/admin/grow/contribution-organization-invitations/{invited_org_id}/respond",
+        headers={**group_leader, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "decline"},
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["state"] == "declined"
+    resent = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{program_id}/organizations/{setup.group_id}/invite",
+        headers={**cbo_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert resent.status_code == 201, resent.text
+    assert resent.json()["participation_id"] == invited_org_id
+    assert resent.json()["state"] == "invited"
+
+    accepted = setup.client.post(
+        f"/api/v1/admin/grow/contribution-organization-invitations/{invited_org_id}/respond",
+        headers={**group_leader, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "accept"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "accepted"
+
+    accepted_join = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{program_id}/participation/request",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert accepted_join.status_code == 201, accepted_join.text
+    assert accepted_join.json()["state"] == "requested"
+    with Session(pg_engine) as session:
+        group_leader_id = session.scalar(
+            select(Identity.id).where(Identity.email == "contribution-target-leader@example.com")
+        )
+        owner_admin_id = session.scalar(
+            select(Identity.id).where(Identity.email == "contribution-owner-admin@example.com")
+        )
+        assert group_leader_id is not None and owner_admin_id is not None
+        target_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == group_leader_id,
+                NotificationInboxItem.resource_id == UUID(invited_org_id),
+                NotificationInboxItem.notice_kind == "finance.contribution.organization_invited",
+            )
+        )
+        owner_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == owner_admin_id,
+                NotificationInboxItem.resource_id == UUID(invited_org_id),
+                NotificationInboxItem.notice_kind
+                == "finance.contribution.organization_invitation_accepted",
+            )
+        )
+        declined_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == owner_admin_id,
+                NotificationInboxItem.resource_id == UUID(invited_org_id),
+                NotificationInboxItem.notice_kind
+                == "finance.contribution.organization_invitation_declined",
+            )
+        )
+        invite_audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.contribution.organization_invited",
+                AuditRecord.resource_id == UUID(invited_org_id),
+            )
+        )
+        assert target_notice is not None
+        assert owner_notice is not None
+        assert declined_notice is not None
+        assert invite_audit is not None
+        assert invite_audit.scope_id == setup.group_id
+        assert (
+            session.scalar(
+                select(EmailDelivery.id).where(
+                    EmailDelivery.resource_id == UUID(invited_org_id),
+                    EmailDelivery.template == "notification",
+                    EmailDelivery.state == "queued",
+                )
+            )
+            is not None
+        )

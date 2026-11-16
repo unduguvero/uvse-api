@@ -68,5 +68,14 @@ does not create new identities or rotate credentials. If setup was interrupted
 before the account file was written, inspect the database first. Do not reset
 the persistent volume automatically.
 
+Every active wallet in this dedicated E2E database receives one synthetic
+KES 1,000.00 funding journal. It is balanced against a clearly named local
+test funding asset, linked to an `e2e.wallet.funded` audit record, and keyed by
+wallet ID so rerunning the seed does not credit it again. Newly provisioned
+wallets receive the same one-time seed on the next safe seed run. This is test
+ledger data only; it is not a Daraja deposit, provider settlement or production
+funding. The funding behavior is guarded by the same local database check as
+the rest of the seed.
+
 To preserve data, stop the database with `docker compose -f compose.e2e.yaml
 stop`. Do not use `down -v` for routine cleanup; that removes all fixture data.

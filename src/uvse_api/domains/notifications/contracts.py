@@ -234,6 +234,22 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "finance.contribution.invitation_declined": NotificationCopy(
         "finance", "Invitation declined", "A member declined the contribution invitation."
     ),
+    "finance.contribution.organization_invited": NotificationCopy(
+        "finance",
+        "Organization contribution invitation",
+        "Your organization was invited to join a contribution goal. Review it in Admin Grow.",
+        "action_required",
+    ),
+    "finance.contribution.organization_invitation_accepted": NotificationCopy(
+        "finance",
+        "Organization invitation accepted",
+        "The invited organization accepted. Eligible members can now request to join.",
+    ),
+    "finance.contribution.organization_invitation_declined": NotificationCopy(
+        "finance",
+        "Organization invitation declined",
+        "The invited organization declined the contribution invitation.",
+    ),
     "finance.contribution.join_approved": NotificationCopy(
         "finance",
         "Contribution approved",

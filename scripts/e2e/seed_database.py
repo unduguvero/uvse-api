@@ -22,6 +22,9 @@ from uvse_api.api.journeys import application, transport
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.compliance.contracts import LegalDocumentType
 from uvse_api.domains.compliance.service import publish_document
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.grants.bootstrap import bootstrap_first_admin
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.models import MfaFactor
@@ -401,6 +404,59 @@ def _ensure_pending_hermes_group_placement(engine) -> None:
         )
 
 
+def _ensure_wallet_test_funding(engine) -> int:
+    """Credit each current wallet once with a balanced local E2E seed journal."""
+    funded_count = 0
+    with Session(engine) as session, session.begin():
+        funding_account_id = ensure_account(
+            session,
+            code="e2e:test-funding-cash",
+            name="Local E2E test funding asset",
+            account_type="asset",
+            normal_side="debit",
+        )
+        wallets = list(
+            session.scalars(
+                select(FinanceWallet)
+                .where(FinanceWallet.state == "active")
+                .order_by(FinanceWallet.id)
+            )
+        )
+        for wallet in wallets:
+            source_id = wallet.id
+            existing = session.scalar(
+                select(FinanceJournalBatch.id).where(
+                    FinanceJournalBatch.source_type == "e2e.wallet.funding",
+                    FinanceJournalBatch.source_id == source_id,
+                )
+            )
+            if existing is not None:
+                continue
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="e2e.wallet.funded",
+                resource_type="finance_wallet",
+                resource_id=wallet.id,
+                scope_id=wallet.organization_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"reason_code": "local_e2e_seed", "state": "funded"},
+            )
+            post_journal(
+                session,
+                source_type="e2e.wallet.funding",
+                source_id=source_id,
+                audit_record_id=audit.id,
+                lines=(
+                    JournalLine(funding_account_id, "debit", 100_000),
+                    JournalLine(wallet.ledger_account_id, "credit", 100_000),
+                ),
+            )
+            funded_count += 1
+    return funded_count
+
+
 def _synthetic_persephone_id_image() -> bytes:
     """Draw a visibly synthetic identity card with no real personal data."""
     with Image.new("RGB", (640, 400), "#f4f0df") as image:
@@ -513,6 +569,7 @@ def main() -> None:
             )
         if required_emails <= saved_emails and active_count == len(saved_accounts):
             _ensure_pending_hermes_group_placement(transport.get_engine())
+            funded_count = _ensure_wallet_test_funding(transport.get_engine())
             with TestClient(create_app()) as client:
                 _ensure_pending_persephone_kyc(
                     client,
@@ -520,7 +577,10 @@ def main() -> None:
                     password=_text(saved, "password"),
                     accounts=_objects(saved["accounts"]),
                 )
-            print("Greek-themed E2E accounts and reusable Community/KYC review data are ready.")
+            print(
+                "Greek-themed E2E accounts and reusable Community/KYC review data are ready. "
+                f"Funded {funded_count} new wallets with KES 1,000.00."
+            )
             return
         raise SystemExit("E2E seed state is partial; inspect the local DB and scripts/e2e/.state/.")
 
@@ -595,8 +655,10 @@ def main() -> None:
         ACCOUNTS_PATH.write_text(json.dumps(credentials, indent=2) + "\n")
         ACCOUNTS_PATH.chmod(0o600)
         _ensure_pending_persephone_kyc(client, engine, password=password, accounts=result)
+    funded_count = _ensure_wallet_test_funding(engine)
     print(
-        f"Created {len(result)} active E2E accounts and the Olympus hierarchy in {settings.environment} mode."
+        f"Created {len(result)} active E2E accounts and the Olympus hierarchy in "
+        f"{settings.environment} mode. Funded {funded_count} wallets with KES 1,000.00."
     )
     print(
         "Local TOTP seeds and sign-in credentials are stored in ignored scripts/e2e/.state/accounts.json."
