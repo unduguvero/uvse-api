@@ -1,13 +1,13 @@
 """Group-scoped MGR setup and immutable recipient approval."""
 
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -30,6 +30,8 @@ from uvse_api.domains.finance.contribution_programs.service import ensure_branch
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.notifications.contracts import NotificationEvent
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.contracts import ExecutiveOffice, OrganizationKind
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
@@ -70,6 +72,16 @@ class MerryGoRoundView(Contract):
     cycle_target_minor: str
     state: str
     due_at: datetime
+
+
+class MerryGoRoundLifecycleRequest(Contract):
+    expected_program_version: int = Field(ge=1)
+
+
+class MerryGoRoundLifecycleView(Contract):
+    program_id: UUID
+    state: str
+    version: int
 
 
 @router.post(
@@ -319,3 +331,194 @@ def approve_merry_go_round(
         return command(request, session, run)
 
     return execute(request, operation)
+
+
+def _notify_roster(
+    workflow: CompletionWorkflow,
+    *,
+    program: ContributionProgram,
+    audit_id: UUID,
+    notice_kind: str,
+) -> None:
+    recipients = list(
+        workflow.session.scalars(
+            select(MerryGoRoundRecipient.identity_id)
+            .where(MerryGoRoundRecipient.program_id == program.id)
+            .order_by(MerryGoRoundRecipient.position)
+        )
+    )
+    for recipient_id in recipients:
+        identity = workflow.session.get(Identity, recipient_id, populate_existing=True)
+        if identity is None or identity.status != "active":
+            continue
+        event = NotificationEvent(
+            event_id=audit_id,
+            recipient_id=recipient_id,
+            audience=Audience.CLIENT,
+            notice_kind=notice_kind,
+            resource_type="finance_contribution_program",
+            resource_id=program.id,
+            organization_id=program.scope_organization_id,
+        )
+        NotificationInboxService(workflow.session).enqueue(event, audit_record_id=audit_id)
+        workflow.email_queue.enqueue_event_email(
+            recipient=identity.email, event=event, audit_record_id=audit_id
+        )
+
+
+def _merry_go_round_lifecycle(
+    program_id: UUID,
+    body: MerryGoRoundLifecycleRequest,
+    request: Request,
+    idempotency_key: str,
+    *,
+    action: Literal["restart", "stop"],
+) -> MerryGoRoundLifecycleView | JSONResponse:
+    def operation(session: Session) -> MerryGoRoundLifecycleView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> MerryGoRoundLifecycleView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if program is None or program.program_type != "merry_go_round":
+                raise JourneyError("merry_go_round_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            if scope.kind is not OrganizationKind.GROUP:
+                raise JourneyError("merry_go_round_group_scope_required", 409)
+
+            def persist() -> MerryGoRoundLifecycleView:
+                if (
+                    program.version != body.expected_program_version
+                    or program.state != "paused"
+                    or program.recurrence not in {"weekly", "monthly"}
+                ):
+                    raise JourneyError("merry_go_round_version_conflict", 409)
+                latest_cycle = session.scalar(
+                    select(ContributionCycle)
+                    .where(ContributionCycle.program_id == program.id)
+                    .order_by(ContributionCycle.cycle_number.desc())
+                    .limit(1)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if latest_cycle is None or latest_cycle.state not in {"completed", "cancelled"}:
+                    raise JourneyError("merry_go_round_cycle_not_terminal", 409)
+                latest_round = session.scalar(
+                    select(MerryGoRoundRound)
+                    .where(MerryGoRoundRound.cycle_id == latest_cycle.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if latest_round is None or latest_round.state not in {"completed", "cancelled"}:
+                    raise JourneyError("merry_go_round_round_not_terminal", 409)
+                roster_size = session.scalar(
+                    select(func.count())
+                    .select_from(MerryGoRoundRecipient)
+                    .where(MerryGoRoundRecipient.program_id == program.id)
+                )
+                completed_rounds = session.scalar(
+                    select(func.count())
+                    .select_from(MerryGoRoundRound)
+                    .where(
+                        MerryGoRoundRound.program_id == program.id,
+                        MerryGoRoundRound.state == "completed",
+                    )
+                )
+                if roster_size is None or roster_size <= 0:
+                    raise JourneyError("merry_go_round_roster_unavailable", 409)
+                at_rotation_boundary = (
+                    completed_rounds is not None
+                    and completed_rounds > 0
+                    and completed_rounds % roster_size == 0
+                )
+                if latest_round.state == "completed" and not at_rotation_boundary:
+                    raise JourneyError("merry_go_round_rotation_incomplete", 409)
+
+                program.state = "active" if action == "restart" else "completed"
+                program.version += 1
+                verb = "restarted" if action == "restart" else "stopped"
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action=f"finance.contribution.merry_go_round_{verb}",
+                    resource_type="finance_contribution_program",
+                    resource_id=program.id,
+                    scope_id=scope.organization_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={
+                        "purpose": "merry_go_round",
+                        "state": program.state,
+                        "version": program.version,
+                    },
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_program",
+                    resource_id=program.id,
+                )
+                _notify_roster(
+                    workflow,
+                    program=program,
+                    audit_id=audit.id,
+                    notice_kind=f"finance.contribution.merry_go_round_{verb}",
+                )
+                return MerryGoRoundLifecycleView(
+                    program_id=program.id,
+                    state=program.state,
+                    version=program.version,
+                )
+
+            try:
+                stored = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.contribution.merry_go_round.{action}",
+                    key=idempotency_key,
+                    payload={
+                        "program_id": str(program_id),
+                        **body.model_dump(mode="json"),
+                    },
+                    command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return MerryGoRoundLifecycleView.model_validate(stored.body)
+
+        return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/merry-go-rounds/{program_id}/restart",
+    response_model=MerryGoRoundLifecycleView,
+)
+def restart_merry_go_round(
+    program_id: UUID,
+    body: MerryGoRoundLifecycleRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> MerryGoRoundLifecycleView | JSONResponse:
+    return _merry_go_round_lifecycle(program_id, body, request, idempotency_key, action="restart")
+
+
+@router.post(
+    "/admin/grow/merry-go-rounds/{program_id}/stop",
+    response_model=MerryGoRoundLifecycleView,
+)
+def stop_merry_go_round(
+    program_id: UUID,
+    body: MerryGoRoundLifecycleRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> MerryGoRoundLifecycleView | JSONResponse:
+    return _merry_go_round_lifecycle(program_id, body, request, idempotency_key, action="stop")

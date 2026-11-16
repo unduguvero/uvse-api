@@ -55,7 +55,8 @@ class MerryGoRoundRound(Base):
     __table_args__ = (
         CheckConstraint("round_number > 0", name="round_number"),
         CheckConstraint(
-            "state IN ('collecting','release_pending','completed','cancelled')", name="state"
+            "state IN ('scheduled','collecting','release_pending','completed','cancelled')",
+            name="state",
         ),
         ForeignKeyConstraint(
             ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"

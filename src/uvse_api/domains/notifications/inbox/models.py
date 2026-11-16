@@ -48,6 +48,7 @@ class NotificationInboxItem(Base):
             "'finance.contribution.program_review_required','finance.contribution.extension_requested',"
             "'finance.contribution.cycle_prepared','finance.contribution.cycle_scheduled',"
             "'finance.contribution.cycle_started','finance.contribution.cycle_opt_out_confirmed',"
+            "'finance.contribution.merry_go_round_restarted','finance.contribution.merry_go_round_stopped',"
             "'finance.contribution.cycle_cancelled',"
             "'finance.contribution.cycle_expired',"
             "'finance.contribution.cycle_participant_opted_out',"

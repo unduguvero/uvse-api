@@ -78,6 +78,16 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Contribution cycle started",
         "A new contribution cycle is open. You can make payments in Grow.",
     ),
+    "finance.contribution.merry_go_round_restarted": NotificationCopy(
+        "finance",
+        "Merry-go-round restarted",
+        "The Group approved another rotation. Review the next cycle in Grow.",
+    ),
+    "finance.contribution.merry_go_round_stopped": NotificationCopy(
+        "finance",
+        "Merry-go-round ended",
+        "The Group ended this rotation. Review its final history in Grow.",
+    ),
     "finance.contribution.cycle_cancelled": NotificationCopy(
         "finance",
         "Contribution cycle not opened",

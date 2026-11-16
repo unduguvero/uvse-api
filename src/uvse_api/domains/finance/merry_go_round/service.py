@@ -1,0 +1,169 @@
+"""Recipient-bound MGR round settlement helpers."""
+
+from collections.abc import Callable
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionPayout,
+    ContributionProgram,
+)
+from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundRecipient,
+    MerryGoRoundRound,
+)
+from uvse_api.domains.finance.wallets.models import FinanceWallet
+
+
+def collecting_round_destination(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    now: datetime,
+    recipient_is_active: Callable[[UUID, UUID, UUID, datetime], bool],
+) -> tuple[MerryGoRoundRound, MerryGoRoundRecipient, FinanceWallet]:
+    """Resolve the active round's recipient and personal wallet under row locks."""
+    round_row = session.scalar(
+        select(MerryGoRoundRound)
+        .where(
+            MerryGoRoundRound.program_id == program.id,
+            MerryGoRoundRound.cycle_id == cycle.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    recipient = (
+        session.scalar(
+            select(MerryGoRoundRecipient)
+            .where(
+                MerryGoRoundRecipient.program_id == program.id,
+                MerryGoRoundRecipient.id == round_row.recipient_id,
+            )
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if round_row is not None
+        else None
+    )
+    wallet = (
+        session.scalar(
+            select(FinanceWallet)
+            .where(
+                FinanceWallet.identity_id == recipient.identity_id,
+                FinanceWallet.purpose == "personal",
+                FinanceWallet.state == "active",
+                FinanceWallet.currency == "KES",
+            )
+            .with_for_update()
+        )
+        if recipient is not None
+        else None
+    )
+    if (
+        round_row is None
+        or round_row.state != "collecting"
+        or recipient is None
+        or not recipient_is_active(
+            recipient.identity_id,
+            recipient.membership_id,
+            program.scope_organization_id,
+            now,
+        )
+        or wallet is None
+    ):
+        raise ValueError("merry_go_round_recipient_unavailable")
+    return round_row, recipient, wallet
+
+
+def lock_payout_round(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    payout: ContributionPayout,
+) -> MerryGoRoundRound:
+    """Ensure a payout is bound to this round's one approved recipient."""
+    round_row = session.scalar(
+        select(MerryGoRoundRound)
+        .where(MerryGoRoundRound.cycle_id == cycle_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    recipient = (
+        session.scalar(
+            select(MerryGoRoundRecipient).where(
+                MerryGoRoundRecipient.program_id == round_row.program_id,
+                MerryGoRoundRecipient.id == round_row.recipient_id,
+            )
+        )
+        if round_row is not None
+        else None
+    )
+    expected_round_state = "completed" if payout.state == "posted" else "release_pending"
+    if (
+        round_row is None
+        or recipient is None
+        or round_row.state != expected_round_state
+        or payout.beneficiary_identity_id != recipient.identity_id
+        or payout.beneficiary_organization_id is not None
+    ):
+        raise ValueError("merry_go_round_payout_recipient_conflict")
+    return round_row
+
+
+def complete_payout_round(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    round_row: MerryGoRoundRound,
+) -> None:
+    """Record exactly one completed recipient turn after the ledger release posts."""
+    if round_row.state != "release_pending":
+        raise ValueError("merry_go_round_round_not_releasable")
+    now = session.scalar(select(func.clock_timestamp()))
+    if now is None:
+        raise RuntimeError("merry_go_round_clock_unavailable")
+    round_row.state = "completed"
+    round_row.completed_at = now
+    roster_size = session.scalar(
+        select(func.count())
+        .select_from(MerryGoRoundRecipient)
+        .where(MerryGoRoundRecipient.program_id == program.id)
+    )
+    completed_rounds = session.scalar(
+        select(func.count())
+        .select_from(MerryGoRoundRound)
+        .where(
+            MerryGoRoundRound.program_id == program.id,
+            MerryGoRoundRound.state == "completed",
+        )
+    )
+    if roster_size and completed_rounds and completed_rounds % roster_size == 0:
+        program.state = "paused"
+        program.version += 1
+
+
+def cancel_round_after_refunds(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    program: ContributionProgram,
+) -> None:
+    """Close an unsettled MGR round only after the source-wallet refunds post."""
+    round_row = session.scalar(
+        select(MerryGoRoundRound)
+        .where(MerryGoRoundRound.cycle_id == cycle_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if round_row is not None:
+        if round_row.state != "collecting":
+            raise ValueError("merry_go_round_round_not_refundable")
+        round_row.state = "cancelled"
+        round_row.completed_at = session.scalar(select(func.clock_timestamp()))
+        program.state = "paused"
+        program.version += 1

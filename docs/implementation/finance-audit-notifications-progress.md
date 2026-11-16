@@ -1,6 +1,6 @@
 # Finance, Audit and Notifications implementation progress
 
-**Updated:** 2026-11-13
+**Updated:** 2026-11-16
 **API branch:** `feat/finance-audit-notifications` (Phase 1 base `f73b934`)
 **Mobile branch:** `feat/finance-audit-notifications` (Phase 1 base `7e64858`)
 **Live services:** Resend and M-Pesa disabled; no production database or real customer delivery used.
@@ -16,7 +16,7 @@
 | 4. Internal transfers and organization approvals | Implemented; device acceptance pending | Same-CBO member transfers, Client-to-Branch/CBO/Group, CBO/Group executive-to-member, 2–100 leg split/bulk Client transfers, and exact-scope Branch Admin transfers use the shared Finance ledger path. Branch Admin transfers require recent Admin TOTP and no source approval. |
 | 5. Deposits, withdrawals and M-Pesa sandbox | Implemented; sandbox acceptance pending | FastAPI-owned STK and B2C intents, one-shot sandbox dispatch, callback settlement, status queries, reconciliation controls and Client/Admin screens are present. No deposit or payout was submitted and no physical payment prompt/settlement is evidenced. Production remains disabled; funded treasury/clearing design is a hard release gate. |
 | 6. Contributions and partial funding | Enrollment, assignment, partial payment and reminder implementation added; broader release gates remain | Members request to join or accept an Admin invitation, then Admin approves and assigns the amount. Partial payments enforce member and obligation remainders. Durable reminders are recipient-filtered to approved active subscribers with unpaid assignments. Distribution plans, schedule policies, receipts/statements and broader adversarial/concurrency acceptance remain. |
-| 7. Merry-go-round | Safely gated; not implemented | No MGR cycle/pot/payout implementation is active. Do not use general Group wallets as pooled pots. Requires a segregated MGR-purpose ledger/wallet, period/round and recipient policy, source-side approvals, exactly-once payout and closure contracts, and their concurrency/reconciliation tests. |
+| 7. Merry-go-round | Backend accounting, recurrence and lifecycle implemented; UI/device pending | Finance-owned immutable recipient order, Branch escrow collection, reconciliation, recipient-bound dual-approved payout, payer-source refunds, recurring recipient advancement, rotation-boundary pause, and scoped idempotent restart/stop APIs are implemented. Generic MGR invitations, dedicated status/read contracts, Client/Admin Grow UI, and native verification remain pending. |
 | 8. Savings, loans and extended finance | Safely gated; not implemented | Grow surfaces must remain unavailable for money operations until product terms, risk/guarantor policy, accounting and Kenyan regulatory/customer-protection review are approved. No speculative API or live money route is exposed. |
 | 9. Release readiness | Partial; no-go for production | Operational/release runbooks and a feature matrix are being recorded. Full API/mobile checks are running against disposable Postgres; physical payment UAT, sandbox transaction settlement, incident rehearsal, independent finance/security review and explicit approvals remain release gates. |
 

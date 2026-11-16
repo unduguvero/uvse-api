@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -986,8 +986,8 @@ def invite_admin_contribution_participant(
             )
             if program is None or program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            _reject_generic_merry_go_round_transition(program)
             identity_id = _identity_for_member_scope(workflow, membership_id, scope.organization_id)
             if identity_id is None:
                 raise JourneyError("contribution_invitee_unavailable", 404)
@@ -1665,8 +1665,6 @@ def pay_contribution(
             program = session.get(ContributionProgram, cycle.program_id)
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
-            if program.program_type == "merry_go_round":
-                raise JourneyError("merry_go_round_collection_not_ready", 409)
             participation = session.get(
                 ContributionParticipation, body.participation_id, populate_existing=True
             )
@@ -1735,11 +1733,52 @@ def request_payout(
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
             _admin_scope(workflow, actor, program.scope_organization_id)
-            if program.program_type == "merry_go_round":
-                raise JourneyError("merry_go_round_release_flow_required", 409)
-            payout = request_contribution_payout(
-                session, cycle_id=cycle.id, actor_id=actor.user_id, request_id=workflow.request_id
-            )
+
+            def recipient_is_active(
+                identity_id: UUID,
+                membership_id: UUID,
+                scope_id: UUID,
+                now: datetime,
+            ) -> bool:
+                identity = session.scalar(
+                    select(Identity).where(
+                        Identity.id == identity_id,
+                        Identity.status == "active",
+                    )
+                )
+                membership = session.scalar(
+                    select(Membership)
+                    .where(
+                        Membership.id == membership_id,
+                        Membership.user_id == identity_id,
+                        Membership.group_id == scope_id,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        Membership.revoked_at.is_(None),
+                    )
+                    .with_for_update(read=True)
+                )
+                return identity is not None and membership is not None
+
+            try:
+                payout = request_contribution_payout(
+                    session,
+                    cycle_id=cycle.id,
+                    actor_id=actor.user_id,
+                    request_id=workflow.request_id,
+                    recipient_is_active=recipient_is_active,
+                )
+            except ValueError as error:
+                code = str(error)
+                if code in {
+                    "contribution_cycle_not_releasable",
+                    "contribution_cycle_not_reconciled",
+                    "contribution_beneficiary_wallet_unavailable",
+                    "merry_go_round_recipient_unavailable",
+                }:
+                    raise JourneyError(code, 409) from error
+                raise
             return ApprovalView(record_id=payout.id, state=payout.state)
 
         return command(request, session, run)
@@ -2159,7 +2198,6 @@ def request_client_contribution_extension(
                 or program.initiator_identity_id != actor.user_id
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program)
             scope = workflow.organizations.scope(program.scope_organization_id)
             if scope is None or program.scope_organization_id not in {
                 membership.cbo_id,
@@ -2271,7 +2309,6 @@ def request_client_contribution_extension(
                 or program_ref.initiator_identity_id != actor.user_id
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program_ref)
             scope_ref = workflow.organizations.scope(program_ref.scope_organization_id)
             if scope_ref is None or program_ref.scope_organization_id not in {
                 membership.cbo_id,
@@ -2673,7 +2710,6 @@ def schedule_admin_contribution_cycle(
             )
             if program is None or program.recurrence is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
-            _reject_generic_merry_go_round_transition(program)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
             cycle = session.scalar(
                 select(ContributionCycle)

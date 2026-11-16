@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Callable
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import case, func, select
@@ -25,6 +26,12 @@ from uvse_api.domains.finance.ledger.service import (
     JournalLine,
     ensure_account,
     post_journal,
+)
+from uvse_api.domains.finance.merry_go_round.service import (
+    cancel_round_after_refunds,
+    collecting_round_destination,
+    complete_payout_round,
+    lock_payout_round,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -391,6 +398,7 @@ def request_contribution_payout(
     cycle_id: UUID,
     actor_id: UUID,
     request_id: UUID,
+    recipient_is_active: Callable[[UUID, UUID, UUID, datetime], bool] | None = None,
 ) -> ContributionPayout:
     """Create a beneficiary-locked payout request for a fully funded cycle."""
     require_transaction(session)
@@ -425,7 +433,26 @@ def request_contribution_payout(
         raise ValueError("contribution_program_unavailable")
     if reconcile_contribution_cycle(session, cycle_id=cycle.id) != cycle.collected_minor:
         raise ValueError("contribution_cycle_not_reconciled")
-    if program.beneficiary_type == "member" and program.beneficiary_identity_id is not None:
+    round_row = None
+    wallet: FinanceWallet | None = None
+    beneficiary_identity_id = program.beneficiary_identity_id
+    beneficiary_organization_id = program.beneficiary_organization_id
+    if program.program_type == "merry_go_round":
+        if recipient_is_active is None:
+            raise ValueError("merry_go_round_recipient_unavailable")
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("contribution_cycle_clock_unavailable")
+        round_row, recipient, wallet = collecting_round_destination(
+            session,
+            program=program,
+            cycle=cycle,
+            now=now,
+            recipient_is_active=recipient_is_active,
+        )
+        beneficiary_identity_id = recipient.identity_id
+        beneficiary_organization_id = None
+    elif program.beneficiary_type == "member" and program.beneficiary_identity_id is not None:
         wallet = session.scalar(
             select(FinanceWallet).where(
                 FinanceWallet.identity_id == program.beneficiary_identity_id,
@@ -460,18 +487,26 @@ def request_contribution_payout(
         scope_id=program.scope_organization_id,
         request_id=request_id,
         outcome="success",
-        details={"purpose": "contribution_payout"},
+        details={
+            "purpose": (
+                "merry_go_round_payout"
+                if program.program_type == "merry_go_round"
+                else "contribution_payout"
+            )
+        },
     )
     payout = ContributionPayout(
         cycle_id=cycle.id,
-        beneficiary_identity_id=program.beneficiary_identity_id,
-        beneficiary_organization_id=program.beneficiary_organization_id,
+        beneficiary_identity_id=beneficiary_identity_id,
+        beneficiary_organization_id=beneficiary_organization_id,
         destination_wallet_id=wallet.id,
         amount_minor=cycle.collected_minor,
         state="pending_approval",
     )
     session.add(payout)
     cycle.state = "release_pending"
+    if round_row is not None:
+        round_row.state = "release_pending"
     enqueue(
         session,
         audit=audit,
@@ -532,6 +567,11 @@ def approve_contribution_payout(
         or (payout.state != "posted" and cycle.state != "release_pending")
     ):
         raise ValueError("contribution_payout_unavailable")
+    round_row = (
+        lock_payout_round(session, cycle_id=cycle.id, payout=payout)
+        if program.program_type == "merry_go_round"
+        else None
+    )
     scope_id = program.scope_organization_id
     if approval_side == "branch_custodian":
         owner_scope = authority.scope(program.scope_organization_id, lock=True)
@@ -585,7 +625,14 @@ def approve_contribution_payout(
         scope_id=scope_id,
         request_id=request_id,
         outcome="success",
-        details={"purpose": "contribution_payout", "state": "posted" if complete else "approved"},
+        details={
+            "purpose": (
+                "merry_go_round_payout"
+                if program.program_type == "merry_go_round"
+                else "contribution_payout"
+            ),
+            "state": "posted" if complete else "approved",
+        },
     )
     enqueue(
         session,
@@ -617,6 +664,8 @@ def approve_contribution_payout(
         payout.posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
         cycle.state = "completed"
         cycle.ended_at = payout.posted_at
+        if round_row is not None:
+            complete_payout_round(session, program=program, round_row=round_row)
     else:
         payout.state = "approved"
     session.flush()
@@ -694,6 +743,8 @@ def request_contribution_refunds(
         )
         cycle.state = "cancelled"
         cycle.ended_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        if program.program_type == "merry_go_round":
+            cancel_round_after_refunds(session, cycle_id=cycle.id, program=program)
         enqueue(
             session,
             audit=audit,
@@ -912,6 +963,8 @@ def approve_contribution_refund(
         if remaining == 0:
             cycle.state = "cancelled"
             cycle.ended_at = refund.posted_at
+            if program.program_type == "merry_go_round":
+                cancel_round_after_refunds(session, cycle_id=cycle.id, program=program)
     else:
         refund.state = "approved"
     session.flush()

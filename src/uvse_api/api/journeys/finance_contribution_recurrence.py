@@ -14,6 +14,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionParticipation,
     ContributionProgram,
 )
+from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundRecipient,
+    MerryGoRoundRound,
+)
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -193,6 +197,52 @@ def prepare_recurring_cycles(
         target_minor = sum(row.assigned_minor or 0 for row in participation_rows)
         if target_minor <= 0:
             continue
+        next_recipient: MerryGoRoundRecipient | None = None
+        if program.program_type == "merry_go_round":
+            roster = list(
+                session.scalars(
+                    select(MerryGoRoundRecipient)
+                    .where(MerryGoRoundRecipient.program_id == program.id)
+                    .order_by(MerryGoRoundRecipient.position)
+                    .with_for_update()
+                )
+            )
+            participant_ids = {row.identity_id for row in participation_rows}
+            if not roster or participant_ids != {row.identity_id for row in roster}:
+                program.state = "paused"
+                program.version += 1
+                audit = append_audit(
+                    session,
+                    actor_type="system",
+                    action="finance.contribution.merry_go_round_paused",
+                    resource_type="finance_contribution_program",
+                    resource_id=program.id,
+                    scope_id=program.scope_organization_id,
+                    request_id=uuid4(),
+                    outcome="success",
+                    details={
+                        "purpose": "merry_go_round",
+                        "state": program.state,
+                        "version": program.version,
+                    },
+                )
+                enqueue(
+                    session,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type="finance_contribution_program",
+                    resource_id=program.id,
+                )
+                continue
+            completed_count = session.scalar(
+                select(func.count())
+                .select_from(MerryGoRoundRound)
+                .where(
+                    MerryGoRoundRound.program_id == program.id,
+                    MerryGoRoundRound.state == "completed",
+                )
+            )
+            next_recipient = roster[int(completed_count or 0) % len(roster)]
         starts_at, due_at = next_cycle_window(
             previous.starts_at,
             previous.due_at,
@@ -212,6 +262,16 @@ def prepare_recurring_cycles(
         )
         session.add(cycle)
         session.flush()
+        if next_recipient is not None:
+            session.add(
+                MerryGoRoundRound(
+                    program_id=program.id,
+                    cycle_id=cycle.id,
+                    round_number=next_number,
+                    recipient_id=next_recipient.id,
+                    state="scheduled",
+                )
+            )
         session.add_all(
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
@@ -312,6 +372,20 @@ def activate_scheduled_cycles(
         )
         if program is None or cycle is None or program.state != "active":
             continue
+        merry_go_round = program.program_type == "merry_go_round"
+        round_row = (
+            session.scalar(
+                select(MerryGoRoundRound)
+                .where(MerryGoRoundRound.cycle_id == cycle.id)
+                .with_for_update()
+            )
+            if merry_go_round
+            else None
+        )
+        if merry_go_round and (round_row is None or round_row.state != "scheduled"):
+            program.state = "paused"
+            program.version += 1
+            continue
         snapshots = list(
             session.scalars(
                 select(ContributionCycleParticipation)
@@ -327,6 +401,11 @@ def activate_scheduled_cycles(
             cycle.state = "expired"
             cycle.ended_at = now
             cycle.version += 1
+            if merry_go_round and round_row is not None:
+                round_row.state = "cancelled"
+                round_row.completed_at = now
+                program.state = "paused"
+                program.version += 1
             audit = append_audit(
                 session,
                 actor_type="system",
@@ -387,13 +466,23 @@ def activate_scheduled_cycles(
                 continue
             enrolled.append((snapshot, participation.identity_id))
 
-        if not enrolled:
+        if merry_go_round and round_row is not None and len(enrolled) != len(snapshots):
+            cycle.state = "cancelled"
+            cycle.ended_at = now
+            round_row.state = "cancelled"
+            round_row.completed_at = now
+            program.state = "paused"
+            program.version += 1
+            action = "finance.contribution.cycle_cancelled"
+        elif not enrolled:
             cycle.state = "cancelled"
             cycle.ended_at = now
             action = "finance.contribution.cycle_cancelled"
         else:
             cycle.target_minor = sum(snapshot.assigned_minor for snapshot, _ in enrolled)
             cycle.state = "active"
+            if round_row is not None:
+                round_row.state = "collecting"
             action = "finance.contribution.cycle_started"
         cycle.version += 1
         audit = append_audit(
