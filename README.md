@@ -90,6 +90,11 @@ uv run python scripts/check_architecture.py
 uv run pytest -q
 ```
 
+Pytest uses four bounded `pytest-xdist` workers by default. PostgreSQL tests create
+and drop an isolated schema per test, so those migrations can run concurrently.
+Use `uv run pytest -q -n 0` for serial debugging or pass another worker count with
+`-n N` when tuning local database load.
+
 The [development policy](AGENTS.md#python-modernization-and-deprecation-policy)
 keeps Python 3.13 typing, Pydantic v2 and SQLAlchemy 2.x conventions current.
 Ruff enables only explicitly selected preview rules (currently UP052), Pyright

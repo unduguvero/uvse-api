@@ -38,6 +38,7 @@ dev = [
   "mypy>=1.15",
   "pyright>=1.1.414,<1.2",
   "pytest>=8",
+  "pytest-xdist>=3.6,<4",
   "httpx2>=2.16,<3",
 ]
 
@@ -79,6 +80,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-n 4"
 markers = ["postgres: opt-in integration test using disposable local PostgreSQL"]
 filterwarnings = [
   "error::DeprecationWarning",
