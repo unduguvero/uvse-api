@@ -27,6 +27,10 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalBatch,
     FinanceJournalEntry,
 )
+from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundRecipient,
+    MerryGoRoundRound,
+)
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
@@ -171,4 +175,6 @@ __all__ = [
     "ContributionPaymentCommand",
     "ContributionPayout",
     "ContributionRefund",
+    "MerryGoRoundRecipient",
+    "MerryGoRoundRound",
 ]

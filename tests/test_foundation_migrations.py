@@ -111,6 +111,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_contribution_payment_command",
         "uvse_finance_contribution_payout",
         "uvse_finance_contribution_refund",
+        "uvse_finance_merry_go_round_recipient",
+        "uvse_finance_merry_go_round_round",
         "uvse_verified_person",
         "uvse_identity_person_binding",
         "uvse_identity_link_request",

@@ -5601,3 +5601,225 @@ def test_recurring_cycle_requires_scoped_admin_schedule_and_allows_member_opt_ou
             )
         )
         assert persisted_snapshot is not None and persisted_snapshot.state == "opted_out"
+
+
+def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: Engine) -> None:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.organizations.models import ExecutiveAppointment
+
+    member_id = uuid4()
+    token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    executive_membership_id: UUID
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            id=member_id,
+            email="mgr-executive@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        executive_membership_id = membership.id
+        platform_admin = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert platform_admin is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=membership.id,
+                member_user_id=member.id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="chairperson",
+                appointed_by=platform_admin.id,
+                state="active",
+            )
+        )
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+
+    proposed = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={"Authorization": f"Bearer {token}", "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "scope_organization_id": str(setup.group_id),
+            "program_type": "merry_go_round",
+            "funding_mode": "rotation",
+            "recurrence": "monthly",
+            "title": "Ithaca Group rotation",
+            "description": "A monthly member rotation.",
+            "target_minor": "50000",
+            "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+        },
+    )
+    assert proposed.status_code == 201, proposed.text
+    assert proposed.json()["program_type"] == "merry_go_round"
+    assert proposed.json()["funding_mode"] == "rotation"
+    assert proposed.json()["state"] == "proposed"
+    joiner_id = uuid4()
+    joiner_token = token_urlsafe(32)
+    joiner_membership_id: UUID
+    with Session(pg_engine) as session, session.begin():
+        joiner = Identity(
+            id=joiner_id,
+            email="mgr-joiner@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(joiner)
+        session.flush()
+        membership = Membership(
+            user_id=joiner.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        joiner_membership_id = membership.id
+        session.add(
+            IdentitySession(
+                user_id=joiner.id,
+                token_digest=hashlib.sha256(joiner_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            joiner.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+    join_request = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{proposed.json()['program_id']}/participation/request",
+        headers={
+            "Authorization": f"Bearer {joiner_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert join_request.status_code == 201, join_request.text
+    assert join_request.json()["state"] == "requested"
+    group_admin, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+
+    approval_key = token_urlsafe(24)
+    approval_body = {
+        "expected_program_version": proposed.json()["version"],
+        "per_member_minor": "50000",
+        "participant_membership_ids": [
+            str(executive_membership_id),
+            str(joiner_membership_id),
+        ],
+    }
+    approval = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}/approve",
+        headers={**group_admin, "Idempotency-Key": approval_key},
+        json=approval_body,
+    )
+    assert approval.status_code == 200, approval.text
+    assert approval.json()["round_number"] == 1
+    assert approval.json()["recipient_membership_id"] == str(executive_membership_id)
+    assert approval.json()["cycle_target_minor"] == "100000"
+    assert approval.json()["state"] == "collecting"
+    approval_replay = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}/approve",
+        headers={**group_admin, "Idempotency-Key": approval_key},
+        json=approval_body,
+    )
+    assert approval_replay.status_code == 200, approval_replay.text
+    assert approval_replay.json() == approval.json()
+    generic_payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approval.json()['cycle_id']}/payments",
+        headers={
+            "Authorization": f"Bearer {joiner_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={
+            "participation_id": join_request.json()["participation_id"],
+            "amount_minor": "1",
+        },
+    )
+    assert generic_payment.status_code == 409, generic_payment.text
+    assert generic_payment.json()["error"]["code"] == "merry_go_round_collection_not_ready"
+    generic_payout = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{approval.json()['cycle_id']}/payout",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert generic_payout.status_code == 409, generic_payout.text
+    assert generic_payout.json()["error"]["code"] == "merry_go_round_release_flow_required"
+    generic_invite = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/participants/{joiner_membership_id}/invite",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert generic_invite.status_code == 409, generic_invite.text
+    assert generic_invite.json()["error"]["code"] == "merry_go_round_specialized_flow_required"
+    generic_opt_out = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{approval.json()['cycle_id']}/opt-out",
+        headers={
+            "Authorization": f"Bearer {joiner_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert generic_opt_out.status_code == 409, generic_opt_out.text
+    assert generic_opt_out.json()["error"]["code"] == "merry_go_round_specialized_flow_required"
+    bypass = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/approve",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert bypass.status_code == 409, bypass.text
+    assert bypass.json()["error"]["code"] == "merry_go_round_review_required"

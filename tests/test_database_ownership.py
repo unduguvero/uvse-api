@@ -85,6 +85,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_contribution_payment_command",
             "uvse_finance_contribution_payout",
             "uvse_finance_contribution_refund",
+            "uvse_finance_merry_go_round_recipient",
+            "uvse_finance_merry_go_round_round",
             "uvse_finance_reconciliation_finding",
             "uvse_verified_person",
             "uvse_identity_person_binding",

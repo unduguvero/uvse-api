@@ -3,12 +3,12 @@
 from collections.abc import Callable
 from datetime import datetime
 from hashlib import sha256
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, Self, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -66,8 +66,8 @@ IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, m
 
 class ProgramProposal(Contract):
     scope_organization_id: UUID
-    program_type: Literal["personal_goal", "organization_goal", "welfare"]
-    funding_mode: Literal["fixed_total", "matched_per_participant"] = "fixed_total"
+    program_type: Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"]
+    funding_mode: Literal["fixed_total", "matched_per_participant", "rotation"] = "fixed_total"
     recurrence: Literal["weekly", "monthly"] | None = None
     title: Annotated[str, Field(min_length=3, max_length=160)]
     description: Annotated[str, Field(max_length=2000)] = ""
@@ -75,12 +75,20 @@ class ProgramProposal(Contract):
     target_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
     due_at: datetime
 
+    @model_validator(mode="after")
+    def validate_funding_terms(self) -> Self:
+        if (self.program_type == "merry_go_round") != (self.funding_mode == "rotation"):
+            raise ValueError("merry-go-round proposals require rotation funding")
+        if self.program_type == "merry_go_round" and self.recurrence is None:
+            raise ValueError("merry-go-round proposals require a recurrence cadence")
+        return self
+
 
 class ProgramView(Contract):
     program_id: UUID
     scope_organization_id: UUID
-    program_type: Literal["personal_goal", "organization_goal", "welfare"]
-    funding_mode: Literal["fixed_total", "matched_per_participant"]
+    program_type: Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"]
+    funding_mode: Literal["fixed_total", "matched_per_participant", "rotation"]
     recurrence: Literal["weekly", "monthly"] | None = None
     title: str
     target_minor: str
@@ -214,6 +222,11 @@ def _amount(raw: str) -> int:
     return value
 
 
+def _reject_generic_merry_go_round_transition(program: ContributionProgram) -> None:
+    if program.program_type == "merry_go_round":
+        raise JourneyError("merry_go_round_specialized_flow_required", 409)
+
+
 def _now(workflow: CompletionWorkflow) -> datetime:
     value = workflow.session.scalar(select(func.clock_timestamp()))
     if value is None:
@@ -326,9 +339,12 @@ def _view(
         program_id=program.id,
         scope_organization_id=program.scope_organization_id,
         program_type=cast(
-            Literal["personal_goal", "organization_goal", "welfare"], program.program_type
+            Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"],
+            program.program_type,
         ),
-        funding_mode=cast(Literal["fixed_total", "matched_per_participant"], program.funding_mode),
+        funding_mode=cast(
+            Literal["fixed_total", "matched_per_participant", "rotation"], program.funding_mode
+        ),
         recurrence=cast(Literal["weekly", "monthly"] | None, program.recurrence),
         title=program.title,
         target_minor=str(target),
@@ -619,7 +635,12 @@ def request_client_participation(
                 .where(ContributionProgram.id == program_id)
                 .with_for_update()
             )
-            if program is None or program.state != "active":
+            if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            if program.program_type == "merry_go_round":
+                if program.state != "proposed":
+                    raise JourneyError("merry_go_round_roster_locked", 409)
+            elif program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
             if not _member_belongs_to_scope(workflow, actor.user_id, program.scope_organization_id):
                 raise JourneyError("contribution_program_unavailable", 404)
@@ -717,6 +738,7 @@ def suggest_client_participant(
             )
             if program is None or program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
             identity_id = _identity_for_member_scope(
                 workflow, body.membership_id, program.scope_organization_id
             )
@@ -821,6 +843,7 @@ def respond_to_participation_invitation(
                 )
             ):
                 raise JourneyError("contribution_program_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
 
             def persist() -> ParticipationView:
                 participation = session.scalar(
@@ -963,6 +986,7 @@ def invite_admin_contribution_participant(
             )
             if program is None or program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
             identity_id = _identity_for_member_scope(workflow, membership_id, scope.organization_id)
             if identity_id is None:
@@ -1064,6 +1088,7 @@ def approve_admin_contribution_participant(
             )
             if program is None or program.state != "active":
                 raise JourneyError("contribution_program_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
             cycle = session.scalar(
                 select(ContributionCycle)
@@ -1349,6 +1374,8 @@ def propose_program(
         scope = workflow.organizations.scope(body.scope_organization_id, lock=True)
         if scope is None or scope.organization_id not in {membership.cbo_id, membership.group_id}:
             raise JourneyError("contribution_scope_unavailable", 403)
+        if body.program_type == "merry_go_round" and scope.kind is not OrganizationKind.GROUP:
+            raise JourneyError("merry_go_round_group_scope_required", 403)
         target = _amount(body.target_minor)
         if body.due_at.tzinfo is None or body.due_at.utcoffset() is None:
             raise JourneyError("contribution_deadline_timezone_required", 422)
@@ -1497,6 +1524,8 @@ def approve_program(
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            if program.program_type == "merry_go_round":
+                raise JourneyError("merry_go_round_review_required", 409)
             if program.state == "active":
                 cycle = session.scalar(
                     select(ContributionCycle)
@@ -1633,6 +1662,11 @@ def pay_contribution(
             cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
             if cycle is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.get(ContributionProgram, cycle.program_id)
+            if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            if program.program_type == "merry_go_round":
+                raise JourneyError("merry_go_round_collection_not_ready", 409)
             participation = session.get(
                 ContributionParticipation, body.participation_id, populate_existing=True
             )
@@ -1660,7 +1694,6 @@ def pay_contribution(
                 idempotency_key=key,
                 request_id=workflow.request_id,
             )
-            program = session.get(ContributionProgram, cycle.program_id)
             payment_command = session.get(ContributionPaymentCommand, allocation.payment_command_id)
             if program is None or payment_command is None:
                 raise JourneyError("contribution_payment_state_invalid", 503)
@@ -1702,6 +1735,8 @@ def request_payout(
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
             _admin_scope(workflow, actor, program.scope_organization_id)
+            if program.program_type == "merry_go_round":
+                raise JourneyError("merry_go_round_release_flow_required", 409)
             payout = request_contribution_payout(
                 session, cycle_id=cycle.id, actor_id=actor.user_id, request_id=workflow.request_id
             )
@@ -2124,6 +2159,7 @@ def request_client_contribution_extension(
                 or program.initiator_identity_id != actor.user_id
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
             scope = workflow.organizations.scope(program.scope_organization_id)
             if scope is None or program.scope_organization_id not in {
                 membership.cbo_id,
@@ -2235,6 +2271,7 @@ def request_client_contribution_extension(
                 or program_ref.initiator_identity_id != actor.user_id
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program_ref)
             scope_ref = workflow.organizations.scope(program_ref.scope_organization_id)
             if scope_ref is None or program_ref.scope_organization_id not in {
                 membership.cbo_id,
@@ -2442,6 +2479,7 @@ def opt_out_client_contribution_cycle(
                 or program_ref.scope_organization_id not in {membership.cbo_id, membership.group_id}
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program_ref)
             now = _now(workflow)
             if cycle_ref.starts_at is None or cycle_ref.starts_at <= now:
                 raise JourneyError("contribution_cycle_opt_out_window_closed", 409)
@@ -2635,6 +2673,7 @@ def schedule_admin_contribution_cycle(
             )
             if program is None or program.recurrence is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
+            _reject_generic_merry_go_round_transition(program)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
             cycle = session.scalar(
                 select(ContributionCycle)
