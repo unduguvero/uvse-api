@@ -424,3 +424,22 @@ skipped; those PostgreSQL-dependent skips remain unverified. `git diff --check`
 also passed. Skipped persistence cases and all listed release, provider, legal,
 operations and independent security gates remain open; production remains
 **NO-GO**.
+
+## 17 November 2026 aligned SDK-patch device QA follow-up
+
+The aligned Client/Admin debug APKs completed seeded password/TOTP
+authentication on Samsung SM-A165F with current JavaScript served by Metro.
+Client Home, Finance, Grow, Community and Settings and Admin Workspace,
+Finance, Grow, Community and Settings were rendered. Screenshots show a light
+visual surface while system night mode was enabled; the app appearance
+preference was not inspected.
+Observed post-auth API calls were scoped GET reads; Foundation Admin Grow
+displayed the unsupported-scope state without a Branch/CBO/Group release
+request. No app financial or provider mutation was submitted. The documented
+E2E startup seed funded one synthetic test wallet during setup. This fixture
+setup event is separate from application activity; the E2E database was not
+used for pytest, and `UVSE_TEST_DATABASE_URL` remained unset. Current route
+screenshots, hashes and limits are in the mobile evidence manifest. The device
+smoke does not close the skipped PostgreSQL tests, release signing, settlement,
+legal, operations or independent security gates. Production remains
+**NO-GO**.
