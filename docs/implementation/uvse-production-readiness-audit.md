@@ -50,6 +50,25 @@ Metro also reports that `react-native-css` drops 18 declarations from `global.na
 
 The screenshot manifest, paths, test accounts by role, API-backed screen inventory and SHA-256 values are in [`2026-11-17-nativekit-p0`](../../../_local/evidence/screenshots/mobile/2026-11-17-nativekit-p0/README.md). The evidence is specific to one Samsung A16 device and this local fixture; it does not establish iOS/tablet support, production-hosted service health, provider settlement, or release readiness.
 
+### 17 November 2026 readiness traceability checkpoint
+
+The source audit remains dated and the release decision remains **NO-GO**. The current API work is documentation-only on `codex/readiness-traceability-2026-11-17`. Added a [P0/P1 traceability ledger](uvse-readiness-traceability.md), an explicit [production decision](uvse-production-go-no-go.md), and owner/target/status/evidence columns in the inputs register. Owners and target dates are unassigned because no approval or ownership evidence was supplied. This does not close a production gate.
+
+The reusable local E2E database is documented by `scripts/e2e/README.md` and contains synthetic accounts and organizations on the local E2E PostgreSQL service. It is scoped to the documented local fixture/API journeys. The API pytest guard accepts its own disposable `uvse_foundation_test` database; the E2E database must not be passed as `UVSE_TEST_DATABASE_URL`. No provider transaction, wallet mutation, production database access or secret inspection is part of this execution.
+
+Current mobile/NativeKit source work is on separate local branches. Fresh native app builds, fresh installed device evidence and API full checks were still pending when this checkpoint was written. See `uvse-mobile/docs/nativekit-migration/` for route inventory and evidence status. Historical 17-Nov screenshots remain historical until reproduced from the new APKs.
+
+### 17 November 2026 subsequent local verification
+
+This addendum supersedes only the verification-pending statements above; it does not change audit findings, policy decisions or the **NO-GO** release decision. No API source, migration, provider configuration or production setting changed.
+
+- API `uv lock --check`, Ruff lint/format checks, strict mypy, Pyright and `scripts/check_architecture.py` passed on the current branch.
+- `UVSE_TEST_DATABASE_URL` was explicitly unset for `uv run pytest -q`: **212 passed, 662 skipped**. The skips are primarily guarded persistence/database tests and are not treated as passes.
+- The reusable E2E fixture documented in `scripts/e2e/README.md` was used through its verifier. It passed password/TOTP, workspace, refresh, inbox and scoped-read flows for eight synthetic fixture accounts; Group Leader wrong-scope access returned the expected `403`. This test does not prove all tenant roles or persistence/concurrency behavior and did not trigger financial/provider operations.
+- Mobile post-KYC contracts, lint, typecheck, tests and web export passed: seven import-boundary tests; Client 14 suites/109 tests; Admin 12/99; shared runtime 10/67; all 16 Turbo test tasks passed. Fresh arm64 debug APKs were installed for Client and Admin. Client `/welcome` and `/login` rendered on Samsung SM-A165F in light mode; Admin launch remained unverified because wireless ADB disconnected after installation. Native CSS dropped-declaration and className-variable remount warnings remain open.
+- The full NativeKit cutover is still in progress. The import register lists 58 app routes, 2 app modules and 16 shared-runtime modules; 11 shared-runtime modules still import the legacy visual kit and/or token package after migrating the optional KYC presentation. The app shell/home and remaining route families have not been accepted.
+- Both Client and Admin all-ABI `assembleRelease` builds completed for armeabi-v7a, arm64-v8a, x86 and x86_64. Local artifact SHA-256 values are `2182aa0624a0d172e6cfe3636a7169206377847b0784e54a18868b6f884e0310` (Client) and `f1b09587b6777a7e46d5f5c2f66838356d02f282c08c9d2239e46b78a36d49f2` (Admin). The Client Gradle build succeeded, but its runner exited 143 before copying/reporting the APK; the built artifact was copied and hashed afterward. These APKs have not been device-flow tested or reviewed for production signing/distribution. No production release or launch approval is implied.
+
 ## Scope, method and evidence limits
 
 ### Repositories reviewed

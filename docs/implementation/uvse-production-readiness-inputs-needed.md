@@ -65,3 +65,22 @@ Items still undecided and decision owner/date:
 ```
 
 Once these are known, the audit’s P0 sequence can be converted into deployable runbooks and evidence-backed acceptance tests without reopening decisions already approved in the project history.
+
+## Owner, target, status and evidence ledger
+
+**Updated:** 17 November 2026. Unknown owners and dates are explicit; no names, credentials or approvals are inferred from repository history. Keep the details in [the cross-repo traceability register](uvse-readiness-traceability.md).
+
+| Decision | Owner | Target date | Status | Evidence link |
+| --- | --- | --- | --- | --- |
+| Production provider/region and API/worker owner | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: hosting](uvse-readiness-traceability.md) |
+| Database/PITR/recovery and restore owner | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: PostgreSQL](uvse-readiness-traceability.md) |
+| Approved secret manager/key custodians | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: secrets and ingress](uvse-readiness-traceability.md) |
+| HTTPS callback ingress and redaction owner | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: secrets and ingress](uvse-readiness-traceability.md) |
+| Daraja sandbox operator/session | UNASSIGNED | UNSET | BLOCKED_EXTERNAL_OPERATOR | [Traceability: Daraja](uvse-readiness-traceability.md) |
+| Resend sender, webhook, suppression and alert owner | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: Resend and workers](uvse-readiness-traceability.md) |
+| Worker schedule/monitoring and dead-letter owner | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: Resend and workers](uvse-readiness-traceability.md) |
+| Legal pooled-funds, escrow, fee and privacy reviewer | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: legal and privacy](uvse-readiness-traceability.md) |
+| Support and incident-response lead | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: support](uvse-readiness-traceability.md) |
+| First Foundation Admin operator/second approver | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: bootstrap](uvse-readiness-traceability.md) |
+| Role/scope, notification and Grow policy owners | UNASSIGNED | UNSET | OPEN_POLICY_INPUT | [Traceability: P1 policy](uvse-readiness-traceability.md) |
+| Mobile-only/web, iOS/tablet and push scope | UNASSIGNED | UNSET | OPEN_SCOPE_DECISION | [Traceability: web and push](uvse-readiness-traceability.md) |
