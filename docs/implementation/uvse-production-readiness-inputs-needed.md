@@ -1,6 +1,6 @@
 # UVSE Production Readiness — Inputs Needed
 
-**Prepared:** 16 November 2026
+**Prepared:** 16 November 2026; current decision update recorded 17 November 2026.
 **Purpose:** Capture the owner decisions, operational facts and approvals needed to close the production-readiness gates in [the audit](uvse-production-readiness-audit.md).
 
 This is not a request to send secrets. Do **not** paste passwords, API keys, TOTP seeds, recovery codes, KYC files, private account data, full phone numbers or callback capability URLs into this document or chat. Configure secrets directly in the approved secret manager and provide only non-secret status/ownership information here.
@@ -40,7 +40,7 @@ The following decisions are already present in the project context and do not ne
 | P1 | **Grow product policy closure** | Current tracker marks matching/broader cross-organization participation open and welfare absent; savings/loans/investments are future work. | Confirm exact matching examples, when target changes, who can enroll other members or child organizations, welfare privacy, late-deadline/end behavior, recurring-cycle opt-out, MGR start/restart/stop and whether loans/savings/investments are excluded from the first production launch. |
 | P2 | **Web launch timing** | `uvse-web` is shell-only and its docs describe an unapproved Django source-of-truth transition. | Confirm mobile-only initial launch vs planned web parity milestone, whether web must ship before launch, and the product owner for secure separate Client/Admin BFF sessions. |
 | P2 | **Push notifications** | The workspace has Expo notification dependency/mocks but no confirmed production push token/provider flow; the agreed channels are in-app and email. | Confirm whether push is a later optional channel or a launch requirement. If required, name provider, opt-in policy, token lifecycle owner and sensitive-content policy. |
-| P3 | **Shared UI library adoption** | NativeKit is standalone and pre-release; UVSE SurfaceKit is README-only; design tokens are duplicated between mobile and a separate package. | Confirm whether to keep NativeKit deferred, and the owner/timing for token consolidation and future web SurfaceKit. This should not delay mobile financial safety work. |
+| P3 | **Future shared UI convergence** | NativeKit is the selected reusable UI library and the mobile source cutover is complete; NativeKit remains prerelease. UVSE SurfaceKit is README-only, and design tokens remain duplicated between mobile and a separate package. | No decision is needed on deferring NativeKit. Assign an owner and timing for any future web/SurfaceKit adoption and token convergence. Keep this separate from mobile financial-safety gates. |
 
 ## Fastest response format
 
@@ -84,3 +84,7 @@ Once these are known, the audit’s P0 sequence can be converted into deployable
 | First Foundation Admin operator/second approver | UNASSIGNED | UNSET | BLOCKED_OWNER_INPUT | [Traceability: bootstrap](uvse-readiness-traceability.md) |
 | Role/scope, notification and Grow policy owners | UNASSIGNED | UNSET | OPEN_POLICY_INPUT | [Traceability: P1 policy](uvse-readiness-traceability.md) |
 | Mobile-only/web, iOS/tablet and push scope | UNASSIGNED | UNSET | OPEN_SCOPE_DECISION | [Traceability: web and push](uvse-readiness-traceability.md) |
+
+17 November 2026 update: NativeKit adoption is implemented in current mobile source; there are no old UI-kit/design-token visual imports. Current Client/Admin debug APKs were installed and selected dark-mode routes were exercised on Samsung SM-A165F. Local all-ABI release-variant APKs built but were not installed or production-signing reviewed. The reusable README-documented E2E fixture passed the synthetic auth/scoped-read journeys but is not the disposable pytest database and is not provider or finance evidence. Named owners, legal/operations/security signoffs, provider sandbox evidence and other P0 inputs remain unassigned or open. See the current journey matrix and addendum in [the traceability ledger](uvse-readiness-traceability.md).
+
+17 November 2026 Expo SDK patch follow-up: latest aligned Client/Admin debug APKs reached Welcome only; seeded login and selected dark product routes remain evidenced on the earlier alpha.6 binaries. Release-variant APKs built for all four ABIs but were not installed or production-signing reviewed. Expo packages pass app version checks. One warm-Metro Router mismatch produced a startup RangeError that did not recur after cache clear; the likely stale-cache explanation is not confirmed. No owner input, legal signoff, provider action or financial mutation was added by this verification.

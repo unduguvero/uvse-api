@@ -353,3 +353,74 @@ The mobile branch migrated Client and Admin `/factor-recovery` presentation to p
 The mobile branch migrated Admin `/invite-member` to public NativeKit controls and surfaces. The existing audience/capability gate, selected organization, target-role matrix, create idempotency intent, scoped invitation list and FastAPI resend/revoke calls remain mobile/API responsibilities as before. The mocked Admin journey checks the Group scope and create payload/key, resend/revoke keys, proof-free rendering and rejection of a Client session. The full mobile contracts, lint, typecheck, tests and web exports pass for this slice: 14 NativeKit boundary assertions, 16 Client suites / 111 tests, 14 Admin suites / 102 tests and all 16 Turbo tasks. The generated register now shows four shared-runtime legacy visual consumers across 58 routes, 2 app modules and 15 runtime modules. No API source, schema or migration changed, and the reusable `uvse_e2e` fixture was not touched. No connected Android device was available, so device acceptance and current-source release evidence remain open. The 662 skipped PostgreSQL-dependent pytest cases remain unverified; operational, provider, legal and independent security gates remain open. Production decision remains **NO-GO**.
 
 After this readiness update, the API required checks passed: `uv lock --check`, Ruff check and format (376 files), mypy (209 source files), Pyright (0 errors/warnings), architecture check, `git diff --check` and `env -u UVSE_TEST_DATABASE_URL uv run pytest -q` (212 passed, 662 skipped). The reusable `uvse_e2e` database was not used for pytest or modified. No API source, schema or migration changed.
+
+## 17 November 2026 current-source and E2E verification addendum
+
+The mobile source inventory now reports zero legacy `@undugu/ui-kit` and `@undugu/design-tokens` visual imports/dependencies across 58 Expo routes, 2 app modules and 16 shared-runtime modules. Client, Admin and runtime use the same immutable NativeKit alpha.3 archive (SHA-256 `9b14b9aac9d1e81349b09d2cba22018ddd7bbd7990022d88c00ac2e2e290fb4c`). Mobile contracts, lint, typecheck, full tests and Expo web exports passed; the package checksum and packed Android consumer smoke passed. The packed smoke still reports 17 native CSS declarations dropped by `react-native-css`.
+
+Sequential current-source arm64 debug APK builds passed. Client SHA-256: `5e1d37554f7028f408af684699d283e2b0cb738bf4da6afcb03ee7993cc7bdeb`; Admin SHA-256: `681788423884c92cc23226073efbc696c6e1d1d5993f1840ed4a0ddb4eefa132`. `adb devices -l` returned no connected device, so neither APK was installed or launched. Current-source font rendering, CSS runtime behavior, screenshots, logcat, accessibility, tablet/iOS and release-build acceptance are not verified.
+
+The reusable README-documented local `uvse_e2e` verifier passed password/TOTP, workspace, refresh, inbox and scoped-read flows for eight synthetic accounts, including the expected Group Leader wrong-scope `403`. It rotated ordinary test sessions/refresh tokens and did not exercise finance/provider operations. `UVSE_TEST_DATABASE_URL` remained unset; pytest reported 212 passed and 662 skipped, so database-dependent tests remain unverified. The E2E fixture was not used for pytest. No API source, schema, migration, provider state or production configuration changed. Release remains **NO-GO**.
+
+## 17 November 2026 NativeKit alpha.6 and release-build update
+
+The current mobile import register covers 58 Expo routes, 2 app modules and
+16 shared-runtime modules with no legacy `@undugu/ui-kit` or
+`@undugu/design-tokens` visual imports/dependencies. Both apps use the
+immutable NativeKit alpha.6 archive (SHA-256
+`54f6ddd718d731bbdffc83e8a36d5e3452dc14170beacc4848e03e1d463c44a2`). Client
+and Admin current Metro source rendered selected scoped routes on Samsung
+SM-A165F in system dark mode, including the Foundation Admin Grow unsupported
+scope state. The README-documented E2E verifier passed its eight seeded
+synthetic account journeys for password/TOTP, workspace, refresh, inbox and
+scoped reads. No money/provider mutation was submitted; fixture setup funded
+zero new wallets.
+
+Sequential local Android release-variant builds passed for all four ABIs.
+Client SHA-256 is
+`5e11491a7181734ff300b9db11c8adb69bca50baadc4c38aab3077338a2b7708`; Admin
+SHA-256 is `9349afa058e82819a17f4e9347341b3256f95cf924f48305a61d5b050945c3a3`.
+These APKs were not installed or production-signing reviewed. After this
+documentation update, all required API checks passed: lock, Ruff check and
+format (376 files), mypy (209 source files), Pyright (0 errors/warnings),
+architecture, `git diff --check`, and pytest with `UVSE_TEST_DATABASE_URL`
+explicitly unset (212 passed, 662 skipped). The E2E database was not used for
+pytest. No API source, schema or migration changed. PostgreSQL integration,
+provider, operational, legal, independent security and broader mobile
+acceptance remain open; production remains **NO-GO**.
+
+## 17 November 2026 Expo SDK 58 patch-alignment follow-up
+
+The mobile workspace aligned Expo to `58.0.26`, `expo-dev-client` to
+`58.0.21` and `expo-router` to `58.0.32`; Client and Admin `expo install
+--check` pass. Frozen install, contracts, lint, typecheck, tests and both
+Expo web exports pass. Latest Client/Admin arm64 debug APKs were installed on
+Samsung SM-A165F and reached Welcome after cold launch. Client SHA-256 is
+`801d007623051e1a01a01a890e22d3e4bbb64885954089c97e5fee3ee19a72bd`; Admin
+SHA-256 is `79b59329f7fdb0cfbbc9daff1956d2ae0eee165aff37bf56b4dc6924ab7fe10a`.
+Earlier alpha.6 APKs supplied selected seeded-auth and product-route evidence;
+the aligned binaries have not repeated those routes. Their Welcome screenshots
+show a light visual surface, but app appearance preference was not inspected
+while system night mode was enabled.
+
+The first Admin launch with warm Metro resolved Expo Router `58.0.31` and
+showed a `RangeError` with repeated `get NativeModules` frames. Restarting
+Metro with `--clear` resolved `58.0.32` and Admin Welcome rendered; the error
+did not recur in final logs. A stale cache/version mismatch is the likely
+cause, not a confirmed root cause. Final logs have no RangeError,
+`AssetRegistry.getAssetByID` or fatal exception; nonfatal ReactHost/WindowManager
+startup messages remain. Latest local all-ABI release APKs were built but not
+installed or production-signing reviewed: Client SHA-256
+`cbb8466f28ca8373fea77b3369fdbd6d32d4f86f74278de75eb2d0c785b7ebbf`, Admin
+SHA-256 `0d929034ebc9ae15acffa32aea30bd1ca7afb9a0d854b16cbd72d986da1a0131`.
+No API source, schema, migration, E2E fixture state or provider state changed.
+The README-documented reusable fixture remains limited to synthetic auth and
+scoped-read verification; it was not used for pytest or financial/provider
+actions. Required API checks are being rerun after this documentation update.
+After this documentation update, `uv lock --check`, Ruff check/format, mypy
+(209 files), Pyright (0 errors/warnings), architecture and pytest all passed.
+Pytest ran with `UVSE_TEST_DATABASE_URL` unset and reported 212 passed / 662
+skipped; those PostgreSQL-dependent skips remain unverified. `git diff --check`
+also passed. Skipped persistence cases and all listed release, provider, legal,
+operations and independent security gates remain open; production remains
+**NO-GO**.
