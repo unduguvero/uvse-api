@@ -319,3 +319,11 @@ Production approval requires all of the following, with immutable evidence tied 
 - Client/Admin native journeys are tested on the release build. Web and future products are either launch-ready or visibly disabled without legacy fallback.
 - The Deep Scan or equivalent independent security review has actually completed; all material findings are fixed or formally accepted by the accountable risk owner.
 - Legal, finance operations, security and product owners sign the launch decision.
+
+## 17 November 2026 NativeKit security-setup addendum
+
+The mobile `codex/nativekit-full-cutover-2026-11-17` branch migrated Client and Admin `/security-setup` presentation to public NativeKit components. Existing session commands, FastAPI contracts, TOTP proof, recovery acknowledgement, Wallet PIN and recovery-material handoff behavior remain mobile-runtime/API owned. Focused security integration suites pass 13 tests per app; the complete mobile contracts, lint, typecheck, test and web-export commands pass for this slice. No FastAPI source, schema or migration changed.
+
+The import register now reports 10 legacy-visual shared-runtime consumers (down from 11 in the prior addendum) across 58 Expo routes, 2 shared app modules and 16 shared-runtime modules. The current reusable `uvse_e2e` fixture documented in `scripts/e2e/README.md` remains distinct from pytest's guarded disposable database URL; its eight synthetic users and organizations were used only for authenticated/scoped-read verification, not financial or provider mutations. The 662 pytest skips remain skipped, not passed.
+
+Fresh arm64 debug builds completed after this source slice, but their hashes match the earlier dev-client APKs; ADB reported no connected devices, so they were not installed or launched. The all-ABI release APKs predate this slice. Admin font/runtime, CSS/remount warnings, route-wide device acceptance, all remaining migration work and P0 operational/provider/legal/security gates remain open. Production decision remains **NO-GO**.
