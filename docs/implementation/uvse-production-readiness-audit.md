@@ -432,7 +432,7 @@ authentication on Samsung SM-A165F with current JavaScript served by Metro.
 Client Home, Finance, Grow, Community and Settings and Admin Workspace,
 Finance, Grow, Community and Settings were rendered. Screenshots show a light
 visual surface while system night mode was enabled; the app appearance
-preference was not inspected.
+preference was read-only verified as `light` for both apps.
 Observed post-auth API calls were scoped GET reads; Foundation Admin Grow
 displayed the unsupported-scope state without a Branch/CBO/Group release
 request. No app financial or provider mutation was submitted. The documented
@@ -441,5 +441,6 @@ setup event is separate from application activity; the E2E database was not
 used for pytest, and `UVSE_TEST_DATABASE_URL` remained unset. Current route
 screenshots, hashes and limits are in the mobile evidence manifest. The device
 smoke does not close the skipped PostgreSQL tests, release signing, settlement,
-legal, operations or independent security gates. Production remains
+dark visual behavior on the aligned build, legal, operations or independent
+security gates. Production remains
 **NO-GO**.
