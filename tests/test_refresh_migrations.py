@@ -7,9 +7,11 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Connection, Engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_invitations import invitation_setup as invitation_setup
@@ -18,6 +20,14 @@ from test_refresh import another_proved_session, attached
 from alembic import command
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily, RefreshToken
+
+
+def downgrade_refresh_revision(connection: Connection) -> None:
+    """Exercise revision 0013 without downgrading through irreversible 0046."""
+    revision = ScriptDirectory.from_config(migration_config()).get_revision("0013_refresh_families")
+    assert revision is not None
+    with Operations.context(MigrationContext.configure(connection)):
+        revision.module.downgrade()
 
 
 def test_populated_0012_upgrade_preserves_finite_access_without_refresh_backfill(
@@ -65,10 +75,8 @@ def test_downgrade_refuses_to_discard_existing_replay_lineage(
         _, _, family = attached(session, administrator, ids)
         session.execute(text("DELETE FROM uvse_notification_inbox"))
     with pg_engine.begin() as connection:
-        config = migration_config()
-        config.attributes["connection"] = connection
         with pytest.raises(RuntimeError, match="replay evidence"):
-            command.downgrade(config, "0012_login_challenges")
+            downgrade_refresh_revision(connection)
         assert (
             connection.scalar(
                 text("SELECT count(*) FROM uvse_refresh_family WHERE id=:id"),
@@ -78,7 +86,7 @@ def test_downgrade_refuses_to_discard_existing_replay_lineage(
         )
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0013_refresh_families"
+            == ScriptDirectory.from_config(migration_config()).get_current_head()
         )
 
 
@@ -96,9 +104,7 @@ def test_downgrade_waits_for_concurrent_attachment_and_preserves_committed_linea
                 assert isinstance(backend_pid, int)
                 backend.append(backend_pid)
                 connected.set()
-                config = migration_config()
-                config.attributes["connection"] = connection
-                command.downgrade(config, "0012_login_challenges")
+                downgrade_refresh_revision(connection)
         except RuntimeError as error:
             if "replay evidence" not in str(error):
                 raise
@@ -160,10 +166,8 @@ def test_downgrade_refuses_snapshot_isolation_without_discarding_evidence(
         session.execute(text("DELETE FROM uvse_notification_inbox"))
     with pg_engine.connect().execution_options(isolation_level=isolation) as connection:
         with connection.begin():
-            config = migration_config()
-            config.attributes["connection"] = connection
             with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
-                command.downgrade(config, "0012_login_challenges")
+                downgrade_refresh_revision(connection)
     with pg_engine.connect() as connection:
         assert (
             connection.scalar(
@@ -175,7 +179,7 @@ def test_downgrade_refuses_snapshot_isolation_without_discarding_evidence(
         assert connection.scalar(text("SELECT count(*) FROM uvse_refresh_token")) == 1
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0013_refresh_families"
+            == ScriptDirectory.from_config(migration_config()).get_current_head()
         )
 
 

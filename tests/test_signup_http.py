@@ -1837,6 +1837,7 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
         )
         recipient = Identity(
             email="member-transfer-recipient@example.com",
+            username="recipientxmember",
             status="active",
             security_version=1,
             activated_at=now,
@@ -1925,6 +1926,7 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
             )
         )
         source_wallet = ensure_personal_wallet(session, identity_id=sender.id)
+        recipient_wallet = ensure_personal_wallet(session, identity_id=recipient.id)
         pin_digest = hmac.new(
             b"p" * 64,
             b"uvse.wallet-pin.v1\0" + sender.id.bytes + b"\0" + b"123456",
@@ -1981,6 +1983,8 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
             uuid4(),
         )
         sender_id, recipient_id, source_wallet_id = sender.id, recipient.id, source_wallet.id
+        recipient_wallet_id = recipient_wallet.id
+        recipient_account_number = recipient_wallet.account_number
 
     headers = {"Authorization": f"Bearer {sender_token}"}
     recipients = setup.client.get("/api/v1/client/finance/recipients", headers=headers)
@@ -1994,6 +1998,50 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     ]
     assert "@example.com" not in recipients.text
     assert "+254" not in recipients.text
+
+    lookup_response = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "client"},
+        headers=headers,
+        json={
+            "source_wallet_id": str(source_wallet_id),
+            "identifier": "member-transfer-recipient@example.com",
+        },
+    )
+    assert lookup_response.status_code == 200, lookup_response.text
+    assert lookup_response.headers["cache-control"] == "no-store"
+    lookup_items = lookup_response.json()["items"]
+    assert len(lookup_items) == 1
+    assert lookup_items[0]["wallet_id"] == str(recipient_wallet_id)
+    assert lookup_items[0]["account_number"] == recipient_account_number
+    assert lookup_items[0]["currency"] == "KES"
+    assert lookup_items[0]["username"] == "recipientxmember"
+    assert "member-transfer-recipient@example.com" not in lookup_response.text
+
+    for identifier in ("RECIPIENTXMEMBER", recipient_account_number.replace("-", "")):
+        by_identifier = setup.client.post(
+            "/api/v1/finance/recipients/lookup",
+            params={"audience": "client"},
+            headers=headers,
+            json={"source_wallet_id": str(source_wallet_id), "identifier": identifier},
+        )
+        assert by_identifier.status_code == 200, by_identifier.text
+        assert [item["wallet_id"] for item in by_identifier.json()["items"]] == [
+            str(recipient_wallet_id)
+        ]
+
+    selected_wallet_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_wallet_id": str(recipient_wallet_id),
+            "amount_minor": "1000",
+        },
+    )
+    assert selected_wallet_quote.status_code == 201, selected_wallet_quote.text
+    assert selected_wallet_quote.json()["destination_account_number"] == recipient_account_number
 
     destinations = setup.client.get("/api/v1/client/finance/transfer-destinations", headers=headers)
     assert destinations.status_code == 200, destinations.text
@@ -2014,6 +2062,50 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     )
     assert branch_overview.status_code == 200, branch_overview.text
     assert branch_overview.json()["wallet"]["owner_kind"] == "branch"
+    branch_lookup = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "admin"},
+        headers=branch_admin_headers,
+        json={
+            "source_wallet_id": branch_destination["wallet_id"],
+            "identifier": "member-transfer-recipient@example.com",
+        },
+    )
+    assert branch_lookup.status_code == 200, branch_lookup.text
+    assert [item["wallet_id"] for item in branch_lookup.json()["items"]] == [
+        str(recipient_wallet_id)
+    ]
+    for role, organization_id, kind in (
+        ("foundation_admin", setup.foundation_id, "foundation"),
+        ("cbo_admin", setup.cbo_id, "cbo"),
+        ("group_leader", setup.group_id, "group"),
+    ):
+        other_admin_headers, _ = kyc_reviewer(
+            pg_engine,
+            role=role,
+            organization_id=organization_id,
+            kind=kind,
+        )
+        denied_lookup = setup.client.post(
+            "/api/v1/finance/recipients/lookup",
+            params={"audience": "admin"},
+            headers=other_admin_headers,
+            json={
+                "source_wallet_id": branch_destination["wallet_id"],
+                "identifier": "member-transfer-recipient@example.com",
+            },
+        )
+        assert denied_lookup.status_code == 403, denied_lookup.text
+    platform_denied_lookup = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "admin"},
+        headers=setup.admin_headers,
+        json={
+            "source_wallet_id": branch_destination["wallet_id"],
+            "identifier": "member-transfer-recipient@example.com",
+        },
+    )
+    assert platform_denied_lookup.status_code == 403, platform_denied_lookup.text
     branch_quote = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers={**headers, "Idempotency-Key": token_urlsafe(24)},
@@ -2034,7 +2126,7 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
             "source_wallet_id": str(source_wallet_id),
             "amount_minor": "2500",
             "allocations": [
-                {"destination_member_id": str(recipient_id), "amount_minor": 1000},
+                {"destination_wallet_id": str(recipient_wallet_id), "amount_minor": 1000},
                 {
                     "destination_wallet_id": branch_destination["wallet_id"],
                     "amount_minor": 1500,
@@ -4669,7 +4761,7 @@ def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_r
         role="foundation_admin",
         organization_id=setup.foundation_id,
         kind="foundation",
-        expires_in=0.8,
+        expires_in=5,
     )
     with Session(pg_engine) as blocker, ThreadPoolExecutor(max_workers=1) as pool:
         blocker.begin()
@@ -4682,7 +4774,8 @@ def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_r
         )
         try:
             waited = False
-            for _ in range(100):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
                 with pg_engine.connect() as connection:
                     waited = bool(
                         connection.scalar(
@@ -4693,9 +4786,9 @@ def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_r
                     )
                 if waited:
                     break
-                time.sleep(0.01)
+                time.sleep(0.02)
             assert waited, "HTTP review did not reach an actual KYC row wait"
-            blocker.execute(text("SELECT pg_sleep(1)"))
+            blocker.execute(text("SELECT pg_sleep(5.2)"))
         finally:
             blocker.commit()
         response = future.result(timeout=10)

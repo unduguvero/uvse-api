@@ -23,6 +23,7 @@ from uvse_api.domains.iam.onboarding.binding import (
     read_onboarding_source,
 )
 from uvse_api.domains.iam.onboarding.binding_models import OnboardingBinding
+from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.service import issue_onboarding_session, resolve_token
 from uvse_api.domains.organizations.contracts import PlacementSnapshot, get_organization_activation
@@ -344,6 +345,20 @@ def test_actual_migration_backfills_only_one_proved_original_source(
     # migration without requiring runtime support for an obsolete schema.
     administrator, ids, _ = invitation_setup
     with Session(pg_engine) as session, session.begin():
+        # Migration 0046 deliberately refuses active identities without the
+        # legal name needed to derive a stable username. The platform actor in
+        # this historical migration fixture is synthetic, so give it an
+        # explicit profile before moving the schema backward and forward.
+        session.add(
+            Profile(
+                user_id=administrator.user_id,
+                first_name="Platform",
+                middle_name=None,
+                last_name="Administrator",
+                phone="+254700000000",
+                revision=1,
+            )
+        )
         actor, invitation, placement, request_id = registered(session, administrator, ids[3])
         invitation_id = invitation.id
         if history in {"same_request", "other_request"}:

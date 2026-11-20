@@ -4,12 +4,14 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.compliance.contracts import get_legal_policy
 from uvse_api.domains.iam.contracts import AuthenticatedActor, SessionPurpose
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.identities.username import username_candidates
 from uvse_api.domains.iam.onboarding.subject import lock_onboarding_subject
 from uvse_api.domains.iam.profiles.contracts import ProfileSnapshot, ProfileValues
 from uvse_api.domains.iam.profiles.models import Profile
@@ -17,6 +19,35 @@ from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.service import _clock
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
+
+
+def _ensure_username(
+    session: Session, *, identity: Identity, first_name: str, last_name: str
+) -> None:
+    if identity.username is not None:
+        return
+    for candidate in username_candidates(first_name, last_name):
+        try:
+            with session.begin_nested():
+                identity.username = candidate
+                session.flush()
+            return
+        except IntegrityError as error:
+            constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+            if constraint_name != "uq_uvse_identity_username":
+                raise
+            refreshed_identity = session.scalar(
+                select(Identity)
+                .where(Identity.id == identity.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if refreshed_identity is None:
+                raise ValueError("profile_identity_unavailable") from None
+            identity = refreshed_identity
+            if identity.username is not None:
+                return
+    raise ValueError("profile_username_unavailable")
 
 
 def _snapshot(row: Profile) -> ProfileSnapshot:
@@ -79,6 +110,20 @@ def save_profile(
         if row is not None and values == old_values and expected_revision == current - 1:
             return _snapshot(row)
         raise ValueError("profile_revision_conflict")
+    identity = session.scalar(
+        select(Identity)
+        .where(Identity.id == actor.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if identity is None:
+        raise ValueError("profile_identity_unavailable")
+    _ensure_username(
+        session,
+        identity=identity,
+        first_name=values.first_name,
+        last_name=values.last_name,
+    )
     if row is not None and values == old_values:
         return _snapshot(row)
     with session.begin_nested():
@@ -197,6 +242,13 @@ def save_business_profile(
         if values == old_values and expected_revision == row.revision - 1:
             return _snapshot(row)
         raise ValueError("profile_revision_conflict")
+    if identity.username is None:
+        _ensure_username(
+            session,
+            identity=identity,
+            first_name=values.first_name,
+            last_name=values.last_name,
+        )
     if values == old_values:
         return _snapshot(row)
 

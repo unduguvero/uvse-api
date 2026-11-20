@@ -575,7 +575,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1105,
+          "line": 1152,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -703,7 +703,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1374,
+          "line": 1444,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -714,7 +714,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1469,
+          "line": 1539,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -732,7 +732,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "publish_policy",
-          "line": 1586,
+          "line": 1656,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -750,7 +750,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 804,
+          "line": 839,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -761,7 +761,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1029,
+          "line": 1099,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -772,7 +772,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1682,
+          "line": 1771,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -790,7 +790,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_invalidate_quote",
-          "line": 1083,
+          "line": 1153,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -828,7 +828,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 731,
+          "line": 778,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -848,7 +848,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1727,
+          "line": 1816,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -887,7 +887,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 255,
+          "line": 258,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -898,7 +898,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 298,
+          "line": 301,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -909,7 +909,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 632,
+          "line": 653,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -920,7 +920,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 928,
+          "line": 963,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -931,7 +931,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1320,
+          "line": 1367,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -942,7 +942,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1639,
+          "line": 1728,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1233,7 +1233,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2170,
+          "line": 2560,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1244,7 +1244,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2314,
+        "line": 2704,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1549,7 +1549,7 @@
         {
           "source": "src/uvse_api/domains/iam/onboarding/activation.py",
           "function": "confirm",
-          "line": 406,
+          "line": 407,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'identity'",
@@ -1587,7 +1587,7 @@
         {
           "source": "src/uvse_api/domains/iam/onboarding/activation.py",
           "function": "_activate_source",
-          "line": 288,
+          "line": 289,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'platform_grant'",
@@ -1605,7 +1605,7 @@
         {
           "source": "src/uvse_api/domains/iam/profiles/service.py",
           "function": "save_profile",
-          "line": 105,
+          "line": 150,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'profile'",
@@ -1616,7 +1616,7 @@
         {
           "source": "src/uvse_api/domains/iam/profiles/service.py",
           "function": "save_business_profile",
-          "line": 210,
+          "line": 262,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'profile'",
@@ -1884,7 +1884,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "_expire_pending_requests",
-      "line": 433,
+      "line": 480,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -1896,7 +1896,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "create_authorized",
-      "line": 969,
+      "line": 1016,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1908,7 +1908,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2429,
+      "line": 2819,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1920,7 +1920,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2488,
+      "line": 2878,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -1932,7 +1932,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "cancel",
-      "line": 2696,
+      "line": 3086,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",

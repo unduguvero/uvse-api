@@ -253,3 +253,4 @@ class ProfileView(Contract):
     revision: int
     email: str
     email_verified: bool
+    username: str | None = None

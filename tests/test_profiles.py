@@ -1,5 +1,6 @@
 """Profile and evidence revisions stay behind real restricted-session proof."""
 
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -17,6 +18,7 @@ from uvse_api.domains.compliance.service import publish_document
 from uvse_api.domains.iam.contracts import Audience, SessionPurpose
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.identities.service import create_identity
+from uvse_api.domains.iam.identities.username import username_base
 from uvse_api.domains.iam.sessions.service import issue_onboarding_session, resolve_token
 
 
@@ -69,6 +71,9 @@ def test_profile_round_trip_and_correction_are_persisted(pg_engine: Engine) -> N
             request_id=uuid4(),
         )
         assert first.first_name == "Amina" and first.middle_name is None and first.revision == 1
+        identity = session.get(Identity, actor.user_id)
+        assert identity is not None and identity.username == "aminaoneil"
+        assigned_username = identity.username
     with Session(pg_engine) as session, session.begin():
         assert read_profile(session, user_id=actor.user_id) == first
         corrected = save_profile(
@@ -82,6 +87,8 @@ def test_profile_round_trip_and_correction_are_persisted(pg_engine: Engine) -> N
             request_id=uuid4(),
         )
         assert corrected.revision == 2 and corrected.middle_name == "Wanjiku"
+        identity = session.get(Identity, actor.user_id)
+        assert identity is not None and identity.username == assigned_username
         with pytest.raises(ValueError, match="profile_revision_conflict"):
             save_profile(
                 session,
@@ -94,6 +101,53 @@ def test_profile_round_trip_and_correction_are_persisted(pg_engine: Engine) -> N
                 request_id=uuid4(),
             )
         assert read_profile(session, user_id=actor.user_id) == corrected
+
+
+def test_profile_username_collision_receives_alphanumeric_suffix(pg_engine: Engine) -> None:
+    from uvse_api.domains.iam.profiles.service import save_profile
+
+    with Session(pg_engine) as session, session.begin():
+        actor = subject(session)
+        session.add(
+            Identity(
+                email="reserved-username@example.com",
+                username="aminaoneil",
+                status="pending",
+            )
+        )
+        session.flush()
+        profile = save_profile(
+            session,
+            actor=actor,
+            first_name="Amina",
+            middle_name=None,
+            last_name="O'Neil",
+            phone="+254712345678",
+            expected_revision=0,
+            request_id=uuid4(),
+        )
+        identity = session.get(Identity, actor.user_id)
+        assert identity is not None
+        assert identity.username is not None
+        assert re.fullmatch(r"aminaoneil[a-z0-9]{2,5}", identity.username)
+        assert len(identity.username) <= 32
+        assert profile.first_name == "Amina"
+
+
+@pytest.mark.parametrize(
+    ("first_name", "last_name", "expected"),
+    [
+        ("John", "Doe", "johndoe"),
+        ("Mary Jane", "Smith", "maryjanesmith"),
+        ("Anne-Marie", "O'Neil", "annemarieoneil"),
+        ("José", "García", "josegarcia"),
+        ("", "!!!", "member"),
+    ],
+)
+def test_username_base_removes_separators_and_transliterates(
+    first_name: str, last_name: str, expected: str
+) -> None:
+    assert username_base(first_name, last_name) == expected
 
 
 @pytest.mark.parametrize(

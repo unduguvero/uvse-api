@@ -6,6 +6,22 @@
 
 This runbook describes safe response using current UVSE-owned APIs and data. Never repair balances by editing projections or journal rows, replay a provider request by resending it, or inspect a customer's full phone/identity value in logs. Use the immutable audit, request, provider-event, journal, inbox and delivery records as evidence. Escalate uncertain money states; preserve holds until reconciliation resolves them.
 
+## Identity and wallet identifiers
+
+The 20 November production-goal update makes wallet account numbers and scoped recipient resolution prerequisites to completing onboarding and Send workflows. Each wallet account number must be server-generated, globally unique, immutable and backfilled without changing wallet IDs, balances, holds, or journal history. Completed profiles receive one server-generated globally unique username formed by transliterating first and last names, removing separators, and keeping only lowercase ASCII letters and digits; collision suffixes contain 2–5 random lowercase alphanumeric characters. The username remains stable after a name edit. See the [UVSE identifier and recipient lookup acceptance](https://github.com/miannilisso/uvse/blob/main/docs/readiness/identity-wallet-identifiers-recipient-lookup-2026-11-20.md).
+
+The lookup accepts exact email, username, or wallet account number in a no-store request body. It returns only active destination wallets allowed by the current source wallet, audience, role and organization scope. Client lookup uses the existing same-CBO rules; Admin lookup requires the current Branch Admin capability and Branch subtree. The quote and submission must revalidate the selected wallet and scope. The search result is not authorization.
+
+Run new migration/backfill and concurrency verification only on a named, guarded disposable PostgreSQL database. Keep the reusable seeded E2E database intact. Never include email, account number, PIN, authenticator codes, or raw KYC data in logs or captured evidence. A migration must fail safely when an active identity has no profile from which a username can be generated; do not invent names or recycle identifiers.
+
+### Implementation evidence — 20 November 2026
+
+Migration `0046_identity_wallet_identifiers` and the FastAPI identity/profile/wallet/finance contracts are implemented on the current feature branch. The migration backfills complete existing profiles and wallets, fails closed for an active identity missing a profile, and enforces identifier format, uniqueness and immutability. New profile completion assigns a stable username; new wallets receive a cryptographically random account number. The recipient lookup is `POST /api/v1/finance/recipients/lookup?audience=client|admin`; it accepts the identifier in the request body and returns only eligible wallets. Quotes and requests carry the selected wallet ID and recheck current scope.
+
+The full warning-strict PostgreSQL-backed API suite passed **893 tests with zero skipped** against a named disposable local PostgreSQL instance. On a separate database in that disposable PostgreSQL container, `alembic upgrade head` and `alembic check` passed (`No new upgrade operations detected`). `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy src/`, `uv run pyright`, `uv run python scripts/check_architecture.py`, and `git diff --check` passed. The reusable seeded E2E database was not used or migrated.
+
+Limited physical-device UI smoke also passed on Samsung SM-A165F: the Client debug build opened the light welcome and login screens; the Admin debug build opened dark login, invitation onboarding step 1, and the expanded pinned “Need help?” footer. Installed debug APK SHA-256 values were Client `cd240869285611ea45071bf3491f2ccab92f01e3e5cf5dbfbdb633742ac4772b` and Admin `fdb83629ad4658496c31dd0e3f1a48ba91cdda07564f888d4e412eacddccad42`. The captured Admin screenshot is a local ignored artifact under `_local/evidence/screenshots/mobile/2026-11-20-wallet-identifiers-qa/`. This smoke does not establish API-backed authentication, completed onboarding, recipient lookup from the device, or a transfer. No real money or provider action was submitted. The remaining onboarding/legal/avatar milestones, broader role/device acceptance, provider settlement and production readiness are still open.
+
 ## Feature and release matrix
 
 | Capability | Implemented | Automated tests | Sandbox/device verified | Production enabled | Release state |

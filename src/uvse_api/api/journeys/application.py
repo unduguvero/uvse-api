@@ -477,6 +477,7 @@ class Workflow:
             email=identity.email,
             email_verified=identity.email_verified_at is not None
             and identity.email_verified_at <= _clock(self.session),
+            username=identity.username,
         )
 
     def get_profile(self, audience: Audience) -> ProfileView | None:

@@ -1,5 +1,7 @@
 """Exercise real owned migrations, immutable audit and PostgreSQL constraints."""
 
+import re
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -130,6 +132,140 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_identifier_migration_backfills_and_reserves_existing_records(pg_engine: Engine) -> None:
+    identity_id, duplicate_identity_id, ledger_account_id, wallet_id = (uuid4() for _ in range(4))
+    now = datetime.now(UTC)
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0045_password_reset")
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity "
+                "(id,email,status,security_version,created_at,activated_at) "
+                "VALUES (:id,'backfill@example.com','active',1,:now,:now)"
+            ),
+            {"id": identity_id, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_profile "
+                "(user_id,first_name,middle_name,last_name,phone,revision,updated_at) "
+                "VALUES (:id,'Backfill',NULL,'Member','+254700000001',1,:now)"
+            ),
+            {"id": identity_id, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity "
+                "(id,email,status,security_version,created_at) "
+                "VALUES (:id,'duplicate-backfill@example.com','pending',1,:now)"
+            ),
+            {"id": duplicate_identity_id, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_profile "
+                "(user_id,first_name,middle_name,last_name,phone,revision,updated_at) "
+                "VALUES (:id,'Backfill',NULL,'Member','+254700000002',1,:now)"
+            ),
+            {"id": duplicate_identity_id, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_account "
+                "(id,code,name,account_type,normal_side) "
+                "VALUES (:id,'wallet:backfill','Backfill wallet','liability','credit')"
+            ),
+            {"id": ledger_account_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_wallet "
+                "(id,identity_id,purpose,ledger_account_id,currency,state,version) "
+                "VALUES (:id,:identity,'personal',:ledger,'KES','active',1)"
+            ),
+            {"id": wallet_id, "identity": identity_id, "ledger": ledger_account_id},
+        )
+
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+        command.check(config)
+        usernames = connection.scalars(
+            text(
+                "SELECT username FROM uvse_identity "
+                "WHERE id IN (:first_id, :second_id) ORDER BY username"
+            ),
+            {"first_id": identity_id, "second_id": duplicate_identity_id},
+        ).all()
+        assert len(usernames) == 2
+        assert usernames.count("backfillmember") == 1
+        assert all(
+            username == "backfillmember" or re.fullmatch(r"backfillmember[a-z0-9]{2,5}", username)
+            for username in usernames
+        )
+        account_number = connection.scalar(
+            text("SELECT account_number FROM uvse_finance_wallet WHERE id=:id"), {"id": wallet_id}
+        )
+        assert account_number is not None
+        assert len(account_number) == 19 and account_number.count("-") == 3
+
+    with pytest.raises(DBAPIError):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO uvse_identity "
+                    "(id,email,username,status,security_version,created_at) "
+                    "VALUES (:id,'invalid-username@example.com','invalid_name','pending',1,:now)"
+                ),
+                {"id": uuid4(), "now": now},
+            )
+
+    with pytest.raises(DBAPIError):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text("UPDATE uvse_identity SET username='changed_member' WHERE id=:id"),
+                {"id": identity_id},
+            )
+    with pytest.raises(DBAPIError):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_wallet SET account_number='AAAA-BBBB-CCCC-DDDD' WHERE id=:id"
+                ),
+                {"id": wallet_id},
+            )
+
+
+@pytest.mark.postgres
+def test_identifier_migration_refuses_active_identity_without_profile(pg_engine: Engine) -> None:
+    identity_id = uuid4()
+    now = datetime.now(UTC)
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0045_password_reset")
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity "
+                "(id,email,status,security_version,created_at,activated_at) "
+                "VALUES (:id,'missing-profile@example.com','active',1,:now,:now)"
+            ),
+            {"id": identity_id, "now": now},
+        )
+
+    with pytest.raises(RuntimeError, match="active identities without profiles"):
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+
+    assert "username" not in {
+        column["name"] for column in inspect(pg_engine).get_columns("uvse_identity")
+    }
 
 
 @pytest.mark.postgres

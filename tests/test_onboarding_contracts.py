@@ -152,7 +152,10 @@ def test_final_summary_uses_only_allowlisted_display_fields() -> None:
     summary = build_summary(
         ready_state(kyc_status=KycStatus.PENDING_VERIFICATION),
         personal=PersonalSummary(
-            full_name="Amina Example", email="amina@example.test", phone="+254700000000"
+            full_name="Amina Example",
+            username="amina_example",
+            email="amina@example.test",
+            phone="+254700000000",
         ),
         account=AccountSummary(
             audience=Audience.CLIENT,
@@ -187,6 +190,7 @@ def test_final_summary_uses_only_allowlisted_display_fields() -> None:
     assert payload["legal_acceptances"][0]["document_id"] == str(UUID(int=4))
     assert payload["personal"] == {
         "full_name": "Amina Example",
+        "username": "amina_example",
         "email": "amina@example.test",
         "phone": "+254700000000",
     }
@@ -213,7 +217,9 @@ def test_summary_does_not_accept_missing_or_duplicate_legal_document_evidence() 
     with pytest.raises(ValueError, match="both legal documents"):
         build_summary(
             ready_state(),
-            personal=PersonalSummary(full_name="Amina", email="a@example.test", phone="1"),
+            personal=PersonalSummary(
+                full_name="Amina", username="amina", email="a@example.test", phone="1"
+            ),
             account=AccountSummary(
                 audience=Audience.ADMIN,
                 invited_role="cbo_admin",

@@ -46,7 +46,7 @@ def read_onboarding_state(
         and identity.email_verified_at <= clock,
         privacy_policy_current=LegalDocumentType.PRIVACY_POLICY in accepted,
         terms_of_service_current=LegalDocumentType.TERMS_OF_SERVICE in accepted,
-        profile_complete=profile is not None,
+        profile_complete=profile is not None and identity.username is not None,
         totp_verified=mfa.totp_verified,
         recovery_codes_acknowledged=mfa.recovery_codes_acknowledged,
         wallet_pin_configured=pin is not None,
@@ -57,6 +57,7 @@ def read_onboarding_state(
         if identity.email_verified_at
         else None,
         "profile_revision": profile.revision if profile else 0,
+        "username": identity.username,
         "legal_documents": [str(doc.id) for doc in documents],
         "consents": [str(consent.id) for consent in consents],
         "gates": gates.model_dump(),

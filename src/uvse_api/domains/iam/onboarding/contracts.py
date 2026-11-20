@@ -167,6 +167,7 @@ def validate_final_confirmation(state: OnboardingState, request: FinalConfirmati
 
 class PersonalSummary(_Contract):
     full_name: str
+    username: str
     email: str
     phone: str
 

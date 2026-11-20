@@ -16,6 +16,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from uvse_api.domains.finance.wallets.identifiers import new_wallet_account_number
 from uvse_api.infrastructure.database.base import Base
 
 
@@ -32,6 +33,10 @@ class FinanceWallet(Base):
         CheckConstraint("purpose IN ('personal','general')", name="purpose"),
         CheckConstraint("state IN ('active','frozen','closed')", name="state"),
         CheckConstraint("version > 0", name="version"),
+        CheckConstraint(
+            "account_number ~ '^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$'",
+            name="account_number_format",
+        ),
         CheckConstraint(
             "(identity_id IS NOT NULL AND organization_id IS NULL AND organization_kind IS NULL AND purpose = 'personal') OR "
             "(identity_id IS NULL AND organization_id IS NOT NULL AND organization_kind IN ('branch','cbo','group') AND purpose = 'general')",
@@ -50,6 +55,7 @@ class FinanceWallet(Base):
             name="fk_finance_wallet_ledger_account",
         ),
         UniqueConstraint("ledger_account_id", name="uq_uvse_finance_wallet_account"),
+        Index("uq_finance_wallet_account_number", "account_number", unique=True),
         Index(
             "uq_finance_wallet_personal_owner",
             "identity_id",
@@ -70,6 +76,9 @@ class FinanceWallet(Base):
     organization_id: Mapped[UUID | None]
     organization_kind: Mapped[str | None] = mapped_column(String(16))
     purpose: Mapped[str] = mapped_column(String(16))
+    account_number: Mapped[str] = mapped_column(
+        String(19), default=new_wallet_account_number, nullable=False
+    )
     ledger_account_id: Mapped[UUID]
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")

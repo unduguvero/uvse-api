@@ -17,6 +17,7 @@ dependencies = [
   "cryptography>=49,<51",
   "pyotp>=2.10,<3",
   "pillow>=12,<14",
+  "anyascii>=0.3.3,<0.4",
 ]
 
 [project.scripts]

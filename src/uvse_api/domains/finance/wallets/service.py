@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.wallets.identifiers import new_wallet_account_number
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.organizations.contracts import OrganizationKind, OrganizationScope
 from uvse_api.infrastructure.database.transactions import require_transaction
@@ -65,58 +66,52 @@ def _ensure_wallet(
         account_type="liability",
         normal_side="credit",
     )
-    if identity_id is not None:
+    filters = (
+        (FinanceWallet.identity_id == identity_id,)
+        if identity_id is not None
+        else (
+            FinanceWallet.organization_id == organization_id,
+            FinanceWallet.purpose == purpose,
+        )
+    )
+    wallet: FinanceWallet | None = None
+    wallet_id: UUID | None = None
+    for _attempt in range(8):
+        account_number = new_wallet_account_number()
+        values = {
+            "identity_id": identity_id,
+            "organization_id": organization_id,
+            "organization_kind": organization_kind,
+            "purpose": purpose,
+            "ledger_account_id": account_id,
+            "account_number": account_number,
+            "currency": "KES",
+            "state": "active",
+            "version": 1,
+        }
         statement = (
             pg_insert(FinanceWallet)
-            .values(
-                identity_id=identity_id,
-                purpose=purpose,
-                ledger_account_id=account_id,
-                currency="KES",
-                state="active",
-                version=1,
-            )
-            .on_conflict_do_nothing(
-                index_elements=[FinanceWallet.identity_id],
-                index_where=FinanceWallet.identity_id.is_not(None),
-            )
+            .values(**values)
+            .on_conflict_do_nothing()
             .returning(FinanceWallet.id)
         )
-    else:
-        statement = (
-            pg_insert(FinanceWallet)
-            .values(
-                organization_id=organization_id,
-                organization_kind=organization_kind,
-                purpose=purpose,
-                ledger_account_id=account_id,
-                currency="KES",
-                state="active",
-                version=1,
-            )
-            .on_conflict_do_nothing(
-                index_elements=[FinanceWallet.organization_id, FinanceWallet.purpose],
-                index_where=FinanceWallet.organization_id.is_not(None),
-            )
-            .returning(FinanceWallet.id)
-        )
-    wallet_id = session.scalar(statement)
-    if wallet_id is None:
-        filters = (
-            (FinanceWallet.identity_id == identity_id,)
-            if identity_id is not None
-            else (
-                FinanceWallet.organization_id == organization_id,
-                FinanceWallet.purpose == purpose,
-            )
-        )
+        wallet_id = session.scalar(statement)
+        if wallet_id is not None:
+            break
         wallet = session.scalar(select(FinanceWallet).where(*filters))
-        if wallet is None or wallet.ledger_account_id != account_id:
+        if wallet is not None:
+            break
+        account_collision = session.scalar(
+            select(FinanceWallet.id).where(FinanceWallet.account_number == account_number)
+        )
+        if account_collision is None:
             raise ValueError("finance_wallet_provisioning_conflict")
     else:
+        raise ValueError("finance_wallet_account_number_unavailable")
+    if wallet_id is not None:
         wallet = session.get(FinanceWallet, wallet_id)
-        if wallet is None:
-            raise ValueError("finance_wallet_provisioning_failed")
+    if wallet is None or wallet.ledger_account_id != account_id:
+        raise ValueError("finance_wallet_provisioning_conflict")
     session.execute(
         pg_insert(FinanceWalletBalance)
         .values(wallet_id=wallet.id, posted_minor=0, held_minor=0, version=1)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from typing import Annotated, Literal, cast
@@ -54,6 +55,7 @@ from uvse_api.domains.finance.wallets.service import (
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.service import MfaService
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding
 from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.wallet_pin.service import PinService
@@ -109,6 +111,7 @@ class FinanceRequestView(Contract):
     operation: Literal["internal_transfer", "withdrawal"]
     source_wallet_id: UUID
     destination_wallet_id: UUID | None
+    destination_account_number: str | None = None
     allocations: list["FinanceRequestAllocationView"] = Field(default_factory=list)
     source_organization_id: UUID | None
     amount_minor: str
@@ -137,6 +140,7 @@ class FinanceRequestView(Contract):
 
 class FinanceRequestAllocationView(Contract):
     destination_wallet_id: UUID
+    account_number: str
     amount_minor: str
 
 
@@ -147,6 +151,7 @@ class FinanceRequestPage(Contract):
 
 class FinanceTransferDestination(Contract):
     wallet_id: UUID
+    account_number: str
     organization_id: UUID
     organization_kind: Literal["branch", "cbo", "group"]
     organization_name: str
@@ -162,6 +167,7 @@ class FinanceTransferDestinations(Contract):
 
 class BranchOrganizationDestination(Contract):
     wallet_id: UUID
+    account_number: str
     organization_id: UUID
     organization_kind: Literal["cbo", "group"]
     organization_name: str
@@ -201,6 +207,28 @@ class FinanceRecipient(Contract):
 class FinanceRecipientPage(Contract):
     items: list[FinanceRecipient]
     next_cursor: UUID | None
+
+
+class FinanceRecipientLookupRequest(Contract):
+    source_wallet_id: UUID
+    identifier: Annotated[str, Field(min_length=3, max_length=254)]
+
+
+class FinanceRecipientLookupItem(Contract):
+    wallet_id: UUID | None
+    member_id: UUID | None
+    account_number: str | None
+    currency: Literal["KES"] | None = None
+    display_name: str
+    username: str | None
+    owner_kind: Literal["personal", "branch", "cbo", "group"]
+    group_id: UUID | None = None
+    organization_id: UUID | None = None
+    organization_name: str | None = None
+
+
+class FinanceRecipientLookupResponse(Contract):
+    items: list[FinanceRecipientLookupItem]
 
 
 class BranchTransferDestinations(Contract):
@@ -284,6 +312,21 @@ def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
             .order_by(FinanceRequestAllocation.leg_number)
         )
     )
+    destination_wallet = (
+        session.get(FinanceWallet, row.destination_wallet_id)
+        if row.destination_wallet_id is not None
+        else None
+    )
+    allocation_wallets = {
+        wallet.id: wallet
+        for wallet in session.scalars(
+            select(FinanceWallet).where(
+                FinanceWallet.id.in_(
+                    [allocation.destination_wallet_id for allocation in allocations]
+                )
+            )
+        )
+    }
     count = (
         session.scalar(
             select(func.count())
@@ -300,9 +343,13 @@ def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
         operation=cast(Literal["internal_transfer", "withdrawal"], row.operation),
         source_wallet_id=row.source_wallet_id,
         destination_wallet_id=row.destination_wallet_id,
+        destination_account_number=(
+            destination_wallet.account_number if destination_wallet is not None else None
+        ),
         allocations=[
             FinanceRequestAllocationView(
                 destination_wallet_id=leg.destination_wallet_id,
+                account_number=allocation_wallets[leg.destination_wallet_id].account_number,
                 amount_minor=str(leg.amount_minor),
             )
             for leg in allocations
@@ -1335,6 +1382,7 @@ def list_client_transfer_destinations(
                 items.append(
                     FinanceTransferDestination(
                         wallet_id=wallet.id,
+                        account_number=wallet.account_number,
                         organization_id=scope.organization_id,
                         organization_kind=cast(Literal["branch", "cbo", "group"], scope.kind.value),
                         organization_name=scope.name,
@@ -1425,6 +1473,7 @@ def list_branch_transfer_destinations(
                 organization_destinations.append(
                     BranchOrganizationDestination(
                         wallet_id=wallet.id,
+                        account_number=wallet.account_number,
                         organization_id=scope.organization_id,
                         organization_kind=cast(Literal["cbo", "group"], scope.kind.value),
                         organization_name=scope.name,
@@ -1583,20 +1632,60 @@ def create_branch_finance_transfer(
                     if (
                         destination is None
                         or destination.state != "active"
-                        or destination.organization_id is None
-                        or destination.identity_id is not None
+                        or destination.id == source.id
                     ):
                         raise JourneyError("finance_destination_invalid", 409)
-                    destination_scope = workflow.organizations.scope(
-                        destination.organization_id, lock=True
-                    )
-                    if (
-                        destination_scope is None
-                        or destination_scope.kind
-                        not in {OrganizationKind.CBO, OrganizationKind.GROUP}
-                        or branch_scope.organization_id not in destination_scope.ancestry
-                    ):
-                        raise JourneyError("finance_destination_invalid", 409)
+                    if destination.identity_id is not None:
+                        recipient = session.scalar(
+                            select(Identity)
+                            .where(
+                                Identity.id == destination.identity_id,
+                                Identity.status == "active",
+                            )
+                            .with_for_update(read=True)
+                        )
+                        profile = session.get(Profile, destination.identity_id)
+                        memberships = list(
+                            session.scalars(
+                                select(Membership)
+                                .where(
+                                    Membership.user_id == destination.identity_id,
+                                    Membership.state == "active",
+                                    Membership.starts_at <= now,
+                                    or_(
+                                        Membership.expires_at.is_(None), Membership.expires_at > now
+                                    ),
+                                )
+                                .order_by(Membership.id)
+                                .with_for_update(read=True)
+                            )
+                        )
+                        member_scope = None
+                        for member in memberships:
+                            candidate_scope = workflow.organizations.scope(
+                                member.group_id or member.cbo_id, lock=True
+                            )
+                            if (
+                                candidate_scope is not None
+                                and branch_scope.organization_id in candidate_scope.ancestry
+                            ):
+                                member_scope = candidate_scope
+                                break
+                        if recipient is None or profile is None or member_scope is None:
+                            raise JourneyError("finance_destination_invalid", 409)
+                    else:
+                        if destination.organization_id is None:
+                            raise JourneyError("finance_destination_invalid", 409)
+                        destination_scope = workflow.organizations.scope(
+                            destination.organization_id, lock=True
+                        )
+                        if (
+                            destination_scope is None
+                            or destination_scope.kind
+                            not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                            or branch_scope.organization_id not in destination_scope.ancestry
+                        ):
+                            raise JourneyError("finance_destination_invalid", 409)
                 else:
                     member_id = item.destination_member_id
                     if member_id is None or member_id == actor.user_id:
@@ -1901,6 +1990,307 @@ def list_client_finance_recipients(
                 ],
                 next_cursor=rows[-1].user_id if has_more and rows else None,
             )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+def _recipient_lookup_keys(value: str) -> tuple[tuple[str, str], ...] | None:
+    normalized = value.strip()
+    if not normalized or any(ord(char) < 32 for char in normalized):
+        return None
+    compact_account = re.sub(r"[-\s]", "", normalized)
+    if re.fullmatch(r"[A-Za-z0-9]{16}", compact_account):
+        canonical = "-".join(
+            compact_account[index : index + 4].upper() for index in range(0, 16, 4)
+        )
+        keys = [("account_number", canonical)]
+        if "-" not in normalized and not any(char.isspace() for char in normalized):
+            username = normalized.removeprefix("@").lower()
+            if re.fullmatch(r"[a-z][a-z0-9_]{2,31}", username):
+                keys.append(("username", username))
+        return tuple(keys)
+    if "@" in normalized:
+        return (("email", normalized.lower()),) if len(normalized) <= 254 else None
+    username = normalized.removeprefix("@").lower()
+    if re.fullmatch(r"[a-z][a-z0-9_]{2,31}", username):
+        return (("username", username),)
+    return None
+
+
+def _linked_identity_ids(session: Session, identity_id: UUID) -> tuple[UUID, ...]:
+    person_id = session.scalar(
+        select(IdentityPersonBinding.person_id).where(
+            IdentityPersonBinding.identity_id == identity_id
+        )
+    )
+    if person_id is None:
+        return (identity_id,)
+    linked = tuple(
+        session.scalars(
+            select(IdentityPersonBinding.identity_id)
+            .join(Identity, Identity.id == IdentityPersonBinding.identity_id)
+            .where(
+                IdentityPersonBinding.person_id == person_id,
+                Identity.status == "active",
+            )
+            .order_by(IdentityPersonBinding.identity_id)
+        )
+    )
+    return linked or (identity_id,)
+
+
+@router.post("/finance/recipients/lookup", response_model=FinanceRecipientLookupResponse)
+def lookup_finance_recipients(
+    body: FinanceRecipientLookupRequest,
+    request: Request,
+    response: Response,
+    audience: Audience,
+) -> FinanceRecipientLookupResponse | JSONResponse:
+    """Resolve one exact identifier to active transfer destinations in the actor's scope."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> FinanceRecipientLookupResponse | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(audience, business=True)
+        workflow.budget("finance_recipient_lookup", str(actor.user_id), limit=30)
+
+        def read() -> FinanceRecipientLookupResponse:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            source = session.scalar(
+                select(FinanceWallet)
+                .where(FinanceWallet.id == body.source_wallet_id)
+                .with_for_update(read=True)
+            )
+            if source is None or source.state != "active":
+                raise JourneyError("finance_wallet_unavailable", 404)
+
+            member_scope = None
+            source_scope = None
+            branch_scope = None
+            if audience == Audience.CLIENT:
+                member_scope = _selected_member_scope(workflow, actor, now)
+                source_scope = _authorize_quote_source(workflow, actor, source, member_scope, now)
+            else:
+                selected = workflow.session_view(actor)
+                assignment = (
+                    workflow.organizations.assignment(
+                        selected.assignment_id, actor.user_id, now=now, lock=True
+                    )
+                    if selected.assignment_id
+                    else None
+                )
+                if assignment is None or assignment.role != ScopedRole.BRANCH_ADMIN:
+                    raise JourneyError("finance_branch_transfer_denied", 403)
+                branch_scope = assignment.scope
+                resource = ResourceScope(
+                    "finance_request",
+                    organization_id=branch_scope.organization_id,
+                    tenant_id=branch_scope.foundation_id,
+                )
+                if not workflow.authorizer.authorize(actor, "finance.branch.transfer", resource):
+                    raise JourneyError("finance_branch_transfer_denied", 403)
+                if (
+                    source.identity_id is not None
+                    or source.organization_id != branch_scope.organization_id
+                    or source.purpose != "general"
+                ):
+                    raise JourneyError("finance_branch_source_unavailable", 403)
+                source_scope = workflow.organizations.scope(branch_scope.organization_id, lock=True)
+                if source_scope is None or source_scope.kind != OrganizationKind.BRANCH:
+                    raise JourneyError("finance_branch_source_unavailable", 403)
+
+            search_keys = _recipient_lookup_keys(body.identifier)
+            if search_keys is None:
+                return FinanceRecipientLookupResponse(items=[])
+            items: list[FinanceRecipientLookupItem] = []
+            seen_wallets: set[UUID] = set()
+            seen_members_without_wallet: set[UUID] = set()
+            for kind, value in search_keys:
+                direct_wallet: FinanceWallet | None = None
+                if kind == "account_number":
+                    direct_wallet = session.scalar(
+                        select(FinanceWallet).where(
+                            FinanceWallet.account_number == value,
+                            FinanceWallet.state == "active",
+                        )
+                    )
+                    if direct_wallet is None:
+                        continue
+                    if direct_wallet.organization_id is not None:
+                        destination_scope = workflow.organizations.scope(
+                            direct_wallet.organization_id, lock=True
+                        )
+                        permitted = False
+                        if destination_scope is not None and audience == Audience.ADMIN:
+                            permitted = (
+                                destination_scope.kind
+                                in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                                and branch_scope is not None
+                                and branch_scope.organization_id in destination_scope.ancestry
+                            )
+                        elif destination_scope is not None and member_scope is not None:
+                            if source.identity_id == actor.user_id:
+                                permitted = (
+                                    destination_scope.foundation_id
+                                    == member_scope.scope.foundation_id
+                                    and destination_scope.organization_id
+                                    in {
+                                        *member_scope.scope.ancestry,
+                                        member_scope.cbo_id,
+                                        member_scope.group_id,
+                                    }
+                                )
+                            elif source_scope is not None:
+                                permitted = (
+                                    destination_scope.foundation_id == source_scope.foundation_id
+                                    and (
+                                        source_scope.organization_id in destination_scope.ancestry
+                                        or destination_scope.organization_id
+                                        in source_scope.ancestry
+                                    )
+                                    and destination_scope.organization_id
+                                    != source_scope.organization_id
+                                )
+                        if permitted and destination_scope is not None:
+                            seen_wallets.add(direct_wallet.id)
+                            items.append(
+                                FinanceRecipientLookupItem(
+                                    wallet_id=direct_wallet.id,
+                                    member_id=None,
+                                    account_number=direct_wallet.account_number,
+                                    currency=cast(Literal["KES"], direct_wallet.currency),
+                                    display_name=destination_scope.name,
+                                    username=None,
+                                    owner_kind=cast(
+                                        Literal["personal", "branch", "cbo", "group"],
+                                        destination_scope.kind.value,
+                                    ),
+                                    organization_id=destination_scope.organization_id,
+                                    organization_name=destination_scope.name,
+                                )
+                            )
+                        continue
+                    if direct_wallet.identity_id is None:
+                        continue
+                    identity_id = direct_wallet.identity_id
+                else:
+                    identity = session.scalar(
+                        select(Identity).where(
+                            Identity.email == value
+                            if kind == "email"
+                            else Identity.username == value
+                        )
+                    )
+                    if identity is None or identity.status != "active":
+                        continue
+                    identity_id = identity.id
+
+                identity_ids = _linked_identity_ids(session, identity_id)
+                for target_id in identity_ids:
+                    if target_id == actor.user_id:
+                        continue
+                    target = session.get(Identity, target_id)
+                    profile = session.get(Profile, target_id)
+                    if target is None or target.status != "active" or profile is None:
+                        continue
+                    memberships = list(
+                        session.scalars(
+                            select(Membership)
+                            .where(
+                                Membership.user_id == target_id,
+                                Membership.state == "active",
+                                Membership.starts_at <= now,
+                                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                            )
+                            .order_by(Membership.id)
+                        )
+                    )
+                    eligible_membership = None
+                    for candidate_membership in memberships:
+                        if audience == Audience.CLIENT and member_scope is not None:
+                            if candidate_membership.cbo_id != member_scope.cbo_id:
+                                continue
+                            if source.identity_id == actor.user_id:
+                                eligible_membership = candidate_membership
+                                break
+                            if source_scope is not None and (
+                                (
+                                    source_scope.kind == OrganizationKind.GROUP
+                                    and source_scope.organization_id
+                                    == candidate_membership.group_id
+                                )
+                                or (
+                                    source_scope.kind == OrganizationKind.CBO
+                                    and source_scope.organization_id == candidate_membership.cbo_id
+                                )
+                            ):
+                                eligible_membership = candidate_membership
+                                break
+                        elif audience == Audience.ADMIN and branch_scope is not None:
+                            member_scope_candidate = workflow.organizations.scope(
+                                candidate_membership.group_id or candidate_membership.cbo_id
+                            )
+                            if (
+                                member_scope_candidate is not None
+                                and branch_scope.organization_id in member_scope_candidate.ancestry
+                            ):
+                                eligible_membership = candidate_membership
+                                break
+                    if eligible_membership is None:
+                        continue
+                    display_name = " ".join(
+                        part
+                        for part in (profile.first_name, profile.middle_name, profile.last_name)
+                        if part
+                    )
+                    wallets = list(
+                        session.scalars(
+                            select(FinanceWallet)
+                            .where(
+                                FinanceWallet.identity_id == target_id,
+                                FinanceWallet.state == "active",
+                            )
+                            .order_by(FinanceWallet.id)
+                        )
+                    )
+                    if not wallets and direct_wallet is None:
+                        if target_id not in seen_members_without_wallet:
+                            items.append(
+                                FinanceRecipientLookupItem(
+                                    wallet_id=None,
+                                    member_id=target_id,
+                                    account_number=None,
+                                    currency=None,
+                                    display_name=display_name,
+                                    username=target.username,
+                                    owner_kind="personal",
+                                    group_id=eligible_membership.group_id,
+                                )
+                            )
+                            seen_members_without_wallet.add(target_id)
+                        continue
+                    for wallet in wallets:
+                        if wallet.id in seen_wallets:
+                            continue
+                        seen_wallets.add(wallet.id)
+                        items.append(
+                            FinanceRecipientLookupItem(
+                                wallet_id=wallet.id,
+                                member_id=target_id,
+                                account_number=wallet.account_number,
+                                currency=cast(Literal["KES"], wallet.currency),
+                                display_name=display_name,
+                                username=target.username,
+                                owner_kind="personal",
+                                group_id=eligible_membership.group_id,
+                            )
+                        )
+            return FinanceRecipientLookupResponse(items=items)
 
         return command(request, session, read)
 

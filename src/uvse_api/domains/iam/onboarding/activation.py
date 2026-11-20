@@ -118,7 +118,7 @@ class OnboardingActivation:
         policy = get_legal_policy(self.session)
         consents = policy.current_consents(actor.user_id)
         documents = {doc.id: doc for doc in policy.current_documents()}
-        if profile is None or len(consents) != 2:
+        if profile is None or identity.username is None or len(consents) != 2:
             raise ConfirmationRejected("missing_required_gates")
         scope = source.scope
         account = AccountSummary(
@@ -144,6 +144,7 @@ class OnboardingActivation:
                     for part in (profile.first_name, profile.middle_name, profile.last_name)
                     if part
                 ),
+                username=identity.username,
                 email=identity.email,
                 phone=profile.phone,
             ),
