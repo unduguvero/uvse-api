@@ -24,13 +24,16 @@ from uvse_api.api.journeys.contracts import (
     InvitationView,
     LogoutRequest,
     OnboardingStateResponse,
+    PasswordResetConfirmRequest,
+    PasswordResetStartRequest,
+    PasswordResetStartResponse,
     ProfileView,
     ProfileWriteRequest,
     RegisterRequest,
     ResolveInvitationRequest,
     ResumeRequest,
 )
-from uvse_api.api.journeys.transport import command, execute
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.iam.contracts import Audience
 
 router = APIRouter(
@@ -77,6 +80,52 @@ def resume(body: ResumeRequest, request: Request) -> ContinuationResponse | JSON
     def run(workflow: Workflow) -> ContinuationResponse | JSONResponse:
         workflow.budget("resume", workflow.resume_subject(body.email), limit=5)
         return command(request, workflow.session, lambda: workflow.resume(body))
+
+    return execute(request, lambda session: run(Workflow(session, request)))
+
+
+@router.post(
+    "/auth/password-reset/start",
+    response_model=PasswordResetStartResponse,
+    status_code=202,
+    responses={202: {"model": PasswordResetStartResponse}},
+)
+def start_password_reset(
+    body: PasswordResetStartRequest, request: Request
+) -> PasswordResetStartResponse | JSONResponse:
+    def run(workflow: Workflow) -> PasswordResetStartResponse | JSONResponse:
+        workflow.budget("password_reset_start", workflow.resume_subject(body.email), limit=5)
+        result = command(request, workflow.session, lambda: workflow.start_password_reset(body))
+        if isinstance(result, JSONResponse):
+            return result
+        return PasswordResetStartResponse(
+            challenge_id=result.challenge_id, expires_at=result.expires_at
+        )
+
+    return execute(request, lambda session: run(Workflow(session, request)))
+
+
+@router.post(
+    "/auth/password-reset/confirm",
+    response_model=None,
+    status_code=204,
+    response_class=Response,
+)
+def confirm_password_reset(
+    body: PasswordResetConfirmRequest, request: Request
+) -> Response | JSONResponse:
+    def run(workflow: Workflow) -> Response | JSONResponse:
+        workflow.budget(
+            "password_reset_confirm",
+            workflow.protector.digest(str(body.challenge_id), "password-reset-rate"),
+            limit=10,
+        )
+        result = command(request, workflow.session, lambda: workflow.confirm_password_reset(body))
+        if isinstance(result, JSONResponse):
+            return result
+        if not result:
+            return error_response(request, JourneyError("password_reset_denied", 403))
+        return Response(status_code=204)
 
     return execute(request, lambda session: run(Workflow(session, request)))
 

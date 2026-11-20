@@ -17,7 +17,7 @@ def _bounded_input(password: str) -> bool:
 
 
 def validate_password(password: str) -> None:
-    if len(password) < 15 or not _bounded_input(password):
+    if len(password) < 8 or not _bounded_input(password):
         raise ValueError("invalid_password")
 
 

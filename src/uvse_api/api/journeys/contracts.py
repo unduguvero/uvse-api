@@ -62,6 +62,7 @@ class ConsentRequest(Contract):
 class ResolveInvitationRequest(Contract):
     proof: Proof
     audience: Audience
+    email: Annotated[str | None, Field(min_length=3, max_length=320)] = None
 
 
 class InvitationView(Contract):
@@ -77,7 +78,23 @@ class InvitationView(Contract):
 class RegisterRequest(ConsentRequest):
     invitation_proof: Proof
     audience: Audience
-    password: Annotated[SecretStr, Field(min_length=15, max_length=128)]
+    password: Annotated[SecretStr, Field(min_length=8, max_length=128)]
+
+
+class PasswordResetStartRequest(Contract):
+    email: Annotated[str, Field(min_length=3, max_length=320)]
+    audience: Audience
+
+
+class PasswordResetStartResponse(Contract):
+    challenge_id: UUID
+    expires_at: datetime
+
+
+class PasswordResetConfirmRequest(Contract):
+    challenge_id: UUID
+    code: Annotated[str, Field(pattern=r"^[0-9]{6}$")]
+    new_password: Annotated[SecretStr, Field(min_length=8, max_length=128)]
 
 
 class ResumeRequest(Contract):

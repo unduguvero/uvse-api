@@ -655,7 +655,12 @@ class InvitationService:
         return row
 
     def lock_for_acceptance(
-        self, *, proof: str, audience: Audience, allow_accepted: bool = False
+        self,
+        *,
+        proof: str,
+        audience: Audience,
+        allow_accepted: bool = False,
+        recipient_email: str | None = None,
     ) -> Invitation:
         require_transaction(self.session)
         row = self.session.scalar(
@@ -676,11 +681,20 @@ class InvitationService:
             or row.expires_at <= _clock(self.session)
         ):
             raise InvitationUnavailable("invitation_unavailable")
+        if recipient_email is not None:
+            try:
+                canonical_email = normalize_email(recipient_email)
+            except ValueError:
+                raise InvitationUnavailable("invitation_unavailable") from None
+            if canonical_email != row.recipient_email:
+                raise InvitationUnavailable("invitation_unavailable")
         self._authorized_proofs[row.id] = (row.proof_digest, self.session.get_transaction())
         return row
 
-    def resolve(self, *, proof: str, audience: Audience) -> InvitationPublic:
-        row = self.lock_for_acceptance(proof=proof, audience=audience)
+    def resolve(
+        self, *, proof: str, audience: Audience, email: str | None = None
+    ) -> InvitationPublic:
+        row = self.lock_for_acceptance(proof=proof, audience=audience, recipient_email=email)
         scope = self._scope(row.organization_id)
         local, _, domain = row.recipient_email.partition("@")
         masked_email = f"{local[:1]}***@{domain}"

@@ -33,6 +33,8 @@ from uvse_api.api.journeys.contracts import (
     LegalDocumentView,
     NextAction,
     OnboardingStateResponse,
+    PasswordResetConfirmRequest,
+    PasswordResetStartRequest,
     ProfileView,
     ProfileWriteRequest,
     RegisterRequest,
@@ -48,6 +50,10 @@ from uvse_api.domains.iam.contracts import (
     AuthenticatedActor,
     ResourceScope,
     SessionPurpose,
+)
+from uvse_api.domains.iam.credentials.reset_service import (
+    PasswordResetService,
+    PasswordResetStarted,
 )
 from uvse_api.domains.iam.credentials.service import provision_password, verify_identity_password
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
@@ -157,6 +163,21 @@ class Workflow:
         except ValueError:
             return "invalid-email"
 
+    def start_password_reset(self, body: PasswordResetStartRequest) -> PasswordResetStarted:
+        return PasswordResetService(self.session, self.protector, self.email_queue).start(
+            email=body.email,
+            audience=body.audience,
+            request_id=self.request_id,
+        )
+
+    def confirm_password_reset(self, body: PasswordResetConfirmRequest) -> bool:
+        return PasswordResetService(self.session, self.protector, self.email_queue).confirm(
+            challenge_id=body.challenge_id,
+            code=body.code,
+            new_password=body.new_password.get_secret_value(),
+            request_id=self.request_id,
+        )
+
     def actor(self, audience: Audience, *, business: bool = False) -> AuthenticatedActor:
         if business:
             self.hold_business_legal()
@@ -201,7 +222,7 @@ class Workflow:
 
     def resolve(self, body: ResolveInvitationRequest) -> InvitationView:
         return InvitationView.model_validate(
-            self.invitations.resolve(proof=body.proof, audience=body.audience)
+            self.invitations.resolve(proof=body.proof, audience=body.audience, email=body.email)
         )
 
     def _continuation(self, user_id: UUID, audience: Audience) -> ContinuationResponse:
@@ -299,6 +320,8 @@ class Workflow:
         identity = create_identity(
             self.session, email=invitation.recipient_email, request_id=self.request_id
         )
+        # Possession of the recipient-bound, single-use invitation proof confirms this address.
+        identity.email_verified_at = _clock(self.session)
         provision_password(
             self.session,
             identity_id=identity.id,
@@ -315,9 +338,6 @@ class Workflow:
             user_id=identity.id,
             enrollment=SqlOrganizationEnrollment(self.session),
             request_id=self.request_id,
-        )
-        self.verification.issue(
-            user_id=identity.id, audience=body.audience, request_id=self.request_id
         )
         self.session.add(
             RegistrationReceipt(

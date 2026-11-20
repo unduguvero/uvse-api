@@ -27,7 +27,15 @@ def test_password_hash_is_salted_argon2id_and_verification_fails_closed() -> Non
     assert not verify_password(first, "x" * 1000)
 
 
-@pytest.mark.parametrize("password", ["short", "x" * 129])
+def test_eight_character_password_is_accepted() -> None:
+    from uvse_api.domains.iam.credentials.passwords import hash_password, verify_password
+
+    password = "Abcdef!8"
+    encoded = hash_password(password)
+    assert verify_password(encoded, password)
+
+
+@pytest.mark.parametrize("password", ["1234567", "x" * 129])
 def test_password_input_is_bounded(password: str) -> None:
     from uvse_api.domains.iam.credentials.passwords import hash_password
 

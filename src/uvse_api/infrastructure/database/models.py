@@ -53,6 +53,7 @@ from uvse_api.domains.finance.requests.models import (
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
+from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
@@ -144,6 +145,7 @@ __all__ = [
     "Organization",
     "OutboxEvent",
     "PasswordCredential",
+    "PasswordResetChallenge",
     "PlatformGrant",
     "FinanceAccount",
     "FinanceJournalBatch",

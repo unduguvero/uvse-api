@@ -18,6 +18,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_idempotency_record",
             "uvse_identity",
             "uvse_password_credential",
+            "uvse_password_reset_challenge",
             "uvse_platform_grant",
             "uvse_bootstrap_reservation",
             "uvse_organization",

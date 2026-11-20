@@ -1,0 +1,336 @@
+"""One-time email proof for resetting a password without revealing account existence."""
+
+import hmac
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from secrets import randbelow
+from typing import Literal, Protocol
+from uuid import UUID, uuid4
+
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.credentials.models import PasswordCredential
+from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.identities.service import normalize_email
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.revocation import revoke_locked_sessions
+from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.outbox.service import enqueue
+from uvse_api.infrastructure.security.proofs import ProofProtector
+
+_CODE = re.compile(r"^[0-9]{6}$")
+
+
+class PasswordResetEmailQueue(Protocol):
+    def enqueue_email(
+        self,
+        *,
+        recipient: str,
+        template: str,
+        secret: SecretStr,
+        resource_type: str,
+        resource_id: UUID,
+        audience: Audience,
+        request_id: UUID,
+        valid_until: datetime | None = None,
+    ) -> UUID: ...
+
+    def cancel_email(self, *, resource_type: str, resource_id: UUID, request_id: UUID) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordResetStarted:
+    challenge_id: UUID
+    expires_at: datetime
+
+
+class PasswordResetService:
+    def __init__(
+        self, session: Session, protector: ProofProtector, email_queue: PasswordResetEmailQueue
+    ) -> None:
+        self.session = session
+        self.protector = protector
+        self.email_queue = email_queue
+
+    def start(self, *, email: str, audience: Audience, request_id: UUID) -> PasswordResetStarted:
+        require_transaction(self.session)
+        try:
+            canonical = normalize_email(email)
+        except ValueError:
+            clock = self._clock()
+            return PasswordResetStarted(uuid4(), clock + timedelta(minutes=10))
+
+        identity = self.session.scalar(
+            select(Identity)
+            .where(Identity.email == canonical)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        clock = self._clock()
+        credential = (
+            self.session.get(PasswordCredential, identity.id, populate_existing=True)
+            if identity is not None
+            else None
+        )
+        if (
+            identity is None
+            or identity.status not in {"pending", "active"}
+            or identity.email_verified_at is None
+            or credential is None
+        ):
+            return PasswordResetStarted(uuid4(), clock + timedelta(minutes=10))
+
+        current = list(
+            self.session.scalars(
+                select(PasswordResetChallenge)
+                .where(
+                    PasswordResetChallenge.user_id == identity.id,
+                    PasswordResetChallenge.audience == audience.value,
+                    PasswordResetChallenge.consumed_at.is_(None),
+                    PasswordResetChallenge.invalidated_at.is_(None),
+                )
+                .order_by(PasswordResetChallenge.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        for row in current:
+            row.invalidated_at = clock
+            self.email_queue.cancel_email(
+                resource_type="password_reset_challenge",
+                resource_id=row.id,
+                request_id=request_id,
+            )
+
+        challenge_id = uuid4()
+        code = f"{randbelow(1_000_000):06d}"
+        expires_at = clock + timedelta(minutes=10)
+        row = PasswordResetChallenge(
+            id=challenge_id,
+            user_id=identity.id,
+            audience=audience.value,
+            contact_digest=self.protector.digest(
+                identity.email, f"password-reset-contact:{challenge_id}"
+            ),
+            code_digest=self.protector.digest(
+                code, f"password-reset-code:{challenge_id}:{audience.value}"
+            ),
+            attempts=0,
+            created_at=clock,
+            expires_at=expires_at,
+        )
+        self.session.add(row)
+        self.session.flush()
+        audit = append_audit(
+            self.session,
+            actor_type="system",
+            action="credential.password_reset_requested",
+            resource_type="password_reset_challenge",
+            resource_id=challenge_id,
+            request_id=request_id,
+            outcome="success",
+            details={"audience": audience.value},
+        )
+        enqueue(
+            self.session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="password_reset_challenge",
+            resource_id=challenge_id,
+        )
+        self.email_queue.enqueue_email(
+            recipient=identity.email,
+            template="password_reset",
+            secret=SecretStr(code),
+            resource_type="password_reset_challenge",
+            resource_id=challenge_id,
+            audience=audience,
+            request_id=request_id,
+            valid_until=expires_at,
+        )
+        return PasswordResetStarted(challenge_id, expires_at)
+
+    def confirm(
+        self, *, challenge_id: UUID, code: str, new_password: str, request_id: UUID
+    ) -> bool:
+        require_transaction(self.session)
+        candidate = self.session.scalar(
+            select(PasswordResetChallenge)
+            .where(PasswordResetChallenge.id == challenge_id)
+            .execution_options(populate_existing=True)
+        )
+        if candidate is None:
+            self.protector.digest(code, f"password-reset-code:{challenge_id}:unknown")
+            return False
+
+        identity = self.session.scalar(
+            select(Identity)
+            .where(Identity.id == candidate.user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = self.session.scalar(
+            select(PasswordResetChallenge)
+            .where(
+                PasswordResetChallenge.id == challenge_id,
+                PasswordResetChallenge.user_id == candidate.user_id,
+                PasswordResetChallenge.audience == candidate.audience,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        clock = self._clock()
+        if identity is None or row is None:
+            return False
+        presented_digest = self.protector.digest(
+            code, f"password-reset-code:{challenge_id}:{row.audience}"
+        )
+        contact_matches = hmac.compare_digest(
+            row.contact_digest,
+            self.protector.digest(identity.email, f"password-reset-contact:{challenge_id}"),
+        )
+        if (
+            row.consumed_at is not None
+            or row.invalidated_at is not None
+            or row.expires_at <= clock
+            or row.attempts >= 5
+            or identity.status not in {"pending", "active"}
+            or identity.email_verified_at is None
+            or not contact_matches
+        ):
+            if row.consumed_at is None and row.invalidated_at is None:
+                row.invalidated_at = clock
+                self.email_queue.cancel_email(
+                    resource_type="password_reset_challenge",
+                    resource_id=row.id,
+                    request_id=request_id,
+                )
+            self._audit(row, request_id, outcome="denied")
+            return False
+
+        row.attempts += 1
+        valid = bool(_CODE.fullmatch(code)) and hmac.compare_digest(
+            row.code_digest, presented_digest
+        )
+        if not valid:
+            if row.attempts >= 5:
+                row.invalidated_at = clock
+                self.email_queue.cancel_email(
+                    resource_type="password_reset_challenge",
+                    resource_id=row.id,
+                    request_id=request_id,
+                )
+            self._audit(row, request_id, outcome="denied")
+            return False
+
+        credential = self.session.scalar(
+            select(PasswordCredential)
+            .where(PasswordCredential.user_id == identity.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if credential is None:
+            row.invalidated_at = clock
+            self.email_queue.cancel_email(
+                resource_type="password_reset_challenge",
+                resource_id=row.id,
+                request_id=request_id,
+            )
+            self._audit(row, request_id, outcome="denied")
+            return False
+
+        credential.password_hash = hash_password(new_password)
+        row.consumed_at = clock
+        identity.security_version += 1
+        sessions = list(
+            self.session.scalars(
+                select(IdentitySession)
+                .where(IdentitySession.user_id == identity.id)
+                .order_by(IdentitySession.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        revoke_locked_sessions(self.session, sessions, clock=clock, reason="security_changed")
+        others = list(
+            self.session.scalars(
+                select(PasswordResetChallenge)
+                .where(
+                    PasswordResetChallenge.user_id == identity.id,
+                    PasswordResetChallenge.id != row.id,
+                    PasswordResetChallenge.consumed_at.is_(None),
+                    PasswordResetChallenge.invalidated_at.is_(None),
+                )
+                .order_by(PasswordResetChallenge.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        for other in others:
+            other.invalidated_at = clock
+            self.email_queue.cancel_email(
+                resource_type="password_reset_challenge",
+                resource_id=other.id,
+                request_id=request_id,
+            )
+        self.email_queue.cancel_email(
+            resource_type="password_reset_challenge",
+            resource_id=row.id,
+            request_id=request_id,
+        )
+        audit = append_audit(
+            self.session,
+            actor_type="user",
+            actor_id=identity.id,
+            action="credential.password_reset_completed",
+            resource_type="identity",
+            resource_id=identity.id,
+            request_id=request_id,
+            outcome="success",
+            details={"audience": row.audience, "version": identity.security_version},
+        )
+        enqueue(
+            self.session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="identity",
+            resource_id=identity.id,
+        )
+        self.session.flush()
+        return True
+
+    def _audit(
+        self,
+        row: PasswordResetChallenge,
+        request_id: UUID,
+        *,
+        outcome: Literal["success", "denied", "failure"],
+    ) -> None:
+        audit = append_audit(
+            self.session,
+            actor_type="system",
+            action="credential.password_reset_denied",
+            resource_type="password_reset_challenge",
+            resource_id=row.id,
+            request_id=request_id,
+            outcome=outcome,
+            details={"audience": row.audience, "count": row.attempts},
+        )
+        enqueue(
+            self.session,
+            audit=audit,
+            event_type=audit.action,
+            resource_type="password_reset_challenge",
+            resource_id=row.id,
+        )
+
+    def _clock(self) -> datetime:
+        clock: datetime = self.session.execute(select(func.clock_timestamp())).scalar_one()
+        return clock

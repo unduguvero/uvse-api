@@ -2,6 +2,16 @@
 
 Phase 3 adds a new, FastAPI-owned invitation-only API and the first native client/admin integration. These are setup journeys; profile, optional KYC, TOTP, recovery codes, Wallet PIN, exact-version summary and atomic activation remain Phase 4. Credentials plus TOTP business login, refresh and workspaces remain Phase 5. No Django endpoint, authentication key, table reader, proxy or compatibility facade is used.
 
+### Current invitation verification behavior — 2026-11-20
+
+For new invitation registrations, the proof is issued to a specific recipient
+email and registration accepts that same address. Possession of the
+single-use recipient-bound proof marks the identity email verified during
+registration; the standard join flow does not send or request a second email
+verification code. The separate verification machinery retained in the Phase 3
+schema is not part of this onboarding step. The new-password minimum is eight
+characters; existing passwords remain valid for login.
+
 ## Ownership and composition
 
 | Owner / source | Implemented responsibility |
@@ -26,15 +36,18 @@ Invitation lifecycle: `pending → accepted` or `pending → revoked`; pending r
 
 Proof resolution checks exact case-sensitive base64url proof, audience, expiry, live issuing identity/assignment/platform grant, current delegation permission and actual organization ancestry. The issuing session need not remain logged in. Registration rechecks authority after blocking waits. Group leaders invite members only within their actual group; organizational admins cannot grant a peer/platform role outside the explicit permission matrix.
 
-Registration atomically creates the invitation-bound identity/password, exact current consent, pending placement, verification challenge/mail and immutable receipt, then returns an onboarding-purpose session. A failed command rolls all those effects back while preserving rate budgets. Existing-account additional-placement acceptance is not exposed by this anonymous registration API; it needs the later authenticated business/step-up journey.
+Registration atomically creates the invitation-bound identity/password, exact current consent, pending placement and immutable receipt. The recipient-bound proof marks that same invited email as verified; registration does not issue a second email-verification challenge or mail. It then returns an onboarding-purpose session. A failed command rolls all those effects back while preserving rate budgets. Existing-account additional-placement acceptance is not exposed by this anonymous registration API; it needs the later authenticated business/step-up journey.
 
 Setup readiness is orthogonal persisted evidence, with the next action selected in this order:
 
 ```text
 current Privacy Policy AND Terms not accepted -> accept_legal
-current legal accepted, email unverified       -> verify_email
-current legal accepted, email verified         -> complete_profile (Phase 4 unavailable)
+current legal accepted, recipient-bound invitation proof verified -> complete_profile
 ```
+
+The email-verification challenge endpoints remain in the API for accounts
+whose persisted onboarding state still requires contact proof; the standard
+invitation flow does not present them after registration.
 
 All Phase 4 capability flags are false. Contact proof alone never activates identity, assignment, membership or platform grant, and never issues business authority. Legal publication invalidates current-consent readiness without modifying historical evidence. KYC is informational and is never an authentication/activation gate.
 

@@ -15,3 +15,13 @@ Setup orchestration acquires the shared legal-publication lock before identity l
 Client/Admin use regenerated actual OpenAPI types and shared existing controls for save/resume/correction. The provider's operation-generation guards still fence stale profile responses after removal/account switch. Profile input uses an explicit international number with a leading country code; no region is silently inferred. Security/home/activation remain unavailable.
 
 Verification must include migration drift/upgrade, scope/subject negatives, stale revisions, exact retry, late rollback, real lock-wait expiry, parallel same/different writes, native payload/edit/resume and the full repository check sets. Device/native assembly, independent review and remaining Phase 4 owners are not implied by component tests.
+
+## Current business profile editor — 2026-11-20
+
+The Client/Admin Settings profile editor updates the authenticated user's own
+name and phone through `PUT /api/v1/client/profile` or
+`PUT /api/v1/admin/profile`. The route requires a live business session for
+that audience and the caller's expected profile revision; it cannot change the
+identity email, role or scope. Updates keep the caller-owned transaction and
+write audit/outbox evidence. The mobile editor is a BottomSheet with fixed Save
+action and reloads the resulting revision after success.

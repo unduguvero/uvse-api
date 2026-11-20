@@ -10,8 +10,10 @@ authentication service, proxy or compatibility dependency is involved.
 1. An attributed operator reserves the first pending platform administrator, or
    an authorized administrator issues a scoped invitation. Registration freezes
    the exact placement returned by invitation acceptance.
-2. The actual restricted session accepts both current legal documents, verifies
-   email, and saves a versioned profile. Email cannot be overwritten by profile input.
+2. The actual restricted session accepts both current legal documents and saves
+   a versioned profile. The recipient-bound invitation proof establishes the
+   invited email before registration; onboarding does not ask the user to verify
+   that email again. Email cannot be overwritten by profile input.
 3. KYC is optional: skip, submit a private image, replace it later, or remain in
    any informational review state. Submission/approval never grants authority or
    blocks activation. Phone is contact data, not a verified-phone assertion.
@@ -84,6 +86,14 @@ The highest accepted counter is consumed monotonically. Enrollment expires in
 high-entropy, digest-only, single-use and bundle-bound. Replacement invalidates
 prior bundles/acknowledgement; verified seeds are never re-exported.
 
+Authenticator confirmation creates the first recovery bundle exactly once and
+returns its secret values for immediate acknowledgement. Opening or closing the
+mobile recovery-code accordion only changes visibility and never calls the API.
+If those one-time values become unavailable before acknowledgement, the user
+explicitly requests a replacement; that operation invalidates the prior bundle.
+The UI identifies this as replacement so the second issuance is not mistaken
+for a second automatic generation.
+
 PINs contain exactly six ASCII digits. Independent, versioned server peppers
 HMAC-bind the PIN to its owner before supported Argon2id hashing. Five persistent
 wrong guesses lock verification for 15 minutes. Change requires old PIN and fresh
@@ -105,9 +115,11 @@ replacement or long-lived recovery-code management.
 The initial business bearer lasts 15 minutes. [Returning credentials+TOTP login](returning-login.md)
 issues a separate current-authority session. Refresh rotation/reuse detection,
 session management and workspace switching are separate session commands.
-General lost-factor recovery remains unresolved pending an identity-proofing policy. The bounded
-completion-recovery route is not a
-returning-user login endpoint.
+Lost-authenticator recovery uses the manual identity-proofing flow: verified
+email code, encrypted photo-ID evidence, scoped Admin review, a one-time reset
+proof, replacement TOTP enrollment, and acknowledgement of the replacement
+recovery bundle. It never grants a business session. The bounded
+completion-recovery route is separate and is not a returning-user login endpoint.
 
 ## Private KYC and notifications
 

@@ -168,9 +168,26 @@ def test_invitation_acceptance_binds_email_audience_scope_and_remains_pending(
             request_id=uuid4(),
         )
         proof = queue.proofs[-1]
+        member = user(session, "member@example.com")
         assert len(proof) == 43
         assert invitation.proof_digest == hashlib.sha256(proof.encode()).hexdigest()
-        view = invitations.resolve(proof=proof, audience=Audience.CLIENT)
+        with pytest.raises(InvitationUnavailable, match="invitation_unavailable"):
+            invitations.resolve(
+                proof=proof,
+                audience=Audience.CLIENT,
+                email="different@example.com",
+            )
+        assert not invitations.authorize_placement(
+            invitation_id=invitation.id,
+            user_id=member.id,
+            organization_id=ids[3],
+            target_role="member",
+        )
+        view = invitations.resolve(
+            proof=proof,
+            audience=Audience.CLIENT,
+            email=" member@example.com ",
+        )
         assert view.masked_email == "m***@example.com"
         assert view.scope_name == "Group"
         assert not hasattr(view, "proof_digest") and not hasattr(view, "recipient_email")
@@ -178,7 +195,6 @@ def test_invitation_acceptance_binds_email_audience_scope_and_remains_pending(
             invitations.resolve(proof=proof, audience=Audience.ADMIN)
         with pytest.raises(InvitationUnavailable):
             invitations.resolve(proof=proof.swapcase(), audience=Audience.CLIENT)
-        member = user(session, "member@example.com")
         placement = invitations.accept(
             invitation,
             user_id=member.id,

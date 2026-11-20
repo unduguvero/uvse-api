@@ -10,12 +10,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
-from uvse_api.api.journeys.contracts import Contract, ErrorResponse, ProfileView
+from uvse_api.api.journeys.contracts import (
+    Contract,
+    ErrorResponse,
+    ProfileView,
+    ProfileWriteRequest,
+)
 from uvse_api.api.journeys.kyc import KycView
 from uvse_api.api.journeys.sessions_contracts import BusinessSessionView
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.compliance.contracts import get_kyc_snapshot
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
+from uvse_api.domains.iam.profiles.service import save_business_profile
 from uvse_api.domains.organizations.contracts import OrganizationKind
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import (
@@ -124,6 +130,46 @@ def client_home(request: Request) -> WorkspaceView | JSONResponse:
 @router.get("/admin/workspace", response_model=WorkspaceView)
 def admin_workspace(request: Request) -> WorkspaceView | JSONResponse:
     return _workspace(request, Audience.ADMIN)
+
+
+def _put_profile(
+    request: Request, audience: Audience, body: ProfileWriteRequest
+) -> ProfileView | JSONResponse:
+    def run(session: Session) -> ProfileView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def update() -> ProfileView:
+            actor = workflow.actor(audience, business=True)
+            workflow.session_view(actor)
+            workflow.budget("profile", str(actor.user_id), limit=30)
+            save_business_profile(
+                session,
+                actor=actor,
+                first_name=body.first_name,
+                middle_name=body.middle_name,
+                last_name=body.last_name,
+                phone=body.phone,
+                expected_revision=body.expected_revision,
+                request_id=workflow.request_id,
+            )
+            result = workflow._profile_view(actor.user_id)
+            if result is None:
+                raise ValueError("profile_revision_conflict")
+            return result
+
+        return command(request, session, update)
+
+    return execute(request, run)
+
+
+@router.put("/client/profile", response_model=ProfileView)
+def put_client_profile(body: ProfileWriteRequest, request: Request) -> ProfileView | JSONResponse:
+    return _put_profile(request, Audience.CLIENT, body)
+
+
+@router.put("/admin/profile", response_model=ProfileView)
+def put_admin_profile(body: ProfileWriteRequest, request: Request) -> ProfileView | JSONResponse:
+    return _put_profile(request, Audience.ADMIN, body)
 
 
 @router.post("/admin/organizations", response_model=OrganizationView, status_code=201)

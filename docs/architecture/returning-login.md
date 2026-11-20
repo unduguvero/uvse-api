@@ -4,11 +4,14 @@ Client and Admin returning login is implemented by the independent FastAPI API.
 The ordinary bearer resolver accepts only actual sessions. A password challenge
 and its rotated proved secret grant no business access. Native consumers now use
 the independent login, refresh, session and workspace-switch contracts.
-Password/factor repair and web BFF transport remain later increments.
+Password reset and manual authenticator recovery are implemented as separate
+flows. Web BFF transport remains a later increment.
 
 | POST path under `/api/v1` | Body | Result |
 | --- | --- | --- |
 | `/auth/login` | email, password, audience | challenge ID/token, `login_totp`, required factor `totp`, original expiry |
+| `/auth/password-reset/start` | email, audience | Generic accepted response and short-lived challenge reference; does not reveal whether an account exists |
+| `/auth/password-reset/confirm` | challenge ID, audience, six-digit email code, new password | One-time password update, challenge consumption and session revocation |
 | `/auth/login/totp` | audience, challenge_token, six ASCII digits in code | rotated proof_token, `login_selection`, original expiry, preview |
 | `/auth/login/contexts` | audience, proof_token, optional UUID cursor and limit (default 50, max 100) | own current context page and readiness preview |
 | `/auth/login/complete` | audience, proof_token, context `{kind,id}`, optional exact legal_acceptances | real `AuthenticatedSessionResponse`, sharing `BusinessSessionView`, plus access_token/token_type |
@@ -78,3 +81,16 @@ requests require renewed current legal acceptance through a request-level gate.
 That gate obtains the publication lock before mutation/resource locks, leaving
 resource authorization focused on current exact authority. Logout and proved
 login discovery/consent remain usable while consent is outdated.
+
+Password reset starts from the email already entered on the login screen. The
+client does not ask the user to enter it again after choosing “Forgot password”;
+the API keeps a generic start response and requires a six-digit email code
+before accepting a new password. Password reset and lost-factor recovery are
+different workflows.
+
+Lost-authenticator recovery is offered at the MFA challenge after password
+verification. The client carries the email from that login attempt into the
+recovery flow, then uses the manual, Admin-reviewed photo-ID process. Recovery
+does not issue a business session; the user must enroll a replacement
+authenticator and acknowledge its new recovery bundle before returning to
+sign-in.

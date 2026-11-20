@@ -67,6 +67,7 @@ class SqlEmailQueue:
         if (template, resource_type) not in {
             ("invitation", "invitation"),
             ("verify_email", "verification_challenge"),
+            ("password_reset", "password_reset_challenge"),
             ("factor_recovery", "factor_recovery_case"),
             ("factor_recovery_reset", "factor_recovery_case"),
         } or audience not in {Audience.CLIENT, Audience.ADMIN}:

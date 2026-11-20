@@ -1,13 +1,14 @@
 """Actual initial credentials expose one-use refresh with committed replay revocation."""
 
 from datetime import timedelta
+from hashlib import sha256
 from secrets import token_urlsafe
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
-from test_signup_http import Setup, ready_for_completion
+from test_signup_http import Setup, kyc_reviewer, ready_for_completion
 from test_signup_http import setup as setup
 
 from uvse_api.domains.iam.mfa.models import MfaSessionProof
@@ -28,6 +29,94 @@ def initial_pair(setup: Setup, pg_engine: Engine, audience="client", role="membe
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+@pytest.mark.parametrize(
+    ("audience", "role", "scope", "kind"),
+    [
+        ("client", "member", None, None),
+        ("admin", "foundation_admin", "foundation_id", "foundation"),
+        ("admin", "branch_admin", "branch_id", "branch"),
+        ("admin", "cbo_admin", "cbo_id", "cbo"),
+        ("admin", "group_leader", "group_id", "group"),
+        ("admin", "platform_admin", None, None),
+    ],
+)
+def test_business_profile_edit_updates_only_own_revisioned_profile(
+    setup: Setup,
+    pg_engine: Engine,
+    audience: str,
+    role: str,
+    scope: str | None,
+    kind: str | None,
+) -> None:
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.iam.profiles.models import Profile
+
+    if role == "member":
+        pair = initial_pair(setup, pg_engine, audience, role)
+        headers = {"Authorization": f"Bearer {pair['access_token']}"}
+    else:
+        if scope is None:
+            headers = {"Authorization": f"Bearer {setup.admin_token}"}
+            token = setup.admin_token
+        else:
+            assert kind is not None
+            headers, _ = kyc_reviewer(
+                pg_engine,
+                role=role,
+                organization_id=getattr(setup, scope),
+                kind=kind,
+            )
+            token = headers["Authorization"].removeprefix("Bearer ")
+        with Session(pg_engine) as session, session.begin():
+            record = session.scalar(
+                select(IdentitySession).where(
+                    IdentitySession.token_digest == sha256(token.encode()).hexdigest()
+                )
+            )
+            assert record is not None
+            identity = session.get(Identity, record.user_id)
+            assert identity is not None
+            identity.email_verified_at = record.created_at
+            session.add(
+                Profile(
+                    user_id=identity.id,
+                    first_name="Existing",
+                    middle_name=None,
+                    last_name="Admin",
+                    phone="+254712345678",
+                    revision=1,
+                )
+            )
+    path = f"/api/v1/{audience}/profile"
+    body = {
+        "first_name": "Amina",
+        "middle_name": "Wanjiku",
+        "last_name": "User",
+        "phone": "+254712345679",
+        "expected_revision": 1,
+    }
+    updated = setup.client.put(path, headers=headers, json=body)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["revision"] == 2
+    assert updated.json()["first_name"] == "Amina"
+    assert updated.json()["middle_name"] == "Wanjiku"
+    assert updated.json()["phone"] == "+254712345679"
+
+    stale = setup.client.put(
+        path,
+        headers=headers,
+        json={
+            "first_name": "Wrong",
+            "middle_name": None,
+            "last_name": "User",
+            "phone": "+254712345678",
+            "expected_revision": 1,
+        },
+    )
+    assert stale.status_code == 409
+    assert setup.client.put(path, json=body).status_code == 401
 
 
 @pytest.mark.parametrize(

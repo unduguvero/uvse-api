@@ -49,6 +49,7 @@ class Setup:
     admin_token: str
     cbo_id: UUID
     group_id: UUID
+    branch_id: UUID
     foundation_id: UUID
 
     @property
@@ -143,7 +144,7 @@ def setup(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]
             uuid4(),
         )
     with TestClient(create_app()) as client:
-        yield Setup(client, crypto, token, ids[2], ids[3], ids[0])
+        yield Setup(client, crypto, token, ids[2], ids[3], ids[1], ids[0])
 
 
 def registration_body(setup: Setup, proof: str, audience: str) -> dict[str, object]:
@@ -174,18 +175,38 @@ def invite(
         json={
             "recipient_email": "new@example.com",
             "target_role": role,
-            "organization_id": str(setup.cbo_id if role == "member" else setup.foundation_id),
+            "organization_id": str(
+                {
+                    "member": setup.cbo_id,
+                    "foundation_admin": setup.foundation_id,
+                    "branch_admin": setup.branch_id,
+                    "cbo_admin": setup.cbo_id,
+                    "group_leader": setup.group_id,
+                }[role]
+            ),
         },
     )
     assert created.status_code == 201, created.text
     invitation_id = created.json()["id"]
     proof = private_secret(pg_engine, setup.crypto, invitation_id)
     resolved = setup.client.post(
-        "/api/v1/invitations/resolve", json={"proof": proof, "audience": audience}
+        "/api/v1/invitations/resolve",
+        json={"proof": proof, "audience": audience, "email": "new@example.com"},
     )
     assert resolved.status_code == 200, resolved.text
     assert "new@example.com" not in resolved.text and proof not in created.text
     return invitation_id, proof
+
+
+def test_invitation_resolution_hides_recipient_mismatch(setup: Setup, pg_engine: Engine) -> None:
+    _, proof = invite(setup, pg_engine)
+    response = setup.client.post(
+        "/api/v1/invitations/resolve",
+        json={"proof": proof, "audience": "client", "email": "other@example.com"},
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "invitation_unavailable"
+    assert "new@example.com" not in response.text
 
 
 @pytest.mark.parametrize(
@@ -202,7 +223,7 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
     )
     assert response.status_code == 201, response.text
     first = response.json()
-    assert first["purpose"] == "onboarding" and first["next_action"] == "verify_email"
+    assert first["purpose"] == "onboarding" and first["next_action"] == "complete_profile"
     replay = setup.client.post("/api/v1/auth/register", json=body, headers={"Idempotency-Key": key})
     assert replay.status_code == 201, replay.text
     assert replay.json()["access_token"] != first["access_token"]
@@ -213,33 +234,22 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
     headers = {"Authorization": f"Bearer {first['access_token']}"}
     state = setup.client.get(f"/api/v1/onboarding/{audience}/state", headers=headers)
     assert state.status_code == 200, state.text
+    assert state.json()["email_verified"] is True
+    assert state.json()["verification"] is None
+    assert state.json()["next_action"] == "complete_profile"
     assert state.json()["capabilities"]["profile"]
     assert state.json()["capabilities"]["complete"]
-    challenge = state.json()["verification"]
-    code = private_secret(pg_engine, setup.crypto, challenge["challenge_id"])
-    wrong = "000000" if code != "000000" else "999999"
-    invalid = setup.client.post(
-        f"/api/v1/onboarding/{audience}/email-verification/confirm",
-        headers=headers,
-        json={"challenge_id": challenge["challenge_id"], "code": wrong},
-    )
-    assert invalid.status_code == 400, invalid.text
     with Session(pg_engine) as session:
-        persisted_challenge = session.get(
-            EmailVerificationChallenge, UUID(challenge["challenge_id"])
+        identity = session.get(Identity, UUID(first["user_id"]))
+        assert identity is not None and identity.email_verified_at is not None
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(EmailVerificationChallenge)
+                .where(EmailVerificationChallenge.user_id == identity.id)
+            )
+            == 0
         )
-        assert persisted_challenge is not None and persisted_challenge.attempts == 1
-    confirmed = setup.client.post(
-        f"/api/v1/onboarding/{audience}/email-verification/confirm",
-        headers=headers,
-        json={"challenge_id": challenge["challenge_id"], "code": code},
-    )
-    assert confirmed.status_code == 200, confirmed.text
-    assert (
-        confirmed.json()["email_verified"] and confirmed.json()["next_action"] == "complete_profile"
-    )
-    assert confirmed.json()["capabilities"]["profile"]
-    assert confirmed.json()["capabilities"]["complete"]
     other = "admin" if audience == "client" else "client"
     assert setup.client.get(f"/api/v1/onboarding/{other}/state", headers=headers).status_code == 401
     assert setup.client.get(
@@ -263,6 +273,7 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
         identity = session.get(Identity, UUID(first["user_id"]))
         assert identity is not None
         assert identity.status == "pending" and identity.activated_at is None
+        assert identity.email_verified_at is not None
         placement = session.scalar(
             select(Membership if role == "member" else AdminAssignment).where(
                 (Membership if role == "member" else AdminAssignment).user_id == identity.id
@@ -276,6 +287,135 @@ def test_registration_retry_resume_verification_and_logout_remain_restricted(
             first["access_token"] not in receipt.request_fingerprint
             and str(body["password"]) not in receipt.request_fingerprint
         )
+
+
+def test_registration_accepts_eight_character_password(setup: Setup, pg_engine: Engine) -> None:
+    _, proof = invite(setup, pg_engine)
+    body = registration_body(setup, proof, "client")
+    body["password"] = "Abcdef!8"
+    response = setup.client.post(
+        "/api/v1/auth/register",
+        json=body,
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert response.status_code == 201, response.text
+
+
+def test_password_reset_uses_generic_start_and_revokes_existing_session(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.iam.contracts import Audience
+    from uvse_api.domains.iam.credentials.models import PasswordCredential
+    from uvse_api.domains.iam.credentials.passwords import hash_password, verify_password
+    from uvse_api.domains.iam.sessions.service import issue_onboarding_session
+
+    original_password = "Initial synthetic password 2026!"
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert identity is not None
+        identity.email_verified_at = datetime.now(UTC)
+        session.add(
+            PasswordCredential(user_id=identity.id, password_hash=hash_password(original_password))
+        )
+        existing = issue_onboarding_session(
+            session,
+            user_id=identity.id,
+            audience=Audience.ADMIN,
+            request_id=uuid4(),
+        )
+        existing_token = existing.token.get_secret_value()
+        identity_id = identity.id
+
+    unknown = setup.client.post(
+        "/api/v1/auth/password-reset/start",
+        json={"email": "unknown@example.com", "audience": "admin"},
+    )
+    known = setup.client.post(
+        "/api/v1/auth/password-reset/start",
+        json={"email": "admin@example.com", "audience": "admin"},
+    )
+    assert unknown.status_code == known.status_code == 202
+    assert set(unknown.json()) == set(known.json()) == {"challenge_id", "expires_at"}
+    assert "unknown@example.com" not in unknown.text
+    assert "admin@example.com" not in known.text
+
+    challenge_id = known.json()["challenge_id"]
+    code = private_secret(pg_engine, setup.crypto, challenge_id)
+    completed = setup.client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={
+            "challenge_id": challenge_id,
+            "code": code,
+            "new_password": "Abcdef!8",
+        },
+    )
+    assert completed.status_code == 204, completed.text
+    replay = setup.client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={
+            "challenge_id": challenge_id,
+            "code": code,
+            "new_password": "Another!Password8",
+        },
+    )
+    assert replay.status_code == 403
+    old_session = setup.client.get(
+        "/api/v1/onboarding/admin/state",
+        headers={"Authorization": f"Bearer {existing_token}"},
+    )
+    assert old_session.status_code == 401
+    with Session(pg_engine) as session:
+        identity = session.get(Identity, identity_id)
+        credential = session.get(PasswordCredential, identity_id)
+        assert identity is not None and identity.security_version == 2
+        assert credential is not None
+        assert verify_password(credential.password_hash, "Abcdef!8")
+        assert not verify_password(credential.password_hash, original_password)
+
+
+def test_password_reset_rejects_code_after_five_failed_attempts(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.iam.credentials.models import PasswordCredential
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert identity is not None
+        identity.email_verified_at = datetime.now(UTC)
+        session.add(
+            PasswordCredential(
+                user_id=identity.id,
+                password_hash=hash_password("Initial synthetic password 2026!"),
+            )
+        )
+    started = setup.client.post(
+        "/api/v1/auth/password-reset/start",
+        json={"email": "admin@example.com", "audience": "admin"},
+    )
+    assert started.status_code == 202, started.text
+    challenge_id = started.json()["challenge_id"]
+    actual = private_secret(pg_engine, setup.crypto, challenge_id)
+    wrong = "000000" if actual != "000000" else "999999"
+    for _ in range(5):
+        denied = setup.client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={
+                "challenge_id": challenge_id,
+                "code": wrong,
+                "new_password": "Abcdef!8",
+            },
+        )
+        assert denied.status_code == 403
+    correct_after_lockout = setup.client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={
+            "challenge_id": challenge_id,
+            "code": actual,
+            "new_password": "Abcdef!8",
+        },
+    )
+    assert correct_after_lockout.status_code == 403
 
 
 def test_stale_legal_failure_rolls_back_signup_but_keeps_budget(
@@ -609,22 +749,7 @@ def test_profile_http_uses_own_subject_and_monotonic_evidence_version(
         "phone": "+254712345678",
         "expected_revision": 0,
     }
-    assert (
-        setup.client.put(
-            "/api/v1/onboarding/client/profile", headers=headers, json=values
-        ).status_code
-        == 403
-    )
-    challenge = state["verification"]
-    code = private_secret(pg_engine, setup.crypto, challenge["challenge_id"])
-    assert (
-        setup.client.post(
-            "/api/v1/onboarding/client/email-verification/confirm",
-            headers=headers,
-            json={"challenge_id": challenge["challenge_id"], "code": code},
-        ).status_code
-        == 200
-    )
+    assert state["email_verified"] is True and state["verification"] is None
     assert (
         setup.client.put(
             "/api/v1/onboarding/client/profile",
@@ -685,16 +810,7 @@ def test_real_totp_recovery_pin_http_gate_and_persistent_denials(
     headers = {"Authorization": f"Bearer {data['access_token']}"}
     base = "/api/v1/onboarding/client"
     state = setup.client.get(base + "/state", headers=headers).json()
-    challenge = state["verification"]["challenge_id"]
-    code = private_secret(pg_engine, setup.crypto, challenge)
-    assert (
-        setup.client.post(
-            base + "/email-verification/confirm",
-            headers=headers,
-            json={"challenge_id": challenge, "code": code},
-        ).status_code
-        == 200
-    )
+    assert state["email_verified"] is True and state["verification"] is None
     assert (
         setup.client.put(
             base + "/profile",
@@ -843,16 +959,7 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     headers = {"Authorization": f"Bearer {registered['access_token']}"}
     base = "/api/v1/onboarding/client"
     state = setup.client.get(base + "/state", headers=headers).json()
-    challenge = state["verification"]["challenge_id"]
-    verified = setup.client.post(
-        base + "/email-verification/confirm",
-        headers=headers,
-        json={
-            "challenge_id": challenge,
-            "code": private_secret(pg_engine, setup.crypto, challenge),
-        },
-    )
-    assert verified.status_code == 200, verified.text
+    assert state["email_verified"] is True and state["verification"] is None
     skipped = setup.client.post(base + "/kyc/skip", headers=headers, json={"expected_revision": 0})
     assert skipped.status_code == 200, skipped.text
     assert skipped.json()["status"] == "skipped"
@@ -936,18 +1043,7 @@ def ready_for_completion(
     headers = {"Authorization": f"Bearer {data['access_token']}"}
     base = f"/api/v1/onboarding/{audience}"
     state = setup.client.get(base + "/state", headers=headers).json()
-    challenge = state["verification"]["challenge_id"]
-    assert (
-        setup.client.post(
-            base + "/email-verification/confirm",
-            headers=headers,
-            json={
-                "challenge_id": challenge,
-                "code": private_secret(pg_engine, setup.crypto, challenge),
-            },
-        ).status_code
-        == 200
-    )
+    assert state["email_verified"] is True and state["verification"] is None
     assert (
         setup.client.put(
             base + "/profile",

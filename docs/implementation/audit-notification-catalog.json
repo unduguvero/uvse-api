@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 82,
-  "literal_call_site_count": 95,
+  "literal_action_count": 85,
+  "literal_call_site_count": 99,
   "dynamic_call_site_count": 32,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -50,6 +50,67 @@
       "recipient_channel_policy": "verified: immutable audit only; no inbox or email notice for attacker-controlled denial"
     },
     {
+      "action": "credential.password_reset_completed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
+          "function": "confirm",
+          "line": 288,
+          "actor_type": "'user'",
+          "actor_id": "identity.id",
+          "resource_type": "'identity'",
+          "resource_id": "identity.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_password_reset_uses_generic_start_and_revokes_existing_session"
+      ],
+      "recipient_channel_policy": "No completion notice is currently queued; credential replacement, session revocation, audit and outbox writes commit together. Policy review remains open."
+    },
+    {
+      "action": "credential.password_reset_denied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
+          "function": "_audit",
+          "line": 316,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'password_reset_challenge'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "outcome"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_password_reset_uses_generic_start_and_revokes_existing_session",
+        "tests/test_signup_http.py::test_password_reset_rejects_code_after_five_failed_attempts"
+      ],
+      "recipient_channel_policy": "Denied proof attempts create immutable audit and outbox records; no user notice is sent. Policy review remains open."
+    },
+    {
+      "action": "credential.password_reset_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
+          "function": "start",
+          "line": 131,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'password_reset_challenge'",
+          "resource_id": "challenge_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_password_reset_uses_generic_start_and_revokes_existing_session"
+      ],
+      "recipient_channel_policy": "Verified identity email only; public start response remains generic for unknown or unverified identities."
+    },
+    {
       "action": "credential.provisioned",
       "call_sites": [
         {
@@ -73,7 +134,7 @@
         {
           "source": "src/uvse_api/domains/notifications/delivery/service.py",
           "function": "cancel_email",
-          "line": 317,
+          "line": 318,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'email_delivery'",
@@ -133,7 +194,7 @@
         {
           "source": "src/uvse_api/domains/notifications/delivery/service.py",
           "function": "enqueue_email",
-          "line": 96,
+          "line": 97,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'email_delivery'",
@@ -144,7 +205,7 @@
         {
           "source": "src/uvse_api/domains/notifications/delivery/service.py",
           "function": "enqueue_notice",
-          "line": 253,
+          "line": 254,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'email_delivery'",
@@ -1544,7 +1605,18 @@
         {
           "source": "src/uvse_api/domains/iam/profiles/service.py",
           "function": "save_profile",
-          "line": 103,
+          "line": 105,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'profile'",
+          "resource_id": "actor.user_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/domains/iam/profiles/service.py",
+          "function": "save_business_profile",
+          "line": 210,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'profile'",
@@ -2052,7 +2124,7 @@
     {
       "source": "src/uvse_api/domains/notifications/delivery/worker.py",
       "function": "_evidence",
-      "line": 138,
+      "line": 146,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'email_delivery'",

@@ -112,6 +112,14 @@ def _message(
             "It expires in 10 minutes and can be used once.\n"
             "This verifies your email only. Do not share this code."
         )
+    elif row.template == "password_reset":
+        subject = "Reset your Undugu password"
+        text = (
+            f"Your Undugu password reset code is {payload['secret']}.\n"
+            "It expires in 10 minutes and can be used once.\n"
+            "This code changes your password and signs out existing sessions. "
+            "Ignore this message if you did not request a password reset."
+        )
     elif row.template == "factor_recovery":
         subject = "Verify your Undugu recovery request"
         text = (
