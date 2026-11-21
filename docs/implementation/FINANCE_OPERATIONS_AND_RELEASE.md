@@ -31,7 +31,7 @@ Limited physical-device UI smoke also passed on Samsung SM-A165F: the Client deb
 | STK deposit | Yes | Callback, idempotency and ledger tests | No physical payment prompt or settlement evidence in this pass | No | Sandbox verification pending |
 | Withdrawal and B2C status/reconciliation | Yes | Provider, approval, callback and reconciliation tests | No B2C payout submitted | No | Sandbox verification pending; treasury gate |
 | Contribution obligations/partial funding | Implemented for enrolled obligations and legacy aggregate records | PostgreSQL enrollment, assignment, ledger and reminder-worker tests | Automated screens only in this pass | No | Scheduler and release checks pending |
-| Merry-go-round | No | None | No | No | Blocked on segregated funds and policy design |
+| Merry-go-round | Yes: scoped Group rotation, escrow contribution, round payout/refund, recurrence and restart/stop APIs | Guarded PostgreSQL journeys cover invitation/acceptance, roster approval, partial funding, reconciliation, payout/refund and next-cycle behavior; Client/Admin mobile Grow tests cover the status screens | No current physical-device MGR transaction journey | No production enablement | NO-GO until full finance/legal/operations acceptance; current workflow does not imply fees or penalties |
 | Savings, fixed deposits, loans and investments | No | None | No | No | Blocked on product, risk and regulatory review |
 
 “Implemented” means code and contracts exist; it does not mean a provider settlement, customer delivery or production approval has occurred.
@@ -106,4 +106,4 @@ Before any real-money flow or customer email is enabled, require all of the foll
 - Tested runbook, on-call owner, alert thresholds, provider outage procedure, notification delivery procedure and incident escalation path.
 - A reviewed release matrix explicitly distinguishes implemented, automated-tested, sandbox-verified and production-enabled states.
 
-Current decision: production money rails and customer email remain off. STK and B2C are pending sandbox transaction/device evidence; B2C additionally lacks an approved funded treasury/clearing model. MGR and regulated savings/loan/investment products remain disabled.
+Current decision: production money rails and customer email remain off. STK and B2C are pending sandbox transaction/device evidence; B2C additionally lacks an approved funded treasury/clearing model. The scoped Group MGR workflow is implemented and API-backed, but production enablement remains NO-GO pending the listed finance, legal, operational and device acceptance gates. Savings, loans and investments remain unavailable pending product, risk and regulatory review.

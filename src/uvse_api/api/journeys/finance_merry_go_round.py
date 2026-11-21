@@ -104,6 +104,7 @@ class MerryGoRoundClientStatus(Contract):
     paid_minor: str | None = None
     remaining_minor: str | None = None
     due_at: datetime | None = None
+    is_overdue: bool
 
 
 class MerryGoRoundAdminParticipant(Contract):
@@ -113,6 +114,7 @@ class MerryGoRoundAdminParticipant(Contract):
     assigned_minor: str | None = None
     paid_minor: str
     remaining_minor: str | None = None
+    is_overdue: bool
 
 
 class MerryGoRoundAdminStatus(Contract):
@@ -393,6 +395,9 @@ def get_client_merry_go_round(
 
         def read() -> MerryGoRoundClientStatus:
             actor, membership = _business_member(workflow)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
             program = session.get(ContributionProgram, program_id, populate_existing=True)
             if (
                 program is None
@@ -464,6 +469,16 @@ def get_client_merry_go_round(
                 if participation is not None
                 else None
             )
+            remaining_minor = (
+                max(assigned_minor - paid_minor, 0) if assigned_minor is not None else None
+            )
+            is_overdue = bool(
+                cycle is not None
+                and cycle.state in {"active", "expired", "extension_requested"}
+                and cycle.due_at <= now
+                and remaining_minor is not None
+                and remaining_minor > 0
+            )
             return MerryGoRoundClientStatus(
                 program_id=program.id,
                 title=program.title,
@@ -480,10 +495,9 @@ def get_client_merry_go_round(
                 collected_minor=str(cycle.collected_minor) if cycle is not None else None,
                 assigned_minor=str(assigned_minor) if assigned_minor is not None else None,
                 paid_minor=str(paid_minor) if assigned_minor is not None else None,
-                remaining_minor=(
-                    str(max(assigned_minor - paid_minor, 0)) if assigned_minor is not None else None
-                ),
+                remaining_minor=str(remaining_minor) if remaining_minor is not None else None,
                 due_at=cycle.due_at if cycle is not None else None,
+                is_overdue=is_overdue,
             )
 
         return command(request, session, read)
@@ -503,6 +517,9 @@ def get_admin_merry_go_round(
 
         def read() -> MerryGoRoundAdminStatus:
             actor = workflow.actor(Audience.ADMIN, business=True)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
             program = session.get(ContributionProgram, program_id, populate_existing=True)
             if (
                 program is None
@@ -604,6 +621,9 @@ def get_admin_merry_go_round(
                     if participation is not None
                     else 0
                 )
+                remaining_minor = (
+                    max(assigned_minor - paid_minor, 0) if assigned_minor is not None else None
+                )
                 participants.append(
                     MerryGoRoundAdminParticipant(
                         membership_id=member.membership_id,
@@ -616,9 +636,14 @@ def get_admin_merry_go_round(
                         ),
                         paid_minor=str(paid_minor),
                         remaining_minor=(
-                            str(max(assigned_minor - paid_minor, 0))
-                            if assigned_minor is not None
-                            else None
+                            str(remaining_minor) if remaining_minor is not None else None
+                        ),
+                        is_overdue=bool(
+                            cycle is not None
+                            and cycle.state in {"active", "expired", "extension_requested"}
+                            and cycle.due_at <= now
+                            and remaining_minor is not None
+                            and remaining_minor > 0
                         ),
                     )
                 )

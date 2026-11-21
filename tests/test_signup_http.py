@@ -6623,6 +6623,10 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert approval.json()["recipient_membership_id"] == str(executive_membership_id)
     assert approval.json()["cycle_target_minor"] == "100000"
     assert approval.json()["state"] == "collecting"
+    with Session(pg_engine) as session, session.begin():
+        cycle_row = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
+        assert cycle_row is not None
+        cycle_row.due_at = datetime.now(UTC) - timedelta(minutes=10)
     client_round_status = setup.client.get(
         f"/api/v1/client/grow/merry-go-rounds/{proposed.json()['program_id']}",
         headers={"Authorization": f"Bearer {joiner_token}"},
@@ -6630,12 +6634,20 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert client_round_status.status_code == 200, client_round_status.text
     assert client_round_status.json()["round_state"] == "collecting"
     assert client_round_status.json()["recipient_membership_id"] == str(executive_membership_id)
+    assert client_round_status.json()["is_overdue"] is True
     admin_round_status = setup.client.get(
         f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}",
         headers=group_admin,
     )
     assert admin_round_status.status_code == 200, admin_round_status.text
     assert len(admin_round_status.json()["participants"]) == 2
+    assert all(
+        participant["is_overdue"] for participant in admin_round_status.json()["participants"]
+    )
+    with Session(pg_engine) as session, session.begin():
+        cycle_row = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
+        assert cycle_row is not None
+        cycle_row.due_at = datetime.now(UTC) + timedelta(days=1)
     cbo_admin, _ = kyc_reviewer(
         pg_engine,
         role="cbo_admin",
@@ -6674,6 +6686,7 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert participant_status.status_code == 200, participant_status.text
     assert participant_status.json()["paid_minor"] == "49999"
     assert participant_status.json()["remaining_minor"] == "1"
+    assert participant_status.json()["is_overdue"] is False
     early_payout = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{approval.json()['cycle_id']}/payout",
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
@@ -6692,6 +6705,21 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         },
     )
     assert final_joiner_payment.status_code == 201, final_joiner_payment.text
+    with Session(pg_engine) as session, session.begin():
+        cycle_row = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
+        assert cycle_row is not None
+        cycle_row.due_at = datetime.now(UTC) - timedelta(minutes=10)
+    paid_participant_status = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{proposed.json()['program_id']}",
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert paid_participant_status.status_code == 200, paid_participant_status.text
+    assert paid_participant_status.json()["remaining_minor"] == "0"
+    assert paid_participant_status.json()["is_overdue"] is False
+    with Session(pg_engine) as session, session.begin():
+        cycle_row = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
+        assert cycle_row is not None
+        cycle_row.due_at = datetime.now(UTC) + timedelta(days=1)
     executive_payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{approval.json()['cycle_id']}/payments",
         headers={
