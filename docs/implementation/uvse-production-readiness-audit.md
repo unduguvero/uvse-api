@@ -24,6 +24,34 @@ Pyright, architecture checks and `git diff --check` passed. Mobile generated
 contract checks, all workspace tests, lint, typecheck and both web exports also
 passed; physical-device acceptance remains `NOT_RUN`.
 
+## Admin staff role/workspace change — 22 November 2026
+
+An authorized Admin can now change another active staff assignment's role and
+organization through one revision-checked Community operation. The API checks
+authority to revoke the source role and grant the destination role, enforces
+the destination organization's role mapping, rejects self, expired, inactive,
+stale and duplicate-current assignments, and keeps the assignment ID stable so
+the changed scope is used on the assignee's next authorized request. The
+assignment update, source-scope audit record, outbox event and affected Admin
+inbox notice commit together. The mobile Staff list opens a NativeKit
+BottomSheet for roles and organizations the current Admin can manage.
+
+Verification: the warning-strict guarded disposable PostgreSQL suite passed
+984 tests with zero skips; API lock, Ruff lint/format, strict mypy, Pyright,
+architecture and diff checks passed. Mobile contract generation/checking,
+workspace tests (506), lint, typecheck and builds passed. A fresh Android
+debug APK was built for the x86_64 emulator and installed. The Admin Foundation
+fixture signed in through the loopback E2E API; workspace and staff reads
+returned 200 and logout returned 204. The role/workspace BottomSheet opened for a seeded Group Leader,
+an eligible CBO Admin destination was selected, and the sheet was cancelled.
+No role-change request was submitted. The local screenshot and SHA-256 are in
+[`2026-11-22-admin-assignment-role-change`](../../../_local/evidence/screenshots/mobile/2026-11-22-admin-assignment-role-change/README.md).
+This emulator walkthrough does not substitute for physical Samsung
+acceptance. This closes only the scoped active assignment role/workspace
+change. Full assignment lifecycle and policy review, physical-device
+acceptance, money-movement controls and production operations remain open; the
+overall release decision remains **NO-GO**.
+
 ## Executive summary
 
 The workspace has moved materially beyond the October onboarding audit. `uvse-api` owns identity, authorization, organizations, ledger, compliance, audit, inbox/outbox, Finance and Grow persistence. `uvse-mobile` has separate Client and Admin audiences, current login/session flows, Community, Finance, and contribution/MGR Grow screens. The generated mobile OpenAPI snapshot contains 163 paths and 169 operations.
@@ -139,7 +167,7 @@ The local evidence tree contains hundreds of files. I reviewed the key current p
 | Client Member | Own profile/security/preferences; own CBO and optional Group; group-only privacy-filtered directory; invitations; wallet, transfers, deposits, withdrawals/reversals; Grow participation and payments; own notifications. | Client routes cover Community self-read, invitation response, Finance and Grow. Direct CBO members should see an explicit no-Group state. Verify all directory, invitation and cross-organization negative cases against latest role matrix. Client-audience Community Updates remain unavailable because no real Updates API exists. |
 | Executive (Chairperson, Secretary, Treasurer) | Hold a separate appointment at a CBO or Group; initiate eligible organization goals/MGR; participate as a normal Client member. All offices are equal; an Executive cannot approve their own proposal or gain Admin access. | `ExecutiveOffice` has the three offices and appointments are separate from membership/staff assignments. Current Grow proposal gates use verified appointment. Keep all future finance approval behavior out of implicit executive powers; approval policy must remain explicit. |
 | Group Leader | Own Group read/update; manage own Group members and invitations; review placement requests; invite eligible Group participants; appoint/demote Group Executives; initiate/approve only authorized group operations. Archive stays with authorized parent admin after blockers. | Community GET/admin, staff revoke, people, appointment/demotion, membership ending, approvals and placement decisions exist. There is no Community route set for full Group directory CRUD/contact/document management; route/UI parity and lifecycle blocker tests remain. |
-| CBO Admin | Manage child Groups, members, direct CBO/Group invitations and staff assignments; approve CBO membership; manage executive offices; review own-scope programs and decisions. | Scoped invitations, people/staff read/revoke, membership approvals, Grow and Finance approval paths exist. Full CBO/Group organization CRUD, contact/document settings, complete staff grant/list lifecycle and guarded archive endpoints are not exposed through the 11-operation Community API surface. |
+| CBO Admin | Manage child Groups, members, direct CBO/Group invitations and staff assignments; approve CBO membership; manage executive offices; review own-scope programs and decisions. | Scoped invitations, people/staff read/revoke, membership approvals, Grow and Finance approval paths exist. Active staff role/workspace changes now require source-role revoke and destination-role grant authority. Full CBO/Group organization CRUD, contact/document settings, complete staff grant/list lifecycle and guarded archive endpoints are not exposed through the Community API surface. |
 | Branch Admin | Manage assigned Branch descendants; CBO lifecycle/invitations/people; Branch Finance and escrow custody with no approval for Branch-origin transfers; approve/reconcile Branch-held releases as custodian. | Branch transfer and scoped Finance/Grow review support are present. Branch Admin Grow now includes an exact-assignment, descendant-cycle escrow portfolio and audited reconciliation action, covered by guarded PostgreSQL and mobile navigation tests. Branch descendant CRUD/invitation matrix is not exposed as a complete public organization API. New portfolio/reconciliation device acceptance is not verified. |
 | Foundation Admin | Manage only authorized descendant hierarchy and platform grants according to explicit policy; audit, recovery/KYC and scoped operations; no financial/privacy bypass. | Bootstrap and scoped grants exist. No complete public organization CRUD surface or first-admin/break-glass operational lifecycle is documented. Platform-grant lifecycle requires independent review. |
 | Support / operations / audit personnel | Triage cases, disputes, identity issues, callback failures, account recovery and escalations under least privilege and scope. | **Not implemented in FastAPI.** The planned Support category module has no active route. There is an Admin audit read and manual factor-recovery review, but neither is a general Support case lifecycle. No Support Ops role is present in the scoped role enum. |

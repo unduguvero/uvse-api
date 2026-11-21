@@ -84,6 +84,10 @@ class AssignmentRevisionConflict(ValueError):
     """The caller's staff assignment revision is stale."""
 
 
+class AssignmentRoleChangeConflict(ValueError):
+    """The requested Admin role or scope conflicts with current assignments."""
+
+
 class MembershipRevisionConflict(ValueError):
     """The caller's membership revision is stale."""
 
@@ -769,6 +773,122 @@ def revoke_assignment(
             version=row.version,
         )
     return row
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentRoleChangeResult:
+    assignment: AdminAssignment
+    audit_record_id: UUID
+    source_organization_id: UUID
+
+
+def change_assignment_role(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    assignment_id: UUID,
+    expected_version: int,
+    organization_id: UUID,
+    role: ScopedRole,
+) -> AssignmentRoleChangeResult:
+    require_transaction(session)
+    row = session.scalar(
+        select(AdminAssignment)
+        .where(AdminAssignment.id == assignment_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.user_id == actor.user_id:
+        raise OrganizationDenied("Assignment is unavailable to this administrator")
+
+    source_scope = _required_scope(session, row.organization_id)
+    destination_scope = _required_scope(session, organization_id)
+    source_role = ScopedRole(row.role)
+    destination_role = ScopedRole(role)
+    _authorize(session, actor, authorizer, f"assignments.revoke.{source_role}", source_scope)
+    _authorize(
+        session,
+        actor,
+        authorizer,
+        f"assignments.grant.{destination_role}",
+        destination_scope,
+    )
+
+    if row.version != expected_version:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
+    clock = _clock(session)
+    if (
+        row.state != "active"
+        or row.starts_at > clock
+        or (row.expires_at is not None and row.expires_at <= clock)
+    ):
+        raise OrganizationInvalid("assignment_unavailable")
+    if destination_scope.kind != _ROLE_KINDS[destination_role]:
+        raise OrganizationInvalid("assignment_role_scope_invalid")
+    if row.organization_id == organization_id and row.role == destination_role.value:
+        raise OrganizationInvalid("assignment_change_noop")
+
+    next_version = row.version + 1
+    try:
+        with session.begin_nested():
+            row.organization_id = destination_scope.organization_id
+            row.scope_kind = destination_scope.kind.value
+            row.role = destination_role.value
+            row.version = next_version
+            try:
+                session.flush()
+            except IntegrityError as error:
+                constraint_name = getattr(
+                    getattr(error.orig, "diag", None), "constraint_name", None
+                )
+                if constraint_name != "uq_admin_assignment_current":
+                    raise
+                raise AssignmentRoleChangeConflict("assignment_conflict") from error
+
+            # An update can wait on a uniqueness conflict. Recheck both grants
+            # after the wait before allowing the assignment and evidence to commit.
+            _authorize(
+                session, actor, authorizer, f"assignments.revoke.{source_role}", source_scope
+            )
+            _authorize(
+                session,
+                actor,
+                authorizer,
+                f"assignments.grant.{destination_role}",
+                destination_scope,
+            )
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="assignments.role_changed",
+                resource_type="admin_assignment",
+                resource_id=row.id,
+                scope_id=source_scope.organization_id,
+                request_id=request_id,
+                outcome="success",
+                details={
+                    "from_organization_id": str(source_scope.organization_id),
+                    "from_role": source_role.value,
+                    "state": row.state,
+                    "to_organization_id": str(destination_scope.organization_id),
+                    "to_role": destination_role.value,
+                    "version": row.version,
+                },
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type="assignment.role_changed",
+                resource_type="admin_assignment",
+                resource_id=row.id,
+            )
+    except AssignmentRoleChangeConflict:
+        raise
+
+    return AssignmentRoleChangeResult(row, audit.id, source_scope.organization_id)
 
 
 def revoke_membership(

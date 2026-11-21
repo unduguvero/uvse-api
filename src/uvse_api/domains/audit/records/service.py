@@ -28,7 +28,12 @@ _DETAIL_KEYS = {
     "source_approval_reason_hash",
     "source_renderer_version",
     "document_type",
+    "from_organization_id",
+    "from_role",
+    "to_organization_id",
+    "to_role",
 }
+_UUID_DETAIL_KEYS = {"from_organization_id", "to_organization_id"}
 
 
 def append_audit(
@@ -48,9 +53,18 @@ def append_audit(
     values = dict(details or {})
     if set(values) - _DETAIL_KEYS:
         raise ValueError("Audit metadata must use allowlisted machine fields")
-    for value in values.values():
+    for key, value in values.items():
         if isinstance(value, str):
-            identifier(value, limit=64)
+            if key in _UUID_DETAIL_KEYS:
+                try:
+                    if str(UUID(value)) != value:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(
+                        "Audit organization reference must be a canonical UUID"
+                    ) from None
+            else:
+                identifier(value, limit=64)
         elif value is not None and type(value) not in {int, bool}:
             raise ValueError("Audit metadata must be scalar machine values")
     if actor_type != "system" and actor_id is None:

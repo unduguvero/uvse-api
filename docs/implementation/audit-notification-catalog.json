@@ -1,11 +1,31 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 88,
-  "literal_call_site_count": 102,
+  "literal_action_count": 89,
+  "literal_call_site_count": 103,
   "dynamic_call_site_count": 33,
   "recipient_channel_policy_complete": false,
   "entries": [
+    {
+      "action": "assignments.role_changed",
+      "test_references": [
+        "tests/test_organization_admin_http.py::test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency"
+      ],
+      "recipient_channel_policy": "The affected Admin receives a same-transaction inbox notice; the immutable audit records source and destination organization and role.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/organizations/service.py",
+          "function": "change_assignment_role",
+          "line": 862,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'admin_assignment'",
+          "resource_id": "row.id",
+          "scope_id": "source_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ]
+    },
     {
       "action": "bootstrap.reserved",
       "call_sites": [
@@ -1331,7 +1351,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 811,
+          "line": 931,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -1462,7 +1482,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1332,
+          "line": 1452,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -1482,7 +1502,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1244,
+          "line": 1364,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -1493,7 +1513,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1373,
+          "line": 1493,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -1589,7 +1609,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 1607,
+          "line": 1727,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -2208,7 +2228,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "_effects",
-      "line": 366,
+      "line": 370,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "resource_type",
@@ -2220,7 +2240,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "decide_group_placement_request",
-      "line": 1152,
+      "line": 1272,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'group_placement_request'",

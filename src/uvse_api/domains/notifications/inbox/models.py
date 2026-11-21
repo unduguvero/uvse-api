@@ -60,7 +60,7 @@ class NotificationInboxItem(Base):
             "'finance.contribution.cycle_participant_opted_out',"
             "'finance.contribution.extension_approved','finance.contribution.extension_declined',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
-            "'identity.link.unlinked','identity.link.declined',"
+            "'identity.link.unlinked','identity.link.declined','community.assignment.role_changed',"
             "'finance.policy.changed','finance.wallet.frozen')",
             name="notice_kind",
         ),

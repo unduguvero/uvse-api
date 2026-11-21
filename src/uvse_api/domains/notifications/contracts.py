@@ -49,6 +49,12 @@ class NotificationEvent:
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
+    "community.assignment.role_changed": NotificationCopy(
+        "organization",
+        "Workspace access updated",
+        "An administrator changed your organization role or workspace. Review your access before continuing.",
+        "action_required",
+    ),
     "finance.contribution.program_submitted": NotificationCopy(
         "finance",
         "Contribution proposal submitted",

@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_signup_http import Setup
@@ -14,6 +15,8 @@ from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account,
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
@@ -295,3 +298,443 @@ def test_scoped_staff_listing_and_versioned_revocation(setup: Setup, pg_engine) 
             )
             is not None
         )
+
+
+def test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        actor_identity = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert actor_identity is not None
+        actor_assignment = AdminAssignment(
+            user_id=actor_identity.id,
+            organization_id=setup.foundation_id,
+            scope_kind="foundation",
+            role="foundation_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(actor_assignment)
+        session.flush()
+        actor_session = session.scalar(
+            select(IdentitySession).where(IdentitySession.user_id == actor_identity.id)
+        )
+        assert actor_session is not None
+        actor_session.assignment_id = actor_assignment.id
+        actor_session.platform_grant_id = None
+
+        identity = Identity(
+            email="role-change@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(identity)
+        session.flush()
+        assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=setup.group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(assignment)
+        session.flush()
+        assignment_id = assignment.id
+        target_user_id = identity.id
+
+    path = f"/api/v1/admin/community/staff/{assignment_id}/role-change"
+    key = "staff-role-change-key-01"
+    body = {
+        "expected_version": 1,
+        "organization_id": str(setup.cbo_id),
+        "role": "cbo_admin",
+    }
+    headers = {**setup.admin_headers, "Idempotency-Key": key}
+    response = setup.client.post(path, headers=headers, json=body)
+    replay = setup.client.post(path, headers=headers, json=body)
+    stale = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "staff-role-change-stale-01"},
+        json=body,
+    )
+
+    assert response.status_code == 200, response.text
+    assert replay.status_code == 200 and replay.json() == response.json()
+    assert response.json() == {
+        "assignment_id": str(assignment_id),
+        "user_id": str(target_user_id),
+        "organization_id": str(setup.cbo_id),
+        "role": "cbo_admin",
+        "state": "active",
+        "version": 2,
+    }
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "assignment_revision_conflict"
+
+    with Session(pg_engine) as session:
+        changed = session.get(AdminAssignment, assignment_id)
+        assert changed is not None
+        assert changed.organization_id == setup.cbo_id
+        assert changed.scope_kind == "cbo"
+        assert changed.role == "cbo_admin" and changed.version == 2
+        audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "assignments.role_changed",
+                AuditRecord.resource_id == assignment_id,
+            )
+        )
+        assert audit is not None
+        assert audit.scope_id == setup.group_id
+        assert audit.details == {
+            "from_organization_id": str(setup.group_id),
+            "from_role": "group_leader",
+            "state": "active",
+            "to_organization_id": str(setup.cbo_id),
+            "to_role": "cbo_admin",
+            "version": 2,
+        }
+        notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == changed.user_id,
+                    NotificationInboxItem.notice_kind == "community.assignment.role_changed",
+                )
+            )
+        )
+        assert len(notices) == 1
+        assert notices[0].audit_record_id == audit.id
+        assert notices[0].organization_id == setup.group_id
+        assert notices[0].audience == "admin"
+
+
+def test_scoped_admin_cannot_change_roles_without_both_assignment_permissions(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert identity is not None
+        actor_assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=setup.branch_id,
+            scope_kind="branch",
+            role="branch_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(actor_assignment)
+        session.flush()
+        actor_session = session.scalar(
+            select(IdentitySession).where(IdentitySession.user_id == identity.id)
+        )
+        assert actor_session is not None
+        actor_session.assignment_id = actor_assignment.id
+        actor_session.platform_grant_id = None
+
+        target = Identity(
+            email="foundation-staff@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(target)
+        session.flush()
+        target_assignment = AdminAssignment(
+            user_id=target.id,
+            organization_id=setup.foundation_id,
+            scope_kind="foundation",
+            role="foundation_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(target_assignment)
+        session.flush()
+        target_assignment_id = target_assignment.id
+
+    headers = {"Authorization": f"Bearer {setup.admin_token}"}
+    response = setup.client.post(
+        f"/api/v1/admin/community/staff/{target_assignment_id}/role-change",
+        headers={**headers, "Idempotency-Key": "branch-change-foundation-role-01"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+
+    assert response.status_code == 403
+    with Session(pg_engine) as session:
+        target_assignment = session.get(AdminAssignment, target_assignment_id)
+        assert target_assignment is not None
+        assert target_assignment.organization_id == setup.foundation_id
+        assert target_assignment.role == "foundation_admin" and target_assignment.version == 1
+
+
+def test_staff_role_change_rejects_role_scope_mismatch_without_mutation(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        identity = Identity(
+            email="role-mismatch@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(identity)
+        session.flush()
+        assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=setup.group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(assignment)
+        session.flush()
+        assignment_id = assignment.id
+
+    response = setup.client.post(
+        f"/api/v1/admin/community/staff/{assignment_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": "staff-role-mismatch-key-01"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.group_id),
+            "role": "cbo_admin",
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "assignment_role_scope_invalid"
+    with Session(pg_engine) as session:
+        assignment = session.get(AdminAssignment, assignment_id)
+        assert assignment is not None
+        assert assignment.organization_id == setup.group_id
+        assert assignment.role == "group_leader" and assignment.version == 1
+
+
+def test_staff_role_change_rejects_duplicate_current_assignment_without_mutation(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        identity = Identity(
+            email="role-duplicate@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(identity)
+        session.flush()
+        assignment = AdminAssignment(
+            user_id=identity.id,
+            organization_id=setup.group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        existing = AdminAssignment(
+            user_id=identity.id,
+            organization_id=setup.cbo_id,
+            scope_kind="cbo",
+            role="cbo_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add_all([assignment, existing])
+        session.flush()
+        assignment_id = assignment.id
+        existing_id = existing.id
+
+    response = setup.client.post(
+        f"/api/v1/admin/community/staff/{assignment_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": "staff-role-duplicate-key-01"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.cbo_id),
+            "role": "cbo_admin",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "assignment_conflict"
+    with Session(pg_engine) as session:
+        assignment = session.get(AdminAssignment, assignment_id)
+        existing = session.get(AdminAssignment, existing_id)
+        assert assignment is not None and existing is not None
+        assert assignment.organization_id == setup.group_id
+        assert assignment.role == "group_leader" and assignment.version == 1
+        assert existing.organization_id == setup.cbo_id
+        assert existing.role == "cbo_admin" and existing.version == 1
+
+
+def test_staff_role_change_rejects_expired_assignment_and_self_change(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        expired_identity = Identity(
+            email="role-expired@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(days=2),
+        )
+        session.add(expired_identity)
+        session.flush()
+        expired_assignment = AdminAssignment(
+            user_id=expired_identity.id,
+            organization_id=setup.group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(days=2),
+            expires_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        session.add(expired_assignment)
+
+        actor_identity = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert actor_identity is not None
+        actor_assignment = AdminAssignment(
+            user_id=actor_identity.id,
+            organization_id=setup.foundation_id,
+            scope_kind="foundation",
+            role="foundation_admin",
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(actor_assignment)
+        session.flush()
+        actor_session = session.scalar(
+            select(IdentitySession).where(IdentitySession.user_id == actor_identity.id)
+        )
+        assert actor_session is not None
+        actor_session.assignment_id = actor_assignment.id
+        actor_session.platform_grant_id = None
+        expired_id = expired_assignment.id
+        self_id = actor_assignment.id
+
+    expired = setup.client.post(
+        f"/api/v1/admin/community/staff/{expired_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": "staff-expired-role-change-01"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.cbo_id),
+            "role": "cbo_admin",
+        },
+    )
+    self_change = setup.client.post(
+        f"/api/v1/admin/community/staff/{self_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": "staff-self-role-change-01"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+    assert expired.status_code == 409
+    assert expired.json()["error"]["code"] == "assignment_unavailable"
+    assert self_change.status_code == 403
+    with Session(pg_engine) as session:
+        expired_assignment = session.get(AdminAssignment, expired_id)
+        actor_assignment = session.get(AdminAssignment, self_id)
+        assert expired_assignment is not None and expired_assignment.version == 1
+        assert actor_assignment is not None
+        assert actor_assignment.organization_id == setup.foundation_id
+        assert actor_assignment.role == "foundation_admin" and actor_assignment.version == 1
+
+
+@pytest.mark.parametrize(
+    (
+        "actor_role",
+        "actor_organization",
+        "target_role",
+        "target_organization",
+        "role",
+        "organization",
+    ),
+    [
+        (
+            "branch_admin",
+            "branch_id",
+            "group_leader",
+            "group_id",
+            "foundation_admin",
+            "foundation_id",
+        ),
+        ("cbo_admin", "cbo_id", "cbo_admin", "cbo_id", "group_leader", "group_id"),
+    ],
+)
+def test_staff_role_change_requires_source_revoke_and_destination_grant_authority(
+    setup: Setup,
+    pg_engine,
+    actor_role: str,
+    actor_organization: str,
+    target_role: str,
+    target_organization: str,
+    role: str,
+    organization: str,
+) -> None:
+    organization_ids = {
+        "branch_id": setup.branch_id,
+        "cbo_id": setup.cbo_id,
+        "foundation_id": setup.foundation_id,
+        "group_id": setup.group_id,
+    }
+    with Session(pg_engine) as session, session.begin():
+        actor_identity = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert actor_identity is not None
+        actor_assignment = AdminAssignment(
+            user_id=actor_identity.id,
+            organization_id=organization_ids[actor_organization],
+            scope_kind=actor_organization.removesuffix("_id"),
+            role=actor_role,
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        target_identity = Identity(
+            email=f"role-change-target-{actor_role}@example.com",
+            status="active",
+            security_version=1,
+            activated_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add_all([actor_assignment, target_identity])
+        session.flush()
+        target_assignment = AdminAssignment(
+            user_id=target_identity.id,
+            organization_id=organization_ids[target_organization],
+            scope_kind=target_organization.removesuffix("_id"),
+            role=target_role,
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(target_assignment)
+        session.flush()
+        actor_session = session.scalar(
+            select(IdentitySession).where(IdentitySession.user_id == actor_identity.id)
+        )
+        assert actor_session is not None
+        actor_session.assignment_id = actor_assignment.id
+        actor_session.platform_grant_id = None
+        target_assignment_id = target_assignment.id
+
+    response = setup.client.post(
+        f"/api/v1/admin/community/staff/{target_assignment_id}/role-change",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"role-change-authority-{actor_role}-01",
+        },
+        json={
+            "expected_version": 1,
+            "organization_id": str(organization_ids[organization]),
+            "role": role,
+        },
+    )
+    assert response.status_code == 403
+    with Session(pg_engine) as session:
+        target_assignment = session.get(AdminAssignment, target_assignment_id)
+        assert target_assignment is not None and target_assignment.version == 1
+        assert target_assignment.role == target_role

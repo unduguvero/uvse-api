@@ -16,6 +16,8 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.notifications.contracts import NotificationEvent
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.contracts import (
     ExecutiveOffice,
     OrganizationKind,
@@ -31,12 +33,14 @@ from uvse_api.domains.organizations.models import (
 )
 from uvse_api.domains.organizations.service import (
     AssignmentRevisionConflict,
+    AssignmentRoleChangeConflict,
     ExecutiveAppointmentConflict,
     ExecutiveAppointmentRevisionConflict,
     GroupPlacementRevisionConflict,
     MembershipRevisionConflict,
     _clock,
     appoint_executive,
+    change_assignment_role,
     decide_group_placement_request,
     decide_pending_membership,
     demote_executive,
@@ -123,6 +127,12 @@ class AdminStaffResponse(Contract):
 
 class StaffRevokeRequest(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class StaffRoleChangeRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+    organization_id: UUID
+    role: ScopedRole
 
 
 class AdminStaffStateView(Contract):
@@ -800,6 +810,136 @@ def revoke_staff(
             return AdminStaffStateView.model_validate(stored.body)
 
         return command(request, session, revoke)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/staff/{assignment_id}/role-change",
+    response_model=AdminStaffStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def change_staff_role(
+    assignment_id: UUID,
+    body: StaffRoleChangeRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminStaffStateView | JSONResponse:
+    def run(session: Session) -> AdminStaffStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_staff_role_change", str(actor.user_id), limit=30)
+
+        def change() -> AdminStaffStateView:
+            selected = workflow.session_view(actor)
+            target = session.scalar(
+                select(AdminAssignment)
+                .where(AdminAssignment.id == assignment_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            source_scope = (
+                workflow.organizations.scope(target.organization_id, lock=True)
+                if target is not None
+                else None
+            )
+            destination_scope = workflow.organizations.scope(body.organization_id, lock=True)
+            if (
+                target is None
+                or target.user_id == actor.user_id
+                or source_scope is None
+                or destination_scope is None
+                or not workflow.authorizer.authorize(
+                    actor,
+                    f"assignments.revoke.{target.role}",
+                    ResourceScope(
+                        "organization",
+                        resource_id=source_scope.organization_id,
+                        organization_id=source_scope.organization_id,
+                        tenant_id=source_scope.foundation_id,
+                    ),
+                )
+                or not workflow.authorizer.authorize(
+                    actor,
+                    f"assignments.grant.{body.role}",
+                    ResourceScope(
+                        "organization",
+                        resource_id=destination_scope.organization_id,
+                        organization_id=destination_scope.organization_id,
+                        tenant_id=destination_scope.foundation_id,
+                    ),
+                )
+            ):
+                raise PermissionError("community_staff_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    result = change_assignment_role(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        assignment_id=assignment_id,
+                        expected_version=body.expected_version,
+                        organization_id=body.organization_id,
+                        role=body.role,
+                    )
+                except AssignmentRevisionConflict as error:
+                    raise JourneyError("assignment_revision_conflict", 409) from error
+                except AssignmentRoleChangeConflict as error:
+                    raise JourneyError("assignment_conflict", 409) from error
+                except ValueError as error:
+                    code = str(error)
+                    if code == "assignment_role_scope_invalid":
+                        raise JourneyError(code, 422) from error
+                    if code == "assignment_change_noop":
+                        raise JourneyError(code, 409) from error
+                    if code == "assignment_unavailable":
+                        raise JourneyError(code, 409) from error
+                    raise
+
+                NotificationInboxService(session).enqueue(
+                    NotificationEvent(
+                        event_id=workflow.request_id,
+                        recipient_id=result.assignment.user_id,
+                        audience=Audience.ADMIN,
+                        notice_kind="community.assignment.role_changed",
+                        resource_type="admin_assignment",
+                        resource_id=result.assignment.id,
+                        organization_id=result.source_organization_id,
+                    ),
+                    audit_record_id=result.audit_record_id,
+                )
+                view = AdminStaffStateView(
+                    assignment_id=result.assignment.id,
+                    user_id=result.assignment.user_id,
+                    organization_id=result.assignment.organization_id,
+                    role=result.assignment.role,
+                    state=result.assignment.state,
+                    version=result.assignment.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="assignments.role_change",
+                key=idempotency_key,
+                payload={
+                    "assignment_id": str(assignment_id),
+                    **body.model_dump(mode="json"),
+                },
+                command=mutate,
+            )
+            final = workflow.session_view(actor)
+            if (
+                final.assignment_id != selected.assignment_id
+                or final.platform_grant_id != selected.platform_grant_id
+            ):
+                raise PermissionError("community_staff_denied")
+            return AdminStaffStateView.model_validate(stored.body)
+
+        return command(request, session, change)
 
     return execute(request, run)
 

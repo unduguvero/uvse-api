@@ -45,6 +45,24 @@ or uniqueness waits. Insertion and effects are enclosed in a savepoint, so a lat
 expiry/revocation/version denial cannot leave a row behind even if a caller catches
 the exception and commits unrelated outer work.
 
+### Admin assignment role and workspace changes
+
+`POST /api/v1/admin/community/staff/{assignment_id}/role-change` changes an
+existing active assignment in place. The request carries `expected_version`, a
+destination `organization_id`, and the role required by that organization's
+kind. The assignment ID remains stable, so the assigned Admin's existing
+business sessions resolve the new role and scope on their next request. A
+Client membership is unaffected.
+
+The caller must hold both `assignments.revoke.<source-role>` in the source scope
+and `assignments.grant.<destination-role>` in the destination scope. Self
+changes, pending/revoked/expired assignments, stale versions, no-op changes,
+role/kind mismatches, and duplicate active assignments fail without partial
+effects. A successful update increments the assignment version and writes a
+source-scope audit record with the old and new role/scope, a transactional
+outbox event, and an Admin inbox notice linked to that audit record. The
+idempotency key binds the assignment, destination, role, and expected version.
+
 ## Identity and credentials
 
 Identities have independent UUIDs, canonical unique email, lifecycle and increasing
