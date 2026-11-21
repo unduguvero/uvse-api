@@ -62,6 +62,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "finance.contribution.program_approved": NotificationCopy(
         "finance", "Contribution approved", "Your contribution is approved and ready in Grow."
     ),
+    "finance.contribution.program_declined": NotificationCopy(
+        "finance",
+        "Contribution proposal declined",
+        "Your contribution proposal was declined. Review the Admin's reason in Grow.",
+        "action_required",
+    ),
     "finance.contribution.cycle_prepared": NotificationCopy(
         "finance",
         "Recurring contribution cycle review",

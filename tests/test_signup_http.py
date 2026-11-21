@@ -6025,6 +6025,105 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         if row["program_id"] == approved.json()["program_id"]
     )
     assert expired_program["cycle_state"] == "expired"
+    decline_payload = {
+        **payload,
+        "title": "Revise the shared goal budget",
+    }
+    decline_proposal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=decline_payload,
+    )
+    assert decline_proposal.status_code == 201, decline_proposal.text
+    decline_path = (
+        f"/api/v1/admin/grow/contribution-programs/{decline_proposal.json()['program_id']}/decline"
+    )
+    invalid_decline = setup.client.post(
+        decline_path,
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1, "reason": "          "},
+    )
+    assert invalid_decline.status_code == 422
+    platform_decline = setup.client.post(
+        decline_path,
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "expected_version": 1,
+            "reason": "Please revise the goal budget before resubmitting.",
+        },
+    )
+    assert platform_decline.status_code == 403
+    decline_key = token_urlsafe(24)
+    decline_body = {
+        "expected_version": 1,
+        "reason": "  Please revise the goal budget before resubmitting.  ",
+    }
+    decline_headers = {**admin_headers, "Idempotency-Key": decline_key}
+    declined = setup.client.post(
+        decline_path,
+        headers=decline_headers,
+        json=decline_body,
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["state"] == "declined"
+    assert declined.json()["version"] == 2
+    assert declined.json()["participation_state"] == "declined"
+    assert declined.json()["decline_reason"] == "Please revise the goal budget before resubmitting."
+    replayed_decline = setup.client.post(
+        decline_path,
+        headers=decline_headers,
+        json=decline_body,
+    )
+    assert replayed_decline.status_code == 200, replayed_decline.text
+    assert replayed_decline.json() == declined.json()
+    conflicting_decline = setup.client.post(
+        decline_path,
+        headers=decline_headers,
+        json={
+            "expected_version": 1,
+            "reason": "Please update the supporting schedule.",
+        },
+    )
+    assert conflicting_decline.status_code == 409
+    assert conflicting_decline.json()["error"]["code"] == "idempotency_payload_conflict"
+    after_decline = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    assert after_decline.status_code == 200, after_decline.text
+    declined_client_view = next(
+        row
+        for row in after_decline.json()["items"]
+        if row["program_id"] == decline_proposal.json()["program_id"]
+    )
+    assert (
+        declined_client_view["decline_reason"]
+        == "Please revise the goal budget before resubmitting."
+    )
+    unrelated_member_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=invitee_headers
+    )
+    assert unrelated_member_programs.status_code == 200, unrelated_member_programs.text
+    assert decline_proposal.json()["program_id"] not in {
+        row["program_id"] for row in unrelated_member_programs.json()["items"]
+    }
+    with Session(pg_engine) as session, session.begin():
+        decline_audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.contribution.program_declined",
+                AuditRecord.resource_id == UUID(decline_proposal.json()["program_id"]),
+            )
+        )
+        assert decline_audit is not None
+        assert decline_audit.details["reason_code"] == "admin_declined"
+        assert decline_body["reason"].strip() not in json.dumps(decline_audit.details)
+        decline_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == member_id,
+                NotificationInboxItem.notice_kind == "finance.contribution.program_declined",
+                NotificationInboxItem.resource_id == UUID(decline_proposal.json()["program_id"]),
+            )
+        )
+        assert decline_notice is not None
     with Session(pg_engine) as session, session.begin():
         member = session.get(Identity, member_id)
         assert member is not None
@@ -6059,6 +6158,12 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         json={"decision": "approve"},
     )
     assert denied_decision_replay.status_code == 403
+    denied_decline_replay = setup.client.post(
+        decline_path,
+        headers=decline_headers,
+        json=decline_body,
+    )
+    assert denied_decline_replay.status_code == 403
 
 
 def test_recurring_cycle_requires_scoped_admin_schedule_and_allows_member_opt_out(

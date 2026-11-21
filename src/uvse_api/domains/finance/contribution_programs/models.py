@@ -49,6 +49,16 @@ class ContributionProgram(Base):
         ),
         CheckConstraint("version > 0", name="version"),
         CheckConstraint(
+            "(state = 'declined' AND declined_by IS NOT NULL AND declined_at IS NOT NULL AND decline_reason IS NOT NULL) OR "
+            "(state <> 'declined' AND declined_by IS NULL AND declined_at IS NULL AND decline_reason IS NULL)",
+            name="declined_review",
+        ),
+        CheckConstraint(
+            "decline_reason IS NULL OR length(trim(decline_reason)) BETWEEN 10 AND 500",
+            name="decline_reason",
+        ),
+        CheckConstraint("declined_at IS NULL OR declined_at >= created_at", name="declined_time"),
+        CheckConstraint(
             "(beneficiary_type = 'member' AND beneficiary_identity_id IS NOT NULL AND beneficiary_organization_id IS NULL) OR "
             "(beneficiary_type = 'organization' AND beneficiary_identity_id IS NULL AND beneficiary_organization_id IS NOT NULL)",
             name="beneficiary",
@@ -97,6 +107,11 @@ class ContributionProgram(Base):
         ForeignKey("uvse_identity.id", ondelete="RESTRICT")
     )
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    declined_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    declined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decline_reason: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

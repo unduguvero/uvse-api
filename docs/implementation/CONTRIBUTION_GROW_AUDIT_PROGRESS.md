@@ -1,6 +1,6 @@
 # Contribution, Grow, MGR and API Event Coverage Tracker
 
-**Updated:** 2026-11-16
+**Updated:** 2026-11-21
 **Design:** [Contribution programs, Grow and MGR](../superpowers/specs/2026-11-13-contribution-programs-growth-mgr-design.md) — approved by the user
 **Implementation plan:** [Contribution programs implementation plan](../superpowers/plans/2026-11-13-contribution-programs-growth-mgr.md)
 **Scope:** `uvse-api` owns business rules, persistence, ledger, audit and notifications; `uvse-mobile` owns Client/Admin Grow journeys. Legacy `undugufcms` is reference-only and is not a runtime backend.
@@ -10,16 +10,16 @@
 | Workstream | Status | Evidence / next gate |
 | --- | --- | --- |
 | Design decisions | Approved | Separate program/cycle aggregates; payer refunds on below-target end or pre-turn MGR cancellation; dual Branch custodian + owning-organization Admin release; fixed/matched target, recurring enrollment and complete-round defaults approved in design. |
-| API audit/notification coverage | Source-backed audit action inventory created; recipient/channel policy review and coverage gaps remain | The current `docs/implementation/audit-notification-catalog.json` records 82 literal `append_audit` actions across 95 call sites and 32 dynamic expressions. The organization-invitation and withdrawal-status-query paths are catalogued and linked to PostgreSQL HTTP journeys. The catalog remains policy-incomplete. |
-| Personal and organization goals | Proposal, approval, participation, extension and child-organization invitation paths implemented | Client personal-goal proposal, Executive-gated organization/welfare proposal, scoped Admin first-cycle approval, restricted escrow provisioning, initiator-only cycle extension requests and decisions, and CBO Admin invitations to direct child Groups exist. Group Leader acceptance is required before Group members may request participation. |
+| API audit/notification coverage | Source-backed audit action inventory created; recipient/channel policy review and coverage gaps remain | The current `docs/implementation/audit-notification-catalog.json` records 88 literal `append_audit` actions across 102 call sites and 32 dynamic expressions. The organization-invitation, withdrawal-status-query and proposal-decline paths are catalogued and linked to named tests. The catalog remains policy-incomplete. |
+| Personal and organization goals | Proposal, approval, scoped decline, participation, extension and child-organization invitation paths implemented | Client personal-goal proposal, Executive-gated organization/welfare proposal, scoped Admin first-cycle approval or reasoned decline, restricted escrow provisioning, initiator-only cycle extension requests and decisions, and CBO Admin invitations to direct child Groups exist. Group Leader acceptance is required before Group members may request participation. Welfare purpose/privacy rules remain incomplete. |
 | Welfare programs | Not implemented | No welfare-specific purpose/privacy contract. |
 | Escrow and payout/refund | Accounting primitives and first API commands implemented; UI/reconciliation pending | Restricted Branch escrow, Client payments, payout/refund requests and distinct Branch custodian + owner Admin approvals are exposed through Grow API routes. Targeted PostgreSQL tests cover replay, concurrency, rollback and assignment revocation. Native Admin Grow was opened as Apollo CBO Admin; fixture had no proposal or release records. Admin release inbox/actions, operator reconciliation and broader fault injection remain. |
 | Participation, invites and matching | Member flows and direct child-Group invitations implemented; matching and broader cross-organization enrollment remain open | Program routes support Client join requests, Group-directory invite suggestions, scoped Admin invitations, Client accept/decline, Admin assignment and a scoped participant queue. CBO Admins can invite a direct child Group; its Group Leader accepts or declines, and member participation is denied until acceptance. Fixed-total assignments rebalance only unpaid capacity; matched assignments increase the target after approval. |
 | Reminders and extensions | Legacy reminders implemented; cycle extension requests implemented; cycle reminders pending | New extension requests are versioned, scoped, idempotent, audited and delivered through inbox/email. Approval extends the cycle deadline; decline resumes an unexpired cycle or leaves an elapsed one expired. Existing legacy reminder CLI is not installed or monitored; per-cycle reminder scheduling remains pending. |
 | Recurring programs | API and Grow cadence flows implemented; operational activation pending | Weekly/monthly cadence, bounded idempotent cycle preparation, per-cycle participant/assignment snapshots, Admin confirmation, pre-start Client opt-out, stale-membership removal and lifecycle audit/notices are implemented. Native verification and scheduler host installation/monitoring remain. |
 | Merry-go-round | Backend settlement, invitations, status, recurring cycles and mobile journeys implemented; live device MGR journey pending | Group Leader approval snapshots immutable recipient order and per-member assignment. Admin invitation/acceptance is available before roster lock; afterward participant changes fail closed. Payments enter Branch escrow; reconciliation gates payout; distinct Branch and owner Admin approvals release funds only to the selected member's personal wallet. Under-target cancellation refunds each payer source and pauses the program. Recurrence advances the recipient order, pauses after a complete rotation, and scoped Admin restart/stop APIs are available. Client Grow supports Executive proposals, invitations/acceptance and safe round progress. Admin Grow supports invitation review, immutable roster ordering, per-member amount approval, escrow progress and paused-round restart/stop. |
-| Client/Admin Grow UI | Goal, participation, invitations, extensions, recurring cadence and MGR journeys implemented | Client can propose recurring personal goals or, with a verified Group Executive office, a merry-go-round; request participation, accept/decline an invitation, pay after assignment, request a deadline extension, and opt out of a future recurring cycle. Scoped Admins can invite/review/assign, decide extensions, confirm the next prepared cycle, approve the ordered MGR roster and amount, and restart/stop paused rounds. Finance no longer shows old contribution obligation controls. |
-| Automated end-to-end | Backend and mobile workspace checks passed; live MGR/payment release journeys remain | The latest guarded PostgreSQL API suite passed **874 tests, zero skipped** (2026-11-16). The latest mobile workspace run passed all 16 Turbo test tasks, all 9 lint tasks, all 16 typecheck tasks and all 9 build tasks; Client 106, Admin 98, shared runtime 67 and API client 71 tests passed. Generated OpenAPI contract check passed. Disposable PostgreSQL upgrade and `alembic check` passed with no metadata drift. Earlier reusable Greek fixture verification covered password/TOTP, workspace, refresh, inbox and scoped reads for 8 accounts. |
+| Client/Admin Grow UI | Goal, proposal decline, participation, invitations, extensions, recurring cadence and MGR journeys implemented | Client can propose recurring personal goals or, with a verified Group Executive office, a merry-go-round; request participation, accept/decline an invitation, pay after assignment, request a deadline extension, and opt out of a future recurring cycle. Scoped Admins can approve or reason-decline eligible proposals, invite/review/assign, decide extensions, confirm the next prepared cycle, approve the ordered MGR roster and amount, and restart/stop paused rounds. Finance no longer shows old contribution obligation controls. |
+| Automated end-to-end | Backend and mobile workspace checks passed; live MGR/payment release journeys remain | On 2026-11-21, the guarded PostgreSQL API suite passed **960 tests, zero skipped**. The mobile workspace run passed NativeKit boundary checks, Client (131), Admin (119), shared runtime (71), API client (76), auth (64) and contracts (4); all 12 Turbo tasks passed tests, lint, typecheck and build, and the generated OpenAPI contract check passed. A fresh disposable PostgreSQL database upgraded through head and `alembic check` reported no metadata drift. Earlier reusable Greek fixture verification covered password/TOTP, workspace, refresh, inbox and scoped reads for 8 accounts. |
 | Native Samsung verification | Grow tabs captured in both themes; logout now verified; money movement and owner-only status query remain unverified | The existing Client/Admin Grow captures cover light and dark themes. On 2026-11-16, a Client debug build on Samsung SM_A165F showed the new current-session Sign out control and returned to Client welcome/sign-in after the API logout succeeded. Evidence is in `_local/evidence/screenshots/mobile/2026-11-16_daraja-status-query/`. No test-account password/TOTP was available to enter the separate withdrawal owner's account; no provider status query, wallet payment, escrow payout/refund, or reversal was sent on-device. |
 
 ## Approved product and accounting rules
@@ -62,10 +62,35 @@ This is an initial static/source inventory, **not** a claim that every action is
 | --- | --- | --- | --- | --- |
 | `compliance.kyc.document_access_denied` | Authenticated Client or Admin user | Attempted KYC asset UUID; target organization scope withheld | Denied; immutable audit only, no user notification | `tests/test_signup_http.py::test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation` |
 | `finance.contribution.organization_invited` | Exact-scope CBO Admin | Participation record targeting a direct child Group | Success; Group Leader inbox event and queued notification email are asserted. Broader recipient/channel policy remains `review_required`. | `tests/test_signup_http.py::test_child_organization_must_accept_program_invitation_before_members_join` |
+| `finance.contribution.program_declined` | Exact-scope CBO Admin or Group Leader | A non-MGR proposed contribution program in the Admin's active scope | Success; reason is validated and returned to the initiating Client, while audit details retain only the reason code. Client inbox notice is created; separate email-intent assertion remains open. | `tests/test_signup_http.py::test_member_grow_proposal_requires_client_membership_and_admin_approval` |
 
 Catalog source and named-test references are checked by `tests/test_audit_notification_coverage.py`. This is an incremental catalog, not evidence that every API action has been reviewed; F-01 remains open until all consequential actions and their recipients/channels are mapped and tested.
 
-The current source inventory contains 82 literal action identifiers across 95 `append_audit` call sites and 32 call sites whose action is passed dynamically. Literal test references identify candidates only; they do not prove recipient, channel, denial or rollback behavior. Apart from individually documented rows, recipient/channel policies remain explicitly `review_required`.
+The current source inventory contains 88 literal action identifiers across 102 `append_audit` call sites and 32 call sites whose action is passed dynamically. Literal test references identify candidates only; they do not prove recipient, channel, denial or rollback behavior. Apart from individually documented rows, recipient/channel policies remain explicitly `review_required`.
+
+## Proposal decline decision — 2026-11-21
+
+Added `POST /api/v1/admin/grow/contribution-programs/{program_id}/decline`
+with an expected program version and a required, trimmed 10–500 character
+reason. The handler restricts decisions to the exact CBO Admin/Group Leader
+scope, leaves MGR on its specialized review path, declines the proposal and
+initiator participation atomically, and emits an audit record, outbox event
+and initiating-Client notice. The recorded reason is visible to the scoped
+Admin and initiating Client; unrelated members do not receive the declined
+proposal. The Admin scope is revalidated before idempotency replay, so revoked
+assignments cannot retrieve a stored decline response. Migration
+`0050_contrib_decline` adds the decision metadata and notification kind;
+downgrade refuses to erase decline history. The source-backed audit catalog
+records the new action.
+
+The focused guarded PostgreSQL journey covers invalid reason, out-of-scope
+denial, successful decline, versioned state, idempotent replay, conflicting
+replay, revoked-assignment replay denial, initiator-only Client visibility,
+audit redaction and inbox notice. Seven focused PostgreSQL/API tests passed;
+the full warning-strict API suite passed 960 tests, and a fresh disposable
+PostgreSQL upgrade plus `alembic check` reported no metadata drift. Mobile/Admin
+sheet and Client reason display are automated and workspace-checked;
+physical-device acceptance remains in the final E2E phase.
 
 ## Feature backlog and progress
 

@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, field_validator, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -84,6 +84,19 @@ class ProgramProposal(Contract):
         return self
 
 
+class ProgramDeclineRequest(Contract):
+    expected_version: Annotated[int, Field(ge=1)]
+    reason: Annotated[str, Field(min_length=10, max_length=500)]
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        reason = value.strip()
+        if not 10 <= len(reason) <= 500:
+            raise ValueError("contribution_program_decline_reason_invalid")
+        return reason
+
+
 class ProgramView(Contract):
     program_id: UUID
     scope_organization_id: UUID
@@ -96,6 +109,7 @@ class ProgramView(Contract):
     due_at: datetime
     state: str
     version: int
+    decline_reason: str | None = None
     cycle_id: UUID | None = None
     participation_id: UUID | None = None
     participation_state: str | None = None
@@ -367,6 +381,7 @@ def _view(
         due_at=due,
         state=program.state,
         version=program.version,
+        decline_reason=program.decline_reason,
         cycle_id=cycle.id if cycle else None,
         participation_id=participation.id if participation else None,
         participation_state=participation.state if participation else None,
@@ -2050,6 +2065,123 @@ def approve_program(
             return _view(program, cycle, participation)
 
         return command(request, session, run)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-programs/{program_id}/decline",
+    response_model=ProgramView,
+)
+def decline_program(
+    program_id: UUID,
+    body: ProgramDeclineRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> ProgramView | JSONResponse:
+    def operation(session: Session) -> ProgramView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def decide() -> ProgramView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == program_id)
+                .with_for_update()
+            )
+            if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            if program.program_type == "merry_go_round":
+                raise JourneyError("merry_go_round_review_required", 409)
+            if program.version != body.expected_version:
+                raise JourneyError("contribution_program_version_conflict", 409)
+            if (
+                program.state != "proposed"
+                or program.proposed_target_minor is None
+                or program.proposed_due_at is None
+            ):
+                raise JourneyError("contribution_program_not_declineable", 409)
+            participation = session.scalar(
+                select(ContributionParticipation)
+                .where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.identity_id == program.initiator_identity_id,
+                )
+                .with_for_update()
+            )
+            if participation is None or participation.state != "requested":
+                raise JourneyError("contribution_initiator_participation_missing", 409)
+            clock = _now(workflow)
+            program.state = "declined"
+            program.declined_by = actor.user_id
+            program.declined_at = clock
+            program.decline_reason = body.reason
+            program.version += 1
+            participation.state = "declined"
+            participation.version += 1
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.program_declined",
+                resource_type="finance_contribution_program",
+                resource_id=program.id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_program",
+                    "state": "declined",
+                    "reason_code": "admin_declined",
+                    "version": program.version,
+                },
+            )
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_contribution_program",
+                resource_id=program.id,
+            )
+            _notify(
+                workflow,
+                recipient_id=program.initiator_identity_id,
+                audience=Audience.CLIENT,
+                notice_kind="finance.contribution.program_declined",
+                resource_type="finance_contribution_program",
+                resource_id=program.id,
+                scope_id=scope.organization_id,
+                audit_id=audit.id,
+            )
+            session.flush()
+            return _view(program, participation=participation)
+
+        def save_once() -> ProgramView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            organization_id = session.scalar(
+                select(ContributionProgram.scope_organization_id).where(
+                    ContributionProgram.id == program_id
+                )
+            )
+            if organization_id is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, organization_id)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.program.decline",
+                    key=idempotency_key,
+                    payload={"program_id": str(program_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(200, decide().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return ProgramView.model_validate(result.body)
+
+        return command(request, session, save_once)
 
     return execute(request, operation)
 
