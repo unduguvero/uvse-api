@@ -5802,6 +5802,75 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     assert approved.status_code == 200, approved.text
     assert approved.json()["state"] == "active"
     assert approved.json()["cycle_id"]
+    second_proposal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={**payload, "title": "Roof repairs goal"},
+    )
+    assert second_proposal.status_code == 201, second_proposal.text
+    second_approved = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{second_proposal.json()['program_id']}/approve",
+        headers=admin_headers,
+    )
+    assert second_approved.status_code == 200, second_approved.text
+
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+    )
+    branch_escrow = setup.client.get(
+        "/api/v1/admin/grow/branch-escrow-cycles",
+        headers=branch_headers,
+        params={"organization_id": str(setup.branch_id), "limit": 1},
+    )
+    assert branch_escrow.status_code == 200, branch_escrow.text
+    assert branch_escrow.json() == {
+        "organization_id": str(setup.branch_id),
+        "items": [
+            {
+                "cycle_id": second_approved.json()["cycle_id"],
+                "program_id": second_proposal.json()["program_id"],
+                "title": "Roof repairs goal",
+                "scope_organization_id": str(setup.cbo_id),
+                "scope_organization_name": "Cbo",
+                "cycle_number": 1,
+                "cycle_state": "active",
+                "target_minor": "25000",
+                "collected_minor": "0",
+            }
+        ],
+        "has_more": True,
+        "next_before_cycle_id": second_approved.json()["cycle_id"],
+    }
+    branch_escrow_next_page = setup.client.get(
+        "/api/v1/admin/grow/branch-escrow-cycles",
+        headers=branch_headers,
+        params={
+            "organization_id": str(setup.branch_id),
+            "limit": 1,
+            "before_cycle_id": second_approved.json()["cycle_id"],
+        },
+    )
+    assert branch_escrow_next_page.status_code == 200, branch_escrow_next_page.text
+    assert branch_escrow_next_page.json()["items"][0]["cycle_id"] == approved.json()["cycle_id"]
+    assert branch_escrow_next_page.json()["items"][0]["title"] == "School fees goal"
+    assert branch_escrow_next_page.json()["has_more"] is False
+    cbo_cannot_open_branch_escrow = setup.client.get(
+        "/api/v1/admin/grow/branch-escrow-cycles",
+        headers=admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert cbo_cannot_open_branch_escrow.status_code == 404
+    branch_reconciliation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{approved.json()['cycle_id']}/reconcile",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+        params={"organization_id": str(setup.branch_id)},
+    )
+    assert branch_reconciliation.status_code == 200, branch_reconciliation.text
+    assert branch_reconciliation.json()["status"] == "balanced"
+
     release_queue = setup.client.get(
         "/api/v1/admin/grow/contribution-releases",
         headers=admin_headers,

@@ -299,6 +299,25 @@ class ReleaseQueuePage(Contract):
     items: list[ReleaseItemView]
 
 
+class BranchEscrowCycleView(Contract):
+    cycle_id: UUID
+    program_id: UUID
+    title: str
+    scope_organization_id: UUID
+    scope_organization_name: str
+    cycle_number: int
+    cycle_state: str
+    target_minor: str
+    collected_minor: str
+
+
+class BranchEscrowCyclesPage(Contract):
+    organization_id: UUID
+    items: list[BranchEscrowCycleView]
+    has_more: bool
+    next_before_cycle_id: UUID | None = None
+
+
 class ReconciliationView(Contract):
     cycle_id: UUID
     program_id: UUID
@@ -699,6 +718,30 @@ def _admin_release_workspace(
         "branch_custodian" if scope.kind is OrganizationKind.BRANCH else "owner_admin"
     )
     return scope, approval_side
+
+
+def _branch_finance_scope_ids(session: Session, branch_id: UUID) -> list[UUID]:
+    cbo_ids = list(
+        session.scalars(
+            select(Organization.id).where(
+                Organization.parent_id == branch_id,
+                Organization.kind == OrganizationKind.CBO,
+            )
+        )
+    )
+    group_ids = (
+        list(
+            session.scalars(
+                select(Organization.id).where(
+                    Organization.parent_id.in_(cbo_ids),
+                    Organization.kind == OrganizationKind.GROUP,
+                )
+            )
+        )
+        if cbo_ids
+        else []
+    )
+    return [*cbo_ids, *group_ids]
 
 
 def _reconciliation_once(
@@ -3265,27 +3308,7 @@ def list_admin_contribution_releases(
             scope, approval_side = _admin_release_workspace(workflow, actor, organization_id)
             scope_ids = [scope.organization_id]
             if scope.kind is OrganizationKind.BRANCH:
-                cbo_ids = list(
-                    session.scalars(
-                        select(Organization.id).where(
-                            Organization.parent_id == scope.organization_id,
-                            Organization.kind == OrganizationKind.CBO,
-                        )
-                    )
-                )
-                group_ids = (
-                    list(
-                        session.scalars(
-                            select(Organization.id).where(
-                                Organization.parent_id.in_(cbo_ids),
-                                Organization.kind == OrganizationKind.GROUP,
-                            )
-                        )
-                    )
-                    if cbo_ids
-                    else []
-                )
-                scope_ids = [*cbo_ids, *group_ids]
+                scope_ids = _branch_finance_scope_ids(session, scope.organization_id)
 
             items: list[ReleaseItemView] = []
             if scope_ids:
@@ -3378,6 +3401,101 @@ def list_admin_contribution_releases(
                 organization_id=scope.organization_id,
                 approval_side=approval_side,
                 items=items[:limit],
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get("/admin/grow/branch-escrow-cycles", response_model=BranchEscrowCyclesPage)
+def list_admin_branch_escrow_cycles(
+    organization_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_cycle_id: UUID | None = None,
+) -> BranchEscrowCyclesPage | JSONResponse:
+    def operation(session: Session) -> BranchEscrowCyclesPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> BranchEscrowCyclesPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            scope, _ = _admin_release_workspace(workflow, actor, organization_id)
+            if scope.kind is not OrganizationKind.BRANCH:
+                raise JourneyError("contribution_escrow_workspace_unavailable", 404)
+            scope_ids = _branch_finance_scope_ids(session, scope.organization_id)
+            if not scope_ids:
+                if before_cycle_id is not None:
+                    raise JourneyError("contribution_cycle_unavailable", 404)
+                return BranchEscrowCyclesPage(
+                    organization_id=scope.organization_id,
+                    items=[],
+                    has_more=False,
+                )
+
+            query = (
+                select(ContributionCycle, ContributionProgram, Organization)
+                .join(
+                    ContributionProgram,
+                    ContributionProgram.id == ContributionCycle.program_id,
+                )
+                .join(
+                    Organization,
+                    Organization.id == ContributionProgram.scope_organization_id,
+                )
+                .where(ContributionProgram.scope_organization_id.in_(scope_ids))
+            )
+            if before_cycle_id is not None:
+                anchor_created_at = session.scalar(
+                    select(ContributionCycle.created_at)
+                    .join(
+                        ContributionProgram,
+                        ContributionProgram.id == ContributionCycle.program_id,
+                    )
+                    .where(
+                        ContributionCycle.id == before_cycle_id,
+                        ContributionProgram.scope_organization_id.in_(scope_ids),
+                    )
+                )
+                if anchor_created_at is None:
+                    raise JourneyError("contribution_cycle_unavailable", 404)
+                query = query.where(
+                    or_(
+                        ContributionCycle.created_at < anchor_created_at,
+                        and_(
+                            ContributionCycle.created_at == anchor_created_at,
+                            ContributionCycle.id < before_cycle_id,
+                        ),
+                    )
+                )
+
+            rows = list(
+                session.execute(
+                    query.order_by(
+                        ContributionCycle.created_at.desc(), ContributionCycle.id.desc()
+                    ).limit(limit + 1)
+                )
+            )
+            has_more = len(rows) > limit
+            items = [
+                BranchEscrowCycleView(
+                    cycle_id=cycle.id,
+                    program_id=program.id,
+                    title=program.title,
+                    scope_organization_id=scope_organization.id,
+                    scope_organization_name=scope_organization.name,
+                    cycle_number=cycle.cycle_number,
+                    cycle_state=cycle.state,
+                    target_minor=str(cycle.target_minor),
+                    collected_minor=str(cycle.collected_minor),
+                )
+                for cycle, program, scope_organization in rows[:limit]
+            ]
+            return BranchEscrowCyclesPage(
+                organization_id=scope.organization_id,
+                items=items,
+                has_more=has_more,
+                next_before_cycle_id=items[-1].cycle_id if has_more else None,
             )
 
         return command(request, session, read)
