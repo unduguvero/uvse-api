@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     UniqueConstraint,
     func,
@@ -184,6 +185,48 @@ class ContributionCycleParticipation(Base):
     assigned_minor: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), default="enrolled", server_default="enrolled")
     version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionCycleReminder(Base):
+    """Durable deadline-stage delivery for one enrolled cycle member."""
+
+    __tablename__ = "uvse_finance_contribution_cycle_reminder"
+    __table_args__ = (
+        CheckConstraint("lead_time_seconds IN (259200,86400,21600,3600)", name="lead_time"),
+        CheckConstraint("state IN ('pending','completed','skipped')", name="state"),
+        CheckConstraint(
+            "(state = 'pending' AND completed_at IS NULL) OR "
+            "(state IN ('completed','skipped') AND completed_at IS NOT NULL)",
+            name="completion",
+        ),
+        ForeignKeyConstraint(
+            ["cycle_participation_id"],
+            ["uvse_finance_contribution_cycle_participation.id"],
+            ondelete="RESTRICT",
+            name="fk_cycle_reminder_participation",
+        ),
+        UniqueConstraint(
+            "cycle_participation_id",
+            "due_at_snapshot",
+            "lead_time_seconds",
+            name="uq_cycle_reminder_stage",
+        ),
+        Index(
+            "ix_uvse_finance_contribution_cycle_reminder_due",
+            "state",
+            "scheduled_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_participation_id: Mapped[UUID] = mapped_column()
+    due_at_snapshot: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lead_time_seconds: Mapped[int] = mapped_column(Integer)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -9,7 +9,10 @@ from datetime import datetime
 from sqlalchemy import func, select
 
 from uvse_api.core.config import get_settings
-from uvse_api.domains.finance.contribution_programs.models import ContributionCycle
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleReminder,
+)
 from uvse_api.domains.finance.contributions.models import ContributionReminder
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.infrastructure.database.session import get_engine
@@ -44,6 +47,14 @@ def _database_backlog() -> dict[str, int]:
                     ContributionReminder.scheduled_at <= now,
                 )
             )
+            cycle_reminders_due = connection.scalar(
+                select(func.count())
+                .select_from(ContributionCycleReminder)
+                .where(
+                    ContributionCycleReminder.state == "pending",
+                    ContributionCycleReminder.scheduled_at <= now,
+                )
+            )
             cycle_starts_due = connection.scalar(
                 select(func.count())
                 .select_from(ContributionCycle)
@@ -72,6 +83,7 @@ def _database_backlog() -> dict[str, int]:
             age = int((now - oldest_email).total_seconds()) if oldest_email is not None else 0
     return {
         "reminders_due": int(reminders_due or 0),
+        "cycle_reminders_due": int(cycle_reminders_due or 0),
         "cycle_starts_due": int(cycle_starts_due or 0),
         "active_cycles_past_deadline": int(active_cycles_past_deadline or 0),
         "queued_email_count": int(queued_email_count or 0),
@@ -83,6 +95,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-only", action="store_true")
     parser.add_argument("--max-reminders-due", type=int, default=0)
+    parser.add_argument("--max-cycle-reminders-due", type=int, default=0)
     parser.add_argument("--max-cycle-starts-due", type=int, default=0)
     parser.add_argument("--max-past-deadline-cycles", type=int, default=0)
     parser.add_argument("--max-oldest-email-seconds", type=int, default=900)
@@ -91,6 +104,7 @@ def main() -> None:
         value < 0
         for value in (
             args.max_reminders_due,
+            args.max_cycle_reminders_due,
             args.max_cycle_starts_due,
             args.max_past_deadline_cycles,
             args.max_oldest_email_seconds,
@@ -112,6 +126,7 @@ def main() -> None:
 
     unhealthy = (
         backlog["reminders_due"] > args.max_reminders_due
+        or backlog["cycle_reminders_due"] > args.max_cycle_reminders_due
         or backlog["cycle_starts_due"] > args.max_cycle_starts_due
         or backlog["active_cycles_past_deadline"] > args.max_past_deadline_cycles
         or backlog["oldest_queued_email_seconds"] > args.max_oldest_email_seconds

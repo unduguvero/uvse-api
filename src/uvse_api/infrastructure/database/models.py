@@ -6,6 +6,7 @@ from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, Le
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionCycleReminder,
     ContributionEscrowAccount,
     ContributionExtensionRequest,
     ContributionParticipation,
@@ -177,6 +178,7 @@ __all__ = [
     "ContributionProgram",
     "ContributionCycle",
     "ContributionCycleParticipation",
+    "ContributionCycleReminder",
     "ContributionParticipation",
     "ContributionEscrowAccount",
     "ContributionPaymentAllocation",

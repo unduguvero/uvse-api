@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import CheckConstraint, Engine, UniqueConstraint, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -14,6 +14,7 @@ from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionCycleReminder,
     ContributionEscrowAccount,
     ContributionParticipation,
     ContributionPaymentAllocation,
@@ -38,6 +39,7 @@ from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.service import create_identity
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.database.base import Base
 from uvse_api.infrastructure.database.ownership import owned_table_names
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
@@ -55,6 +57,33 @@ def test_program_schema_is_registered_and_fastapi_owned() -> None:
         ContributionRefund.__tablename__,
     }
     assert tables <= owned_table_names()
+
+
+def test_cycle_reminder_schema_is_registered_and_fastapi_owned() -> None:
+    table = Base.metadata.tables.get(ContributionCycleReminder.__tablename__)
+    assert table is not None
+    unique_keys = {
+        tuple(constraint.columns.keys())
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    lead_time_checks = [
+        str(constraint.sqltext)
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint)
+    ]
+
+    assert table.name == "uvse_finance_contribution_cycle_reminder"
+    assert table.name in owned_table_names()
+    assert (
+        "cycle_participation_id",
+        "due_at_snapshot",
+        "lead_time_seconds",
+    ) in unique_keys
+    assert any(
+        all(str(seconds) in expression for seconds in (259200, 86400, 21600, 3600))
+        for expression in lead_time_checks
+    )
 
 
 @pytest.mark.postgres

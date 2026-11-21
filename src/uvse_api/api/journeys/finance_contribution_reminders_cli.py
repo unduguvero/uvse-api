@@ -4,6 +4,9 @@ import argparse
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from uvse_api.api.journeys.finance_contribution_cycle_reminders import (
+    dispatch_contribution_cycle_reminders,
+)
 from uvse_api.api.journeys.finance_contribution_reminders import (
     dispatch_contribution_reminders,
 )
@@ -28,10 +31,13 @@ def main() -> None:
         settings.proof_integrity_key.get_secret_value(),
     )
     try:
-        processed = dispatch_contribution_reminders(get_engine(), protector, limit=args.limit)
+        engine = get_engine()
+        processed = dispatch_contribution_reminders(engine, protector, limit=args.limit)
+        cycle_processed = dispatch_contribution_cycle_reminders(engine, protector, limit=args.limit)
     except (SQLAlchemyError, ValueError, RuntimeError):
         parser.error("finance_contribution_reminder_batch_failed")
     print(f"processed={processed}")
+    print(f"cycle_processed={cycle_processed}")
 
 
 if __name__ == "__main__":

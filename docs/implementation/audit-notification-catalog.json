@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 88,
   "literal_call_site_count": 102,
-  "dynamic_call_site_count": 32,
+  "dynamic_call_site_count": 33,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1833,6 +1833,18 @@
     }
   ],
   "dynamic_call_sites": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_contribution_cycle_reminders.py",
+      "function": "dispatch_contribution_cycle_reminders",
+      "line": 514,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'finance_contribution_cycle_participation'",
+      "resource_id": "snapshot.id",
+      "scope_id": "program.scope_organization_id",
+      "outcome": "'success'",
+      "action_expression": "notice_kind"
+    },
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "persist",
