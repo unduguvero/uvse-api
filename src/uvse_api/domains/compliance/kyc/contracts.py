@@ -22,7 +22,21 @@ class KycStatus(StrEnum):
 class KycDocumentType(StrEnum):
     NATIONAL_ID_FRONT = "national_id_front"
     NATIONAL_ID_BACK = "national_id_back"
+    NATIONAL_ID_COMBINED = "national_id_combined"
     PASSPORT = "passport"
+    KRA_PIN_CERTIFICATE = "kra_pin_certificate"
+
+
+class KycDocumentSetType(StrEnum):
+    NATIONAL_ID = "national_id"
+    PASSPORT = "passport"
+
+
+class KraPinStatus(StrEnum):
+    NOT_PROVIDED = "not_provided"
+    PENDING_VERIFICATION = "pending_verification"
+    VERIFIED = "verified"
+    NEEDS_CHANGES = "needs_changes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +46,7 @@ class KycDocumentSummary:
     media_type: str
     byte_length: int
     created_at: datetime
+    page_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +55,13 @@ class KycSnapshot:
     revision: int
     documents: tuple[KycDocumentSummary, ...] = ()
     organization_id: UUID | None = None
+    document_set_type: KycDocumentSetType | None = None
+    can_submit: bool = False
+    combined_sides_confirmed: bool = False
+    has_national_id_number: bool = False
+    kra_pin_status: KraPinStatus = KraPinStatus.NOT_PROVIDED
+    has_kra_pin_certificate: bool = False
+    has_passport_number: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +79,13 @@ class PrivateDocument:
     content: bytes = field(repr=False)
     media_type: str
     asset_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class KycReviewerSensitiveDetails:
+    national_id_number: str | None = field(default=None, repr=False)
+    kra_pin: str | None = field(default=None, repr=False)
+    passport_number: str | None = field(default=None, repr=False)
 
 
 class KycAccessPolicy(Protocol):

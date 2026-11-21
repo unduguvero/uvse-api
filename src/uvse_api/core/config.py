@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     proof_encryption_key: SecretStr | None = None
     proof_integrity_key: SecretStr | None = None
     private_asset_encryption_key: SecretStr | None = None
+    kyc_clamd_socket_path: str | None = None
+    profile_avatar_encryption_key: SecretStr | None = None
     resend_webhook_signing_secret: SecretStr | None = None
     daraja_sandbox_enabled: bool = False
     daraja_stk_enabled: bool = False

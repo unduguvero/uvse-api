@@ -16,6 +16,7 @@ from uvse_api.domains.compliance.contracts import (
     AcceptedLegalReference,
     ConsentSnapshot,
     LegalDocumentType,
+    LegalSourceProvenance,
     PublishedLegalDocument,
 )
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
@@ -48,6 +49,7 @@ def _document(row: LegalDocument) -> PublishedLegalDocument:
         row.content_hash,
         row.title,
         row.content,
+        row.effective_at,
         row.published_at,
     )
 
@@ -92,6 +94,8 @@ def publish_document(
     operator_id: UUID,
     reason_code: str,
     request_id: UUID,
+    effective_at: datetime | None = None,
+    source: LegalSourceProvenance | None = None,
 ) -> PublishedLegalDocument:
     """Trusted operator publication of supplied approved text; never an HTTP user command.
 
@@ -128,12 +132,27 @@ def publish_document(
             existing.content_hash == content_hash
             and existing.content == content
             and existing.title == title
+            and (effective_at is None or existing.effective_at == effective_at)
+            and _source_matches(existing, source)
             and pointer is not None
             and pointer.document_id == existing.id
         ):
             return _document(existing)
         raise ValueError("legal_version_conflict")
     published_at = _clock(session)
+    effective_at = effective_at or published_at
+    if (
+        effective_at.tzinfo is None
+        or effective_at.utcoffset() is None
+        or effective_at > published_at
+    ):
+        raise ValueError("legal_not_effective")
+    if source is not None and (
+        source.approved_at.tzinfo is None
+        or source.approved_at.utcoffset() is None
+        or source.approved_at > effective_at
+    ):
+        raise ValueError("invalid_legal_provenance")
     with session.begin_nested():
         row = LegalDocument(
             document_type=document_type.value,
@@ -141,10 +160,21 @@ def publish_document(
             content_hash=content_hash,
             title=title,
             content=content,
+            effective_at=effective_at,
             published_at=published_at,
             operator_id=operator_id,
             reason_code=reason_code,
             request_id=request_id,
+            source_system="sanity" if source is not None else None,
+            source_project_id=source.project_id if source is not None else None,
+            source_dataset=source.dataset if source is not None else None,
+            source_document_id=source.document_id if source is not None else None,
+            source_revision=source.revision if source is not None else None,
+            source_content_hash=source.portable_text_hash if source is not None else None,
+            source_reviewer_id=source.reviewer_id if source is not None else None,
+            source_approval_reason=source.approval_reason if source is not None else None,
+            source_approved_at=source.approved_at if source is not None else None,
+            source_renderer_version=source.renderer_version if source is not None else None,
         )
         session.add(row)
         session.flush()
@@ -162,7 +192,11 @@ def publish_document(
             resource_id=row.id,
             request_id=request_id,
             outcome="success",
-            details={"state": "published", "reason_code": reason_code},
+            details={
+                "state": "published",
+                "reason_code": reason_code,
+                **(_source_audit_details(source) if source is not None else {}),
+            },
         )
         enqueue(
             session,
@@ -172,6 +206,40 @@ def publish_document(
             resource_id=row.id,
         )
     return _document(row)
+
+
+def _source_matches(row: LegalDocument, source: LegalSourceProvenance | None) -> bool:
+    if source is None:
+        return row.source_system is None
+    return (
+        row.source_system == "sanity"
+        and row.source_project_id == source.project_id
+        and row.source_dataset == source.dataset
+        and row.source_document_id == source.document_id
+        and row.source_revision == source.revision
+        and row.source_content_hash == source.portable_text_hash
+        and row.source_reviewer_id == source.reviewer_id
+        and row.source_approval_reason == source.approval_reason
+        and row.source_approved_at == source.approved_at
+        and row.source_renderer_version == source.renderer_version
+    )
+
+
+def _source_audit_details(source: LegalSourceProvenance) -> dict[str, str]:
+    def audit_hash(value: str) -> str:
+        return f"h{hashlib.sha256(value.encode('utf-8')).hexdigest()[:63]}"
+
+    return {
+        "source_system": "sanity",
+        "source_project_hash": audit_hash(source.project_id),
+        "source_dataset_hash": audit_hash(source.dataset),
+        "source_document_hash": audit_hash(source.document_id),
+        "source_revision_hash": audit_hash(source.revision),
+        "source_content_hash": f"h{source.portable_text_hash.removeprefix('sha256:')[:63]}",
+        "source_reviewer_hash": audit_hash(source.reviewer_id),
+        "source_approval_reason_hash": audit_hash(source.approval_reason),
+        "source_renderer_version": source.renderer_version,
+    }
 
 
 class SqlLegalPolicy:

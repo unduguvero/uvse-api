@@ -14,9 +14,16 @@ from test_invitations import service, user
 from test_profiles import subject
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.compliance.contracts import (
+    AcceptedLegalReference,
+    LegalDocumentType,
+    get_legal_policy,
+)
+from uvse_api.domains.compliance.service import publish_document
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.grants.models import BootstrapReservation, PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.identities.service import create_identity
 from uvse_api.domains.iam.onboarding.binding import (
     HISTORICAL_BINDING_CANDIDATES_SQL,
     bind_registration,
@@ -359,7 +366,47 @@ def test_actual_migration_backfills_only_one_proved_original_source(
                 revision=1,
             )
         )
-        actor, invitation, placement, request_id = registered(session, administrator, ids[3])
+        # This migration test downgrades past revision 0047. Keep its synthetic
+        # subject free of immutable legal evidence so the legal-data guard stays
+        # active and the test exercises only the historical binding backfill.
+        identity = create_identity(session, email="profile@example.com", request_id=uuid4())
+        identity.email_verified_at = datetime.now(UTC)
+        issued = issue_onboarding_session(
+            session,
+            user_id=identity.id,
+            audience=Audience.CLIENT,
+            request_id=uuid4(),
+        )
+        actor = resolve_token(
+            session, issued.token.get_secret_value(), expected_audience=Audience.CLIENT
+        )
+        assert actor is not None
+        invitations, queue = service(session)
+        invitation = invitations.create(
+            actor=administrator,
+            recipient_email=identity.email,
+            target_role="member",
+            organization_id=ids[3],
+            expires_in_hours=48,
+            request_id=uuid4(),
+        )
+        invitations.lock_for_acceptance(proof=queue.proofs[-1], audience=Audience.CLIENT)
+        request_id = uuid4()
+        placement = invitations.accept(
+            invitation,
+            user_id=actor.user_id,
+            enrollment=SqlOrganizationEnrollment(session),
+            request_id=request_id,
+        )
+        session.add(
+            RegistrationReceipt(
+                invitation_id=invitation.id,
+                user_id=actor.user_id,
+                key_digest=hashlib.sha256(str(invitation.id).encode()).hexdigest(),
+                request_fingerprint="a" * 64,
+            )
+        )
+        session.flush()
         invitation_id = invitation.id
         if history in {"same_request", "other_request"}:
             duplicate_request = request_id if history == "same_request" else uuid4()
@@ -407,6 +454,33 @@ def test_actual_migration_backfills_only_one_proved_original_source(
     with pg_engine.begin() as connection:
         config.attributes["connection"] = connection
         command.upgrade(config, "head")
+    with Session(pg_engine) as session, session.begin():
+        for kind in LegalDocumentType:
+            publish_document(
+                session,
+                document_type=kind,
+                version="test-1",
+                title=f"TEST {kind}",
+                content=f"TEST ONLY {kind}",
+                operator_id=uuid4(),
+                reason_code="test_fixture",
+                request_id=uuid4(),
+            )
+        policy = get_legal_policy(session)
+        policy.record_consents(
+            actor.user_id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in policy.current_documents()
+            ),
+            uuid4(),
+        )
     with Session(pg_engine) as session, session.begin():
         binding = session.get(OnboardingBinding, actor.user_id)
         if history in {"clean", "original_revoked"}:

@@ -15,7 +15,12 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.compliance.contracts import get_kyc_snapshot
-from uvse_api.domains.compliance.kyc.contracts import KycDocumentType, KycStatus
+from uvse_api.domains.compliance.kyc.contracts import (
+    KraPinStatus,
+    KycDocumentSetType,
+    KycDocumentType,
+    KycStatus,
+)
 from uvse_api.domains.compliance.kyc.service import KycService
 from uvse_api.domains.iam.contracts import (
     Audience,
@@ -30,11 +35,21 @@ from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.service import _clock, live_session, matches_actor, resolve_token
 from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.integrations.private_storage.cipher import PrivateAssetCipher
+from uvse_api.integrations.private_storage.virus_scan import ClamdInstreamScanner
 
 router = APIRouter(
     tags=["Private KYC"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 409, 413, 422, 429, 503)},
 )
+_KYC_UPLOAD_OPENAPI = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in ("image/jpeg", "image/png", "application/pdf")
+        },
+    }
+}
 
 
 class KycDocumentView(Contract):
@@ -43,6 +58,7 @@ class KycDocumentView(Contract):
     media_type: str
     byte_length: int
     created_at: datetime
+    page_count: int | None = None
 
 
 class KycView(Contract):
@@ -50,6 +66,19 @@ class KycView(Contract):
     revision: int
     documents: list[KycDocumentView]
     organization_id: UUID | None
+    document_set_type: KycDocumentSetType | None = None
+    can_submit: bool = False
+    combined_sides_confirmed: bool = False
+    has_national_id_number: bool = False
+    has_passport_number: bool = False
+    kra_pin_status: KraPinStatus = KraPinStatus.NOT_PROVIDED
+    has_kra_pin_certificate: bool = False
+
+
+class KycReviewView(KycView):
+    national_id_number: str | None = None
+    passport_number: str | None = None
+    kra_pin: str | None = None
 
 
 class KycPendingCase(Contract):
@@ -69,9 +98,27 @@ class KycRevisionRequest(Contract):
     expected_revision: Annotated[int, Field(strict=True, ge=0)]
 
 
+class KycSubmitRequest(KycRevisionRequest):
+    document_set_type: KycDocumentSetType
+    confirm_combined_sides: bool = False
+    national_id_number: Annotated[
+        str | None, Field(default=None, max_length=32, pattern=r"^[0-9]+$")
+    ]
+    passport_number: Annotated[
+        str | None, Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9 -]*$")
+    ]
+    kra_pin: Annotated[str | None, Field(default=None, pattern=r"^[Aa][0-9]{9}[A-Za-z]$")]
+
+
 class KycReviewRequest(KycRevisionRequest):
     decision: Literal["verified", "needs_changes", "rejected"]
     reason_code: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.:-]{0,63}$")]
+
+
+class KycTaxPinReviewRequest(KycRevisionRequest):
+    decision: Literal["verified", "needs_changes"]
+    reason_code: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.:-]{0,63}$")]
+    manual_check_completed: Literal[True]
 
 
 class PersistedKycAccess:
@@ -229,6 +276,7 @@ class PersistedKycAccess:
 class KycWorkflow(Workflow):
     def kyc(self, *, private_bytes: bool = False) -> KycService:
         cipher = None
+        scanner = None
         if private_bytes:
             key = self.settings.private_asset_encryption_key
             if key is None:
@@ -237,7 +285,13 @@ class KycWorkflow(Workflow):
                 cipher = PrivateAssetCipher(key)
             except ValueError:
                 raise JourneyError("private_storage_configuration_required", 503) from None
-        return KycService(self.session, cipher, PersistedKycAccess(self))
+            socket_path = self.settings.kyc_clamd_socket_path
+            if socket_path:
+                try:
+                    scanner = ClamdInstreamScanner(socket_path=socket_path)
+                except ValueError:
+                    raise JourneyError("private_storage_configuration_required", 503) from None
+        return KycService(self.session, cipher, PersistedKycAccess(self), scanner)
 
     def kyc_actor(self, audience: Audience) -> AuthenticatedActor:
         self.hold_business_legal()
@@ -355,6 +409,7 @@ def _upload(
     body: bytes,
     *,
     onboarding: bool,
+    replace_submission: bool,
 ) -> KycView | JSONResponse:
     def run(session: Session) -> KycView | JSONResponse:
         w = KycWorkflow(session, request)
@@ -369,6 +424,7 @@ def _upload(
                 content_type=request.headers.get("content-type", ""),
                 expected_revision=expected_revision,
                 request_id=w.request_id,
+                replace_submission=replace_submission,
             )
             if onboarding:
                 w.state(audience)
@@ -379,26 +435,147 @@ def _upload(
     return execute(request, run)
 
 
-@router.put("/onboarding/{audience}/kyc/documents/{document_type}", response_model=KycView)
+@router.put(
+    "/onboarding/{audience}/kyc/documents/{document_type}",
+    response_model=KycView,
+    openapi_extra=_KYC_UPLOAD_OPENAPI,
+)
 def upload_onboarding_kyc(
     audience: Audience,
     document_type: KycDocumentType,
     request: Request,
     expected_revision: Annotated[int, Query(ge=0)],
-    body: Annotated[bytes, Body(media_type="application/octet-stream")],
+    body: Annotated[bytes, Body(media_type="application/pdf")],
+    replace_submission: bool = False,
 ) -> KycView | JSONResponse:
-    return _upload(request, audience, document_type, expected_revision, body, onboarding=True)
+    return _upload(
+        request,
+        audience,
+        document_type,
+        expected_revision,
+        body,
+        onboarding=True,
+        replace_submission=replace_submission,
+    )
 
 
-@router.put("/kyc/{audience}/documents/{document_type}", response_model=KycView)
+@router.put(
+    "/kyc/{audience}/documents/{document_type}",
+    response_model=KycView,
+    openapi_extra=_KYC_UPLOAD_OPENAPI,
+)
 def upload_business_kyc(
     audience: Audience,
     document_type: KycDocumentType,
     request: Request,
     expected_revision: Annotated[int, Query(ge=0)],
-    body: Annotated[bytes, Body(media_type="application/octet-stream")],
+    body: Annotated[bytes, Body(media_type="application/pdf")],
+    replace_submission: bool = False,
 ) -> KycView | JSONResponse:
-    return _upload(request, audience, document_type, expected_revision, body, onboarding=False)
+    return _upload(
+        request,
+        audience,
+        document_type,
+        expected_revision,
+        body,
+        onboarding=False,
+        replace_submission=replace_submission,
+    )
+
+
+def _submit(
+    request: Request,
+    audience: Audience,
+    body: KycSubmitRequest,
+    *,
+    onboarding: bool,
+) -> KycView | JSONResponse:
+    def run(session: Session) -> KycView | JSONResponse:
+        workflow = KycWorkflow(session, request)
+        actor = workflow.actor(audience, business=not onboarding)
+        workflow.budget("kyc_submit", str(actor.user_id), limit=20)
+
+        def change() -> KycView:
+            result = workflow.kyc(private_bytes=True).submit(
+                actor,
+                document_set_type=body.document_set_type.value,
+                national_id_number=body.national_id_number,
+                passport_number=body.passport_number,
+                kra_pin=body.kra_pin,
+                confirm_combined_sides=body.confirm_combined_sides,
+                expected_revision=body.expected_revision,
+                request_id=workflow.request_id,
+            )
+            if onboarding:
+                workflow.state(audience)
+            return KycView.model_validate(result)
+
+        return command(request, session, change)
+
+    return execute(request, run)
+
+
+@router.post("/onboarding/{audience}/kyc/submit", response_model=KycView)
+def submit_onboarding_kyc(
+    audience: Audience, body: KycSubmitRequest, request: Request
+) -> KycView | JSONResponse:
+    return _submit(request, audience, body, onboarding=True)
+
+
+@router.post("/kyc/{audience}/submit", response_model=KycView)
+def submit_business_kyc(
+    audience: Audience, body: KycSubmitRequest, request: Request
+) -> KycView | JSONResponse:
+    return _submit(request, audience, body, onboarding=False)
+
+
+def _remove_document(
+    request: Request,
+    audience: Audience,
+    asset_id: UUID,
+    body: KycRevisionRequest,
+    *,
+    onboarding: bool,
+) -> KycView | JSONResponse:
+    def run(session: Session) -> KycView | JSONResponse:
+        workflow = KycWorkflow(session, request)
+        actor = workflow.actor(audience, business=not onboarding)
+        workflow.budget("kyc_upload", str(actor.user_id), limit=20)
+
+        def change() -> KycView:
+            snapshot = workflow.kyc().remove(
+                actor,
+                asset_id=asset_id,
+                expected_revision=body.expected_revision,
+                request_id=workflow.request_id,
+            )
+            if onboarding:
+                workflow.state(audience)
+            return KycView.model_validate(snapshot)
+
+        return command(request, session, change)
+
+    return execute(request, run)
+
+
+@router.delete("/onboarding/{audience}/kyc/documents/{asset_id}", response_model=KycView)
+def remove_onboarding_kyc(
+    audience: Audience,
+    asset_id: UUID,
+    body: KycRevisionRequest,
+    request: Request,
+) -> KycView | JSONResponse:
+    return _remove_document(request, audience, asset_id, body, onboarding=True)
+
+
+@router.delete("/kyc/{audience}/documents/{asset_id}", response_model=KycView)
+def remove_business_kyc(
+    audience: Audience,
+    asset_id: UUID,
+    body: KycRevisionRequest,
+    request: Request,
+) -> KycView | JSONResponse:
+    return _remove_document(request, audience, asset_id, body, onboarding=False)
 
 
 @router.get("/kyc/{audience}/documents/{asset_id}", response_class=Response)
@@ -436,7 +613,7 @@ def download_kyc(audience: Audience, asset_id: UUID, request: Request) -> Respon
                     "Cache-Control": "no-store",
                     "Pragma": "no-cache",
                     "X-Content-Type-Options": "nosniff",
-                    "Content-Disposition": f'attachment; filename="{asset_id}.{"png" if document.media_type == "image/png" else "jpg"}"',
+                    "Content-Disposition": f'attachment; filename="{asset_id}.{"png" if document.media_type == "image/png" else "pdf" if document.media_type == "application/pdf" else "jpg"}"',
                 },
             )
 
@@ -445,13 +622,13 @@ def download_kyc(audience: Audience, asset_id: UUID, request: Request) -> Respon
     return execute(request, run)
 
 
-@router.get("/admin/kyc/{subject_id}", response_model=KycView)
-def admin_read_kyc(subject_id: UUID, request: Request) -> KycView | JSONResponse:
-    def run(session: Session) -> KycView | JSONResponse:
+@router.get("/admin/kyc/{subject_id}", response_model=KycReviewView)
+def admin_read_kyc(subject_id: UUID, request: Request) -> KycReviewView | JSONResponse:
+    def run(session: Session) -> KycReviewView | JSONResponse:
         w = KycWorkflow(session, request)
         a = w.actor(Audience.ADMIN, business=True)
 
-        def read() -> KycView:
+        def read() -> KycReviewView:
             hint = get_kyc_snapshot(session, subject_id)
             access = PersistedKycAccess(w)
             if not access.authorize_access(
@@ -463,9 +640,44 @@ def admin_read_kyc(subject_id: UUID, request: Request) -> KycView | JSONResponse
                 a, subject_id=subject_id, organization_id=snapshot.organization_id, review=True
             ):
                 raise PermissionError("kyc_access_denied")
-            return KycView.model_validate(snapshot)
+            sensitive = w.kyc(private_bytes=True).reviewer_sensitive_details(
+                a, subject_id=subject_id, request_id=w.request_id
+            )
+            return KycReviewView(
+                **KycView.model_validate(snapshot).model_dump(),
+                national_id_number=sensitive.national_id_number,
+                passport_number=sensitive.passport_number,
+                kra_pin=sensitive.kra_pin,
+            )
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post("/admin/kyc/{subject_id}/kra-pin-review", response_model=KycView)
+def review_kyc_kra_pin(
+    subject_id: UUID, body: KycTaxPinReviewRequest, request: Request
+) -> KycView | JSONResponse:
+    def run(session: Session) -> KycView | JSONResponse:
+        workflow = KycWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("kyc_review", str(actor.user_id), limit=60)
+        return command(
+            request,
+            session,
+            lambda: KycView.model_validate(
+                workflow.kyc().review_tax_pin(
+                    actor,
+                    subject_id=subject_id,
+                    decision=body.decision,
+                    expected_revision=body.expected_revision,
+                    reason_code=body.reason_code,
+                    manual_check_completed=body.manual_check_completed,
+                    request_id=workflow.request_id,
+                )
+            ),
+        )
 
     return execute(request, run)
 

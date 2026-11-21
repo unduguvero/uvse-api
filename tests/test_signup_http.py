@@ -973,8 +973,21 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     assert uploaded.status_code == 200, uploaded.text
     result = uploaded.json()
     asset_id = result["documents"][0]["id"]
-    assert result["status"] == "pending_verification" and result["revision"] == 2
+    assert result["status"] == "not_submitted" and result["revision"] == 2
     assert "ciphertext" not in uploaded.text and "url" not in uploaded.text
+    submitted = setup.client.post(
+        base + "/kyc/submit",
+        headers=headers,
+        json={
+            "document_set_type": "passport",
+            "passport_number": "X1234567",
+            "expected_revision": 2,
+            "confirm_combined_sides": False,
+        },
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "pending_verification"
+    assert submitted.json()["revision"] == 3
     queue = setup.client.get(
         "/api/v1/admin/kyc/pending",
         params={"organization_id": str(setup.cbo_id), "limit": 20},
@@ -986,7 +999,7 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     assert cases[0]["subject_id"] == registered["user_id"]
     assert cases[0]["organization_id"] == str(setup.cbo_id)
     assert cases[0]["status"] == "pending_verification"
-    assert cases[0]["revision"] == 2 and cases[0]["document_count"] == 1
+    assert cases[0]["revision"] == 3 and cases[0]["document_count"] == 1
     assert datetime.fromisoformat(cases[0]["updated_at"]).tzinfo is not None
     assert set(cases[0]) == {
         "subject_id",
@@ -1009,7 +1022,7 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     reviewed = setup.client.post(
         "/api/v1/admin/kyc/" + registered["user_id"] + "/review",
         headers=setup.admin_headers,
-        json={"decision": "verified", "expected_revision": 2, "reason_code": "documents_match"},
+        json={"decision": "verified", "expected_revision": 3, "reason_code": "documents_match"},
     )
     assert reviewed.status_code == 200, reviewed.text
     emptied_queue = setup.client.get(
@@ -1025,6 +1038,130 @@ def test_optional_private_kyc_http_owner_review_and_revision(
     with Session(pg_engine) as session:
         identity = session.get(Identity, UUID(registered["user_id"]))
         assert identity and identity.status == "pending"
+
+
+def test_national_id_and_optional_kra_pin_require_private_review(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    _, proof = invite(setup, pg_engine)
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, "client"),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    registered = registered.json()
+    headers = {"Authorization": f"Bearer {registered['access_token']}"}
+    base = "/api/v1/onboarding/client/kyc"
+    image = BytesIO()
+    Image.new("RGB", (10, 10), "green").save(image, format="PNG")
+    for revision, document_type in enumerate(
+        ("national_id_front", "national_id_back", "kra_pin_certificate")
+    ):
+        uploaded = setup.client.put(
+            f"{base}/documents/{document_type}?expected_revision={revision}",
+            headers={**headers, "Content-Type": "image/png"},
+            content=image.getvalue(),
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        assert uploaded.json()["status"] == "not_submitted"
+
+    submitted = setup.client.post(
+        base + "/submit",
+        headers=headers,
+        json={
+            "document_set_type": "national_id",
+            "expected_revision": 3,
+            "national_id_number": "12345678",
+            "kra_pin": "A123456789B",
+            "confirm_combined_sides": False,
+        },
+    )
+    assert submitted.status_code == 200, submitted.text
+    result = submitted.json()
+    subject_id = registered["user_id"]
+    assert result["status"] == "pending_verification" and result["revision"] == 4
+    assert result["document_set_type"] == "national_id"
+    assert result["has_national_id_number"] is True
+    assert result["kra_pin_status"] == "pending_verification"
+    assert result["has_kra_pin_certificate"] is True
+    assert "12345678" not in submitted.text and "A123456789B" not in submitted.text
+
+    reviewer_view = setup.client.get("/api/v1/admin/kyc/" + subject_id, headers=setup.admin_headers)
+    assert reviewer_view.status_code == 200, reviewer_view.text
+    assert "no-store" in reviewer_view.headers.get("cache-control", "")
+    assert reviewer_view.json()["national_id_number"] == "12345678"
+    assert reviewer_view.json()["kra_pin"] == "A123456789B"
+
+    rejected_pin = setup.client.post(
+        f"/api/v1/admin/kyc/{subject_id}/kra-pin-review",
+        headers=setup.admin_headers,
+        json={
+            "decision": "needs_changes",
+            "expected_revision": 4,
+            "reason_code": "kra_certificate_mismatch",
+            "manual_check_completed": True,
+        },
+    )
+    assert rejected_pin.status_code == 200, rejected_pin.text
+    assert rejected_pin.json()["status"] == "needs_changes"
+    assert rejected_pin.json()["kra_pin_status"] == "needs_changes"
+    replacement = setup.client.put(
+        f"{base}/documents/kra_pin_certificate?expected_revision=5",
+        headers={**headers, "Content-Type": "image/png"},
+        content=image.getvalue(),
+    )
+    assert replacement.status_code == 200, replacement.text
+    assert replacement.json()["status"] == "not_submitted"
+    assert replacement.json()["kra_pin_status"] == "not_provided"
+    resubmitted = setup.client.post(
+        base + "/submit",
+        headers=headers,
+        json={
+            "document_set_type": "national_id",
+            "expected_revision": 6,
+            "national_id_number": "12345678",
+            "kra_pin": "A123456789B",
+            "confirm_combined_sides": False,
+        },
+    )
+    assert resubmitted.status_code == 200, resubmitted.text
+    assert resubmitted.json()["status"] == "pending_verification"
+    assert resubmitted.json()["revision"] == 7
+
+    approved_pin = setup.client.post(
+        f"/api/v1/admin/kyc/{subject_id}/kra-pin-review",
+        headers=setup.admin_headers,
+        json={
+            "decision": "verified",
+            "expected_revision": 7,
+            "reason_code": "kra_pin_checker_active",
+            "manual_check_completed": True,
+        },
+    )
+    assert approved_pin.status_code == 200, approved_pin.text
+    assert approved_pin.json()["kra_pin_status"] == "verified"
+    assert approved_pin.json()["revision"] == 8
+    approved_kyc = setup.client.post(
+        f"/api/v1/admin/kyc/{subject_id}/review",
+        headers=setup.admin_headers,
+        json={
+            "decision": "verified",
+            "expected_revision": 8,
+            "reason_code": "identity_documents_match",
+        },
+    )
+    assert approved_kyc.status_code == 200, approved_kyc.text
+    assert approved_kyc.json()["status"] == "verified"
+    with Session(pg_engine) as session:
+        audit_details = json.dumps(
+            [record.details for record in session.scalars(select(AuditRecord))]
+        )
+        assert "12345678" not in audit_details and "A123456789B" not in audit_details
 
 
 def ready_for_completion(
@@ -1389,6 +1526,17 @@ def kyc_http_subject(setup: Setup, pg_engine: Engine) -> tuple[str, str]:
         content=image.getvalue(),
     )
     assert uploaded.status_code == 200, uploaded.text
+    submitted = setup.client.post(
+        "/api/v1/onboarding/client/kyc/submit",
+        headers=headers,
+        json={
+            "document_set_type": "passport",
+            "passport_number": "X1234567",
+            "expected_revision": uploaded.json()["revision"],
+            "confirm_combined_sides": False,
+        },
+    )
+    assert submitted.status_code == 200, submitted.text
     return user_id, uploaded.json()["documents"][0]["id"]
 
 
@@ -1536,7 +1684,7 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
         denied = setup.client.post(
             "/api/v1/admin/kyc/" + subject_id + "/review",
             headers=actor,
-            json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+            json={"expected_revision": 2, "decision": "verified", "reason_code": "documents_match"},
         )
         assert denied.status_code == 403, denied.text
     allowed, assignment_id = kyc_reviewer(
@@ -1556,7 +1704,7 @@ def test_actual_kyc_http_denies_other_member_group_leader_and_other_foundation(
     reviewed = setup.client.post(
         "/api/v1/admin/kyc/" + subject_id + "/review",
         headers=allowed,
-        json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+        json={"expected_revision": 2, "decision": "verified", "reason_code": "documents_match"},
     )
     assert reviewed.status_code == 200, reviewed.text
     with Session(pg_engine) as session, session.begin():
@@ -4770,7 +4918,7 @@ def test_actual_reviewer_session_expiry_after_private_case_wait_denies_without_r
             setup.client.post,
             "/api/v1/admin/kyc/" + subject_id + "/review",
             headers=actor,
-            json={"expected_revision": 1, "decision": "verified", "reason_code": "documents_match"},
+            json={"expected_revision": 2, "decision": "verified", "reason_code": "documents_match"},
         )
         try:
             waited = False

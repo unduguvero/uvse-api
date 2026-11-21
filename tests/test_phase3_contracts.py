@@ -62,6 +62,18 @@ def test_finance_contract_exports_audience_scoped_minor_unit_reads() -> None:
         assert wallet[field]["type"] == "string"
 
 
+def test_private_kyc_upload_contract_documents_supported_file_media_types() -> None:
+    with TestClient(create_app()) as client:
+        schema = client.get("/openapi.json").json()
+    for path in (
+        "/api/v1/onboarding/{audience}/kyc/documents/{document_type}",
+        "/api/v1/kyc/{audience}/documents/{document_type}",
+    ):
+        content = schema["paths"][path]["put"]["requestBody"]["content"]
+        assert {"image/jpeg", "image/png", "application/pdf"} <= content.keys()
+        assert "application/octet-stream" not in content
+
+
 def test_registration_validation_never_echoes_password_or_proof() -> None:
     password = "private-unvalidated-password"
     proof = "private-unvalidated-proof"

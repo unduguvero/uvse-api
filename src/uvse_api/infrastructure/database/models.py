@@ -1,7 +1,7 @@
 """Explicit model registration for migrations; no connection or table creation."""
 
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview
+from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview, KycTaxPinReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -71,7 +71,7 @@ from uvse_api.domains.iam.persons.models import (
     IdentityPersonEvent,
     VerifiedPerson,
 )
-from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.profiles.models import Profile, ProfileAvatar
 from uvse_api.domains.iam.recovery.models import (
     FactorRecoveryCase,
     FactorRecoveryEnrollment,
@@ -112,12 +112,14 @@ __all__ = [
     "KycAsset",
     "KycCase",
     "KycReview",
+    "KycTaxPinReview",
     "FactorRecoveryCase",
     "FactorRecoveryEnrollment",
     "FactorRecoveryEvidence",
     "FactorRecoveryReview",
     "ContributionExtensionRequest",
     "Profile",
+    "ProfileAvatar",
     "OnboardingProgress",
     "VerifiedPerson",
     "IdentityPersonBinding",

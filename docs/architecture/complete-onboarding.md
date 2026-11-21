@@ -123,18 +123,44 @@ completion-recovery route is separate and is not a returning-user login endpoint
 
 ## Private KYC and notifications
 
-Only JPEG/PNG images are supported: raw/canonical size ≤4 MiB, ≤16 million pixels,
-validated decoding and metadata-stripping re-encoding. Assets are AES-GCM encrypted
-in PostgreSQL BYTEA with owner/asset/type-bound authenticated data. Replacement
-erases the previous ciphertext while retaining safe historical metadata. Up to
-three active document types and 50 historical assets are allowed. No PDF/SVG or
-public asset URL is accepted. Requests are bounded before parsing (64 KiB JSON,
-4 MiB on explicit image-upload routes), including chunked/misleading-length bodies.
+KYC stays optional and informational: it never grants authority or blocks
+onboarding activation. A submitted identity set requires a typed National ID
+number with National ID evidence, or a passport number with passport evidence.
+The accepted document sets are two labeled National ID images (front/back), one
+two-page National ID PDF with explicit user confirmation, two side-labeled
+one-page National ID PDFs, or one passport identity-page image/PDF. The
+individual's KRA PIN and certificate are optional as a pair for either identity
+route; neither is accepted, a partial pair is rejected, and a supplied PIN is
+normalized and checked against the individual format before submission. No KRA
+registry request is made by the API.
+
+JPEG/PNG files are limited to 4 MiB and 16 million decoded pixels, decoded and
+re-encoded with metadata removed. PDFs are limited to 10 MiB and 10 pages; strict
+parsing rejects encrypted files and active/interactive content, and the configured
+malware scanner must accept the source before persistence. Accepted PDFs are
+retained byte-for-byte after validation and scanning to preserve evidence; they
+are not rewritten or described as sanitized. All identity numbers and active
+document bytes are encrypted at rest in PostgreSQL with subject/resource-bound
+authenticated context. Replacing/removing evidence clears the superseded
+ciphertext and increments the case revision while retaining safe historical
+metadata. Up to three active document assets and 50 historical assets are
+allowed. There are no public asset URLs or Sanity dataset asset copies.
+
+The ASGI body guard limits KYC request bodies to 10 MiB and retains at most four
+buffered private uploads per API worker while the endpoint processes them. This
+four-request cap is process-local, not cluster-wide. Capacity planning must
+budget at least 40 MiB of raw KYC payload per worker at the maximum request size,
+plus body-join, multipart, scanner and decoder copies, multiplied by the worker
+count. Chunked bodies and misleading content lengths are bounded before parsing.
 
 Every private read checks the actual owner or current scoped `kyc.review`
 permission; Group Leader has no KYC review permission. Reviewers cannot review
 themselves. Download responses are audited and use no-store/nosniff/attachment
-headers. Review writes cannot activate, suspend or grant privileges.
+headers. Review writes cannot activate, suspend or grant privileges. Authorized
+reviewers can read identity numbers only after current scope checks and an
+audited sensitive-field access. A separate KRA review action requires the
+reviewer to attest that the official KRA PIN Checker and the supplied certificate
+were manually checked; its recorded source is fixed as `kra_pin_checker`.
 
 Security changes and completion enqueue encrypted-recipient, allowlisted email
 resources and reference-only audit/outbox events in their command transaction.

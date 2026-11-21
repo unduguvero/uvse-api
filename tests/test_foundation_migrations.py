@@ -1,5 +1,6 @@
 """Exercise real owned migrations, immutable audit and PostgreSQL constraints."""
 
+import hashlib
 import re
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -65,6 +66,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_resend_webhook_event",
         "uvse_rate_limit_bucket",
         "uvse_profile",
+        "uvse_profile_avatar",
         "uvse_onboarding_progress",
         "uvse_onboarding_binding",
         "uvse_onboarding_completion",
@@ -81,6 +83,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_kyc_case",
         "uvse_kyc_asset",
         "uvse_kyc_review",
+        "uvse_kyc_tax_pin_review",
         "uvse_notification_inbox",
         "uvse_finance_account",
         "uvse_finance_journal_batch",
@@ -132,6 +135,74 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_sanity_provenance_upgrade_backfills_legacy_documents_without_losing_immutability(
+    pg_engine: Engine,
+) -> None:
+    document_id = uuid4()
+    operator_id = uuid4()
+    request_id = uuid4()
+    published_at = datetime(2026, 11, 19, 10, 30, tzinfo=UTC)
+    content = "Previously published privacy notice."
+    content_hash = hashlib.sha256(content.encode()).hexdigest()
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0046_identity_wallet_identifiers")
+        connection.execute(
+            text(
+                "INSERT INTO uvse_legal_document "
+                "(id, document_type, version, content_hash, title, content, published_at, "
+                "operator_id, reason_code, request_id) VALUES "
+                "(:id, 'privacy_policy', 'legacy-v1', :content_hash, 'Privacy Notice', "
+                ":content, :published_at, :operator_id, 'legacy_test', :request_id)"
+            ),
+            {
+                "id": document_id,
+                "content_hash": content_hash,
+                "content": content,
+                "published_at": published_at,
+                "operator_id": operator_id,
+                "request_id": request_id,
+            },
+        )
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+        command.check(config)
+        migrated = connection.execute(
+            text(
+                "SELECT content, content_hash, published_at, effective_at, operator_id, request_id "
+                "FROM uvse_legal_document WHERE id = :id"
+            ),
+            {"id": document_id},
+        ).one()
+        assert migrated == (
+            content,
+            content_hash,
+            published_at,
+            published_at,
+            operator_id,
+            request_id,
+        )
+        assert connection.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = "
+                "'uvse_legal_document_immutable' AND NOT tgisinternal)"
+            )
+        )
+
+    with pytest.raises(DBAPIError):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text("UPDATE uvse_legal_document SET content = 'Changed' WHERE id = :id"),
+                {"id": document_id},
+            )
 
 
 @pytest.mark.postgres
@@ -544,6 +615,7 @@ def test_upgrade_from_foundation_preserves_existing_evidence_and_replays(pg_engi
             },
         )
         command.upgrade(config, "head")
+
         command.check(config)
         assert (
             connection.scalar(
@@ -560,6 +632,38 @@ def test_upgrade_from_foundation_preserves_existing_evidence_and_replays(pg_engi
         assert connection.scalar(
             text("SELECT response FROM uvse_idempotency_record WHERE id=:id"), {"id": replay_id}
         ) == {"state": "preserved"}
+
+
+@pytest.mark.postgres
+def test_kyc_migration_downgrade_refuses_to_discard_passport_number(pg_engine: Engine) -> None:
+    user_id = uuid4()
+    now = datetime.now(UTC)
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity (id,email,status,security_version,created_at) "
+                "VALUES (:id,'passport-downgrade@example.com','pending',1,:now)"
+            ),
+            {"id": user_id, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_kyc_case "
+                "(user_id,state,revision,passport_ciphertext,updated_at) "
+                "VALUES (:id,'pending_verification',1,:ciphertext,:now)"
+            ),
+            {"id": user_id, "ciphertext": b"p" * 29, "now": now},
+        )
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(
+            DBAPIError, match="KYC document and tax review evidence cannot be discarded"
+        ):
+            command.downgrade(config, "0048_private_profile_avatars")
+
+    assert "passport_ciphertext" in {
+        column["name"] for column in inspect(pg_engine).get_columns("uvse_kyc_case")
+    }
 
 
 @pytest.mark.postgres

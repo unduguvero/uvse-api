@@ -2,6 +2,7 @@
 
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -39,3 +40,14 @@ class ProfileSnapshot:
     last_name: str
     phone: str
     revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileAvatarDescriptor:
+    id: UUID
+    version: int
+    media_type: str
+    byte_length: int
+    width: int
+    height: int
+    updated_at: datetime

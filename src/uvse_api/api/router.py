@@ -18,6 +18,7 @@ from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
 from uvse_api.api.journeys.payment_callbacks import router as payment_callbacks_router
+from uvse_api.api.journeys.profile_avatars import router as profile_avatars_router
 from uvse_api.api.journeys.resend_webhook import router as resend_webhook_router
 from uvse_api.api.journeys.router import router as journeys_router
 from uvse_api.api.journeys.security import router as security_router
@@ -50,5 +51,6 @@ api_router.include_router(community_router)
 api_router.include_router(audit_router)
 api_router.include_router(notifications_router)
 api_router.include_router(payment_callbacks_router)
+api_router.include_router(profile_avatars_router)
 api_router.include_router(resend_webhook_router)
 register_domain_routers(api_router)

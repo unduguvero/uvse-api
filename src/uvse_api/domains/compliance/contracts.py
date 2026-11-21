@@ -24,7 +24,21 @@ class PublishedLegalDocument:
     content_hash: str
     title: str
     content: str
+    effective_at: datetime
     published_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LegalSourceProvenance:
+    project_id: str
+    dataset: str
+    document_id: str
+    revision: str
+    portable_text_hash: str
+    reviewer_id: str
+    approval_reason: str
+    approved_at: datetime
+    renderer_version: str
 
 
 @dataclass(frozen=True, slots=True)

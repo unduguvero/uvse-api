@@ -35,6 +35,7 @@ from uvse_api.api.journeys.contracts import (
     OnboardingStateResponse,
     PasswordResetConfirmRequest,
     PasswordResetStartRequest,
+    ProfileAvatarView,
     ProfileView,
     ProfileWriteRequest,
     RegisterRequest,
@@ -70,6 +71,7 @@ from uvse_api.domains.iam.onboarding.binding import (
 )
 from uvse_api.domains.iam.onboarding.service import read_onboarding_state
 from uvse_api.domains.iam.policies.service import PersistedAuthorizationBackend
+from uvse_api.domains.iam.profiles.avatar_service import profile_avatar_descriptor
 from uvse_api.domains.iam.profiles.service import read_profile, save_profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.service import (
@@ -468,6 +470,7 @@ class Workflow:
         identity = self.session.get(Identity, user_id, populate_existing=True)
         if profile is None or identity is None:
             return None
+        avatar = profile_avatar_descriptor(self.session, user_id=user_id)
         return ProfileView(
             first_name=profile.first_name,
             middle_name=profile.middle_name,
@@ -478,6 +481,7 @@ class Workflow:
             email_verified=identity.email_verified_at is not None
             and identity.email_verified_at <= _clock(self.session),
             username=identity.username,
+            avatar=ProfileAvatarView.model_validate(avatar) if avatar is not None else None,
         )
 
     def get_profile(self, audience: Audience) -> ProfileView | None:

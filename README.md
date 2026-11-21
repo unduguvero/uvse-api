@@ -17,6 +17,13 @@ fresh-TOTP workspace switching that replaces the scoped session atomically. Fina
 Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
 for exact contracts, recovery, key-retention limits and persistence ownership.
 
+KYC submissions require a typed National ID or passport number with matching
+private image/PDF evidence. KRA PIN and certificate are optional together for
+either identity route; partial pairs are rejected, and an authorized reviewer
+must manually check a supplied pair in the official KRA PIN Checker. The API
+does not call KRA. KYC remains optional and non-blocking for activation; see the
+[current private-evidence contract](docs/architecture/complete-onboarding.md#private-kyc-and-notifications).
+
 Phase 5's [internal login-proof foundation](docs/architecture/login-proof-foundation.md)
 adds persisted password/TOTP challenges with rotated, one-use proof consumption.
 The [returning-login composition](docs/architecture/returning-login.md) now adds

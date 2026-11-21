@@ -45,6 +45,30 @@ class LegalDocument(Base):
         ),
         CheckConstraint("content_hash ~ '^[0-9a-f]{64}$'", name="content_hash"),
         CheckConstraint("length(reason_code) BETWEEN 1 AND 64", name="reason_code"),
+        CheckConstraint("effective_at <= published_at", name="effective_at"),
+        CheckConstraint(
+            "(source_system IS NULL AND source_project_id IS NULL AND source_dataset IS NULL "
+            "AND source_document_id IS NULL AND source_revision IS NULL "
+            "AND source_content_hash IS NULL AND source_reviewer_id IS NULL "
+            "AND source_approval_reason IS NULL AND source_approved_at IS NULL "
+            "AND source_renderer_version IS NULL) OR "
+            "(source_system = 'sanity' AND source_project_id IS NOT NULL "
+            "AND source_dataset IS NOT NULL AND source_document_id IS NOT NULL "
+            "AND source_revision IS NOT NULL AND source_content_hash IS NOT NULL "
+            "AND source_reviewer_id IS NOT NULL AND source_approval_reason IS NOT NULL "
+            "AND source_approved_at IS NOT NULL AND source_renderer_version IS NOT NULL "
+            "AND source_document_id NOT LIKE 'drafts.%' "
+            "AND source_document_id NOT LIKE 'versions.%' "
+            "AND source_content_hash ~ '^sha256:[0-9a-f]{64}$' "
+            "AND source_renderer_version = 'uvse-legal-markdown-v1')",
+            name="source_provenance",
+        ),
+        UniqueConstraint(
+            "source_project_id",
+            "source_dataset",
+            "source_document_id",
+            name="uq_legal_document_sanity_source",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -53,12 +77,23 @@ class LegalDocument(Base):
     content_hash: Mapped[str] = mapped_column(String(64))
     title: Mapped[str] = mapped_column(String(200))
     content: Mapped[str] = mapped_column(Text)
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     published_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
     operator_id: Mapped[UUID]
     reason_code: Mapped[str] = mapped_column(String(64))
     request_id: Mapped[UUID]
+    source_system: Mapped[str | None] = mapped_column(String(16))
+    source_project_id: Mapped[str | None] = mapped_column(String(64))
+    source_dataset: Mapped[str | None] = mapped_column(String(64))
+    source_document_id: Mapped[str | None] = mapped_column(String(128))
+    source_revision: Mapped[str | None] = mapped_column(String(128))
+    source_content_hash: Mapped[str | None] = mapped_column(String(71))
+    source_reviewer_id: Mapped[str | None] = mapped_column(String(200))
+    source_approval_reason: Mapped[str | None] = mapped_column(String(500))
+    source_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_renderer_version: Mapped[str | None] = mapped_column(String(64))
 
 
 class CurrentLegal(Base):

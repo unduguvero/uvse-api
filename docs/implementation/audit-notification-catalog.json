@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 85,
-  "literal_call_site_count": 99,
+  "literal_action_count": 87,
+  "literal_call_site_count": 101,
   "dynamic_call_site_count": 32,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -35,7 +35,7 @@
         {
           "source": "src/uvse_api/api/journeys/kyc.py",
           "function": "download",
-          "line": 419,
+          "line": 596,
           "actor_type": "'user'",
           "actor_id": "a.user_id",
           "resource_type": "'kyc_asset'",
@@ -1244,7 +1244,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-        "line": 2704,
+          "line": 2704,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1493,7 +1493,7 @@
         {
           "source": "src/uvse_api/domains/compliance/service.py",
           "function": "record_consents",
-          "line": 263,
+          "line": 331,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'consent_evidence'",
@@ -1511,7 +1511,7 @@
         {
           "source": "src/uvse_api/domains/compliance/service.py",
           "function": "publish_document",
-          "line": 156,
+          "line": 186,
           "actor_type": "'operator'",
           "actor_id": "operator_id",
           "resource_type": "'legal_document'",
@@ -1598,6 +1598,46 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "profile.avatar_deleted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/profiles/avatar_service.py",
+          "function": "delete_profile_avatar",
+          "line": 340,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'profile_avatar'",
+          "resource_id": "resource_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_profile_avatars.py::test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id"
+      ],
+      "recipient_channel_policy": "Profile owner only; immutable audit and outbox writes share the avatar command transaction. No notification or personal data is included."
+    },
+    {
+      "action": "profile.avatar_saved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/iam/profiles/avatar_service.py",
+          "function": "save_profile_avatar",
+          "line": 205,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'profile_avatar'",
+          "resource_id": "asset_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_profile_avatars.py::test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id"
+      ],
+      "recipient_channel_policy": "Profile owner only; immutable audit and outbox writes share the avatar command transaction. No notification or personal data is included."
     },
     {
       "action": "profile.saved",
@@ -1992,7 +2032,7 @@
     {
       "source": "src/uvse_api/domains/compliance/kyc/service.py",
       "function": "_record",
-      "line": 205,
+      "line": 308,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",

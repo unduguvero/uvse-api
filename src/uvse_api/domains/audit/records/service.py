@@ -10,7 +10,25 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.safe_data import identifier
 
-_DETAIL_KEYS = {"state", "previous_state", "reason_code", "version", "count", "audience", "purpose"}
+_DETAIL_KEYS = {
+    "state",
+    "previous_state",
+    "reason_code",
+    "version",
+    "count",
+    "audience",
+    "purpose",
+    "source_system",
+    "source_project_hash",
+    "source_dataset_hash",
+    "source_document_hash",
+    "source_revision_hash",
+    "source_content_hash",
+    "source_reviewer_hash",
+    "source_approval_reason_hash",
+    "source_renderer_version",
+    "document_type",
+}
 
 
 def append_audit(

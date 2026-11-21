@@ -35,6 +35,7 @@ class LegalDocumentView(Contract):
     content_hash: str
     title: str
     content: str
+    effective_at: datetime
     published_at: datetime
 
 
@@ -245,6 +246,16 @@ class ProfileWriteRequest(ProfileValues):
     expected_revision: Annotated[int, Field(strict=True, ge=0)]
 
 
+class ProfileAvatarView(Contract):
+    id: UUID
+    version: int
+    media_type: Literal["image/jpeg", "image/png"]
+    byte_length: int
+    width: int
+    height: int
+    updated_at: datetime
+
+
 class ProfileView(Contract):
     first_name: str
     middle_name: str | None
@@ -254,3 +265,4 @@ class ProfileView(Contract):
     email: str
     email_verified: bool
     username: str | None = None
+    avatar: ProfileAvatarView | None = None
