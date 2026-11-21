@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contracts import organization_wallets_clear_for_archive
 from uvse_api.domains.iam.contracts import (
     Audience,
     AuthenticatedActor,
@@ -544,6 +545,8 @@ def archive_organization(
     ids = _descendant_ids(session, organization_id)
     now = _clock(session)
     blockers: list[str] = []
+    if not organization_wallets_clear_for_archive(session, organization_ids=ids):
+        blockers.append("outstanding_wallet_balance")
     if (
         session.scalar(
             select(Organization.id)

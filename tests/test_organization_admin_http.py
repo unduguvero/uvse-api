@@ -1,6 +1,7 @@
 """Scoped organization changes preserve lifecycle and audit invariants."""
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -8,8 +9,13 @@ from test_signup_http import Setup
 from test_signup_http import setup as setup
 
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.models import AdminAssignment, Organization
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
 def test_admin_updates_organization_with_revision_and_idempotency(setup: Setup, pg_engine) -> None:
@@ -111,6 +117,100 @@ def test_archive_is_blocked_by_an_unexpired_pending_invitation(setup: Setup) -> 
     )
     assert response.status_code == 409
     assert response.json()["error"]["blockers"] == ["pending_invitations"]
+
+
+def test_archive_is_blocked_while_an_organization_wallet_has_funds(setup: Setup, pg_engine) -> None:
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert scope is not None
+        wallet = ensure_organization_wallet(session, scope=scope)
+        cash_account_id = ensure_account(
+            session,
+            code=f"test:organization-archive-cash:{scope.organization_id}",
+            name="Organization archive test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.organization_wallet_funded",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            scope_id=scope.organization_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.organization_archive_funding",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(account_id=cash_account_id, direction="debit", amount_minor=7_500),
+                JournalLine(
+                    account_id=wallet.ledger_account_id,
+                    direction="credit",
+                    amount_minor=7_500,
+                ),
+            ),
+        )
+
+    response = setup.client.post(
+        f"/api/v1/admin/organizations/{setup.group_id}/archive",
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-wallet-funds"},
+        json={"expected_version": 1},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "organization_archive_blocked"
+    assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
+    with Session(pg_engine) as session:
+        group = session.get(Organization, setup.group_id)
+        assert group is not None and group.state == "active" and group.version == 1
+
+
+def test_archive_allows_an_organization_with_a_zero_balance_wallet(setup: Setup, pg_engine) -> None:
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert scope is not None
+        wallet = ensure_organization_wallet(session, scope=scope)
+        balance = session.get(FinanceWalletBalance, wallet.id)
+        assert balance is not None and balance.posted_minor == 0 and balance.held_minor == 0
+
+    response = setup.client.post(
+        f"/api/v1/admin/organizations/{setup.group_id}/archive",
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-zero-wallet"},
+        json={"expected_version": 1},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "inactive" and response.json()["version"] == 2
+
+
+def test_archive_fails_closed_when_an_organization_wallet_balance_is_missing(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert scope is not None
+        wallet = ensure_organization_wallet(session, scope=scope)
+        balance = session.get(FinanceWalletBalance, wallet.id)
+        assert balance is not None
+        session.delete(balance)
+
+    response = setup.client.post(
+        f"/api/v1/admin/organizations/{setup.group_id}/archive",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": "organization-archive-missing-wallet-balance",
+        },
+        json={"expected_version": 1},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "organization_archive_blocked"
+    assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
 
 
 def test_scoped_staff_listing_and_versioned_revocation(setup: Setup, pg_engine) -> None:

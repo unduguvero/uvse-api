@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -41,6 +41,28 @@ def ensure_organization_wallet(session: Session, *, scope: OrganizationScope) ->
         organization_kind=scope.kind.value,
         purpose="general",
     )
+
+
+def organization_wallets_clear_for_archive(
+    session: Session, *, organization_ids: tuple[UUID, ...] | list[UUID]
+) -> bool:
+    """Fail closed when an organization wallet has funds or lacks its projection."""
+    if not organization_ids:
+        return True
+    outstanding = session.scalar(
+        select(FinanceWallet.id)
+        .outerjoin(FinanceWalletBalance, FinanceWalletBalance.wallet_id == FinanceWallet.id)
+        .where(
+            FinanceWallet.organization_id.in_(organization_ids),
+            or_(
+                FinanceWalletBalance.wallet_id.is_(None),
+                FinanceWalletBalance.posted_minor > 0,
+                FinanceWalletBalance.held_minor > 0,
+            ),
+        )
+        .limit(1)
+    )
+    return outstanding is None
 
 
 def _ensure_wallet(
