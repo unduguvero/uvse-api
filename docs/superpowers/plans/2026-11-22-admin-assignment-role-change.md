@@ -57,4 +57,4 @@
 - [x] Update the Undugu Vero code-review graph after API source changes; inspect the affected flows/test context and source directly.
 - [x] Run required API checks against the guarded disposable PostgreSQL database; never run pytest against the reusable E2E database. The warning-strict full suite passed 984 tests with zero skips, and all static checks passed.
 - [x] Finish non-mutating Android QA. A one-ABI x86_64 Admin debug APK was built and installed; the Foundation Admin fixture opened the Staff list, selected a destination in the role/workspace BottomSheet, and cancelled without submitting. No Samsung is currently connected.
-- [ ] Commit and push the API and mobile changes separately; verify both local and remote `main` refs match.
+- [x] Commit and push API (`36946de`) and mobile (`5ea6b90`) separately; verified each repository has only the `main` worktree and branch, and local `main` matches the sole remote `origin/main`.
