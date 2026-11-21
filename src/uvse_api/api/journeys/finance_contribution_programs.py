@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Annotated, Literal, Self, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, field_validator, model_validator
 from sqlalchemy import and_, func, or_, select
@@ -160,6 +160,60 @@ class ParticipationView(Contract):
 
 class ParticipationPage(Contract):
     items: list[ParticipationView]
+
+
+class ContributionCycleSummary(Contract):
+    cycle_id: UUID
+    cycle_number: int
+    cycle_state: str
+    target_minor: str
+    collected_minor: str
+    due_at: datetime
+    ended_at: datetime | None = None
+
+
+class ContributionCycleParticipantStatement(Contract):
+    membership_id: UUID | None = None
+    cycle_participation_state: str | None = None
+    assigned_minor: str | None = None
+    paid_minor: str
+    refunded_minor: str
+    remaining_minor: str | None = None
+    is_overdue: bool
+
+
+class ContributionClientCycleStatement(Contract):
+    cycle: ContributionCycleSummary
+    participant: ContributionCycleParticipantStatement
+
+
+class ContributionAdminCycleStatement(Contract):
+    cycle: ContributionCycleSummary
+    participants: list[ContributionCycleParticipantStatement]
+    participants_has_more: bool
+    next_before_participation_id: UUID | None = None
+
+
+class ContributionClientHistoryPage(Contract):
+    program_id: UUID
+    items: list[ContributionClientCycleStatement]
+    has_more: bool
+    next_before_cycle_number: int | None = None
+
+
+class ContributionAdminHistoryPage(Contract):
+    program_id: UUID
+    items: list[ContributionAdminCycleStatement]
+    has_more: bool
+    next_before_cycle_number: int | None = None
+
+
+class ContributionAdminParticipantsPage(Contract):
+    program_id: UUID
+    cycle_number: int
+    items: list[ContributionCycleParticipantStatement]
+    has_more: bool
+    next_before_participation_id: UUID | None = None
 
 
 class ParticipationDecision(Contract):
@@ -1253,6 +1307,470 @@ def list_admin_contribution_participants(
                         break
                 items.append(_participation_view(row, program, membership_id=membership_id))
             return ParticipationPage(items=items)
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+def _contribution_cycle_page(
+    session: Session,
+    *,
+    program_id: UUID,
+    participation_id: UUID | None,
+    before_cycle_number: int | None,
+    limit: int,
+) -> tuple[list[ContributionCycle], bool, int | None]:
+    statement = select(ContributionCycle).where(ContributionCycle.program_id == program_id)
+    if participation_id is not None:
+        statement = statement.join(
+            ContributionCycleParticipation,
+            ContributionCycleParticipation.cycle_id == ContributionCycle.id,
+        ).where(ContributionCycleParticipation.participation_id == participation_id)
+    if before_cycle_number is not None:
+        statement = statement.where(ContributionCycle.cycle_number < before_cycle_number)
+    rows = list(
+        session.scalars(statement.order_by(ContributionCycle.cycle_number.desc()).limit(limit + 1))
+    )
+    has_more = len(rows) > limit
+    cycles = rows[:limit]
+    next_before_cycle_number = cycles[-1].cycle_number if has_more and cycles else None
+    return cycles, has_more, next_before_cycle_number
+
+
+def _contribution_cycle_history_totals(
+    session: Session,
+    *,
+    cycle_ids: list[UUID],
+    participation_ids: list[UUID],
+) -> dict[tuple[UUID, UUID], tuple[int, int]]:
+    if not cycle_ids or not participation_ids:
+        return {}
+    return {
+        (cycle_id, participation_id): (int(paid_minor or 0), int(refunded_minor or 0))
+        for cycle_id, participation_id, paid_minor, refunded_minor in session.execute(
+            select(
+                ContributionPaymentAllocation.cycle_id,
+                ContributionPaymentAllocation.participation_id,
+                func.sum(ContributionPaymentAllocation.amount_minor),
+                func.sum(ContributionPaymentAllocation.refunded_minor),
+            )
+            .where(
+                ContributionPaymentAllocation.cycle_id.in_(cycle_ids),
+                ContributionPaymentAllocation.participation_id.in_(participation_ids),
+            )
+            .group_by(
+                ContributionPaymentAllocation.cycle_id,
+                ContributionPaymentAllocation.participation_id,
+            )
+        )
+    }
+
+
+def _contribution_cycle_participant_pages(
+    session: Session,
+    *,
+    cycles: list[ContributionCycle],
+    limit: int,
+    before_participation_id: UUID | None = None,
+) -> dict[
+    UUID,
+    tuple[
+        list[tuple[ContributionCycleParticipation, ContributionParticipation]],
+        bool,
+        UUID | None,
+    ],
+]:
+    if not cycles:
+        return {}
+    cycle_ids = [cycle.id for cycle in cycles]
+    ranked = (
+        select(
+            ContributionCycleParticipation.id.label("snapshot_id"),
+            ContributionCycleParticipation.cycle_id.label("cycle_id"),
+            ContributionParticipation.id.label("participation_id"),
+            func.row_number()
+            .over(
+                partition_by=ContributionCycleParticipation.cycle_id,
+                order_by=ContributionParticipation.id,
+            )
+            .label("page_row"),
+            func.count(ContributionParticipation.id)
+            .over(partition_by=ContributionCycleParticipation.cycle_id)
+            .label("participant_count"),
+        )
+        .select_from(ContributionCycleParticipation)
+        .join(
+            ContributionParticipation,
+            ContributionParticipation.id == ContributionCycleParticipation.participation_id,
+        )
+        .where(
+            ContributionCycleParticipation.cycle_id.in_(cycle_ids),
+            ContributionParticipation.program_id == cycles[0].program_id,
+            ContributionParticipation.target_type == "member",
+        )
+    )
+    if before_participation_id is not None:
+        ranked = ranked.where(ContributionParticipation.id > before_participation_id)
+    ranked_rows = ranked.subquery()
+    rows = session.execute(
+        select(
+            ContributionCycleParticipation,
+            ContributionParticipation,
+            ranked_rows.c.participant_count,
+        )
+        .join(
+            ranked_rows,
+            ranked_rows.c.snapshot_id == ContributionCycleParticipation.id,
+        )
+        .join(
+            ContributionParticipation,
+            ContributionParticipation.id == ranked_rows.c.participation_id,
+        )
+        .where(ranked_rows.c.page_row <= limit)
+        .order_by(ranked_rows.c.cycle_id, ContributionParticipation.id)
+    )
+    participants: dict[
+        UUID, list[tuple[ContributionCycleParticipation, ContributionParticipation]]
+    ] = {}
+    participant_counts: dict[UUID, int] = {}
+    for snapshot, participation, participant_count in rows:
+        participants.setdefault(snapshot.cycle_id, []).append((snapshot, participation))
+        participant_counts[snapshot.cycle_id] = participant_count
+    return {
+        cycle_id: (
+            rows,
+            participant_counts[cycle_id] > len(rows),
+            rows[-1][1].id if participant_counts[cycle_id] > len(rows) and rows else None,
+        )
+        for cycle_id, rows in participants.items()
+    }
+
+
+def _contribution_cycle_summary(cycle: ContributionCycle) -> ContributionCycleSummary:
+    return ContributionCycleSummary(
+        cycle_id=cycle.id,
+        cycle_number=cycle.cycle_number,
+        cycle_state=cycle.state,
+        target_minor=str(cycle.target_minor),
+        collected_minor=str(cycle.collected_minor),
+        due_at=cycle.due_at,
+        ended_at=cycle.ended_at,
+    )
+
+
+def _contribution_participant_statement(
+    *,
+    cycle: ContributionCycle,
+    snapshot: ContributionCycleParticipation | None,
+    participation_id: UUID,
+    membership_id: UUID | None,
+    totals: dict[tuple[UUID, UUID], tuple[int, int]],
+    now: datetime,
+) -> ContributionCycleParticipantStatement:
+    paid_minor, refunded_minor = totals.get((cycle.id, participation_id), (0, 0))
+    assigned_minor = snapshot.assigned_minor if snapshot is not None else None
+    remaining_minor = (
+        max(assigned_minor - max(paid_minor - refunded_minor, 0), 0)
+        if assigned_minor is not None
+        else None
+    )
+    return ContributionCycleParticipantStatement(
+        membership_id=membership_id,
+        cycle_participation_state=snapshot.state if snapshot is not None else None,
+        assigned_minor=str(assigned_minor) if assigned_minor is not None else None,
+        paid_minor=str(paid_minor),
+        refunded_minor=str(refunded_minor),
+        remaining_minor=str(remaining_minor) if remaining_minor is not None else None,
+        is_overdue=bool(
+            cycle.state in {"active", "expired", "extension_requested"}
+            and cycle.due_at <= now
+            and remaining_minor is not None
+            and remaining_minor > 0
+        ),
+    )
+
+
+def _admin_contribution_memberships(
+    workflow: CompletionWorkflow,
+    *,
+    program_id: UUID,
+    organization_id: UUID,
+    participants: dict[
+        UUID, list[tuple[ContributionCycleParticipation, ContributionParticipation]]
+    ],
+) -> dict[UUID, UUID]:
+    identity_ids = {
+        participation.identity_id
+        for rows in participants.values()
+        for _, participation in rows
+        if participation.identity_id is not None
+    }
+    if not identity_ids:
+        return {}
+    memberships = workflow.session.scalars(
+        select(Membership)
+        .where(Membership.user_id.in_(identity_ids), Membership.state == "active")
+        .order_by(Membership.user_id, Membership.starts_at.desc(), Membership.id)
+    )
+    result: dict[UUID, UUID] = {}
+    for membership in memberships:
+        if membership.user_id in result:
+            continue
+        if _member_belongs_to_scope(
+            workflow,
+            membership.user_id,
+            organization_id,
+            program_id=program_id,
+            membership_id=membership.id,
+        ):
+            result[membership.user_id] = membership.id
+    return result
+
+
+@router.get(
+    "/client/grow/contribution-programs/{program_id}/cycles",
+    response_model=ContributionClientHistoryPage,
+)
+def list_client_contribution_cycles(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_cycle_number: Annotated[int | None, Query(ge=1)] = None,
+) -> ContributionClientHistoryPage | JSONResponse:
+    def operation(session: Session) -> ContributionClientHistoryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ContributionClientHistoryPage:
+            actor, membership = _business_member(workflow)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if (
+                program is None
+                or program.program_type == "merry_go_round"
+                or not _member_belongs_to_scope(
+                    workflow,
+                    actor.user_id,
+                    program.scope_organization_id,
+                    program_id=program.id,
+                    membership_id=membership.id,
+                )
+            ):
+                raise JourneyError("contribution_program_unavailable", 404)
+            participation = session.scalar(
+                select(ContributionParticipation).where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.identity_id == actor.user_id,
+                )
+            )
+            if participation is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            cycles, has_more, next_before_cycle_number = _contribution_cycle_page(
+                session,
+                program_id=program.id,
+                participation_id=participation.id,
+                before_cycle_number=before_cycle_number,
+                limit=limit,
+            )
+            cycle_ids = [cycle.id for cycle in cycles]
+            totals = _contribution_cycle_history_totals(
+                session, cycle_ids=cycle_ids, participation_ids=[participation.id]
+            )
+            snapshots = {
+                snapshot.cycle_id: snapshot
+                for snapshot in session.scalars(
+                    select(ContributionCycleParticipation).where(
+                        ContributionCycleParticipation.cycle_id.in_(cycle_ids),
+                        ContributionCycleParticipation.participation_id == participation.id,
+                    )
+                )
+            }
+            items = [
+                ContributionClientCycleStatement(
+                    cycle=_contribution_cycle_summary(cycle),
+                    participant=_contribution_participant_statement(
+                        cycle=cycle,
+                        snapshot=snapshots.get(cycle.id),
+                        participation_id=participation.id,
+                        membership_id=membership.id,
+                        totals=totals,
+                        now=now,
+                    ),
+                )
+                for cycle in cycles
+            ]
+            return ContributionClientHistoryPage(
+                program_id=program.id,
+                items=items,
+                has_more=has_more,
+                next_before_cycle_number=next_before_cycle_number,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/admin/grow/contribution-programs/{program_id}/cycles",
+    response_model=ContributionAdminHistoryPage,
+)
+def list_admin_contribution_cycles(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_cycle_number: Annotated[int | None, Query(ge=1)] = None,
+    participant_limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> ContributionAdminHistoryPage | JSONResponse:
+    def operation(session: Session) -> ContributionAdminHistoryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ContributionAdminHistoryPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if program is None or program.program_type == "merry_go_round":
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, program.scope_organization_id)
+            cycles, has_more, next_before_cycle_number = _contribution_cycle_page(
+                session,
+                program_id=program.id,
+                participation_id=None,
+                before_cycle_number=before_cycle_number,
+                limit=limit,
+            )
+            participant_pages = _contribution_cycle_participant_pages(
+                session, cycles=cycles, limit=participant_limit
+            )
+            participants = {cycle_id: page[0] for cycle_id, page in participant_pages.items()}
+            participant_ids = [
+                participation.id for rows in participants.values() for _, participation in rows
+            ]
+            totals = _contribution_cycle_history_totals(
+                session,
+                cycle_ids=[cycle.id for cycle in cycles],
+                participation_ids=participant_ids,
+            )
+            memberships = _admin_contribution_memberships(
+                workflow,
+                program_id=program.id,
+                organization_id=program.scope_organization_id,
+                participants=participants,
+            )
+            items = [
+                ContributionAdminCycleStatement(
+                    cycle=_contribution_cycle_summary(cycle),
+                    participants=[
+                        _contribution_participant_statement(
+                            cycle=cycle,
+                            snapshot=snapshot,
+                            participation_id=participation.id,
+                            membership_id=(
+                                memberships.get(participation.identity_id)
+                                if participation.identity_id is not None
+                                else None
+                            ),
+                            totals=totals,
+                            now=now,
+                        )
+                        for snapshot, participation in participants.get(cycle.id, [])
+                    ],
+                    participants_has_more=participant_pages.get(cycle.id, ([], False, None))[1],
+                    next_before_participation_id=participant_pages.get(cycle.id, ([], False, None))[
+                        2
+                    ],
+                )
+                for cycle in cycles
+            ]
+            return ContributionAdminHistoryPage(
+                program_id=program.id,
+                items=items,
+                has_more=has_more,
+                next_before_cycle_number=next_before_cycle_number,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/admin/grow/contribution-programs/{program_id}/cycles/{cycle_number}/participants",
+    response_model=ContributionAdminParticipantsPage,
+)
+def list_admin_contribution_cycle_participants(
+    program_id: UUID,
+    cycle_number: Annotated[int, Path(ge=1)],
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_participation_id: UUID | None = None,
+) -> ContributionAdminParticipantsPage | JSONResponse:
+    def operation(session: Session) -> ContributionAdminParticipantsPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ContributionAdminParticipantsPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if program is None or program.program_type == "merry_go_round":
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, program.scope_organization_id)
+            cycle = session.scalar(
+                select(ContributionCycle).where(
+                    ContributionCycle.program_id == program.id,
+                    ContributionCycle.cycle_number == cycle_number,
+                )
+            )
+            if cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            participant_page = _contribution_cycle_participant_pages(
+                session,
+                cycles=[cycle],
+                limit=limit,
+                before_participation_id=before_participation_id,
+            ).get(cycle.id, ([], False, None))
+            participant_rows, has_more, next_before_participation_id = participant_page
+            participants = {cycle.id: participant_rows}
+            memberships = _admin_contribution_memberships(
+                workflow,
+                program_id=program.id,
+                organization_id=program.scope_organization_id,
+                participants=participants,
+            )
+            participation_ids = [participation.id for _, participation in participant_rows]
+            totals = _contribution_cycle_history_totals(
+                session,
+                cycle_ids=[cycle.id],
+                participation_ids=participation_ids,
+            )
+            return ContributionAdminParticipantsPage(
+                program_id=program.id,
+                cycle_number=cycle_number,
+                items=[
+                    _contribution_participant_statement(
+                        cycle=cycle,
+                        snapshot=snapshot,
+                        participation_id=participation.id,
+                        membership_id=(
+                            memberships.get(participation.identity_id)
+                            if participation.identity_id is not None
+                            else None
+                        ),
+                        totals=totals,
+                        now=now,
+                    )
+                    for snapshot, participation in participant_rows
+                ],
+                has_more=has_more,
+                next_before_participation_id=next_before_participation_id,
+            )
 
         return command(request, session, read)
 

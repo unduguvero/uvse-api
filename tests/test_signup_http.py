@@ -7612,3 +7612,321 @@ def test_child_organization_must_accept_program_invitation_before_members_join(
             )
             is not None
         )
+
+
+def test_contribution_cycle_statements_are_paginated_and_scope_bound(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCycle,
+        ContributionCycleParticipation,
+        ContributionParticipation,
+        ContributionPaymentAllocation,
+        ContributionProgram,
+    )
+    from uvse_api.domains.finance.contribution_programs.service import (
+        ensure_branch_escrow,
+        post_contribution_payment,
+    )
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    member_id = uuid4()
+    member_token = token_urlsafe(32)
+    other_member_id = uuid4()
+    other_member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+
+    def add_member(session: Session, identity_id: UUID, token: str, email: str) -> Membership:
+        identity = Identity(
+            id=identity_id,
+            email=email,
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(identity)
+        session.flush()
+        membership = Membership(
+            user_id=identity.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=identity.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            identity.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        return membership
+
+    with Session(pg_engine) as session, session.begin():
+        member_membership = add_member(
+            session, member_id, member_token, "statement-member@example.test"
+        )
+        other_member_membership = add_member(
+            session, other_member_id, other_member_token, "other-statement-member@example.test"
+        )
+        authority = SqlOrganizationAuthority(session)
+        escrow = ensure_branch_escrow(
+            session, authority=authority, branch_organization_id=setup.branch_id
+        )
+        wallet = ensure_personal_wallet(session, identity_id=member_id)
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=member_id,
+            program_type="organization_goal",
+            funding_mode="fixed_total",
+            title="Group school fees",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="active",
+            version=1,
+        )
+        session.add(program)
+        session.flush()
+        participation = ContributionParticipation(
+            id=UUID(int=4001),
+            program_id=program.id,
+            target_type="member",
+            identity_id=member_id,
+            state="approved",
+            assigned_minor=500,
+        )
+        other_participation = ContributionParticipation(
+            id=UUID(int=4002),
+            program_id=program.id,
+            target_type="member",
+            identity_id=other_member_id,
+            state="approved",
+            assigned_minor=500,
+        )
+        session.add_all((participation, other_participation))
+        session.flush()
+        cycles = [
+            ContributionCycle(
+                program_id=program.id,
+                cycle_number=cycle_number,
+                program_version=program.version,
+                target_minor=500,
+                state="active",
+                escrow_account_id=escrow.id,
+                due_at=now + timedelta(days=cycle_number),
+            )
+            for cycle_number in (1, 2, 3)
+        ]
+        session.add_all(cycles)
+        session.flush()
+        session.add_all(
+            row
+            for cycle in cycles
+            for row in (
+                ContributionCycleParticipation(
+                    cycle_id=cycle.id,
+                    participation_id=participation.id,
+                    assigned_minor=500,
+                ),
+                ContributionCycleParticipation(
+                    cycle_id=cycle.id,
+                    participation_id=other_participation.id,
+                    assigned_minor=500,
+                ),
+            )
+        )
+        cash_account = ensure_account(
+            session,
+            code="finance:test:contribution:statement-cash",
+            name="Contribution statement test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        seed_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.fund_wallet",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.contribution.statement.fund",
+            source_id=uuid4(),
+            audit_record_id=seed_audit.id,
+            lines=(
+                JournalLine(cash_account, "debit", 800),
+                JournalLine(wallet.ledger_account_id, "credit", 800),
+            ),
+        )
+        post_contribution_payment(
+            session,
+            payer_identity_id=member_id,
+            source_wallet_id=wallet.id,
+            participation_id=participation.id,
+            cycle_id=cycles[0].id,
+            amount_minor=500,
+            idempotency_key=uuid4(),
+            request_id=uuid4(),
+        )
+        post_contribution_payment(
+            session,
+            payer_identity_id=member_id,
+            source_wallet_id=wallet.id,
+            participation_id=participation.id,
+            cycle_id=cycles[1].id,
+            amount_minor=300,
+            idempotency_key=uuid4(),
+            request_id=uuid4(),
+        )
+        refunded_payment = session.scalar(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.cycle_id == cycles[1].id
+            )
+        )
+        assert refunded_payment is not None
+        refunded_payment.refunded_minor = 100
+        cycles[0].state = "completed"
+        cycles[0].due_at = now - timedelta(days=2)
+        cycles[1].state = "expired"
+        cycles[1].due_at = now - timedelta(days=1)
+        cycles[2].due_at = now + timedelta(days=3)
+        program_id = program.id
+        membership_id = member_membership.id
+        other_membership_id = other_member_membership.id
+
+    client_headers = {"Authorization": f"Bearer {member_token}"}
+    client_path = f"/api/v1/client/grow/contribution-programs/{program_id}/cycles"
+    first = setup.client.get(client_path, params={"limit": 1}, headers=client_headers)
+    assert first.status_code == 200, first.text
+    assert first.json()["has_more"] is True
+    assert first.json()["next_before_cycle_number"] == 3
+    assert first.json()["items"][0]["cycle"]["cycle_number"] == 3
+    assert first.json()["items"][0]["participant"] == {
+        "membership_id": str(membership_id),
+        "cycle_participation_state": "enrolled",
+        "assigned_minor": "500",
+        "paid_minor": "0",
+        "refunded_minor": "0",
+        "remaining_minor": "500",
+        "is_overdue": False,
+    }
+    second = setup.client.get(
+        client_path,
+        params={"limit": 1, "before_cycle_number": first.json()["next_before_cycle_number"]},
+        headers=client_headers,
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["items"][0]["cycle"]["cycle_number"] == 2
+    assert second.json()["items"][0]["participant"]["paid_minor"] == "300"
+    assert second.json()["items"][0]["participant"]["refunded_minor"] == "100"
+    assert second.json()["items"][0]["participant"]["remaining_minor"] == "300"
+    assert second.json()["items"][0]["participant"]["is_overdue"] is True
+    third = setup.client.get(
+        client_path,
+        params={"limit": 1, "before_cycle_number": second.json()["next_before_cycle_number"]},
+        headers=client_headers,
+    )
+    assert third.status_code == 200, third.text
+    assert third.json()["items"][0]["cycle"]["cycle_number"] == 1
+    assert third.json()["items"][0]["participant"]["remaining_minor"] == "0"
+    assert third.json()["has_more"] is False
+    assert (
+        setup.client.get(client_path, params={"limit": 51}, headers=client_headers).status_code
+        == 422
+    )
+    assert (
+        setup.client.get(
+            client_path, params={"before_cycle_number": 0}, headers=client_headers
+        ).status_code
+        == 422
+    )
+
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="statement-group-leader@example.test",
+    )
+    admin_path = f"/api/v1/admin/grow/contribution-programs/{program_id}/cycles"
+    admin_history = setup.client.get(
+        admin_path, params={"limit": 2, "participant_limit": 1}, headers=admin_headers
+    )
+    assert admin_history.status_code == 200, admin_history.text
+    assert [item["cycle"]["cycle_number"] for item in admin_history.json()["items"]] == [3, 2]
+    assert admin_history.json()["items"][1]["participants"][0]["membership_id"] == str(
+        membership_id
+    )
+    assert admin_history.json()["items"][1]["participants"][0]["is_overdue"] is True
+    assert admin_history.json()["items"][1]["participants_has_more"] is True
+    next_participant_id = admin_history.json()["items"][1]["next_before_participation_id"]
+    assert next_participant_id == str(UUID(int=4001))
+    admin_participants_path = f"{admin_path}/2/participants"
+    admin_participants = setup.client.get(
+        admin_participants_path,
+        params={"limit": 1, "before_participation_id": next_participant_id},
+        headers=admin_headers,
+    )
+    assert admin_participants.status_code == 200, admin_participants.text
+    assert admin_participants.json()["cycle_number"] == 2
+    assert admin_participants.json()["items"][0]["membership_id"] == str(other_membership_id)
+    assert admin_participants.json()["items"][0]["paid_minor"] == "0"
+    assert admin_participants.json()["has_more"] is False
+    assert (
+        setup.client.get(
+            admin_participants_path, params={"limit": 51}, headers=admin_headers
+        ).status_code
+        == 422
+    )
+    other_member_headers = {"Authorization": f"Bearer {other_member_token}"}
+    other_member_history = setup.client.get(client_path, headers=other_member_headers)
+    assert other_member_history.status_code == 200, other_member_history.text
+    assert all(
+        item["participant"]["membership_id"] == str(other_membership_id)
+        for item in other_member_history.json()["items"]
+    )
+    assert all(
+        item["participant"]["membership_id"] != str(membership_id)
+        for item in other_member_history.json()["items"]
+    )
+    cbo_admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="statement-parent-admin@example.test",
+    )
+    assert setup.client.get(admin_path, headers=cbo_admin_headers).status_code == 403
+    assert setup.client.get(admin_participants_path, headers=cbo_admin_headers).status_code == 403
