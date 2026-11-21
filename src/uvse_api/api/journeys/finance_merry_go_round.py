@@ -405,6 +405,16 @@ def approve_merry_go_round(
                         scope_id=scope.organization_id,
                         audit_id=audit.id,
                     )
+                _notify(
+                    workflow,
+                    recipient_id=recipients[0].identity_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.contribution.merry_go_round.turn_scheduled",
+                    resource_type="finance_merry_go_round_round",
+                    resource_id=round_row.id,
+                    scope_id=scope.organization_id,
+                    audit_id=audit.id,
+                )
                 return MerryGoRoundView(
                     program_id=program.id,
                     cycle_id=cycle.id,

@@ -6655,6 +6655,7 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         activate_scheduled_cycles,
         prepare_recurring_cycles,
     )
+    from uvse_api.domains.audit.records.models import AuditRecord
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
@@ -6899,6 +6900,23 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert approval.json()["recipient_membership_id"] == str(executive_membership_id)
     assert approval.json()["cycle_target_minor"] == "100000"
     assert approval.json()["state"] == "collecting"
+    with Session(pg_engine) as session:
+        first_turn_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.turn_scheduled",
+                    NotificationInboxItem.resource_type == "finance_merry_go_round_round",
+                    NotificationInboxItem.resource_id == UUID(approval.json()["round_id"]),
+                )
+            )
+        )
+        assert len(first_turn_notices) == 1
+        assert first_turn_notices[0].recipient_id == member_id
+        assert first_turn_notices[0].title == "Merry-go-round payout turn scheduled"
+        first_turn_audit = session.get(AuditRecord, first_turn_notices[0].audit_record_id)
+        assert first_turn_audit is not None
+        assert first_turn_audit.action == "finance.contribution.merry_go_round_approved"
     with Session(pg_engine) as session, session.begin():
         cycle_row = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
         assert cycle_row is not None
@@ -7065,6 +7083,28 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     )
     assert owner_approval_replay.status_code == 200, owner_approval_replay.text
     assert owner_approval_replay.json() == owner_approval.json()
+    with Session(pg_engine) as session:
+        completed_cycle_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.cycle_completed",
+                    NotificationInboxItem.resource_type == "contribution_cycle",
+                    NotificationInboxItem.resource_id == UUID(approval.json()["cycle_id"]),
+                )
+            )
+        )
+        assert {notice.recipient_id for notice in completed_cycle_notices} == {
+            member_id,
+            joiner_id,
+        }
+        assert len(completed_cycle_notices) == 2
+        completion_audit_ids = {notice.audit_record_id for notice in completed_cycle_notices}
+        assert len(completion_audit_ids) == 1
+        completion_audit = session.get(AuditRecord, next(iter(completion_audit_ids)))
+        assert completion_audit is not None
+        assert completion_audit.action == "finance.contribution.payout_posted"
+        assert completion_audit.resource_id == UUID(approval.json()["cycle_id"])
     generic_invite = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/participants/{joiner_membership_id}/invite",
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
@@ -7133,6 +7173,22 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         json={},
     )
     assert scheduled_second_cycle.status_code == 200, scheduled_second_cycle.text
+    with Session(pg_engine) as session:
+        second_turn_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.turn_scheduled",
+                    NotificationInboxItem.resource_type == "finance_contribution_cycle",
+                    NotificationInboxItem.resource_id == second_cycle_id,
+                )
+            )
+        )
+        assert len(second_turn_notices) == 1
+        assert second_turn_notices[0].recipient_id == joiner_id
+        turn_schedule_audit = session.get(AuditRecord, second_turn_notices[0].audit_record_id)
+        assert turn_schedule_audit is not None
+        assert turn_schedule_audit.action == "finance.contribution.cycle_scheduled"
     with Session(pg_engine) as session, session.begin():
         assert (
             activate_scheduled_cycles(

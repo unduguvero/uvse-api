@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -36,6 +37,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     request_contribution_payout,
     request_contribution_refunds,
 )
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
@@ -3228,6 +3230,45 @@ def approve_payout(
                 authorize=_release_authorizer(workflow, actor),
                 request_id=workflow.request_id,
             )
+            if payout.state == "posted":
+                cycle = session.get(ContributionCycle, payout.cycle_id, populate_existing=True)
+                program = (
+                    session.get(ContributionProgram, cycle.program_id, populate_existing=True)
+                    if cycle is not None
+                    else None
+                )
+                completion_audit = (
+                    session.scalar(
+                        select(AuditRecord).where(
+                            AuditRecord.request_id == workflow.request_id,
+                            AuditRecord.action == "finance.contribution.payout_posted",
+                            AuditRecord.resource_type == "contribution_cycle",
+                            AuditRecord.resource_id == payout.cycle_id,
+                        )
+                    )
+                    if program is not None and program.program_type == "merry_go_round"
+                    else None
+                )
+                if cycle is not None and program is not None and completion_audit is not None:
+                    recipient_ids = session.scalars(
+                        select(MerryGoRoundRecipient.identity_id)
+                        .where(MerryGoRoundRecipient.program_id == program.id)
+                        .order_by(MerryGoRoundRecipient.position)
+                    )
+                    for recipient_id in recipient_ids:
+                        identity = session.get(Identity, recipient_id, populate_existing=True)
+                        if identity is None or identity.status != "active":
+                            continue
+                        _notify(
+                            workflow,
+                            recipient_id=recipient_id,
+                            audience=Audience.CLIENT,
+                            notice_kind="finance.contribution.merry_go_round.cycle_completed",
+                            resource_type="contribution_cycle",
+                            resource_id=cycle.id,
+                            scope_id=program.scope_organization_id,
+                            audit_id=completion_audit.id,
+                        )
             return ApprovalView(record_id=payout.id, state=payout.state)
 
         return command(request, session, run)
@@ -4260,6 +4301,26 @@ def schedule_admin_contribution_cycle(
                         recipient_id=participation.identity_id,
                         audience=Audience.CLIENT,
                         notice_kind="finance.contribution.cycle_scheduled",
+                        resource_type="finance_contribution_cycle",
+                        resource_id=cycle.id,
+                        scope_id=scope.organization_id,
+                        audit_id=audit.id,
+                    )
+            if program.program_type == "merry_go_round":
+                round_row = session.scalar(
+                    select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle.id)
+                )
+                recipient = (
+                    session.get(MerryGoRoundRecipient, round_row.recipient_id)
+                    if round_row is not None
+                    else None
+                )
+                if recipient is not None:
+                    _notify(
+                        workflow,
+                        recipient_id=recipient.identity_id,
+                        audience=Audience.CLIENT,
+                        notice_kind="finance.contribution.merry_go_round.turn_scheduled",
                         resource_type="finance_contribution_cycle",
                         resource_id=cycle.id,
                         scope_id=scope.organization_id,
