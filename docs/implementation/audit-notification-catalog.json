@@ -411,7 +411,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
           "function": "persist",
-          "line": 319,
+          "line": 373,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_merry_go_round_round'",
@@ -1932,7 +1932,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
-      "line": 781,
+      "line": 1148,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_program'",

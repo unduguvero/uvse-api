@@ -7139,6 +7139,73 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 0
 
+    client_history_url = (
+        f"/api/v1/client/grow/merry-go-rounds/{proposed.json()['program_id']}/cycles"
+    )
+    client_history = setup.client.get(
+        client_history_url,
+        params={"limit": 1},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert client_history.status_code == 200, client_history.text
+    assert client_history.json()["has_more"] is True
+    assert client_history.json()["next_before_cycle_number"] == 2
+    rejected_large_history_page = setup.client.get(
+        client_history_url,
+        params={"limit": 51},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert rejected_large_history_page.status_code == 422, rejected_large_history_page.text
+    first_client_statement = client_history.json()["items"][0]
+    assert first_client_statement["cycle"]["cycle_number"] == 2
+    assert first_client_statement["cycle"]["round_state"] == "completed"
+    assert first_client_statement["cycle"]["payout_state"] == "posted"
+    assert first_client_statement["participant"]["membership_id"] == str(executive_membership_id)
+    assert first_client_statement["participant"]["paid_minor"] == "50000"
+    assert first_client_statement["participant"]["refunded_minor"] == "0"
+    assert first_client_statement["participant"]["remaining_minor"] == "0"
+    assert first_client_statement["participant"]["is_recipient"] is False
+    second_client_history = setup.client.get(
+        client_history_url,
+        params={"limit": 1, "before_cycle_number": 2},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert second_client_history.status_code == 200, second_client_history.text
+    assert second_client_history.json()["has_more"] is False
+    assert second_client_history.json()["items"][0]["cycle"]["cycle_number"] == 1
+    assert second_client_history.json()["items"][0]["participant"]["is_recipient"] is True
+    joiner_history = setup.client.get(
+        client_history_url,
+        params={"limit": 2},
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert joiner_history.status_code == 200, joiner_history.text
+    assert [row["participant"]["paid_minor"] for row in joiner_history.json()["items"]] == [
+        "50000",
+        "50000",
+    ]
+    assert [row["participant"]["is_recipient"] for row in joiner_history.json()["items"]] == [
+        True,
+        False,
+    ]
+
+    admin_history_url = f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}/cycles"
+    admin_history = setup.client.get(
+        admin_history_url,
+        params={"limit": 1},
+        headers=group_admin,
+    )
+    assert admin_history.status_code == 200, admin_history.text
+    assert admin_history.json()["has_more"] is True
+    assert admin_history.json()["next_before_cycle_number"] == 2
+    first_admin_statement = admin_history.json()["items"][0]
+    assert first_admin_statement["cycle"]["cycle_number"] == 2
+    assert len(first_admin_statement["participants"]) == 2
+    assert {row["paid_minor"] for row in first_admin_statement["participants"]} == {"50000"}
+    assert {row["remaining_minor"] for row in first_admin_statement["participants"]} == {"0"}
+    denied_parent_history = setup.client.get(admin_history_url, headers=cbo_admin)
+    assert denied_parent_history.status_code == 403, denied_parent_history.text
+
     refund_proposal = setup.client.post(
         "/api/v1/client/grow/contribution-programs",
         headers={"Authorization": f"Bearer {token}", "Idempotency-Key": token_urlsafe(24)},
@@ -7219,6 +7286,25 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         )
         assert owner_refund.status_code == 200, owner_refund.text
         assert owner_refund.json()["state"] == "posted"
+
+    refund_client_history = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{refund_proposal.json()['program_id']}/cycles",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert refund_client_history.status_code == 200, refund_client_history.text
+    executive_refund_statement = refund_client_history.json()["items"][0]["participant"]
+    assert executive_refund_statement["paid_minor"] == "0"
+    assert executive_refund_statement["refunded_minor"] == "10000"
+    assert executive_refund_statement["remaining_minor"] == "50000"
+    joiner_refund_history = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{refund_proposal.json()['program_id']}/cycles",
+        headers={"Authorization": f"Bearer {joiner_token}"},
+    )
+    assert joiner_refund_history.status_code == 200, joiner_refund_history.text
+    joiner_refund_statement = joiner_refund_history.json()["items"][0]["participant"]
+    assert joiner_refund_statement["paid_minor"] == "0"
+    assert joiner_refund_statement["refunded_minor"] == "8000"
+    assert joiner_refund_statement["remaining_minor"] == "50000"
     with Session(pg_engine) as session:
         cancelled_round = session.scalar(
             select(MerryGoRoundRound).where(

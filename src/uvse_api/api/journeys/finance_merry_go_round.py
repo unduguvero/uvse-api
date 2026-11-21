@@ -1,10 +1,11 @@
 """Group-scoped MGR setup and immutable recipient approval."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal, Self, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
 from sqlalchemy import func, select
@@ -26,6 +27,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycleParticipation,
     ContributionParticipation,
     ContributionPaymentAllocation,
+    ContributionPayout,
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
@@ -132,6 +134,58 @@ class MerryGoRoundAdminStatus(Contract):
     collected_minor: str | None = None
     due_at: datetime | None = None
     participants: list[MerryGoRoundAdminParticipant]
+
+
+class MerryGoRoundCycleSummary(Contract):
+    cycle_id: UUID
+    cycle_number: int
+    cycle_state: str
+    round_number: int | None = None
+    round_state: str | None = None
+    recipient_membership_id: UUID | None = None
+    target_minor: str
+    collected_minor: str
+    due_at: datetime
+    ended_at: datetime | None = None
+    payout_state: str | None = None
+    payout_amount_minor: str | None = None
+    payout_posted_at: datetime | None = None
+
+
+class MerryGoRoundCycleParticipantStatement(Contract):
+    membership_id: UUID
+    position: int
+    cycle_participation_state: str | None = None
+    assigned_minor: str | None = None
+    paid_minor: str
+    refunded_minor: str
+    remaining_minor: str | None = None
+    is_recipient: bool
+    is_overdue: bool
+
+
+class MerryGoRoundClientCycleStatement(Contract):
+    cycle: MerryGoRoundCycleSummary
+    participant: MerryGoRoundCycleParticipantStatement
+
+
+class MerryGoRoundAdminCycleStatement(Contract):
+    cycle: MerryGoRoundCycleSummary
+    participants: list[MerryGoRoundCycleParticipantStatement]
+
+
+class MerryGoRoundClientHistoryPage(Contract):
+    program_id: UUID
+    items: list[MerryGoRoundClientCycleStatement]
+    has_more: bool
+    next_before_cycle_number: int | None = None
+
+
+class MerryGoRoundAdminHistoryPage(Contract):
+    program_id: UUID
+    items: list[MerryGoRoundAdminCycleStatement]
+    has_more: bool
+    next_before_cycle_number: int | None = None
 
 
 @router.post(
@@ -662,6 +716,319 @@ def get_admin_merry_go_round(
                 collected_minor=str(cycle.collected_minor) if cycle is not None else None,
                 due_at=cycle.due_at if cycle is not None else None,
                 participants=participants,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@dataclass(frozen=True, slots=True)
+class _MerryGoRoundHistoryRows:
+    snapshots: dict[tuple[UUID, UUID], ContributionCycleParticipation]
+    payments: dict[tuple[UUID, UUID], tuple[int, int]]
+    rounds: dict[UUID, MerryGoRoundRound]
+    recipients: dict[UUID, MerryGoRoundRecipient]
+    payouts: dict[UUID, ContributionPayout]
+
+
+def _merry_go_round_history_rows(
+    session: Session, cycles: list[ContributionCycle]
+) -> _MerryGoRoundHistoryRows:
+    cycle_ids = [cycle.id for cycle in cycles]
+    if not cycle_ids:
+        return _MerryGoRoundHistoryRows({}, {}, {}, {}, {})
+
+    snapshots = {
+        (row.cycle_id, row.participation_id): row
+        for row in session.scalars(
+            select(ContributionCycleParticipation).where(
+                ContributionCycleParticipation.cycle_id.in_(cycle_ids)
+            )
+        )
+    }
+    payments = {
+        (cycle_id, participation_id): (int(paid or 0), int(refunded or 0))
+        for cycle_id, participation_id, paid, refunded in session.execute(
+            select(
+                ContributionPaymentAllocation.cycle_id,
+                ContributionPaymentAllocation.participation_id,
+                func.coalesce(
+                    func.sum(
+                        ContributionPaymentAllocation.amount_minor
+                        - ContributionPaymentAllocation.refunded_minor
+                    ),
+                    0,
+                ),
+                func.coalesce(func.sum(ContributionPaymentAllocation.refunded_minor), 0),
+            )
+            .where(ContributionPaymentAllocation.cycle_id.in_(cycle_ids))
+            .group_by(
+                ContributionPaymentAllocation.cycle_id,
+                ContributionPaymentAllocation.participation_id,
+            )
+        )
+    }
+    rounds = {
+        row.cycle_id: row
+        for row in session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id.in_(cycle_ids))
+        )
+    }
+    recipient_ids = {row.recipient_id for row in rounds.values()}
+    recipients = {
+        row.id: row
+        for row in (
+            session.scalars(
+                select(MerryGoRoundRecipient).where(MerryGoRoundRecipient.id.in_(recipient_ids))
+            )
+            if recipient_ids
+            else []
+        )
+    }
+    payouts = {
+        row.cycle_id: row
+        for row in session.scalars(
+            select(ContributionPayout).where(ContributionPayout.cycle_id.in_(cycle_ids))
+        )
+    }
+    return _MerryGoRoundHistoryRows(snapshots, payments, rounds, recipients, payouts)
+
+
+def _merry_go_round_cycle_page(
+    session: Session,
+    *,
+    program_id: UUID,
+    before_cycle_number: int | None,
+    limit: int,
+) -> tuple[list[ContributionCycle], bool, int | None]:
+    statement = select(ContributionCycle).where(ContributionCycle.program_id == program_id)
+    if before_cycle_number is not None:
+        statement = statement.where(ContributionCycle.cycle_number < before_cycle_number)
+    rows = list(
+        session.scalars(statement.order_by(ContributionCycle.cycle_number.desc()).limit(limit + 1))
+    )
+    has_more = len(rows) > limit
+    cycles = rows[:limit]
+    next_before_cycle_number = cycles[-1].cycle_number if has_more and cycles else None
+    return cycles, has_more, next_before_cycle_number
+
+
+def _merry_go_round_cycle_summary(
+    cycle: ContributionCycle, rows: _MerryGoRoundHistoryRows
+) -> MerryGoRoundCycleSummary:
+    round_row = rows.rounds.get(cycle.id)
+    recipient = rows.recipients.get(round_row.recipient_id) if round_row is not None else None
+    payout = rows.payouts.get(cycle.id)
+    return MerryGoRoundCycleSummary(
+        cycle_id=cycle.id,
+        cycle_number=cycle.cycle_number,
+        cycle_state=cycle.state,
+        round_number=round_row.round_number if round_row is not None else None,
+        round_state=round_row.state if round_row is not None else None,
+        recipient_membership_id=recipient.membership_id if recipient is not None else None,
+        target_minor=str(cycle.target_minor),
+        collected_minor=str(cycle.collected_minor),
+        due_at=cycle.due_at,
+        ended_at=cycle.ended_at,
+        payout_state=payout.state if payout is not None else None,
+        payout_amount_minor=str(payout.amount_minor) if payout is not None else None,
+        payout_posted_at=payout.posted_at if payout is not None else None,
+    )
+
+
+def _merry_go_round_participant_statement(
+    *,
+    cycle: ContributionCycle,
+    member: MerryGoRoundRecipient,
+    participation_id: UUID | None,
+    rows: _MerryGoRoundHistoryRows,
+    now: datetime,
+) -> MerryGoRoundCycleParticipantStatement:
+    key = (cycle.id, participation_id) if participation_id is not None else None
+    snapshot = rows.snapshots.get(key) if key is not None else None
+    paid_minor, refunded_minor = rows.payments.get(key, (0, 0)) if key is not None else (0, 0)
+    assigned_minor = snapshot.assigned_minor if snapshot is not None else None
+    remaining_minor = max(assigned_minor - paid_minor, 0) if assigned_minor is not None else None
+    round_row = rows.rounds.get(cycle.id)
+    return MerryGoRoundCycleParticipantStatement(
+        membership_id=member.membership_id,
+        position=member.position,
+        cycle_participation_state=snapshot.state if snapshot is not None else None,
+        assigned_minor=str(assigned_minor) if assigned_minor is not None else None,
+        paid_minor=str(paid_minor),
+        refunded_minor=str(refunded_minor),
+        remaining_minor=str(remaining_minor) if remaining_minor is not None else None,
+        is_recipient=round_row is not None and round_row.recipient_id == member.id,
+        is_overdue=bool(
+            cycle.state in {"active", "expired", "extension_requested"}
+            and cycle.due_at <= now
+            and remaining_minor is not None
+            and remaining_minor > 0
+        ),
+    )
+
+
+@router.get(
+    "/client/grow/merry-go-rounds/{program_id}/cycles",
+    response_model=MerryGoRoundClientHistoryPage,
+)
+def list_client_merry_go_round_cycles(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_cycle_number: Annotated[int | None, Query(ge=1)] = None,
+) -> MerryGoRoundClientHistoryPage | JSONResponse:
+    def operation(session: Session) -> MerryGoRoundClientHistoryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> MerryGoRoundClientHistoryPage:
+            actor, membership = _business_member(workflow)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if (
+                program is None
+                or program.program_type != "merry_go_round"
+                or membership.group_id != program.scope_organization_id
+                or program.recurrence not in {"weekly", "monthly"}
+            ):
+                raise JourneyError("merry_go_round_unavailable", 404)
+            member = session.scalar(
+                select(MerryGoRoundRecipient).where(
+                    MerryGoRoundRecipient.program_id == program.id,
+                    MerryGoRoundRecipient.identity_id == actor.user_id,
+                    MerryGoRoundRecipient.membership_id == membership.id,
+                )
+            )
+            participation = session.scalar(
+                select(ContributionParticipation).where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.identity_id == actor.user_id,
+                )
+            )
+            if member is None or participation is None:
+                raise JourneyError("merry_go_round_unavailable", 404)
+
+            cycles, has_more, next_before_cycle_number = _merry_go_round_cycle_page(
+                session,
+                program_id=program.id,
+                before_cycle_number=before_cycle_number,
+                limit=limit,
+            )
+            rows = _merry_go_round_history_rows(session, cycles)
+            items = [
+                MerryGoRoundClientCycleStatement(
+                    cycle=_merry_go_round_cycle_summary(cycle, rows),
+                    participant=_merry_go_round_participant_statement(
+                        cycle=cycle,
+                        member=member,
+                        participation_id=participation.id,
+                        rows=rows,
+                        now=now,
+                    ),
+                )
+                for cycle in cycles
+            ]
+            return MerryGoRoundClientHistoryPage(
+                program_id=program.id,
+                items=items,
+                has_more=has_more,
+                next_before_cycle_number=next_before_cycle_number,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/admin/grow/merry-go-rounds/{program_id}/cycles",
+    response_model=MerryGoRoundAdminHistoryPage,
+)
+def list_admin_merry_go_round_cycles(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_cycle_number: Annotated[int | None, Query(ge=1)] = None,
+) -> MerryGoRoundAdminHistoryPage | JSONResponse:
+    def operation(session: Session) -> MerryGoRoundAdminHistoryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> MerryGoRoundAdminHistoryPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if (
+                program is None
+                or program.program_type != "merry_go_round"
+                or program.recurrence not in {"weekly", "monthly"}
+            ):
+                raise JourneyError("merry_go_round_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            if scope.kind is not OrganizationKind.GROUP:
+                raise JourneyError("merry_go_round_group_scope_required", 409)
+
+            cycles, has_more, next_before_cycle_number = _merry_go_round_cycle_page(
+                session,
+                program_id=program.id,
+                before_cycle_number=before_cycle_number,
+                limit=limit,
+            )
+            roster = list(
+                session.scalars(
+                    select(MerryGoRoundRecipient)
+                    .where(MerryGoRoundRecipient.program_id == program.id)
+                    .order_by(MerryGoRoundRecipient.position)
+                )
+            )
+            participations = {
+                row.identity_id: row
+                for row in (
+                    session.scalars(
+                        select(ContributionParticipation).where(
+                            ContributionParticipation.program_id == program.id,
+                            ContributionParticipation.target_type == "member",
+                            ContributionParticipation.identity_id.in_(
+                                [member.identity_id for member in roster]
+                            ),
+                        )
+                    )
+                    if roster
+                    else []
+                )
+            }
+            rows = _merry_go_round_history_rows(session, cycles)
+            items = [
+                MerryGoRoundAdminCycleStatement(
+                    cycle=_merry_go_round_cycle_summary(cycle, rows),
+                    participants=[
+                        _merry_go_round_participant_statement(
+                            cycle=cycle,
+                            member=member,
+                            participation_id=(
+                                participation.id
+                                if (participation := participations.get(member.identity_id))
+                                is not None
+                                else None
+                            ),
+                            rows=rows,
+                            now=now,
+                        )
+                        for member in roster
+                    ],
+                )
+                for cycle in cycles
+            ]
+            return MerryGoRoundAdminHistoryPage(
+                program_id=program.id,
+                items=items,
+                has_more=has_more,
+                next_before_cycle_number=next_before_cycle_number,
             )
 
         return command(request, session, read)
