@@ -810,6 +810,7 @@ def admin_people(
     organization_id: UUID,
     cursor: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    search: Annotated[str | None, Query(max_length=120)] = None,
 ) -> AdminPeopleResponse | JSONResponse:
     def run(session: Session) -> AdminPeopleResponse | JSONResponse:
         workflow = CompletionWorkflow(session, request)
@@ -880,6 +881,28 @@ def admin_people(
                 .with_for_update(read=True, of=Membership)
                 .execution_options(populate_existing=True)
             )
+            normalized_search = (search or "").strip()
+            if normalized_search:
+                escaped_search = (
+                    normalized_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                )
+                search_display_name = func.coalesce(
+                    func.nullif(
+                        func.trim(
+                            func.concat_ws(
+                                " ",
+                                Profile.first_name,
+                                Profile.middle_name,
+                                Profile.last_name,
+                            )
+                        ),
+                        "",
+                    ),
+                    "Member",
+                )
+                statement = statement.where(
+                    search_display_name.ilike(f"%{escaped_search}%", escape="\\")
+                )
             if cursor is not None:
                 statement = statement.where(Membership.id > cursor)
             rows = list(session.execute(statement))

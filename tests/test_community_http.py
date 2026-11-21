@@ -499,6 +499,39 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     assert "community-person@example.com" not in page.text
     assert "+254712345678" not in page.text
 
+    filtered = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id), "search": " nia mem "},
+        headers=setup.admin_headers,
+    )
+    assert filtered.status_code == 200, filtered.text
+    assert [item["membership_id"] for item in filtered.json()["memberships"]] == [
+        str(membership_id)
+    ]
+
+    email_search = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id), "search": "community-person@example.com"},
+        headers=setup.admin_headers,
+    )
+    assert email_search.status_code == 200, email_search.text
+    assert email_search.json()["memberships"] == []
+
+    wildcard_search = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id), "search": "%"},
+        headers=setup.admin_headers,
+    )
+    assert wildcard_search.status_code == 200, wildcard_search.text
+    assert wildcard_search.json()["memberships"] == []
+
+    invalid_search = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id), "search": "x" * 121},
+        headers=setup.admin_headers,
+    )
+    assert invalid_search.status_code == 422
+
     path = f"/api/v1/admin/community/people/{membership_id}/end"
     headers = {
         **setup.admin_headers,

@@ -7,6 +7,23 @@
 
 This is a source-backed readiness audit, not a penetration test, regulator opinion, provider certification, or full line-by-line code review. The current system is the code and evidence described below; legacy documents and screenshots are not implementation proof.
 
+## Scoped Admin Community member search — 21 November 2026
+
+The Admin people endpoint accepts an optional trimmed, case-insensitive substring
+search over the member's display name, bounded to 120 characters. The search is
+applied inside the existing authorized organization-descendant query; `%`, `_`
+and backslashes are treated literally. Email and phone values are neither
+search keys nor response fields. The existing cursor paging order is preserved.
+The PostgreSQL regression covers matching, email non-match, literal wildcard
+handling and overlength rejection. This closes the directory-search item only;
+organization documents, lifecycle APIs, role-matrix sign-off, production
+operations and device acceptance remain open, and release remains **NO-GO**.
+Verification on 21 November: the warning-strict guarded PostgreSQL suite passed
+960 tests with zero skips. `uv lock --check`, Ruff lint/format, strict mypy,
+Pyright, architecture checks and `git diff --check` passed. Mobile generated
+contract checks, all workspace tests, lint, typecheck and both web exports also
+passed; physical-device acceptance remains `NOT_RUN`.
+
 ## Executive summary
 
 The workspace has moved materially beyond the October onboarding audit. `uvse-api` owns identity, authorization, organizations, ledger, compliance, audit, inbox/outbox, Finance and Grow persistence. `uvse-mobile` has separate Client and Admin audiences, current login/session flows, Community, Finance, and contribution/MGR Grow screens. The generated mobile OpenAPI snapshot contains 163 paths and 169 operations.
