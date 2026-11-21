@@ -216,6 +216,33 @@ class ContributionAdminParticipantsPage(Contract):
     next_before_participation_id: UUID | None = None
 
 
+class ContributionPaymentHistoryItem(Contract):
+    payment_id: UUID
+    cycle_number: int
+    amount_minor: str
+    refunded_minor: str
+    net_paid_minor: str
+    created_at: datetime
+
+
+class ContributionAdminPaymentHistoryItem(ContributionPaymentHistoryItem):
+    membership_id: UUID | None = None
+
+
+class ContributionClientPaymentsPage(Contract):
+    program_id: UUID
+    items: list[ContributionPaymentHistoryItem]
+    has_more: bool
+    next_before_payment_id: UUID | None = None
+
+
+class ContributionAdminPaymentsPage(Contract):
+    program_id: UUID
+    items: list[ContributionAdminPaymentHistoryItem]
+    has_more: bool
+    next_before_payment_id: UUID | None = None
+
+
 class ParticipationDecision(Contract):
     decision: Literal["accept", "decline"]
 
@@ -1367,6 +1394,124 @@ def _contribution_cycle_history_totals(
     }
 
 
+def _contribution_payment_page(
+    session: Session,
+    *,
+    program_id: UUID,
+    participation_id: UUID | None,
+    before_payment_id: UUID | None,
+    limit: int,
+) -> tuple[
+    list[tuple[ContributionPaymentAllocation, ContributionCycle, ContributionParticipation]],
+    bool,
+    UUID | None,
+]:
+    filters = [
+        ContributionPaymentAllocation.program_id == program_id,
+        ContributionCycle.program_id == program_id,
+        ContributionParticipation.program_id == program_id,
+        ContributionParticipation.target_type == "member",
+    ]
+    if participation_id is not None:
+        filters.append(ContributionPaymentAllocation.participation_id == participation_id)
+
+    joins = (
+        select(ContributionPaymentAllocation, ContributionCycle, ContributionParticipation)
+        .join(ContributionCycle, ContributionCycle.id == ContributionPaymentAllocation.cycle_id)
+        .join(
+            ContributionParticipation,
+            ContributionParticipation.id == ContributionPaymentAllocation.participation_id,
+        )
+    )
+    statement = joins.where(*filters)
+    if before_payment_id is not None:
+        cursor = session.scalar(
+            select(ContributionPaymentAllocation)
+            .join(ContributionCycle, ContributionCycle.id == ContributionPaymentAllocation.cycle_id)
+            .join(
+                ContributionParticipation,
+                ContributionParticipation.id == ContributionPaymentAllocation.participation_id,
+            )
+            .where(
+                *filters,
+                ContributionPaymentAllocation.id == before_payment_id,
+            )
+        )
+        if cursor is None:
+            raise JourneyError("contribution_payment_unavailable", 404)
+        statement = statement.where(
+            or_(
+                ContributionPaymentAllocation.created_at < cursor.created_at,
+                and_(
+                    ContributionPaymentAllocation.created_at == cursor.created_at,
+                    ContributionPaymentAllocation.id < cursor.id,
+                ),
+            )
+        )
+
+    rows = [
+        (allocation, cycle, participation)
+        for allocation, cycle, participation in session.execute(
+            statement.order_by(
+                ContributionPaymentAllocation.created_at.desc(),
+                ContributionPaymentAllocation.id.desc(),
+            ).limit(limit + 1)
+        )
+    ]
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_before_payment_id = page[-1][0].id if has_more and page else None
+    return page, has_more, next_before_payment_id
+
+
+def _admin_payment_memberships(
+    workflow: CompletionWorkflow,
+    *,
+    program_id: UUID,
+    organization_id: UUID,
+    payments: list[
+        tuple[ContributionPaymentAllocation, ContributionCycle, ContributionParticipation]
+    ],
+) -> dict[UUID, UUID]:
+    pairs = {
+        (cycle.id, participation.id): (cycle, participation) for _, cycle, participation in payments
+    }
+    if not pairs:
+        return {}
+
+    snapshots = workflow.session.scalars(
+        select(ContributionCycleParticipation).where(
+            or_(
+                *(
+                    and_(
+                        ContributionCycleParticipation.cycle_id == cycle_id,
+                        ContributionCycleParticipation.participation_id == participation_id,
+                    )
+                    for cycle_id, participation_id in pairs
+                )
+            )
+        )
+    )
+    participants: dict[
+        UUID, list[tuple[ContributionCycleParticipation, ContributionParticipation]]
+    ] = {}
+    for snapshot in snapshots:
+        pair = pairs.get((snapshot.cycle_id, snapshot.participation_id))
+        if pair is not None:
+            participants.setdefault(snapshot.cycle_id, []).append((snapshot, pair[1]))
+    identities = _admin_contribution_memberships(
+        workflow,
+        program_id=program_id,
+        organization_id=organization_id,
+        participants=participants,
+    )
+    return {
+        participation.id: identities[participation.identity_id]
+        for cycle, participation in pairs.values()
+        if participation.identity_id is not None and participation.identity_id in identities
+    }
+
+
 def _contribution_cycle_participant_pages(
     session: Session,
     *,
@@ -1770,6 +1915,127 @@ def list_admin_contribution_cycle_participants(
                 ],
                 has_more=has_more,
                 next_before_participation_id=next_before_participation_id,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/client/grow/contribution-programs/{program_id}/payments",
+    response_model=ContributionClientPaymentsPage,
+)
+def list_client_contribution_payments(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_payment_id: UUID | None = None,
+) -> ContributionClientPaymentsPage | JSONResponse:
+    def operation(session: Session) -> ContributionClientPaymentsPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ContributionClientPaymentsPage:
+            actor, membership = _business_member(workflow)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if (
+                program is None
+                or program.program_type == "merry_go_round"
+                or not _member_belongs_to_scope(
+                    workflow,
+                    actor.user_id,
+                    program.scope_organization_id,
+                    program_id=program.id,
+                    membership_id=membership.id,
+                )
+            ):
+                raise JourneyError("contribution_program_unavailable", 404)
+            participation = session.scalar(
+                select(ContributionParticipation).where(
+                    ContributionParticipation.program_id == program.id,
+                    ContributionParticipation.target_type == "member",
+                    ContributionParticipation.identity_id == actor.user_id,
+                )
+            )
+            if participation is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            payments, has_more, next_before_payment_id = _contribution_payment_page(
+                session,
+                program_id=program.id,
+                participation_id=participation.id,
+                before_payment_id=before_payment_id,
+                limit=limit,
+            )
+            return ContributionClientPaymentsPage(
+                program_id=program.id,
+                items=[
+                    ContributionPaymentHistoryItem(
+                        payment_id=allocation.id,
+                        cycle_number=cycle.cycle_number,
+                        amount_minor=str(allocation.amount_minor),
+                        refunded_minor=str(allocation.refunded_minor),
+                        net_paid_minor=str(allocation.amount_minor - allocation.refunded_minor),
+                        created_at=allocation.created_at,
+                    )
+                    for allocation, cycle, _participation in payments
+                ],
+                has_more=has_more,
+                next_before_payment_id=next_before_payment_id,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, operation)
+
+
+@router.get(
+    "/admin/grow/contribution-programs/{program_id}/payments",
+    response_model=ContributionAdminPaymentsPage,
+)
+def list_admin_contribution_payments(
+    program_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    before_payment_id: UUID | None = None,
+) -> ContributionAdminPaymentsPage | JSONResponse:
+    def operation(session: Session) -> ContributionAdminPaymentsPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> ContributionAdminPaymentsPage:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            program = session.get(ContributionProgram, program_id, populate_existing=True)
+            if program is None or program.program_type == "merry_go_round":
+                raise JourneyError("contribution_program_unavailable", 404)
+            _admin_scope(workflow, actor, program.scope_organization_id)
+            payments, has_more, next_before_payment_id = _contribution_payment_page(
+                session,
+                program_id=program.id,
+                participation_id=None,
+                before_payment_id=before_payment_id,
+                limit=limit,
+            )
+            memberships = _admin_payment_memberships(
+                workflow,
+                program_id=program.id,
+                organization_id=program.scope_organization_id,
+                payments=payments,
+            )
+            return ContributionAdminPaymentsPage(
+                program_id=program.id,
+                items=[
+                    ContributionAdminPaymentHistoryItem(
+                        payment_id=allocation.id,
+                        cycle_number=cycle.cycle_number,
+                        membership_id=memberships.get(participation.id),
+                        amount_minor=str(allocation.amount_minor),
+                        refunded_minor=str(allocation.refunded_minor),
+                        net_paid_minor=str(allocation.amount_minor - allocation.refunded_minor),
+                        created_at=allocation.created_at,
+                    )
+                    for allocation, cycle, participation in payments
+                ],
+                has_more=has_more,
+                next_before_payment_id=next_before_payment_id,
             )
 
         return command(request, session, read)

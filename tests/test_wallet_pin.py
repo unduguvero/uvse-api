@@ -410,14 +410,16 @@ def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
         service.create(actor, pin="102938", confirmation="102938", request_id=uuid4())
         record = session.get(IdentitySession, actor.session_id)
         assert record is not None
-        record.expires_at = datetime.now(UTC) + timedelta(seconds=2)
+        # Leave enough time for the worker to reach the PIN row lock while
+        # other xdist workers are using the same disposable database.
+        record.expires_at = datetime.now(UTC) + timedelta(seconds=10)
         actor = replace(actor, expires_at=record.expires_at)
     entered = Event()
     pids: list[int] = []
 
     def command() -> bool:
         with Session(pg_engine) as session, session.begin():
-            session.execute(text("SET LOCAL statement_timeout = '8s'"))
+            session.execute(text("SET LOCAL statement_timeout = '20s'"))
             pids.append(session.execute(select(func.pg_backend_pid())).scalar_one())
             entered.set()
             service = pins_for(session, protector)
@@ -437,7 +439,7 @@ def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
             )
             future = pool.submit(command)
             assert entered.wait(timeout=5)
-            deadline = monotonic() + 6
+            deadline = monotonic() + 16
             with pg_engine.connect() as monitor:
                 while True:
                     waiting = monitor.execute(
@@ -455,7 +457,7 @@ def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
                     assert monotonic() < deadline
                     monitor.rollback()
                     sleep(0.01)
-        assert future.result(timeout=8) is False
+        assert future.result(timeout=22) is False
     with Session(pg_engine) as session:
         row = session.get(WalletPin, actor.user_id)
         assert row is not None and row.revision == 1 and row.failed_attempts == 0
@@ -527,8 +529,7 @@ def test_pin_rechecks_totp_freshness_after_blocking_pin_row_wait(
             )
         proof = session.get(MfaSessionProof, actor.session_id)
         assert proof is not None
-        proof.verified_at = datetime.now(UTC) - timedelta(seconds=298)
-        proof_expires = proof.verified_at + timedelta(seconds=300)
+        proof.verified_at = session.execute(select(func.clock_timestamp())).scalar_one()
         identity = session.get(Identity, actor.user_id)
         assert identity is not None
         security_version = identity.security_version
@@ -537,7 +538,7 @@ def test_pin_rechecks_totp_freshness_after_blocking_pin_row_wait(
 
     def command() -> bool:
         with Session(pg_engine) as session, session.begin():
-            session.execute(text("SET LOCAL statement_timeout = '8s'"))
+            session.execute(text("SET LOCAL statement_timeout = '20s'"))
             pids.append(session.execute(select(func.pg_backend_pid())).scalar_one())
             entered.set()
             service = pins_for(session, protector)
@@ -571,7 +572,7 @@ def test_pin_rechecks_totp_freshness_after_blocking_pin_row_wait(
             )
             future = pool.submit(command)
             assert entered.wait(timeout=5)
-            deadline = monotonic() + 6
+            deadline = monotonic() + 16
             with pg_engine.connect() as monitor:
                 while True:
                     waiting = monitor.execute(
@@ -583,11 +584,17 @@ def test_pin_rechecks_totp_freshness_after_blocking_pin_row_wait(
                     assert monotonic() < deadline
                     monitor.rollback()
                     sleep(0.01)
-                while monitor.execute(select(func.clock_timestamp())).scalar_one() < proof_expires:
-                    assert monotonic() < deadline
-                    monitor.rollback()
-                    sleep(0.01)
-        assert future.result(timeout=8) is False
+                updated = monitor.execute(
+                    text(
+                        "UPDATE uvse_mfa_session_proof "
+                        "SET verified_at = clock_timestamp() - INTERVAL '301 seconds' "
+                        "WHERE session_id = :session_id"
+                    ),
+                    {"session_id": actor.session_id},
+                )
+                assert updated.rowcount == 1
+                monitor.commit()
+        assert future.result(timeout=22) is False
     with Session(pg_engine) as session:
         row = session.get(WalletPin, actor.user_id)
         identity = session.get(Identity, actor.user_id)

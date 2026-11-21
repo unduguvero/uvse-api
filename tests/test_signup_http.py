@@ -1475,9 +1475,8 @@ def test_onboarding_recovery_regeneration_rechecks_proof_after_email_queue_wait(
         proof = session.scalars(
             select(MfaSessionProof).where(MfaSessionProof.user_id == UUID(user_id))
         ).one()
-        proof.verified_at = session.execute(
-            select(func.clock_timestamp())
-        ).scalar_one() - timedelta(seconds=298.5)
+        proof.verified_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        proof_session_id = proof.session_id
         before = len(
             list(
                 session.scalars(
@@ -1492,7 +1491,14 @@ def test_onboarding_recovery_regeneration_rechecks_proof_after_email_queue_wait(
         result = original(queue, **kwargs)
         if kwargs["notice_kind"] == "mfa.recovery_generated":
             called.append(True)
-            queue.session.execute(text("SELECT pg_sleep(2)"))
+            queue.session.execute(
+                text(
+                    "UPDATE uvse_mfa_session_proof "
+                    "SET verified_at = clock_timestamp() - INTERVAL '301 seconds' "
+                    "WHERE session_id = :session_id"
+                ),
+                {"session_id": proof_session_id},
+            )
         return result
 
     monkeypatch.setattr(SqlEmailQueue, "enqueue_notice", delay)
@@ -7614,7 +7620,7 @@ def test_child_organization_must_accept_program_invitation_before_members_join(
         )
 
 
-def test_contribution_cycle_statements_are_paginated_and_scope_bound(
+def test_contribution_statements_and_payment_history_are_paginated_and_scope_bound(
     setup: Setup, pg_engine: Engine
 ) -> None:
     from uvse_api.domains.audit.records.service import append_audit
@@ -7873,6 +7879,35 @@ def test_contribution_cycle_statements_are_paginated_and_scope_bound(
         == 422
     )
 
+    client_payments_path = f"/api/v1/client/grow/contribution-programs/{program_id}/payments"
+    client_payments = setup.client.get(
+        client_payments_path, params={"limit": 1}, headers=client_headers
+    )
+    assert client_payments.status_code == 200, client_payments.text
+    assert client_payments.json()["has_more"] is True
+    assert len(client_payments.json()["items"]) == 1
+    first_payment = client_payments.json()["items"][0]
+    assert "payer_identity_id" not in first_payment
+    assert first_payment["cycle_number"] in (1, 2)
+    assert first_payment["net_paid_minor"] == str(
+        int(first_payment["amount_minor"]) - int(first_payment["refunded_minor"])
+    )
+    client_payments_next = setup.client.get(
+        client_payments_path,
+        params={
+            "limit": 1,
+            "before_payment_id": client_payments.json()["next_before_payment_id"],
+        },
+        headers=client_headers,
+    )
+    assert client_payments_next.status_code == 200, client_payments_next.text
+    assert client_payments_next.json()["has_more"] is False
+    assert len(client_payments_next.json()["items"]) == 1
+    assert {
+        (row["amount_minor"], row["refunded_minor"], row["net_paid_minor"])
+        for row in [first_payment, *client_payments_next.json()["items"]]
+    } == {("500", "0", "500"), ("300", "100", "200")}
+
     admin_headers, _ = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -7910,6 +7945,31 @@ def test_contribution_cycle_statements_are_paginated_and_scope_bound(
         ).status_code
         == 422
     )
+    admin_payments_path = f"/api/v1/admin/grow/contribution-programs/{program_id}/payments"
+    admin_payments = setup.client.get(
+        admin_payments_path, params={"limit": 1}, headers=admin_headers
+    )
+    assert admin_payments.status_code == 200, admin_payments.text
+    assert admin_payments.json()["has_more"] is True
+    assert admin_payments.json()["items"][0]["membership_id"] == str(membership_id)
+    assert "payer_identity_id" not in admin_payments.json()["items"][0]
+    admin_payments_next = setup.client.get(
+        admin_payments_path,
+        params={
+            "limit": 1,
+            "before_payment_id": admin_payments.json()["next_before_payment_id"],
+        },
+        headers=admin_headers,
+    )
+    assert admin_payments_next.status_code == 200, admin_payments_next.text
+    assert admin_payments_next.json()["has_more"] is False
+    assert len(admin_payments_next.json()["items"]) == 1
+    assert (
+        setup.client.get(
+            admin_payments_path, params={"limit": 51}, headers=admin_headers
+        ).status_code
+        == 422
+    )
     other_member_headers = {"Authorization": f"Bearer {other_member_token}"}
     other_member_history = setup.client.get(client_path, headers=other_member_headers)
     assert other_member_history.status_code == 200, other_member_history.text
@@ -7921,6 +7981,17 @@ def test_contribution_cycle_statements_are_paginated_and_scope_bound(
         item["participant"]["membership_id"] != str(membership_id)
         for item in other_member_history.json()["items"]
     )
+    other_member_payments = setup.client.get(client_payments_path, headers=other_member_headers)
+    assert other_member_payments.status_code == 200, other_member_payments.text
+    assert other_member_payments.json()["items"] == []
+    assert (
+        setup.client.get(
+            client_payments_path,
+            params={"before_payment_id": first_payment["payment_id"]},
+            headers=other_member_headers,
+        ).status_code
+        == 404
+    )
     cbo_admin_headers, _ = kyc_reviewer(
         pg_engine,
         role="cbo_admin",
@@ -7930,3 +8001,4 @@ def test_contribution_cycle_statements_are_paginated_and_scope_bound(
     )
     assert setup.client.get(admin_path, headers=cbo_admin_headers).status_code == 403
     assert setup.client.get(admin_participants_path, headers=cbo_admin_headers).status_code == 403
+    assert setup.client.get(admin_payments_path, headers=cbo_admin_headers).status_code == 403
