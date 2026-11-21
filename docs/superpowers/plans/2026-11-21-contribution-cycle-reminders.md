@@ -93,4 +93,4 @@
 - [x] Record the schema, lifecycle, dispatch, monitoring, and exact test evidence; keep scheduler host activation unclaimed.
 - [x] Refresh the code-review graph after source changes and review changed flows/tests against source.
 - [x] Run required API checks: `uv lock --check`, Ruff lint/format, mypy, Pyright, architecture, full warning-strict pytest against the guarded disposable PostgreSQL database, and `git diff --check`.
-- [ ] Commit the focused API change on `main`; push only after all required checks pass.
+- [x] Commit the focused API change on `main`; push only after all required checks pass.
