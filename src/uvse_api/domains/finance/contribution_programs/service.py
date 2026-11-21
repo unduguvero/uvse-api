@@ -928,7 +928,20 @@ def approve_contribution_refund(
     if complete:
         if refund.destination_wallet_id != payment.source_wallet_id:
             raise ValueError("contribution_refund_source_conflict")
-        if reconcile_contribution_cycle(session, cycle_id=cycle.id) != cycle.collected_minor:
+        outstanding_refunds = session.scalar(
+            select(func.coalesce(func.sum(ContributionRefund.amount_minor), 0))
+            .join(
+                ContributionPaymentAllocation,
+                ContributionPaymentAllocation.id == ContributionRefund.payment_allocation_id,
+            )
+            .where(
+                ContributionPaymentAllocation.cycle_id == cycle.id,
+                ContributionRefund.state.in_(("pending_approval", "approved")),
+            )
+        )
+        if reconcile_contribution_cycle(session, cycle_id=cycle.id) != int(
+            outstanding_refunds or 0
+        ):
             raise ValueError("contribution_refund_reconciliation_mismatch")
         escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
         destination = session.get(FinanceWallet, payment.source_wallet_id)

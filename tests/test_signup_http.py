@@ -2692,6 +2692,61 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         original_completion_budget(workflow, operation, subject, limit=100)
 
     monkeypatch.setattr(CompletionWorkflow, "budget", expanded_budget)
+    with Session(pg_engine) as session, session.begin():
+        policy_admin_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(setup.admin_token.encode()).hexdigest()
+            )
+        )
+        assert policy_admin_session is not None
+        clock = session.scalar(select(func.clock_timestamp()))
+        assert clock is not None
+        policy_admin_factor = MfaFactor(
+            user_id=policy_admin_session.user_id,
+            enrollment_session_id=policy_admin_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=clock - timedelta(days=1),
+            expires_at=clock + timedelta(days=1),
+            verified_at=clock,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(policy_admin_factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=policy_admin_session.id,
+                user_id=policy_admin_session.user_id,
+                factor_id=policy_admin_factor.id,
+                factor_revision=1,
+                security_version=policy_admin_session.security_version,
+                audience="admin",
+                method="totp",
+                verified_at=clock,
+            )
+        )
+    approval_policy_draft = setup.client.post(
+        "/api/v1/admin/finance/policies/approval/drafts",
+        headers=setup.admin_headers,
+        json={
+            "expected_version": 1,
+            "tiers": [
+                {"minimum_amount_minor": 0, "additional_approvals": 0},
+                {"minimum_amount_minor": 10_000, "additional_approvals": 1},
+            ],
+        },
+    )
+    assert approval_policy_draft.status_code == 201, approval_policy_draft.text
+    approval_policy = approval_policy_draft.json()
+    published_approval_policy = setup.client.post(
+        f"/api/v1/admin/finance/policies/approval/{approval_policy['policy_id']}/publish",
+        headers=setup.admin_headers,
+        json={"expected_version": approval_policy["version"]},
+    )
+    assert published_approval_policy.status_code == 200, published_approval_policy.text
+
     member_token = token_urlsafe(32)
     now = datetime.now(UTC) - timedelta(seconds=1)
     with Session(pg_engine) as session, session.begin():
@@ -2907,6 +2962,51 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             )
         )
 
+    second_approver_headers, second_assignment_id = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    assert second_assignment_id is not None
+    with Session(pg_engine) as session, session.begin():
+        second_approver_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(
+                    second_approver_headers["Authorization"].split(" ", 1)[1].encode()
+                ).hexdigest()
+            )
+        )
+        assert second_approver_session is not None
+        second_approver = session.get(Identity, second_approver_session.user_id)
+        assert second_approver is not None
+        second_approver.email = f"finance-second-approver-{second_approver.id}@example.com"
+        clock = session.scalar(select(func.clock_timestamp()))
+        assert clock is not None
+        second_factor = MfaFactor(
+            user_id=second_approver_session.user_id,
+            enrollment_session_id=second_approver_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=clock - timedelta(days=1),
+            expires_at=clock + timedelta(days=1),
+            verified_at=clock,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(second_factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=second_approver_session.id,
+                user_id=second_approver_session.user_id,
+                factor_id=second_factor.id,
+                factor_revision=1,
+                security_version=1,
+                audience="admin",
+                method="totp",
+                verified_at=clock,
+            )
+        )
+
     member_headers = {"Authorization": f"Bearer {member_token}"}
     destinations = setup.client.get(
         "/api/v1/client/finance/transfer-destinations", headers=member_headers
@@ -2940,6 +3040,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         },
     )
     assert quote.status_code == 201, quote.text
+    assert quote.json()["required_source_approvals"] == 2
     quote_id = quote.json()["quote_id"]
     create_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
     created = setup.client.post(
@@ -2950,7 +3051,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     assert created.status_code == 201, created.text
     request_json = created.json()
     assert request_json["state"] == "pending_approval"
-    assert request_json["required_approvals"] == 1
+    assert request_json["required_approvals"] == 2
     assert request_json["platform_fee_minor"] == "0"
     replay = setup.client.post(
         "/api/v1/client/finance/requests",
@@ -2972,7 +3073,31 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         json={"approve": True},
     )
     assert decision.status_code == 200, decision.text
-    assert decision.json()["request"]["state"] == "posted"
+    assert decision.json()["request"]["state"] == "pending_approval"
+    assert decision.json()["completed_approvals"] == 1
+    with Session(pg_engine) as session:
+        group_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        request_row = session.get(FinanceRequest, UUID(request_id))
+        assert group_balance is not None and request_row is not None
+        assert (group_balance.posted_minor, group_balance.held_minor) == (30_000, 10_000)
+        assert request_row.state == "pending_approval" and request_row.journal_batch_id is None
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceApprovalDecision)
+                .where(FinanceApprovalDecision.request_id == UUID(request_id))
+            )
+            == 1
+        )
+
+    second_decision = setup.client.post(
+        f"/api/v1/admin/finance/requests/{request_id}/decision",
+        headers={**second_approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"approve": True},
+    )
+    assert second_decision.status_code == 200, second_decision.text
+    assert second_decision.json()["request"]["state"] == "posted"
+    assert second_decision.json()["completed_approvals"] == 2
     duplicate = setup.client.post(
         f"/api/v1/admin/finance/requests/{request_id}/decision",
         headers=decision_headers,
@@ -2993,7 +3118,7 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
                 .select_from(FinanceApprovalDecision)
                 .where(FinanceApprovalDecision.request_id == UUID(request_id))
             )
-            == 1
+            == 2
         )
 
     member_headers = {"Authorization": f"Bearer {member_token}"}
@@ -3039,8 +3164,9 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         assert group_balance is not None
         assert (group_balance.posted_minor, group_balance.held_minor) == (20_000, 0)
 
-    monkeypatch.setattr(finance_requests, "FINANCE_REQUEST_TTL", timedelta(seconds=2))
-    expiring_request_id = request_transfer("2500")
+    with monkeypatch.context() as expiry_patch:
+        expiry_patch.setattr(finance_requests, "FINANCE_REQUEST_TTL", timedelta(seconds=2))
+        expiring_request_id = request_transfer("2500")
     time.sleep(2.1)
     from uvse_api.api.journeys.finance_request_expiry import expire_pending_finance_requests
     from uvse_api.infrastructure.security.proofs import ProofProtector
@@ -4247,6 +4373,72 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         ).all()
         assert len(status_events) == 1
         assert status_events[0].provider_receipt_id is None
+
+    high_value_withdrawal_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(group_wallet_id),
+            "amount_minor": "10000",
+            "recipient_phone": "+254799000222",
+        },
+    )
+    assert high_value_withdrawal_quote.status_code == 201, high_value_withdrawal_quote.text
+    assert high_value_withdrawal_quote.json()["required_source_approvals"] == 2
+    high_value_withdrawal = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "quote_id": high_value_withdrawal_quote.json()["quote_id"],
+            "wallet_pin": "123456",
+        },
+    )
+    assert high_value_withdrawal.status_code == 201, high_value_withdrawal.text
+    high_value_request = high_value_withdrawal.json()
+    assert high_value_request["state"] == "pending_approval"
+    assert high_value_request["required_approvals"] == 2
+    high_value_request_id = high_value_request["request_id"]
+    first_withdrawal_approval = setup.client.post(
+        f"/api/v1/admin/finance/requests/{high_value_request_id}/decision",
+        headers={**approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"approve": True},
+    )
+    assert first_withdrawal_approval.status_code == 200, first_withdrawal_approval.text
+    assert first_withdrawal_approval.json()["request"]["state"] == "pending_approval"
+    assert first_withdrawal_approval.json()["completed_approvals"] == 1
+    second_withdrawal_approval = setup.client.post(
+        f"/api/v1/admin/finance/requests/{high_value_request_id}/decision",
+        headers={**second_approver_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"approve": True},
+    )
+    assert second_withdrawal_approval.status_code == 200, second_withdrawal_approval.text
+    assert second_withdrawal_approval.json()["request"]["state"] == "approved"
+    assert second_withdrawal_approval.json()["completed_approvals"] == 2
+    with Session(pg_engine) as session:
+        high_value_request_row = session.get(FinanceRequest, UUID(high_value_request_id))
+        high_value_payout = session.scalar(
+            select(FinancePayoutIntent).where(
+                FinancePayoutIntent.request_id == UUID(high_value_request_id)
+            )
+        )
+        high_value_balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert (
+            high_value_request_row is not None
+            and high_value_payout is not None
+            and high_value_balance is not None
+        )
+        assert high_value_request_row.state == "approved"
+        assert high_value_payout.state == "ready"
+        assert (high_value_balance.posted_minor, high_value_balance.held_minor) == (19_000, 10_000)
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    FinanceProviderEvent.payout_intent_id == high_value_payout.id
+                )
+            )
+            == 0
+        )
 
 
 def test_client_stk_deposit_credits_only_after_matching_callback(
@@ -6384,6 +6576,10 @@ def test_recurring_cycle_requires_scoped_admin_schedule_and_allows_member_opt_ou
 
 
 def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: Engine) -> None:
+    from uvse_api.api.journeys.finance_contribution_recurrence import (
+        activate_scheduled_cycles,
+        prepare_recurring_cycles,
+    )
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
@@ -6393,7 +6589,10 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         ContributionRefund,
     )
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
-    from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
+    from uvse_api.domains.finance.merry_go_round.models import (
+        MerryGoRoundRecipient,
+        MerryGoRoundRound,
+    )
     from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.organizations.models import ExecutiveAppointment
@@ -6403,7 +6602,9 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     now = datetime.now(UTC) - timedelta(seconds=1)
     executive_membership_id: UUID
 
-    def fund_personal_wallet(session: Session, identity_id: UUID) -> UUID:
+    def fund_personal_wallet(
+        session: Session, identity_id: UUID, *, amount_minor: int = 50_000
+    ) -> UUID:
         cash_account_id = ensure_account(
             session,
             code="finance:test:merry-go-round:cash",
@@ -6425,11 +6626,11 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         post_journal(
             session,
             source_type="test.merry_go_round.funding",
-            source_id=identity_id,
+            source_id=uuid4(),
             audit_record_id=audit.id,
             lines=(
-                JournalLine(cash_account_id, "debit", 50_000),
-                JournalLine(wallet.ledger_account_id, "credit", 50_000),
+                JournalLine(cash_account_id, "debit", amount_minor),
+                JournalLine(wallet.ledger_account_id, "credit", amount_minor),
             ),
         )
         return wallet.id
@@ -6826,6 +7027,118 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         assert recipient_balance is not None and recipient_balance.posted_minor == 100_000
         assert payer_balance is not None and payer_balance.posted_minor == 0
 
+    second_cycle_id: UUID
+    second_cycle_start: datetime
+    with Session(pg_engine) as session, session.begin():
+        program = session.get(ContributionProgram, UUID(proposed.json()["program_id"]))
+        assert program is not None and program.state == "active"
+        fund_personal_wallet(session, joiner_id)
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 1
+        second_cycle = session.scalar(
+            select(ContributionCycle).where(
+                ContributionCycle.program_id == program.id,
+                ContributionCycle.cycle_number == 2,
+            )
+        )
+        assert second_cycle is not None and second_cycle.starts_at is not None
+        second_cycle_id = second_cycle.id
+        second_cycle_start = second_cycle.starts_at
+        second_round = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == second_cycle.id)
+        )
+        assert second_round is not None and second_round.round_number == 2
+        next_recipient = session.get(MerryGoRoundRecipient, second_round.recipient_id)
+        assert next_recipient is not None
+        assert next_recipient.membership_id == joiner_membership_id
+
+    scheduled_second_cycle = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{second_cycle_id}/schedule",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert scheduled_second_cycle.status_code == 200, scheduled_second_cycle.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(
+                session,
+                protector=setup.crypto,
+                now=second_cycle_start,
+                limit=10,
+            )
+            == 1
+        )
+        second_cycle_row = session.get(ContributionCycle, second_cycle_id)
+        second_round = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == second_cycle_id)
+        )
+        assert second_cycle_row is not None and second_cycle_row.state == "active"
+        assert second_round is not None and second_round.state == "collecting"
+        next_recipient = session.get(MerryGoRoundRecipient, second_round.recipient_id)
+        assert next_recipient is not None
+        assert next_recipient.membership_id == joiner_membership_id
+
+    second_cycle_payments = (
+        (token, proposed.json()["participation_id"]),
+        (joiner_token, join_request.json()["participation_id"]),
+    )
+    for participant_token, participation_id in second_cycle_payments:
+        payment = setup.client.post(
+            f"/api/v1/client/grow/contribution-cycles/{second_cycle_id}/payments",
+            headers={
+                "Authorization": f"Bearer {participant_token}",
+                "Idempotency-Key": token_urlsafe(24),
+            },
+            json={"participation_id": participation_id, "amount_minor": "50000"},
+        )
+        assert payment.status_code == 201, payment.text
+
+    second_reconciliation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{second_cycle_id}/reconcile",
+        params={"organization_id": str(setup.group_id)},
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert second_reconciliation.status_code == 200, second_reconciliation.text
+    assert second_reconciliation.json()["status"] == "balanced"
+    second_payout = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{second_cycle_id}/payout",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert second_payout.status_code == 200, second_payout.text
+    second_branch_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{second_payout.json()['record_id']}/approve/branch_custodian",
+        headers={**branch_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert second_branch_approval.status_code == 200, second_branch_approval.text
+    second_owner_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{second_payout.json()['record_id']}/approve/owner_admin",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert second_owner_approval.status_code == 200, second_owner_approval.text
+    assert second_owner_approval.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        second_round = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == second_cycle_id)
+        )
+        second_payout_row = session.get(ContributionPayout, UUID(second_payout.json()["record_id"]))
+        program = session.get(ContributionProgram, UUID(proposed.json()["program_id"]))
+        assert second_round is not None and second_round.state == "completed"
+        assert second_payout_row is not None and second_payout_row.state == "posted"
+        assert second_payout_row.destination_wallet_id == joiner_wallet_id
+        assert program is not None and program.state == "paused"
+        paused_program_version = program.version
+
+    full_rotation_stop = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{proposed.json()['program_id']}/stop",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_program_version": paused_program_version},
+    )
+    assert full_rotation_stop.status_code == 200, full_rotation_stop.text
+    assert full_rotation_stop.json()["state"] == "completed"
+    with Session(pg_engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 0
+
     refund_proposal = setup.client.post(
         "/api/v1/client/grow/contribution-programs",
         headers={"Authorization": f"Bearer {token}", "Idempotency-Key": token_urlsafe(24)},
@@ -6874,37 +7187,60 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         },
     )
     assert partial_refund_payment.status_code == 201, partial_refund_payment.text
+    second_partial_refund_payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{refund_round.json()['cycle_id']}/payments",
+        headers={
+            "Authorization": f"Bearer {joiner_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={
+            "participation_id": refund_join_request.json()["participation_id"],
+            "amount_minor": "8000",
+        },
+    )
+    assert second_partial_refund_payment.status_code == 201, second_partial_refund_payment.text
     refund_request = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{refund_round.json()['cycle_id']}/refunds",
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
     )
     assert refund_request.status_code == 200, refund_request.text
-    assert len(refund_request.json()) == 1
-    refund_id = refund_request.json()[0]["record_id"]
-    branch_refund = setup.client.post(
-        f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/branch_custodian",
-        headers={**branch_admin, "Idempotency-Key": token_urlsafe(24)},
-    )
-    assert branch_refund.status_code == 200, branch_refund.text
-    owner_refund = setup.client.post(
-        f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/owner_admin",
-        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
-    )
-    assert owner_refund.status_code == 200, owner_refund.text
-    assert owner_refund.json()["state"] == "posted"
+    assert len(refund_request.json()) == 2
+    refund_ids = [item["record_id"] for item in refund_request.json()]
+
+    for refund_id in refund_ids:
+        branch_refund = setup.client.post(
+            f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/branch_custodian",
+            headers={**branch_admin, "Idempotency-Key": token_urlsafe(24)},
+        )
+        assert branch_refund.status_code == 200, branch_refund.text
+        owner_refund = setup.client.post(
+            f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/owner_admin",
+            headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        )
+        assert owner_refund.status_code == 200, owner_refund.text
+        assert owner_refund.json()["state"] == "posted"
     with Session(pg_engine) as session:
         cancelled_round = session.scalar(
             select(MerryGoRoundRound).where(
                 MerryGoRoundRound.cycle_id == UUID(refund_round.json()["cycle_id"])
             )
         )
-        refund_record = session.get(ContributionRefund, UUID(refund_id))
+        refund_records = [
+            session.get(ContributionRefund, UUID(refund_id)) for refund_id in refund_ids
+        ]
         refunded_payer_balance = session.get(FinanceWalletBalance, executive_wallet_id)
+        refunded_joiner_balance = session.get(FinanceWalletBalance, joiner_wallet_id)
         assert cancelled_round is not None and cancelled_round.state == "cancelled"
-        assert refund_record is not None and refund_record.state == "posted"
-        assert refund_record.destination_wallet_id == executive_wallet_id
-        assert refund_record.amount_minor == 10_000
-        assert refunded_payer_balance is not None and refunded_payer_balance.posted_minor == 100_000
+        assert all(record is not None and record.state == "posted" for record in refund_records)
+        assert {
+            (record.destination_wallet_id, record.amount_minor)
+            for record in refund_records
+            if record is not None
+        } == {(executive_wallet_id, 10_000), (joiner_wallet_id, 8_000)}
+        assert refunded_payer_balance is not None and refunded_payer_balance.posted_minor == 50_000
+        assert (
+            refunded_joiner_balance is not None and refunded_joiner_balance.posted_minor == 100_000
+        )
 
     with Session(pg_engine) as session:
         refund_program = session.get(
@@ -6927,14 +7263,9 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     assert not_paused_stop.status_code == 409, not_paused_stop.text
     assert not_paused_stop.json()["error"]["code"] == "merry_go_round_version_conflict"
 
-    from uvse_api.api.journeys.finance_contribution_recurrence import (
-        activate_scheduled_cycles,
-        prepare_recurring_cycles,
-    )
-
     with Session(pg_engine) as session, session.begin():
         now = session.execute(select(func.clock_timestamp())).scalar_one()
-        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 2
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 1
         next_cycle = session.scalar(
             select(ContributionCycle).where(
                 ContributionCycle.program_id == UUID(refund_proposal.json()["program_id"]),
@@ -6948,7 +7279,9 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
             select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == next_cycle.id)
         )
         assert scheduled_round is not None and scheduled_round.state == "scheduled"
-        assert scheduled_round.recipient_id
+        retry_recipient = session.get(MerryGoRoundRecipient, scheduled_round.recipient_id)
+        assert retry_recipient is not None
+        assert retry_recipient.membership_id == executive_membership_id
 
     schedule_next = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{next_cycle_id}/schedule",
