@@ -830,6 +830,67 @@ def test_organization_changes_follow_the_admin_role_scope_matrix(setup: Setup, p
     assert member_create.status_code in {401, 403}
 
 
+def test_platform_admin_manages_foundation_roots_but_scoped_admins_do_not(
+    setup: Setup, pg_engine
+) -> None:
+    created = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": f"foundation-root-{uuid4().hex}"},
+        json={"kind": "foundation", "name": "Independent Foundation"},
+    )
+    assert created.status_code == 201, created.text
+    foundation_id = UUID(created.json()["id"])
+
+    roots = setup.client.get(
+        "/api/v1/admin/community",
+        params={"kind": "foundation", "limit": 100},
+        headers=setup.admin_headers,
+    )
+    assert roots.status_code == 200, roots.text
+    root_ids = {UUID(item["id"]) for item in roots.json()["organizations"]}
+    assert {setup.foundation_id, foundation_id} <= root_ids
+
+    updated = setup.client.patch(
+        f"/api/v1/admin/organizations/{foundation_id}",
+        headers={**setup.admin_headers, "Idempotency-Key": f"foundation-update-{uuid4().hex}"},
+        json={"expected_version": 1, "name": "Updated Independent Foundation"},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["name"] == "Updated Independent Foundation"
+    assert updated.json()["version"] == 2
+
+    foundation_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    denied = setup.client.patch(
+        f"/api/v1/admin/organizations/{setup.foundation_id}",
+        headers={**foundation_admin, "Idempotency-Key": f"foundation-root-deny-{uuid4().hex}"},
+        json={"expected_version": 1, "name": "Unauthorized Foundation edit"},
+    )
+    assert denied.status_code == 403, denied.text
+
+    denied_archive = setup.client.post(
+        f"/api/v1/admin/organizations/{setup.foundation_id}/archive",
+        headers={
+            **foundation_admin,
+            "Idempotency-Key": f"foundation-root-archive-deny-{uuid4().hex}",
+        },
+        json={"expected_version": 1},
+    )
+    assert denied_archive.status_code == 403, denied_archive.text
+
+    archived = setup.client.post(
+        f"/api/v1/admin/organizations/{foundation_id}/archive",
+        headers={**setup.admin_headers, "Idempotency-Key": f"foundation-archive-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["state"] == "inactive"
+
+
 def test_organization_updates_reject_wrong_role_and_foreign_scope(setup: Setup, pg_engine) -> None:
     sibling = setup.client.post(
         "/api/v1/admin/organizations",

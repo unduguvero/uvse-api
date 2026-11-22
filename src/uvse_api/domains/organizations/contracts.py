@@ -210,7 +210,13 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _GROUP_PLACEMENT_REVIEW,
 }
 PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values()) | frozenset(
-    {"organizations.create", "platform.grants.manage", "finance.policy.manage"}
+    {
+        "organizations.create",
+        "organizations.update.foundation",
+        "organizations.archive.foundation",
+        "platform.grants.manage",
+        "finance.policy.manage",
+    }
 )
 
 
