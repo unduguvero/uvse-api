@@ -868,6 +868,116 @@ def test_membership_suspension_revokes_sessions_and_preserves_financial_obligati
         )
 
 
+def test_membership_suspension_permissions_follow_admin_scope_matrix(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="lifecycle-matrix-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        membership_id = membership.id
+        membership_version = membership.version
+
+    foundation_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+    )
+    branch_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+    )
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    group_leader = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+    )
+    member_headers = client_business_headers(setup, pg_engine)
+
+    branch_response = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": f"lifecycle-branch-{uuid4().hex}"},
+        json={
+            "kind": "branch",
+            "name": "Lifecycle sibling branch",
+            "parent_id": str(setup.foundation_id),
+        },
+    )
+    assert branch_response.status_code == 201, branch_response.text
+    foreign_branch_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="branch_admin",
+        organization_id=UUID(branch_response.json()["id"]),
+    )
+
+    suspend_path = f"/api/v1/admin/community/people/{membership_id}/suspend"
+    reactivate_path = f"/api/v1/admin/community/people/{membership_id}/reactivate"
+    version = membership_version
+    for headers in (setup.admin_headers, foundation_admin, branch_admin, cbo_admin):
+        suspended = setup.client.post(
+            suspend_path,
+            headers={**headers, "Idempotency-Key": f"lifecycle-suspend-{uuid4().hex}"},
+            json={"expected_version": version},
+        )
+        assert suspended.status_code == 200, suspended.text
+        version += 1
+        assert suspended.json()["version"] == version
+
+        reactivated = setup.client.post(
+            reactivate_path,
+            headers={**headers, "Idempotency-Key": f"lifecycle-reactivate-{uuid4().hex}"},
+            json={"expected_version": version},
+        )
+        assert reactivated.status_code == 200, reactivated.text
+        version += 1
+        assert reactivated.json()["version"] == version
+
+    for headers in (group_leader, foreign_branch_admin, member_headers):
+        suspended = setup.client.post(
+            suspend_path,
+            headers={**headers, "Idempotency-Key": f"lifecycle-denied-suspend-{uuid4().hex}"},
+            json={"expected_version": version},
+        )
+        assert suspended.status_code in {401, 403}, suspended.text
+        reactivated = setup.client.post(
+            reactivate_path,
+            headers={**headers, "Idempotency-Key": f"lifecycle-denied-reactivate-{uuid4().hex}"},
+            json={"expected_version": version},
+        )
+        assert reactivated.status_code in {401, 403}, reactivated.text
+
+    with Session(pg_engine) as session:
+        row = session.get(Membership, membership_id)
+        assert row is not None and row.state == "active" and row.version == version
+
+
 def test_cbo_admin_appoints_and_demotes_member_executive_with_client_visibility(
     setup: Setup, pg_engine
 ) -> None:
