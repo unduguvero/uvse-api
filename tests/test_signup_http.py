@@ -5875,6 +5875,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     invited_member_token = token_urlsafe(32)
     suggested_member_token = token_urlsafe(32)
     outside_member_token = token_urlsafe(32)
+    member_email = "grow-member@example.com"
     member_id = uuid4()
     invited_member_id = uuid4()
     suggested_member_id = uuid4()
@@ -5886,7 +5887,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         now = datetime.now(UTC) - timedelta(seconds=1)
         member = Identity(
             id=member_id,
-            email="grow-member@example.com",
+            email=member_email,
             status="active",
             security_version=1,
             activated_at=now,
@@ -7039,6 +7040,36 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
             )
         )
         assert decline_notice is not None
+        program_emails = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "finance_contribution_program",
+                    EmailDelivery.resource_id == UUID(decline_proposal.json()["program_id"]),
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        decline_email_payloads = [
+            (
+                delivery,
+                json.loads(setup.crypto.open(delivery.sealed_payload, f"email:{delivery.id}")),
+            )
+            for delivery in program_emails
+            if delivery.sealed_payload is not None
+        ]
+        matching_decline_emails = [
+            (delivery, payload)
+            for delivery, payload in decline_email_payloads
+            if payload.get("notice_kind") == "finance.contribution.program_declined"
+        ]
+        assert len(matching_decline_emails) == 1
+        decline_email, decline_email_payload = matching_decline_emails[0]
+        assert decline_email.audience == "client"
+        assert decline_email.state == "queued"
+        assert decline_email_payload == {
+            "recipient": member_email,
+            "notice_kind": "finance.contribution.program_declined",
+        }
     with Session(pg_engine) as session, session.begin():
         member = session.get(Identity, member_id)
         assert member is not None
