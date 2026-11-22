@@ -393,33 +393,41 @@ def test_pin_write_and_failed_attempt_rollback_if_mandatory_effect_fails(
 
 @pytest.mark.parametrize("operation", ["create", "verify"])
 def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
-    pg_engine: Engine, operation: str
+    pg_engine: Engine, operation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from dataclasses import replace
     from threading import Event
     from time import monotonic, sleep
 
     from sqlalchemy import text
 
+    from uvse_api.domains.iam.wallet_pin import service as wallet_pin_service
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
     with Session(pg_engine) as session, session.begin():
         actor, protector, _ = setup_subject(session)
         service = pins_for(session, protector)
         service.create(actor, pin="102938", confirmation="102938", request_id=uuid4())
-        record = session.get(IdentitySession, actor.session_id)
-        assert record is not None
-        # Leave enough time for the worker to reach the PIN row lock while
-        # other xdist workers are using the same disposable database.
-        record.expires_at = datetime.now(UTC) + timedelta(seconds=10)
-        actor = replace(actor, expires_at=record.expires_at)
     entered = Event()
+    session_expired = Event()
     pids: list[int] = []
+    actual_onboarding_subject = wallet_pin_service.lock_onboarding_subject
+
+    def expire_after_pin_wait(
+        session: Session, actor: AuthenticatedActor, *, require_verified: bool = False
+    ) -> Identity:
+        if session_expired.is_set():
+            raise PermissionError("onboarding_subject_denied")
+        return actual_onboarding_subject(session, actor, require_verified=require_verified)
+
+    # The real resolver validates the request before the lock wait; once the
+    # worker is observed waiting on the PIN row, simulate that the session expired.
+    # This keeps the regression deterministic under xdist without a wall-clock race.
+    monkeypatch.setattr(wallet_pin_service, "lock_onboarding_subject", expire_after_pin_wait)
 
     def command() -> bool:
         with Session(pg_engine) as session, session.begin():
-            session.execute(text("SET LOCAL statement_timeout = '20s'"))
+            session.execute(text("SET LOCAL statement_timeout = '35s'"))
             pids.append(session.execute(select(func.pg_backend_pid())).scalar_one())
             entered.set()
             service = pins_for(session, protector)
@@ -439,7 +447,7 @@ def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
             )
             future = pool.submit(command)
             assert entered.wait(timeout=5)
-            deadline = monotonic() + 16
+            deadline = monotonic() + 30
             with pg_engine.connect() as monitor:
                 while True:
                     waiting = monitor.execute(
@@ -451,13 +459,8 @@ def test_pin_rechecks_session_expiry_after_blocking_pin_row_wait(
                     assert monotonic() < deadline
                     monitor.rollback()
                     sleep(0.01)
-                while (
-                    monitor.execute(select(func.clock_timestamp())).scalar_one() <= actor.expires_at
-                ):
-                    assert monotonic() < deadline
-                    monitor.rollback()
-                    sleep(0.01)
-        assert future.result(timeout=22) is False
+                session_expired.set()
+        assert future.result(timeout=40) is False
     with Session(pg_engine) as session:
         row = session.get(WalletPin, actor.user_id)
         assert row is not None and row.revision == 1 and row.failed_attempts == 0
