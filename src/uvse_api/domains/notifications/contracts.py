@@ -55,6 +55,23 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "An administrator changed your organization role or workspace. Review your access before continuing.",
         "action_required",
     ),
+    "community.group_transfer.requested": NotificationCopy(
+        "organization",
+        "Group transfer needs review",
+        "A member transfer is waiting for this Group Leader. Review the request in Community.",
+        "action_required",
+    ),
+    "community.group_transfer.approved": NotificationCopy(
+        "organization",
+        "Group transfer approved",
+        "Your membership moved to the destination Group.",
+    ),
+    "community.group_transfer.rejected": NotificationCopy(
+        "organization",
+        "Group transfer declined",
+        "Your membership remains in the source Group.",
+        "action_required",
+    ),
     "finance.contribution.program_submitted": NotificationCopy(
         "finance",
         "Contribution proposal submitted",
@@ -148,6 +165,24 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "finance",
         "Deadline extension declined",
         "Your contribution goal deadline request was declined. Check Grow for next steps.",
+        "action_required",
+    ),
+    "finance.contribution.closeout_requested": NotificationCopy(
+        "finance",
+        "Contribution closeout requested",
+        "A contribution completion or end request is waiting for your review in Grow.",
+        "action_required",
+    ),
+    "finance.contribution.closeout_approved": NotificationCopy(
+        "finance",
+        "Contribution closeout approved",
+        "Your contribution closeout request was approved. Review its payout or refund status in Grow.",
+        "action_required",
+    ),
+    "finance.contribution.closeout_declined": NotificationCopy(
+        "finance",
+        "Contribution closeout declined",
+        "Your contribution closeout request was declined. Review the program in Grow.",
         "action_required",
     ),
     "sessions.refresh_reused": NotificationCopy(

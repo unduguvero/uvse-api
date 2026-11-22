@@ -329,6 +329,7 @@ def accept_identity_link(
                 raise JourneyError("identity_link_unavailable", 404)
             if row.state != "pending" or row.expires_at <= now:
                 raise JourneyError("identity_link_revision_conflict", 409)
+            workflow.person_links.lock_identities((row.requester_id, actor.user_id))
             if not _active_verified_identity(
                 session, actor.user_id, now
             ) or not _active_verified_identity(session, row.requester_id, now):

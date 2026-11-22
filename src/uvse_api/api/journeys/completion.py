@@ -31,6 +31,7 @@ from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompleti
 from uvse_api.domains.iam.onboarding.authority import ActiveCompletionAuthority, OnboardingAuthority
 from uvse_api.domains.iam.onboarding.completion_recovery import CompletionRecoveryService
 from uvse_api.domains.iam.onboarding.contracts import FinalConfirmationRequest, OnboardingSummary
+from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
 from uvse_api.domains.iam.sessions.business import fence_business_pair
 from uvse_api.domains.iam.sessions.business_contracts import IssuedBusinessSession
 from uvse_api.domains.iam.sessions.initial import InitialSessionIssuer
@@ -76,6 +77,10 @@ class CompletionRecoveryProof(Contract):
 
 
 class CompletionWorkflow(Workflow):
+    @property
+    def person_links(self) -> SqlPersonLinkAuthority:
+        return SqlPersonLinkAuthority(self.session)
+
     @property
     def completed_authority(self) -> ActiveCompletionAuthority:
         return ActiveCompletionAuthority(self.session, self.invitations)

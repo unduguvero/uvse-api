@@ -56,6 +56,33 @@ def test_audit_refuses_sensitive_or_unknown_metadata() -> None:
             )
 
 
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"request_type": "arbitrary"},
+        {"request_type": 1},
+        {"cycle_version": 0},
+        {"cycle_version": "2"},
+    ],
+)
+def test_audit_validates_contribution_closeout_metadata(
+    details: dict[str, str | int | bool | None],
+) -> None:
+    from uvse_api.domains.audit.records.service import append_audit
+
+    with Session() as session, session.begin():
+        with pytest.raises(ValueError, match="metadata|version"):
+            append_audit(
+                session,
+                actor_type="system",
+                action="finance.contribution.closeout_requested",
+                resource_type="contribution_closeout_request",
+                request_id=uuid4(),
+                outcome="success",
+                details=details,
+            )
+
+
 @pytest.mark.postgres
 def test_transaction_rolls_back_audit_outbox_and_idempotency(pg_engine: Engine) -> None:
     from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once

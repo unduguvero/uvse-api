@@ -166,8 +166,8 @@ The local evidence tree contains hundreds of files. I reviewed the key current p
 | --- | --- | --- |
 | Client Member | Own profile/security/preferences; own CBO and optional Group; group-only privacy-filtered directory; invitations; wallet, transfers, deposits, withdrawals/reversals; Grow participation and payments; own notifications. | Client routes cover Community self-read, invitation response, Finance and Grow. Direct CBO members should see an explicit no-Group state. Verify all directory, invitation and cross-organization negative cases against latest role matrix. Client-audience Community Updates remain unavailable because no real Updates API exists. |
 | Executive (Chairperson, Secretary, Treasurer) | Hold a separate appointment at a CBO or Group; initiate eligible organization goals/MGR; participate as a normal Client member. All offices are equal; an Executive cannot approve their own proposal or gain Admin access. | `ExecutiveOffice` has the three offices and appointments are separate from membership/staff assignments. Current Grow proposal gates use verified appointment. Keep all future finance approval behavior out of implicit executive powers; approval policy must remain explicit. |
-| Group Leader | Own Group read/update; manage own Group members and invitations; review placement requests; invite eligible Group participants; appoint/demote Group Executives; initiate/approve only authorized group operations. Archive stays with authorized parent admin after blockers. | Community GET/admin, staff revoke, people, appointment/demotion, membership ending, approvals and placement decisions exist. There is no Community route set for full Group directory CRUD/contact/document management; route/UI parity and lifecycle blocker tests remain. |
-| CBO Admin | Manage child Groups, members, direct CBO/Group invitations and staff assignments; approve CBO membership; manage executive offices; review own-scope programs and decisions. | Scoped invitations, people/staff read/revoke, membership approvals, Grow and Finance approval paths exist. Active staff role/workspace changes now require source-role revoke and destination-role grant authority. Full CBO/Group organization CRUD, contact/document settings, complete staff grant/list lifecycle and guarded archive endpoints are not exposed through the Community API surface. |
+| Group Leader | Own Group read/update; manage own Group members and invitations; review placement requests and same-CBO transfers into their Group; invite eligible Group participants; appoint/demote Group Executives; initiate/approve only authorized group operations. Archive stays with authorized parent admin after blockers. | Community GET/admin, staff revoke, people, appointment/demotion, membership ending, approvals, placement decisions and destination-Group transfer decisions exist. There is no Community route set for full Group directory CRUD/contact/document management; route/UI parity and lifecycle blocker tests remain. |
+| CBO Admin | Manage child Groups, members, direct CBO/Group invitations and staff assignments; approve CBO membership; manage executive offices; request same-CBO transfers between Groups; review own-scope programs and decisions. | Scoped invitations, people/staff read/revoke, membership approvals, same-CBO Group transfers, Grow and Finance approval paths exist. Active staff role/workspace changes now require source-role revoke and destination-role grant authority. Full CBO/Group organization CRUD, contact/document settings, complete staff grant/list lifecycle and guarded archive endpoints are not exposed through the Community API surface. |
 | Branch Admin | Manage assigned Branch descendants; CBO lifecycle/invitations/people; Branch Finance and escrow custody with no approval for Branch-origin transfers; approve/reconcile Branch-held releases as custodian. | Branch transfer and scoped Finance/Grow review support are present. Branch Admin Grow now includes an exact-assignment, descendant-cycle escrow portfolio and audited reconciliation action, covered by guarded PostgreSQL and mobile navigation tests. Branch descendant CRUD/invitation matrix is not exposed as a complete public organization API. New portfolio/reconciliation device acceptance is not verified. |
 | Foundation Admin | Manage only authorized descendant hierarchy and platform grants according to explicit policy; audit, recovery/KYC and scoped operations; no financial/privacy bypass. | Bootstrap and scoped grants exist. No complete public organization CRUD surface or first-admin/break-glass operational lifecycle is documented. Platform-grant lifecycle requires independent review. |
 | Support / operations / audit personnel | Triage cases, disputes, identity issues, callback failures, account recovery and escalations under least privilege and scope. | **Not implemented in FastAPI.** The planned Support category module has no active route. There is an Admin audit read and manual factor-recovery review, but neither is a general Support case lifecycle. No Support Ops role is present in the scoped role enum. |
@@ -198,9 +198,9 @@ The device repository records current Client/Admin Grow tabs in both themes. Suc
 
 ### Organizations, Community and role enforcement
 
-**Present:** persistent hierarchy, memberships, scoped assignments, Executive appointments, executive demotion, invitations, placement requests/decisions, membership approvals/ending, scoped people/staff reads and lifecycle blockers in services. Client Community is privacy-filtered and Updates lack a Client contract, which the UI explains.
+**Present:** persistent hierarchy, memberships, scoped assignments, Executive appointments/demotion, invitations, placement requests/decisions, membership approvals/ending, scoped people/staff reads and lifecycle blockers. Admin Community and workspace routes provide scoped organization browsing/search, child creation, name/contact updates, and archive with safe blockers; the Admin screen exposes role-aware organization actions. Same-CBO Group membership transfer now requires destination Group Leader review. Client Community is privacy-filtered and Updates lack a Client contract, which the UI explains.
 
-**Gap:** the public OpenAPI `Community` tag contains 11 operations, including reads, staff revoke, executive appointment/demotion, membership end and approval/placement decisions. It does not contain a complete Branch/CBO/Group organization CRUD/archive/contact/document route set. The domain registry marks Organizations `planned`, even though journey routes call its services. Resolve this boundary and expose/verify required operations before representing Admin Community as complete. Preserve `409` lifecycle blockers and archive/decommission; never add hard-delete behavior for wallets, financial history, leadership or legal records.
+**Gap:** organization writes are implemented in the workspace journey while hierarchical reads and member/staff actions live in Community; the Organizations module registry still says `planned`, so its ownership boundary remains unclear. A production role matrix still needs complete negative coverage. Membership suspension/reactivation and a cross-CBO transfer policy are not implemented; organization-specific document management is also absent. Client Updates still lack an API contract. Preserve `409` lifecycle blockers and archive/decommission; never add hard-delete behavior for wallets, financial history, leadership or legal records.
 
 ### Audit and notifications
 
@@ -276,7 +276,8 @@ Priority definitions: **P0** blocks any production money/account launch; **P1** 
 
 ### P1 — Complete role and operational workflows
 
-- [ ] **Expose and verify organization administration contracts.** Add/complete scoped Branch/CBO/Group list/search/create/read/update/archive/decommission/contact/document routes, safe blockers (`409`), child scope and role-target matrix, invitation list/resend/revoke, assignment/grant lifecycle and membership transfer/suspension/reactivation/ending. Ensure UI persistence, error recovery and audit. Do not permit hard deletion of financial/legal history.
+- [x] **Implement baseline organization administration and same-CBO Group transfers.** The existing workspace API creates children, updates names/contact details and archives with safe blockers; Admin Community provides scoped browsing, search, role-aware create/edit/archive and the same-CBO transfer request/review flow. Transfer requests preserve source provenance, are blocked by open commitments, and deny cross-CBO destinations. API and mobile contract tests cover the new transfer path.
+- [ ] **Close remaining organization lifecycle and role gaps.** Clarify the Organizations registry/router boundary; complete Foundation/Branch/CBO/Group and Client negative scope tests, invitation list/resend/revoke coverage, membership suspension/reactivation and cross-CBO transfer policy, and any required organization document workflow. Ensure UI error recovery and audit. Do not permit hard deletion of financial/legal history.
 - [ ] **Sign off exact role/scope matrix in executable tests.** Cover Foundation Admin authorized descendants only; Branch Admin exact Branch subtree; CBO Admin exact CBO/child Groups; Group Leader own Group; Client Member own CBO/optional Group and own-group directory; Executive as Client member only; no Member capability on Admin persona. Include wrong-tenant, wrong-ancestor, self-approval and revoked assignment cases.
 - [ ] **Finish first-admin lifecycle.** Keep current one-shot attributed CLI; document verified operator identity, dual control, grant revocation/reactivation, admin-factor reset, emergency recovery, database restore and post-incident evidence without bypassing the singleton safeguard.
 - [ ] **Finalize KYC and photo-ID recovery governance.** Set legal basis, allowed document types, reviewer role/independence, access logging/alerting, retention/deletion, encryption-key rotation, rejection/appeal, retry limits, SLA and case escalation. Test after reviewer revocation and account identity changes.
@@ -489,3 +490,55 @@ smoke does not close the skipped PostgreSQL tests, release signing, settlement,
 dark visual behavior on the aligned build, legal, operations or independent
 security gates. Production remains
 **NO-GO**.
+
+## 22 November 2026 same-CBO Group membership transfer
+
+The CBO Admin Community People screen can request an active member's transfer
+between Groups under the same CBO. The request is idempotent and revision
+checked; it does not move the member until an active destination Group Leader
+approves. A destination without a reviewer returns `409` without retaining a
+request, audit event or outbox event. Cross-CBO destinations are rejected. An
+active Group Executive appointment, an open contribution obligation,
+subscription or invitation, and an active MGR recipient commitment block the
+request. The service rechecks source placement and commitments at approval,
+then updates the membership revision while retaining request and audit history.
+Group Leaders receive a review notice; the member receives the approval or
+rejection notice in their Client inbox.
+
+API implementation uses migration `0054_group_transfer_provenance` for the
+nullable source Group reference and the transfer-notice allowlist. Mobile uses
+the generated OpenAPI contract and a NativeKit BottomSheet for the destination
+selection; source and destination are shown in the Group Leader review queue.
+The focused disposable-PostgreSQL slice passed **7 transfer and migration
+tests**. The warning-strict API/PostgreSQL suite passed **991 tests**, with
+`uv lock --check`, Ruff lint/format, strict mypy, Pyright, architecture and diff
+checks passing. PostgreSQL migration metadata check passed; downgrade tests
+prove that transfer provenance and notice history cannot be discarded. Mobile
+contract generation, lint, typecheck, boundary/API/runtime/Client/Admin tests
+and both Expo web exports passed. Full seeded-device acceptance and any
+financial action remain deferred to the final E2E phase. Organization CRUD,
+cross-CBO moves, membership suspension/reactivation and remaining P1 role
+matrix coverage remain open. Production remains **NO-GO**.
+
+## 22 November 2026 finance closeout, approval identity and verification
+
+Migration `0055_contribution_closeout` adds versioned, idempotent closeout
+requests and scoped Admin decisions. Under-target refunds use each payer's
+original source wallet; target-met completion proceeds through the existing
+distinct release approvals and canonical ledger. Migration
+`0054_group_transfer_provenance` retains the source Group and supports
+same-CBO membership transfer review by the destination Group Leader. Open
+contribution and MGR commitments block transfer, and the service rechecks
+placement and commitments at approval. Finance approval eligibility now
+rejects requester/approver identities that are currently or historically
+linked, with stable UUID-ordered identity locks.
+
+The guarded disposable-PostgreSQL API suite passed **1,005 tests with zero
+skips**. `uv lock --check`, Ruff check/format, strict mypy, Pyright, architecture
+and `git diff --check` passed. Mobile verification passed 528 tests across
+NativeKit boundary, Client, Admin, shared runtime, API, auth and contracts;
+OpenAPI parity, lint, typecheck and both Expo web exports passed. No provider
+settlement or reusable E2E database mutation was performed. Recipient-unavailable
+and stalled/failed MGR payout policy, scheduler deployment/monitoring, broader
+role-matrix gaps, physical-device acceptance and release controls remain open.
+Production remains **NO-GO**.

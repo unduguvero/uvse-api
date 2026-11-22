@@ -2384,6 +2384,134 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     assert invalid.status_code == 422
 
 
+def test_client_finance_quote_waits_for_membership_revocation_lock(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.policies.models import FinanceQuote
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+
+    member_token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email="finance-membership-lock@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(member_token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                membership_id=membership.id,
+                security_version=1,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        wallet = ensure_personal_wallet(session, identity_id=member.id)
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        member_id, membership_id, wallet_id = member.id, membership.id, wallet.id
+
+    # Build the ASGI app before entering the worker thread. The request itself uses
+    # the real PostgreSQL-backed route and waits on the exact membership row.
+    app = create_app()
+    app.openapi()
+
+    def create_quote() -> int:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/client/finance/quotes",
+                headers={
+                    "Authorization": f"Bearer {member_token}",
+                    "Idempotency-Key": token_urlsafe(24),
+                },
+                json={
+                    "operation": "withdrawal",
+                    "source_wallet_id": str(wallet_id),
+                    "amount_minor": "100",
+                    "recipient_phone": "+254712345678",
+                },
+            )
+            return response.status_code
+
+    with Session(pg_engine) as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+        blocker.begin()
+        blocker.scalar(select(Membership).where(Membership.id == membership_id).with_for_update())
+        future = pool.submit(create_quote)
+        try:
+            waited = False
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with pg_engine.connect() as connection:
+                    waited = bool(
+                        connection.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity "
+                                "WHERE pid<>pg_backend_pid() AND wait_event_type='Lock' "
+                                "AND query LIKE '%uvse_membership%'"
+                            )
+                        )
+                    )
+                if waited or future.done():
+                    break
+                time.sleep(0.02)
+            assert waited, "HTTP quote request did not wait on the active membership row"
+            blocker.execute(
+                update(Membership)
+                .where(Membership.id == membership_id)
+                .values(state="revoked", revoked_at=func.clock_timestamp(), version=2)
+            )
+        finally:
+            blocker.commit()
+        assert future.result(timeout=10) == 403
+
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceQuote)
+                .where(FinanceQuote.actor_id == member_id)
+            )
+            == 0
+        )
+
+
 def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
     setup: Setup, pg_engine: Engine
 ) -> None:
@@ -4930,6 +5058,9 @@ def test_verified_person_identity_links_need_both_audiences_and_allow_mutual_unl
             SqlPersonLinkAuthority(session).shared_person(client_identity_id, admin_identity_id)
             is None
         )
+        assert SqlPersonLinkAuthority(session).ever_shared_person(
+            client_identity_id, admin_identity_id
+        )
 
 
 def test_admin_finance_wallet_selection_stays_within_assigned_cbo(
@@ -5503,10 +5634,18 @@ def test_branch_transfer_fails_closed_without_recent_mfa_or_exact_branch_source(
 def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     setup: Setup, pg_engine: Engine
 ) -> None:
+    from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.iam.persons.models import (
+        IdentityLinkRequest,
+        IdentityPersonBinding,
+        IdentityPersonEvent,
+        VerifiedPerson,
+    )
 
     token = token_urlsafe(32)
     scoped_admin_token = token_urlsafe(32)
+    self_review_admin_token = token_urlsafe(32)
     invited_member_token = token_urlsafe(32)
     suggested_member_token = token_urlsafe(32)
     outside_member_token = token_urlsafe(32)
@@ -5527,7 +5666,15 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
             activated_at=now,
         )
         session.add(member)
+        linked_admin = Identity(
+            email="grow-member-linked-admin@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(linked_admin)
         session.flush()
+        linked_admin_id = linked_admin.id
         membership = Membership(
             user_id=member.id,
             cbo_id=setup.cbo_id,
@@ -5553,6 +5700,16 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         legal = get_legal_policy(session)
         legal.record_consents(
             member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        legal.record_consents(
+            linked_admin.id,
             tuple(
                 AcceptedLegalReference(
                     doc.id, doc.document_type, doc.version, doc.content_hash, True
@@ -5721,6 +5878,89 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
                 expires_at=now + timedelta(hours=1),
             )
         )
+        self_review_assignment = AdminAssignment(
+            user_id=linked_admin.id,
+            organization_id=setup.cbo_id,
+            scope_kind="cbo",
+            role="cbo_admin",
+            state="active",
+            starts_at=now,
+        )
+        session.add(self_review_assignment)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=linked_admin.id,
+                token_digest=hashlib.sha256(self_review_admin_token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                security_version=1,
+                assignment_id=self_review_assignment.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        verified_person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(verified_person)
+        session.flush()
+        session.add_all(
+            [
+                IdentityPersonBinding(person_id=verified_person.id, identity_id=member.id),
+                IdentityPersonBinding(person_id=verified_person.id, identity_id=linked_admin.id),
+            ]
+        )
+        link_request_id = uuid4()
+        link_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=linked_admin.id,
+            action="identity.link.accepted",
+            resource_type="verified_person",
+            resource_id=verified_person.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"purpose": "person_link"},
+        )
+        session.add(
+            IdentityLinkRequest(
+                id=link_request_id,
+                kind="link",
+                state="accepted",
+                requester_id=member.id,
+                target_id=linked_admin.id,
+                requester_audience="client",
+                target_audience="admin",
+                person_id=verified_person.id,
+                audit_record_id=link_audit.id,
+                created_at=now,
+                expires_at=now + timedelta(days=7),
+                accepted_at=now,
+            )
+        )
+        session.add_all(
+            [
+                IdentityPersonEvent(
+                    person_id=verified_person.id,
+                    identity_id=member.id,
+                    request_id=link_request_id,
+                    event_type="linked",
+                    actor_id=linked_admin.id,
+                    audience="admin",
+                    audit_record_id=link_audit.id,
+                    created_at=now,
+                ),
+                IdentityPersonEvent(
+                    person_id=verified_person.id,
+                    identity_id=linked_admin.id,
+                    request_id=link_request_id,
+                    event_type="linked",
+                    actor_id=linked_admin.id,
+                    audience="admin",
+                    audit_record_id=link_audit.id,
+                    created_at=now,
+                ),
+            ]
+        )
 
     member_headers = {
         "Authorization": f"Bearer {token}",
@@ -5832,6 +6072,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
             {
                 "cycle_id": second_approved.json()["cycle_id"],
                 "program_id": second_proposal.json()["program_id"],
+                "program_type": "personal_goal",
                 "title": "Roof repairs goal",
                 "scope_organization_id": str(setup.cbo_id),
                 "scope_organization_name": "Cbo",
@@ -6292,6 +6533,129 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         if row["program_id"] == approved.json()["program_id"]
     )
     assert expired_program["cycle_state"] == "expired"
+    with Session(pg_engine) as session:
+        cycle_version = session.scalar(
+            select(ContributionCycle.version).where(
+                ContributionCycle.id == UUID(approved.json()["cycle_id"])
+            )
+        )
+    assert cycle_version is not None
+    closeout_url = f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/closeout"
+    closeout_key = token_urlsafe(24)
+    closeout_payload = {
+        "request_type": "end",
+        "expected_cycle_version": cycle_version,
+        "reason": "The group decided to end this school-fee goal.",
+    }
+    closeout = setup.client.post(
+        closeout_url,
+        headers={**member_headers, "Idempotency-Key": closeout_key},
+        json=closeout_payload,
+    )
+    assert closeout.status_code == 201, closeout.text
+    assert closeout.json()["state"] == "pending"
+    assert closeout.json()["cycle_state"] == "end_requested"
+    assert closeout.json()["request_type"] == "end"
+    assert closeout.json()["reason"] == closeout_payload["reason"]
+    replayed_closeout = setup.client.post(
+        closeout_url,
+        headers={**member_headers, "Idempotency-Key": closeout_key},
+        json=closeout_payload,
+    )
+    assert replayed_closeout.status_code == 201
+    assert replayed_closeout.json() == closeout.json()
+    wrong_member_closeout = setup.client.post(
+        closeout_url,
+        headers={**invitee_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            **closeout_payload,
+            "expected_cycle_version": closeout.json()["cycle_version"],
+        },
+    )
+    assert wrong_member_closeout.status_code == 404
+    pending_closeout = setup.client.post(
+        closeout_url,
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            **closeout_payload,
+            "expected_cycle_version": closeout.json()["cycle_version"],
+            "reason": "A different reason for closing this goal.",
+        },
+    )
+    assert pending_closeout.status_code == 409
+    assert pending_closeout.json()["error"]["code"] == "contribution_closeout_already_pending"
+    admin_closeouts = setup.client.get(
+        "/api/v1/admin/grow/contribution-programs",
+        headers=admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert admin_closeouts.status_code == 200, admin_closeouts.text
+    admin_closeout = next(
+        row
+        for row in admin_closeouts.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert admin_closeout["closeout_request_type"] == "end"
+    assert admin_closeout["closeout_reason"] == closeout_payload["reason"]
+    closeout_decision_url = (
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision"
+    )
+    closeout_decision_payload = {
+        "decision": "approve",
+        "expected_cycle_version": closeout.json()["cycle_version"],
+    }
+    with Session(pg_engine) as session, session.begin():
+        for binding in session.scalars(
+            select(IdentityPersonBinding).where(
+                IdentityPersonBinding.identity_id.in_([member_id, linked_admin_id])
+            )
+        ):
+            session.delete(binding)
+    self_review_closeout = setup.client.post(
+        closeout_decision_url,
+        headers={
+            "Authorization": f"Bearer {self_review_admin_token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json=closeout_decision_payload,
+    )
+    assert self_review_closeout.status_code == 403
+    assert (
+        self_review_closeout.json()["error"]["code"] == "contribution_closeout_self_review_denied"
+    )
+    foundation_closeout_decision = setup.client.post(
+        closeout_decision_url,
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=closeout_decision_payload,
+    )
+    assert foundation_closeout_decision.status_code == 403
+    closeout_decision_key = token_urlsafe(24)
+    closeout_decision = setup.client.post(
+        closeout_decision_url,
+        headers={**admin_headers, "Idempotency-Key": closeout_decision_key},
+        json=closeout_decision_payload,
+    )
+    assert closeout_decision.status_code == 200, closeout_decision.text
+    assert closeout_decision.json()["state"] == "approved"
+    assert closeout_decision.json()["cycle_state"] == "cancelled"
+    assert closeout_decision.json()["request_type"] == "end"
+    closeout_decision_replay = setup.client.post(
+        closeout_decision_url,
+        headers={**admin_headers, "Idempotency-Key": closeout_decision_key},
+        json=closeout_decision_payload,
+    )
+    assert closeout_decision_replay.status_code == 200
+    assert closeout_decision_replay.json() == closeout_decision.json()
+    closed_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    closed_program = next(
+        row
+        for row in closed_programs.json()["items"]
+        if row["program_id"] == approved.json()["program_id"]
+    )
+    assert closed_program["state"] == "cancelled"
+    assert closed_program["cycle_state"] == "cancelled"
     decline_payload = {
         **payload,
         "title": "Revise the shared goal budget",
@@ -6660,6 +7024,8 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
+        ContributionEscrowAccount,
+        ContributionParticipation,
         ContributionPayout,
         ContributionProgram,
         ContributionRefund,
@@ -6855,6 +7221,92 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         kind="group",
         email="mgr-group-leader@example.com",
     )
+    decline_proposal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={"Authorization": f"Bearer {token}", "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "scope_organization_id": str(setup.group_id),
+            "program_type": "merry_go_round",
+            "funding_mode": "rotation",
+            "recurrence": "monthly",
+            "title": "Ithaca Group rotation for review decline",
+            "description": "A rotation proposal declined before activation.",
+            "target_minor": "50000",
+            "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+        },
+    )
+    assert decline_proposal.status_code == 201, decline_proposal.text
+    decline_program_id = UUID(decline_proposal.json()["program_id"])
+    with Session(pg_engine) as session:
+        escrow_count_before = session.scalar(
+            select(func.count())
+            .select_from(ContributionEscrowAccount)
+            .where(ContributionEscrowAccount.branch_organization_id == setup.branch_id)
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContributionCycle)
+                .where(ContributionCycle.program_id == decline_program_id)
+            )
+            == 0
+        )
+    decline_reason = "The group will revise this rotation proposal."
+    declined_proposal = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{decline_program_id}/decline",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": decline_proposal.json()["version"], "reason": decline_reason},
+    )
+    assert declined_proposal.status_code == 200, declined_proposal.text
+    assert declined_proposal.json()["state"] == "declined"
+    assert declined_proposal.json()["decline_reason"] == decline_reason
+    assert declined_proposal.json()["participation_state"] == "declined"
+    with Session(pg_engine) as session:
+        declined_row = session.get(ContributionProgram, decline_program_id)
+        declined_participation = session.scalar(
+            select(ContributionParticipation).where(
+                ContributionParticipation.program_id == decline_program_id,
+                ContributionParticipation.target_type == "member",
+                ContributionParticipation.identity_id == member_id,
+            )
+        )
+        decline_audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.contribution.program_declined",
+                AuditRecord.resource_id == decline_program_id,
+            )
+        )
+        decline_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == member_id,
+                    NotificationInboxItem.notice_kind == "finance.contribution.program_declined",
+                    NotificationInboxItem.resource_id == decline_program_id,
+                )
+            )
+        )
+        escrow_count_after = session.scalar(
+            select(func.count())
+            .select_from(ContributionEscrowAccount)
+            .where(ContributionEscrowAccount.branch_organization_id == setup.branch_id)
+        )
+        assert declined_row is not None and declined_row.state == "declined"
+        assert declined_row.decline_reason == decline_reason
+        assert declined_participation is not None and declined_participation.state == "declined"
+        assert decline_audit is not None and decline_audit.scope_id == setup.group_id
+        assert decline_audit.details["reason_code"] == "admin_declined"
+        assert len(decline_notices) == 1
+        assert decline_notices[0].audit_record_id == decline_audit.id
+        assert escrow_count_after == escrow_count_before
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContributionCycle)
+                .where(ContributionCycle.program_id == decline_program_id)
+            )
+            == 0
+        )
+
     invitation = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/participants/{joiner_membership_id}/invite",
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
@@ -8127,3 +8579,572 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert setup.client.get(admin_path, headers=cbo_admin_headers).status_code == 403
     assert setup.client.get(admin_participants_path, headers=cbo_admin_headers).status_code == 403
     assert setup.client.get(admin_payments_path, headers=cbo_admin_headers).status_code == 403
+
+
+def _seed_contribution_client_member(
+    setup: Setup, pg_engine: Engine, *, email: str, group_id: UUID | None = None
+) -> tuple[dict[str, str], UUID, UUID]:
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+
+    token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        member = Identity(
+            email=email,
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=setup.cbo_id,
+            group_id=group_id,
+            group_parent_id=setup.cbo_id if group_id is not None else None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        member_id, membership_id = member.id, membership.id
+    return {"Authorization": f"Bearer {token}"}, member_id, membership_id
+
+
+def _fund_synthetic_personal_wallet(
+    session: Session, *, identity_id: UUID, amount_minor: int
+) -> UUID:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+
+    cash_account_id = ensure_account(
+        session,
+        code="finance:test:contribution-closeout:cash",
+        name="Contribution closeout test cash",
+        account_type="asset",
+        normal_side="debit",
+    )
+    wallet = ensure_personal_wallet(session, identity_id=identity_id)
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.test.wallet_funded",
+        resource_type="finance_wallet",
+        resource_id=wallet.id,
+        request_id=uuid4(),
+        outcome="success",
+        details={"purpose": "test_fixture"},
+    )
+    post_journal(
+        session,
+        source_type="test.contribution_closeout.funding",
+        source_id=uuid4(),
+        audit_record_id=audit.id,
+        lines=(
+            JournalLine(cash_account_id, "debit", amount_minor),
+            JournalLine(wallet.ledger_account_id, "credit", amount_minor),
+        ),
+    )
+    return wallet.id
+
+
+def _create_active_personal_goal(
+    setup: Setup,
+    *,
+    member_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    title: str,
+    target_minor: int,
+) -> tuple[UUID, UUID, UUID]:
+    proposed = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "scope_organization_id": str(setup.cbo_id),
+            "program_type": "personal_goal",
+            "title": title,
+            "target_minor": str(target_minor),
+            "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+        },
+    )
+    assert proposed.status_code == 201, proposed.text
+    approved = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{proposed.json()['program_id']}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "active"
+    assert approved.json()["cycle_id"] is not None
+    return (
+        UUID(approved.json()["program_id"]),
+        UUID(approved.json()["cycle_id"]),
+        UUID(proposed.json()["participation_id"]),
+    )
+
+
+@pytest.mark.postgres
+def test_organization_goal_proposals_require_current_exact_executive_appointment(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
+    from uvse_api.domains.organizations.models import ExecutiveAppointment
+
+    cbo_member_headers, cbo_member_id, cbo_membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="cbo-executive-proposal@example.com"
+    )
+    with Session(pg_engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        platform_admin = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert platform_admin is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=cbo_membership_id,
+                member_user_id=cbo_member_id,
+                organization_id=setup.cbo_id,
+                organization_kind="cbo",
+                office="chairperson",
+                appointed_by=platform_admin.id,
+                state="revoked",
+                appointed_at=now - timedelta(seconds=1),
+                revoked_at=now,
+            )
+        )
+
+    cbo_goal_payload = {
+        "scope_organization_id": str(setup.cbo_id),
+        "program_type": "organization_goal",
+        "title": "CBO clinic equipment",
+        "target_minor": "25000",
+        "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+    }
+    revoked_cbo_denial = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**cbo_member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=cbo_goal_payload,
+    )
+    assert revoked_cbo_denial.status_code == 403, revoked_cbo_denial.text
+    assert revoked_cbo_denial.json()["error"]["code"] == (
+        "contribution_executive_appointment_required"
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        platform_admin = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert platform_admin is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=cbo_membership_id,
+                member_user_id=cbo_member_id,
+                organization_id=setup.cbo_id,
+                organization_kind="cbo",
+                office="chairperson",
+                appointed_by=platform_admin.id,
+                state="active",
+                appointed_at=now,
+            )
+        )
+    cbo_goal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**cbo_member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=cbo_goal_payload,
+    )
+    assert cbo_goal.status_code == 201, cbo_goal.text
+    assert cbo_goal.json()["program_type"] == "organization_goal"
+    assert cbo_goal.json()["state"] == "proposed"
+
+    group_member_headers, group_member_id, group_membership_id = _seed_contribution_client_member(
+        setup,
+        pg_engine,
+        email="group-executive-proposal@example.com",
+        group_id=setup.group_id,
+    )
+    with Session(pg_engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        platform_admin = session.scalar(
+            select(Identity).where(Identity.email == "admin@example.com")
+        )
+        assert platform_admin is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=group_membership_id,
+                member_user_id=group_member_id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="treasurer",
+                appointed_by=platform_admin.id,
+                state="active",
+                appointed_at=now,
+            )
+        )
+
+    group_goal_payload = {
+        **cbo_goal_payload,
+        "scope_organization_id": str(setup.group_id),
+        "title": "Group water tank",
+    }
+    wrong_scope_denial = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**group_member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=cbo_goal_payload,
+    )
+    assert wrong_scope_denial.status_code == 403, wrong_scope_denial.text
+    assert wrong_scope_denial.json()["error"]["code"] == (
+        "contribution_executive_appointment_required"
+    )
+    group_goal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**group_member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=group_goal_payload,
+    )
+    assert group_goal.status_code == 201, group_goal.text
+    assert group_goal.json()["program_type"] == "organization_goal"
+    assert group_goal.json()["state"] == "proposed"
+
+    with Session(pg_engine) as session:
+        persisted_cbo_goal = session.get(ContributionProgram, UUID(cbo_goal.json()["program_id"]))
+        persisted_group_goal = session.get(
+            ContributionProgram, UUID(group_goal.json()["program_id"])
+        )
+        assert persisted_cbo_goal is not None and persisted_group_goal is not None
+        assert (
+            persisted_cbo_goal.owner_type == "organization"
+            and persisted_cbo_goal.owner_organization_id == setup.cbo_id
+            and persisted_cbo_goal.beneficiary_organization_id == setup.cbo_id
+        )
+        assert (
+            persisted_group_goal.owner_type == "organization"
+            and persisted_group_goal.owner_organization_id == setup.group_id
+            and persisted_group_goal.beneficiary_organization_id == setup.group_id
+        )
+
+
+@pytest.mark.postgres
+def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCycle,
+        ContributionPaymentAllocation,
+        ContributionProgram,
+        ContributionRefund,
+    )
+    from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+
+    member_headers, member_id, _membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="under-target-closeout-member@example.com"
+    )
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="closeout-refund-admin@example.com",
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="closeout-refund-branch@example.com",
+    )
+    program_id, cycle_id, participation_id = _create_active_personal_goal(
+        setup,
+        member_headers=member_headers,
+        admin_headers=admin_headers,
+        title="Under target school supplies",
+        target_minor=20_000,
+    )
+    funded_minor = 10_000
+    with Session(pg_engine) as session, session.begin():
+        source_wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=member_id, amount_minor=funded_minor
+        )
+
+    payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"participation_id": str(participation_id), "amount_minor": "6000"},
+    )
+    assert payment.status_code == 201, payment.text
+    assert payment.json()["collected_minor"] == "6000"
+    with Session(pg_engine) as session:
+        cycle_version = session.scalar(
+            select(ContributionCycle.version).where(ContributionCycle.id == cycle_id)
+        )
+        allocation = session.scalar(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.cycle_id == cycle_id
+            )
+        )
+        assert allocation is not None
+        assert allocation.payer_identity_id == member_id
+        assert allocation.source_wallet_id == source_wallet_id
+        assert allocation.amount_minor == 6_000
+    assert cycle_version is not None
+
+    closeout = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/closeout",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "request_type": "end",
+            "expected_cycle_version": cycle_version,
+            "reason": "The member is ending this underfunded goal.",
+        },
+    )
+    assert closeout.status_code == 201, closeout.text
+    assert closeout.json()["cycle_state"] == "end_requested"
+    decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "approve", "expected_cycle_version": closeout.json()["cycle_version"]},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["resolution_type"] == "refund"
+    assert decision.json()["cycle_state"] == "refund_pending"
+
+    with Session(pg_engine) as session:
+        refund = session.scalar(
+            select(ContributionRefund).where(
+                ContributionRefund.payment_allocation_id == allocation.id
+            )
+        )
+        assert refund is not None
+        assert refund.destination_wallet_id == source_wallet_id
+        assert refund.amount_minor == allocation.amount_minor == 6_000
+        refund_id = refund.id
+
+    branch_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/branch_custodian",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert branch_approval.status_code == 200, branch_approval.text
+    assert branch_approval.json()["state"] == "approved"
+    with Session(pg_engine) as session:
+        pending_program = session.get(ContributionProgram, program_id)
+        pending_cycle = session.get(ContributionCycle, cycle_id)
+        pending_refund = session.get(ContributionRefund, refund_id)
+        assert pending_program is not None and pending_program.state == "active"
+        assert pending_cycle is not None and pending_cycle.state == "refund_pending"
+        assert pending_refund is not None and pending_refund.journal_batch_id is None
+
+    owner_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/owner_admin",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval.status_code == 200, owner_approval.text
+    assert owner_approval.json()["state"] == "posted"
+    client_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    assert client_programs.status_code == 200, client_programs.text
+    closed_program = next(
+        row for row in client_programs.json()["items"] if row["program_id"] == str(program_id)
+    )
+    assert closed_program["state"] == "cancelled"
+    assert closed_program["cycle_state"] == "cancelled"
+
+    with Session(pg_engine) as session:
+        final_program = session.get(ContributionProgram, program_id)
+        final_cycle = session.get(ContributionCycle, cycle_id)
+        final_refund = session.get(ContributionRefund, refund_id)
+        wallet = session.get(FinanceWallet, source_wallet_id)
+        wallet_balance = session.get(FinanceWalletBalance, source_wallet_id)
+        assert final_program is not None and final_program.state == "cancelled"
+        assert final_cycle is not None and final_cycle.state == "cancelled"
+        assert final_refund is not None and final_refund.state == "posted"
+        assert final_refund.destination_wallet_id == source_wallet_id
+        assert final_refund.amount_minor == 6_000
+        assert final_refund.journal_batch_id is not None
+        assert wallet is not None and wallet.identity_id == member_id
+        assert wallet_balance is not None and wallet_balance.posted_minor == funded_minor
+        refund_entries = list(
+            session.scalars(
+                select(FinanceJournalEntry).where(
+                    FinanceJournalEntry.journal_batch_id == final_refund.journal_batch_id
+                )
+            )
+        )
+        assert len(refund_entries) == 2
+        assert any(
+            row.account_id == wallet.ledger_account_id
+            and row.direction == "credit"
+            and row.amount_minor == 6_000
+            for row in refund_entries
+        )
+
+
+@pytest.mark.postgres
+def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCycle,
+        ContributionPayout,
+        ContributionProgram,
+    )
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+
+    member_headers, member_id, _membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="target-met-closeout-member@example.com"
+    )
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="closeout-completion-admin@example.com",
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="closeout-completion-branch@example.com",
+    )
+    target_minor = 15_000
+    program_id, cycle_id, participation_id = _create_active_personal_goal(
+        setup,
+        member_headers=member_headers,
+        admin_headers=admin_headers,
+        title="Target met school fees",
+        target_minor=target_minor,
+    )
+    with Session(pg_engine) as session, session.begin():
+        source_wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=member_id, amount_minor=target_minor
+        )
+
+    payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"participation_id": str(participation_id), "amount_minor": str(target_minor)},
+    )
+    assert payment.status_code == 201, payment.text
+    assert payment.json()["collected_minor"] == str(target_minor)
+    with Session(pg_engine) as session:
+        cycle_version = session.scalar(
+            select(ContributionCycle.version).where(ContributionCycle.id == cycle_id)
+        )
+    assert cycle_version is not None
+
+    closeout = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/closeout",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "request_type": "completion",
+            "expected_cycle_version": cycle_version,
+            "reason": "The savings target has been met.",
+        },
+    )
+    assert closeout.status_code == 201, closeout.text
+    assert closeout.json()["cycle_state"] == "completion_requested"
+    decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "approve", "expected_cycle_version": closeout.json()["cycle_version"]},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["resolution_type"] == "payout"
+    assert decision.json()["cycle_state"] == "release_pending"
+    payout_id = UUID(decision.json()["resolution_id"])
+
+    branch_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_id}/approve/branch_custodian",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert branch_approval.status_code == 200, branch_approval.text
+    assert branch_approval.json()["state"] == "approved"
+    with Session(pg_engine) as session:
+        pending_payout = session.get(ContributionPayout, payout_id)
+        pending_program = session.get(ContributionProgram, program_id)
+        pending_cycle = session.get(ContributionCycle, cycle_id)
+        assert pending_payout is not None and pending_payout.state == "approved"
+        assert pending_payout.branch_approved_by is not None
+        assert pending_payout.owner_approved_by is None
+        assert pending_payout.journal_batch_id is None
+        assert pending_program is not None and pending_program.state == "active"
+        assert pending_cycle is not None and pending_cycle.state == "release_pending"
+        branch_approver_id = pending_payout.branch_approved_by
+
+    owner_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_id}/approve/owner_admin",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval.status_code == 200, owner_approval.text
+    assert owner_approval.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        final_payout = session.get(ContributionPayout, payout_id)
+        final_program = session.get(ContributionProgram, program_id)
+        final_cycle = session.get(ContributionCycle, cycle_id)
+        wallet = session.get(FinanceWallet, source_wallet_id)
+        wallet_balance = session.get(FinanceWalletBalance, source_wallet_id)
+        assert final_payout is not None and final_payout.state == "posted"
+        assert final_payout.branch_approved_by == branch_approver_id
+        assert final_payout.owner_approved_by is not None
+        assert final_payout.owner_approved_by != final_payout.branch_approved_by
+        assert final_payout.amount_minor == target_minor
+        assert final_payout.destination_wallet_id == source_wallet_id
+        assert final_payout.journal_batch_id is not None
+        assert final_program is not None and final_program.state == "completed"
+        assert final_cycle is not None and final_cycle.state == "completed"
+        assert wallet is not None and wallet.identity_id == member_id
+        assert wallet_balance is not None and wallet_balance.posted_minor == target_minor
+        journal = session.get(FinanceJournalBatch, final_payout.journal_batch_id)
+        assert journal is not None
+        assert journal.source_type == "finance.contribution.payout"
+        assert journal.source_id == payout_id
+        entries = list(
+            session.scalars(
+                select(FinanceJournalEntry).where(
+                    FinanceJournalEntry.journal_batch_id == journal.id
+                )
+            )
+        )
+        assert len(entries) == 2
+        assert any(
+            row.account_id == wallet.ledger_account_id
+            and row.direction == "credit"
+            and row.amount_minor == target_minor
+            for row in entries
+        )
+        assert any(row.direction == "debit" and row.amount_minor == target_minor for row in entries)
+
+    client_programs = setup.client.get(
+        "/api/v1/client/grow/contribution-programs", headers=member_headers
+    )
+    assert client_programs.status_code == 200, client_programs.text
+    completed_program = next(
+        row for row in client_programs.json()["items"] if row["program_id"] == str(program_id)
+    )
+    assert completed_program["state"] == "completed"
+    assert completed_program["cycle_state"] == "completed"

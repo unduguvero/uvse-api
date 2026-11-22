@@ -128,7 +128,7 @@ class ContributionCycle(Base):
             "collected_minor >= 0 AND collected_minor <= target_minor", name="collected"
         ),
         CheckConstraint(
-            "state IN ('enrolling','scheduled','active','extension_requested','release_pending','completed','refund_pending','cancelled','expired')",
+            "state IN ('enrolling','scheduled','active','extension_requested','completion_requested','end_requested','release_pending','completed','refund_pending','cancelled','expired')",
             name="state",
         ),
         UniqueConstraint(
@@ -259,6 +259,51 @@ class ContributionExtensionRequest(Base):
     requester_identity_id: Mapped[UUID]
     previous_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     requested_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str] = mapped_column(String(500))
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    reviewed_by: Mapped[UUID | None]
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_audit_id: Mapped[UUID]
+    decision_audit_id: Mapped[UUID | None]
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ContributionCloseoutRequest(Base):
+    """Auditable initiator request to complete or end a contribution cycle."""
+
+    __tablename__ = "uvse_finance_contribution_closeout_request"
+    __table_args__ = (
+        CheckConstraint("request_type IN ('completion','end')", name="request_type"),
+        CheckConstraint("state IN ('pending','approved','declined')", name="state"),
+        CheckConstraint("length(trim(reason)) BETWEEN 10 AND 500", name="reason"),
+        CheckConstraint("version > 0", name="version"),
+        CheckConstraint(
+            "(state = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND decision_audit_id IS NULL) OR "
+            "(state IN ('approved','declined') AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL AND decision_audit_id IS NOT NULL)",
+            name="review",
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["requester_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["reviewed_by"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["created_audit_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["decision_audit_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        Index(
+            "uq_uvse_contribution_closeout_pending_cycle",
+            "cycle_id",
+            unique=True,
+            postgresql_where="state = 'pending'",
+        ),
+        Index("ix_uvse_contribution_closeout_cycle_created", "cycle_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    cycle_id: Mapped[UUID]
+    requester_identity_id: Mapped[UUID]
+    requester_person_key: Mapped[UUID]
+    request_type: Mapped[str] = mapped_column(String(16))
     reason: Mapped[str] = mapped_column(String(500))
     state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
     reviewed_by: Mapped[UUID | None]

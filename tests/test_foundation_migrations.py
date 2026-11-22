@@ -3,12 +3,12 @@
 import hashlib
 import re
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import checked_test_url, migrate, migration_config
 from psycopg import Error
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Connection, Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
 
 from alembic import command
@@ -114,6 +114,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_contribution_cycle_participation",
         "uvse_finance_contribution_cycle_reminder",
         "uvse_finance_contribution_extension_request",
+        "uvse_finance_contribution_closeout_request",
         "uvse_finance_contribution_escrow",
         "uvse_finance_contribution_participation",
         "uvse_finance_contribution_payment_allocation",
@@ -429,6 +430,258 @@ def test_deliberate_migration_downgrade_and_upgrade(pg_engine: Engine) -> None:
     assert set(inspect(pg_engine).get_table_names()) == {"alembic_version"}
     migrate(pg_engine)
     assert "uvse_audit_record" in inspect(pg_engine).get_table_names()
+
+
+def _insert_group_transfer_history(connection: Connection) -> tuple[UUID, UUID, UUID]:
+    foundation_id = uuid4()
+    branch_id = uuid4()
+    cbo_id = uuid4()
+    source_group_id = uuid4()
+    destination_group_id = uuid4()
+    member_id = uuid4()
+    membership_id = uuid4()
+    request_id = uuid4()
+    organizations = (
+        (foundation_id, "foundation", None, None, "Transfer Test Foundation"),
+        (branch_id, "branch", foundation_id, "foundation", "Transfer Test Branch"),
+        (cbo_id, "cbo", branch_id, "branch", "Transfer Test CBO"),
+        (source_group_id, "group", cbo_id, "cbo", "Transfer Source"),
+        (destination_group_id, "group", cbo_id, "cbo", "Transfer Destination"),
+    )
+    for organization_id, kind, parent_id, parent_kind, name in organizations:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization "
+                "(id, kind, parent_id, parent_kind, name) "
+                "VALUES (:id, :kind, :parent_id, :parent_kind, :name)"
+            ),
+            {
+                "id": organization_id,
+                "kind": kind,
+                "parent_id": parent_id,
+                "parent_kind": parent_kind,
+                "name": name,
+            },
+        )
+    connection.execute(
+        text(
+            "INSERT INTO uvse_identity (id, email, status, security_version, activated_at) "
+            "VALUES (:id, 'transfer-migration@example.com', 'active', 1, now())"
+        ),
+        {"id": member_id},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO uvse_membership "
+            "(id, user_id, cbo_id, group_id, group_parent_id, state) "
+            "VALUES (:id, :user_id, :cbo_id, :group_id, :cbo_id, 'active')"
+        ),
+        {
+            "id": membership_id,
+            "user_id": member_id,
+            "cbo_id": cbo_id,
+            "group_id": source_group_id,
+        },
+    )
+    connection.execute(
+        text(
+            "INSERT INTO uvse_group_placement_request "
+            "(id, membership_id, user_id, group_id, source_group_id, cbo_id, state, version) "
+            "VALUES (:id, :membership_id, :user_id, :group_id, :source_group_id, "
+            ":cbo_id, 'pending', 1)"
+        ),
+        {
+            "id": request_id,
+            "membership_id": membership_id,
+            "user_id": member_id,
+            "group_id": destination_group_id,
+            "source_group_id": source_group_id,
+            "cbo_id": cbo_id,
+        },
+    )
+    return request_id, member_id, cbo_id
+
+
+@pytest.mark.postgres
+def test_group_transfer_migration_downgrade_preserves_provenance(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        request_id, _, _ = _insert_group_transfer_history(connection)
+
+    with pytest.raises(DBAPIError, match="Group transfer provenance must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0053_merry_go_round_notices")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0055_contribution_closeout"
+        )
+        assert (
+            connection.scalar(
+                text("SELECT source_group_id FROM uvse_group_placement_request WHERE id = :id"),
+                {"id": request_id},
+            )
+            is not None
+        )
+
+
+@pytest.mark.postgres
+def test_group_transfer_migration_downgrade_preserves_notice_history(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        _, member_id, cbo_id = _insert_group_transfer_history(connection)
+        audit_id = uuid4()
+        request_id = uuid4()
+        resource_id = uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO uvse_audit_record "
+                "(id, actor_id, actor_type, action, resource_type, resource_id, scope_id, "
+                "request_id, outcome, details) VALUES "
+                "(:id, :actor_id, 'user', 'group_transfer.requested', "
+                "'group_placement_request', :resource_id, :scope_id, :request_id, "
+                "'success', '{}'::jsonb)"
+            ),
+            {
+                "id": audit_id,
+                "actor_id": member_id,
+                "resource_id": resource_id,
+                "scope_id": cbo_id,
+                "request_id": request_id,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_notification_inbox "
+                "(id, recipient_id, audit_record_id, audience, notice_kind, category, title, "
+                "message, severity, resource_type, resource_id, dedupe_key) VALUES "
+                "(:id, :recipient_id, :audit_id, 'admin', "
+                "'community.group_transfer.requested', 'organization', 'Transfer requested', "
+                "'A Group transfer is awaiting review.', 'action_required', "
+                "'group_placement_request', :resource_id, :dedupe_key)"
+            ),
+            {
+                "id": uuid4(),
+                "recipient_id": member_id,
+                "audit_id": audit_id,
+                "resource_id": resource_id,
+                "dedupe_key": uuid4().hex,
+            },
+        )
+
+    with pytest.raises(DBAPIError, match="Group transfer notification history must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0053_merry_go_round_notices")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0055_contribution_closeout"
+        )
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM uvse_notification_inbox "
+                    "WHERE notice_kind = 'community.group_transfer.requested'"
+                )
+            )
+            == 1
+        )
+
+
+@pytest.mark.postgres
+def test_closeout_migration_downgrade_restores_previous_schema(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0054_group_transfer_provenance")
+        assert (
+            "uvse_finance_contribution_closeout_request"
+            not in inspect(connection).get_table_names()
+        )
+        notice_constraint = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_uvse_notification_inbox_notice_kind' "
+                "AND conrelid = 'uvse_notification_inbox'::regclass"
+            )
+        )
+        assert isinstance(notice_constraint, str)
+        assert "finance.contribution.closeout_" not in notice_constraint
+        command.upgrade(config, "head")
+        command.check(config)
+        assert "uvse_finance_contribution_closeout_request" in inspect(connection).get_table_names()
+
+
+@pytest.mark.postgres
+def test_closeout_migration_refuses_to_discard_notification_history(pg_engine: Engine) -> None:
+    recipient_id = uuid4()
+    audit_id = uuid4()
+    closeout_id = uuid4()
+    request_id = uuid4()
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity "
+                "(id,email,status,security_version,activated_at) "
+                "VALUES (:id,'closeout-history@example.com','active',1,now())"
+            ),
+            {"id": recipient_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_audit_record "
+                "(id,actor_id,actor_type,action,resource_type,resource_id,request_id,outcome,details) "
+                "VALUES (:id,:actor_id,'user','finance.contribution.closeout_requested',"
+                "'contribution_closeout_request',:resource_id,:request_id,'success','{}'::jsonb)"
+            ),
+            {
+                "id": audit_id,
+                "actor_id": recipient_id,
+                "resource_id": closeout_id,
+                "request_id": request_id,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_notification_inbox "
+                "(id,recipient_id,audit_record_id,audience,notice_kind,category,title,message,"
+                "severity,resource_type,resource_id,dedupe_key) VALUES "
+                "(:id,:recipient_id,:audit_id,'client','finance.contribution.closeout_requested',"
+                "'finance','Closeout requested','A closeout is awaiting review.',"
+                "'action_required','contribution_closeout_request',:resource_id,:dedupe_key)"
+            ),
+            {
+                "id": uuid4(),
+                "recipient_id": recipient_id,
+                "audit_id": audit_id,
+                "resource_id": closeout_id,
+                "dedupe_key": uuid4().hex,
+            },
+        )
+
+    with pytest.raises(
+        DBAPIError, match="Contribution closeout notification history must be retained"
+    ):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0054_group_transfer_provenance")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0055_contribution_closeout"
+        )
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM uvse_notification_inbox "
+                    "WHERE notice_kind = 'finance.contribution.closeout_requested'"
+                )
+            )
+            == 1
+        )
 
 
 @pytest.mark.postgres

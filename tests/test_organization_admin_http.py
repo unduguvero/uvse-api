@@ -1,12 +1,12 @@
 """Scoped organization changes preserve lifecycle and audit invariants."""
 
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from test_signup_http import Setup
+from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -738,3 +738,93 @@ def test_staff_role_change_requires_source_revoke_and_destination_grant_authorit
         target_assignment = session.get(AdminAssignment, target_assignment_id)
         assert target_assignment is not None and target_assignment.version == 1
         assert target_assignment.role == target_role
+
+
+def test_organization_changes_follow_the_admin_role_scope_matrix(setup: Setup, pg_engine) -> None:
+    def create(headers: dict[str, str], kind: str, name: str, parent_id: UUID | None):
+        return setup.client.post(
+            "/api/v1/admin/organizations",
+            headers={**headers, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+            json={"kind": kind, "name": name, "parent_id": str(parent_id) if parent_id else None},
+        )
+
+    sibling_foundation_response = create(
+        setup.admin_headers, "foundation", "Sibling foundation", None
+    )
+    assert sibling_foundation_response.status_code == 201, sibling_foundation_response.text
+    sibling_foundation_id = UUID(sibling_foundation_response.json()["id"])
+
+    foundation_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    sibling_branch_response = create(
+        foundation_admin, "branch", "Sibling branch", setup.foundation_id
+    )
+    assert sibling_branch_response.status_code == 201, sibling_branch_response.text
+    sibling_branch_id = UUID(sibling_branch_response.json()["id"])
+    sibling_cbo_response = create(foundation_admin, "cbo", "Sibling CBO", sibling_branch_id)
+    assert sibling_cbo_response.status_code == 201, sibling_cbo_response.text
+    sibling_cbo_id = UUID(sibling_cbo_response.json()["id"])
+    forbidden_branch = create(
+        foundation_admin, "branch", "Out of foundation branch", sibling_foundation_id
+    )
+    assert forbidden_branch.status_code == 403
+
+    branch_admin, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    branch_cbo_response = create(branch_admin, "cbo", "Branch managed CBO", setup.branch_id)
+    assert branch_cbo_response.status_code == 201, branch_cbo_response.text
+    branch_cbo_id = UUID(branch_cbo_response.json()["id"])
+    forbidden_cbo = create(branch_admin, "cbo", "Out of scope CBO", sibling_branch_id)
+    assert forbidden_cbo.status_code == 403
+    branch_update = setup.client.patch(
+        f"/api/v1/admin/organizations/{branch_cbo_id}",
+        headers={**branch_admin, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+        json={"expected_version": 1, "name": "Branch managed CBO updated"},
+    )
+    assert branch_update.status_code == 200, branch_update.text
+
+    cbo_admin, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    group_response = create(cbo_admin, "group", "CBO managed Group", setup.cbo_id)
+    assert group_response.status_code == 201, group_response.text
+    group_id = UUID(group_response.json()["id"])
+    forbidden_group = create(cbo_admin, "group", "Out of scope Group", sibling_cbo_id)
+    assert forbidden_group.status_code == 403
+    group_update = setup.client.patch(
+        f"/api/v1/admin/organizations/{group_id}",
+        headers={**cbo_admin, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+        json={"expected_version": 1, "name": "CBO managed Group updated"},
+    )
+    assert group_update.status_code == 200, group_update.text
+    group_archive = setup.client.post(
+        f"/api/v1/admin/organizations/{group_id}/archive",
+        headers={**cbo_admin, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert group_archive.status_code == 200, group_archive.text
+
+    group_leader, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    leader_update = setup.client.patch(
+        f"/api/v1/admin/organizations/{setup.group_id}",
+        headers={**group_leader, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+        json={"expected_version": 1, "name": "Leader updated Group"},
+    )
+    assert leader_update.status_code == 200, leader_update.text
+    leader_archive = setup.client.post(
+        f"/api/v1/admin/organizations/{setup.group_id}/archive",
+        headers={**group_leader, "Idempotency-Key": f"org-role-{uuid4().hex}"},
+        json={"expected_version": leader_update.json()["version"]},
+    )
+    assert leader_archive.status_code == 403
+
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    member_create = create(member, "group", "Member created Group", setup.cbo_id)
+    assert member_create.status_code in {401, 403}

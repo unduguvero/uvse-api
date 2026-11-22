@@ -1018,3 +1018,648 @@ def test_ending_direct_membership_cancels_open_group_placement_requests(
         assert placement_request is not None
         assert placement_request.state == "cancelled"
         assert placement_request.decided_by is not None and placement_request.version == 2
+
+
+def test_cbo_admin_can_request_same_cbo_group_transfer_for_destination_leader_review(
+    setup: Setup, pg_engine
+) -> None:
+    from uvse_api.domains.notifications.delivery.models import EmailDelivery
+    from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        destination = Organization(
+            kind="group",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+            name="Transfer Destination Group",
+        )
+        foreign_cbo = Organization(
+            kind="cbo",
+            parent_id=setup.branch_id,
+            parent_kind="branch",
+            name="Transfer Other CBO",
+        )
+        person = Identity(
+            email="community-transfer-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all((destination, foreign_cbo, person))
+        session.flush()
+        foreign_group = Organization(
+            kind="group",
+            parent_id=foreign_cbo.id,
+            parent_kind="cbo",
+            name="Transfer Other Group",
+        )
+        session.add(foreign_group)
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        membership_id = membership.id
+        destination_group_id = destination.id
+        foreign_group_id = foreign_group.id
+
+    source_group_leader = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+    )
+    denied_group_leader = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/group-transfers",
+        headers={
+            **source_group_leader,
+            "Idempotency-Key": "community-group-transfer-source-leader-denied",
+        },
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+    assert denied_group_leader.status_code == 403, denied_group_leader.text
+
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    transfer_path = f"/api/v1/admin/community/people/{membership_id}/group-transfers"
+    transfer_headers = {
+        **cbo_admin,
+        "Idempotency-Key": "community-group-transfer-request-0001",
+    }
+    transfer_body = {"destination_group_id": str(destination_group_id), "expected_version": 1}
+    cross_cbo = setup.client.post(
+        transfer_path,
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-cross-cbo-denied",
+        },
+        json={"destination_group_id": str(foreign_group_id), "expected_version": 1},
+    )
+    assert cross_cbo.status_code == 422, cross_cbo.text
+    no_reviewer = setup.client.post(
+        transfer_path,
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-no-reviewer-01",
+        },
+        json=transfer_body,
+    )
+    assert no_reviewer.status_code == 409, no_reviewer.text
+    assert no_reviewer.json()["error"]["code"] == "group_transfer_reviewer_unavailable"
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(GroupPlacementRequest.id).where(
+                    GroupPlacementRequest.membership_id == membership_id
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(AuditRecord.action == "group_transfer.requested")
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(OutboxEvent.id).where(
+                    OutboxEvent.event_type == "group_transfer.requested",
+                    OutboxEvent.resource_type == "group_placement_request",
+                )
+            )
+            is None
+        )
+    group_leader = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="group_leader",
+        organization_id=destination_group_id,
+    )
+    transfer = setup.client.post(transfer_path, headers=transfer_headers, json=transfer_body)
+    replay = setup.client.post(transfer_path, headers=transfer_headers, json=transfer_body)
+
+    assert transfer.status_code == 201, transfer.text
+    assert replay.status_code == 201 and replay.json() == transfer.json()
+    assert transfer.json()["state"] == "pending"
+    assert transfer.json()["membership_id"] == str(membership_id)
+    assert transfer.json()["source_group_id"] == str(setup.group_id)
+    assert transfer.json()["destination_group_id"] == str(destination_group_id)
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        request_row = session.get(GroupPlacementRequest, UUID(transfer.json()["request_id"]))
+        assert membership is not None and membership.group_id == setup.group_id
+        assert membership.version == 1
+        assert request_row is not None
+        assert request_row.state == "pending"
+        assert request_row.source_group_id == setup.group_id
+        group_leader_id = session.scalar(
+            select(AdminAssignment.user_id).where(
+                AdminAssignment.organization_id == destination_group_id,
+                AdminAssignment.role == "group_leader",
+                AdminAssignment.state == "active",
+            )
+        )
+        assert group_leader_id is not None
+        request_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == group_leader_id,
+                NotificationInboxItem.notice_kind == "community.group_transfer.requested",
+                NotificationInboxItem.resource_id == request_row.id,
+            )
+        )
+        assert request_notice is not None
+        request_email = session.scalar(
+            select(EmailDelivery).where(
+                EmailDelivery.resource_id == request_row.id,
+                EmailDelivery.template == "notification",
+                EmailDelivery.audience == "admin",
+            )
+        )
+        assert request_email is not None
+    approvals = setup.client.get(
+        "/api/v1/admin/community/approvals",
+        params={"organization_id": str(destination_group_id)},
+        headers=group_leader,
+    )
+    assert approvals.status_code == 200, approvals.text
+    transfer_request = next(
+        item
+        for item in approvals.json()["placement_requests"]
+        if item["request_id"] == transfer.json()["request_id"]
+    )
+    assert transfer_request["source_group_name"] == "Group"
+
+    decision_path = (
+        f"/api/v1/admin/community/placement-requests/{transfer.json()['request_id']}/decision"
+    )
+    decision_headers = {
+        **group_leader,
+        "Idempotency-Key": "community-group-transfer-approve-0001",
+    }
+    decision_body = {"decision": "approve", "expected_version": 1}
+    decision = setup.client.post(decision_path, headers=decision_headers, json=decision_body)
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["membership_state"] == "active"
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        request_row = session.get(GroupPlacementRequest, UUID(transfer.json()["request_id"]))
+        assert membership is not None
+        assert membership.group_id == destination_group_id
+        assert membership.version == 2
+        assert request_row is not None and request_row.state == "approved"
+        member_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == membership.user_id,
+                NotificationInboxItem.audience == "client",
+                NotificationInboxItem.notice_kind == "community.group_transfer.approved",
+                NotificationInboxItem.resource_id == request_row.id,
+            )
+        )
+        assert member_notice is not None
+        member_email = session.scalar(
+            select(EmailDelivery).where(
+                EmailDelivery.resource_id == request_row.id,
+                EmailDelivery.template == "notification",
+                EmailDelivery.audience == "client",
+            )
+        )
+        assert member_email is not None
+
+    second_member_now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        second_person = Identity(
+            email="community-transfer-rejected@example.com",
+            status="active",
+            security_version=1,
+            activated_at=second_member_now,
+        )
+        session.add(second_person)
+        session.flush()
+        second_membership = Membership(
+            user_id=second_person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=second_member_now,
+        )
+        session.add(second_membership)
+        session.flush()
+        second_membership_id = second_membership.id
+        second_member_id = second_person.id
+    rejected_transfer = setup.client.post(
+        f"/api/v1/admin/community/people/{second_membership_id}/group-transfers",
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-request-0002",
+        },
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+    assert rejected_transfer.status_code == 201, rejected_transfer.text
+    rejected_decision = setup.client.post(
+        f"/api/v1/admin/community/placement-requests/{rejected_transfer.json()['request_id']}/decision",
+        headers={
+            **group_leader,
+            "Idempotency-Key": "community-group-transfer-reject-0002",
+        },
+        json={"decision": "reject", "expected_version": 1},
+    )
+    assert rejected_decision.status_code == 200, rejected_decision.text
+    with Session(pg_engine) as session:
+        second_membership = session.get(Membership, second_membership_id)
+        rejected_request = session.get(
+            GroupPlacementRequest, UUID(rejected_transfer.json()["request_id"])
+        )
+        assert second_membership is not None
+        assert second_membership.group_id == setup.group_id
+        assert second_membership.version == 1
+        assert rejected_request is not None and rejected_request.state == "rejected"
+        rejection_notice = session.scalar(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == second_member_id,
+                NotificationInboxItem.audience == "client",
+                NotificationInboxItem.notice_kind == "community.group_transfer.rejected",
+                NotificationInboxItem.resource_id == rejected_request.id,
+            )
+        )
+        assert rejection_notice is not None
+        rejection_email = session.scalar(
+            select(EmailDelivery).where(
+                EmailDelivery.resource_id == rejected_request.id,
+                EmailDelivery.template == "notification",
+                EmailDelivery.audience == "client",
+            )
+        )
+        assert rejection_email is not None
+
+
+def test_group_transfer_is_blocked_while_member_has_active_mgr_commitment(
+    setup: Setup, pg_engine
+) -> None:
+    from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
+    from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient
+
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        destination = Organization(
+            kind="group",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+            name="Blocked Transfer Destination",
+        )
+        person = Identity(
+            email="community-transfer-mgr-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        owner = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert owner is not None
+        session.add_all((destination, person))
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=owner.id,
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Active group rotation",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="active",
+            version=1,
+        )
+        session.add(program)
+        session.flush()
+        session.add(
+            MerryGoRoundRecipient(
+                program_id=program.id,
+                position=1,
+                membership_id=membership.id,
+                identity_id=person.id,
+                approved_by=owner.id,
+                approved_at=now,
+            )
+        )
+        session.flush()
+        membership_id = membership.id
+        destination_group_id = destination.id
+
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    blocked = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/group-transfers",
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-active-mgr-001",
+        },
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+
+    assert blocked.status_code == 409, blocked.text
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        assert membership is not None and membership.group_id == setup.group_id
+        assert (
+            session.scalar(
+                select(GroupPlacementRequest.id).where(
+                    GroupPlacementRequest.membership_id == membership_id
+                )
+            )
+            is None
+        )
+
+
+def test_group_transfer_is_blocked_while_member_has_open_contribution_subscription(
+    setup: Setup, pg_engine
+) -> None:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.contributions.models import (
+        ContributionObligation,
+        ContributionSubscription,
+    )
+
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        destination = Organization(
+            kind="group",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+            name="Open Contribution Transfer Destination",
+        )
+        person = Identity(
+            email="community-transfer-contribution-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        owner = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert owner is not None
+        session.add_all((destination, person))
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        obligation_id = UUID("a0d7a8b4-463c-4f44-877a-2eefea332001")
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.test.created",
+            resource_type="finance_contribution_obligation",
+            resource_id=obligation_id,
+            scope_id=setup.group_id,
+            request_id=UUID("a0d7a8b4-463c-4f44-877a-2eefea332002"),
+            outcome="success",
+            details={"purpose": "contribution_obligation", "state": "open"},
+        )
+        session.add(
+            ContributionObligation(
+                id=obligation_id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                created_by=owner.id,
+                title="Open group contribution",
+                description=None,
+                currency="KES",
+                target_minor=1_000,
+                due_at=now + timedelta(days=1),
+                state="open",
+                enrollment_required=True,
+                version=1,
+                created_audit_id=audit.id,
+            )
+        )
+        session.add(
+            ContributionSubscription(
+                obligation_id=obligation_id,
+                member_id=person.id,
+                state="invited",
+                assigned_amount_minor=None,
+                invited_by=owner.id,
+                invitation_audit_id=audit.id,
+                decision_audit_id=None,
+                invited_at=now,
+                requested_at=None,
+                responded_at=None,
+                decided_at=None,
+            )
+        )
+        session.flush()
+        membership_id = membership.id
+        destination_group_id = destination.id
+
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    blocked = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/group-transfers",
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-open-contribution",
+        },
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "group_transfer_blocked"
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        assert membership is not None and membership.group_id == setup.group_id
+        assert (
+            session.scalar(
+                select(GroupPlacementRequest.id).where(
+                    GroupPlacementRequest.membership_id == membership_id
+                )
+            )
+            is None
+        )
+
+
+def test_group_transfer_rechecks_source_group_office_before_approval(
+    setup: Setup, pg_engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        destination = Organization(
+            kind="group",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+            name="Recheck Transfer Destination",
+        )
+        person = Identity(
+            email="community-transfer-recheck-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all((destination, person))
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        membership_id = membership.id
+        destination_group_id = destination.id
+
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    destination_leader = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="group_leader",
+        organization_id=destination_group_id,
+    )
+    transfer = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/group-transfers",
+        headers={**cbo_admin, "Idempotency-Key": "community-group-transfer-recheck-request"},
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+    assert transfer.status_code == 201, transfer.text
+
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get(Membership, membership_id)
+        owner = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert membership is not None and owner is not None
+        session.add(
+            ExecutiveAppointment(
+                membership_id=membership.id,
+                member_user_id=membership.user_id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="treasurer",
+                state="active",
+                appointed_by=owner.id,
+                version=1,
+            )
+        )
+
+    decision = setup.client.post(
+        f"/api/v1/admin/community/placement-requests/{transfer.json()['request_id']}/decision",
+        headers={
+            **destination_leader,
+            "Idempotency-Key": "community-group-transfer-recheck-approval",
+        },
+        json={"decision": "approve", "expected_version": 1},
+    )
+
+    assert decision.status_code == 409, decision.text
+    assert decision.json()["error"]["code"] == "group_transfer_blocked"
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        assert membership is not None
+        assert membership.group_id == setup.group_id
+        assert membership.version == 1
+
+
+def test_group_transfer_requires_source_group_executive_office_to_be_revoked_first(
+    setup: Setup, pg_engine
+) -> None:
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    with Session(pg_engine) as session, session.begin():
+        destination = Organization(
+            kind="group",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+            name="Executive Transfer Destination",
+        )
+        person = Identity(
+            email="community-transfer-executive-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        owner = session.scalar(select(Identity).where(Identity.email == "admin@example.com"))
+        assert owner is not None
+        session.add_all((destination, person))
+        session.flush()
+        membership = Membership(
+            user_id=person.id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            ExecutiveAppointment(
+                membership_id=membership.id,
+                member_user_id=person.id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                office="treasurer",
+                state="active",
+                appointed_by=owner.id,
+                appointed_at=now,
+                version=1,
+            )
+        )
+        session.flush()
+        membership_id = membership.id
+        destination_group_id = destination.id
+
+    cbo_admin = scoped_admin_headers(
+        setup,
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+    )
+    blocked = setup.client.post(
+        f"/api/v1/admin/community/people/{membership_id}/group-transfers",
+        headers={
+            **cbo_admin,
+            "Idempotency-Key": "community-group-transfer-executive-blocked-01",
+        },
+        json={"destination_group_id": str(destination_group_id), "expected_version": 1},
+    )
+
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "group_transfer_blocked"

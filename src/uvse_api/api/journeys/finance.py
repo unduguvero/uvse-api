@@ -519,12 +519,21 @@ def _active_policies(
 
 
 def _selected_member_scope(
-    workflow: CompletionWorkflow, actor: AuthenticatedActor, now: datetime
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    now: datetime,
+    *,
+    lock: bool = False,
 ) -> MembershipSnapshot:
     view = workflow.session_view(actor)
     if view.membership_id is None:
         raise JourneyError("finance_wallet_scope_denied", 403)
-    membership = workflow.organizations.membership(view.membership_id, actor.user_id, now=now)
+    membership = workflow.organizations.membership(
+        view.membership_id,
+        actor.user_id,
+        now=now,
+        lock=lock,
+    )
     if membership is None:
         raise JourneyError("finance_wallet_scope_denied", 403)
     return membership
@@ -606,7 +615,7 @@ def _quote_command(
     ):
         raise JourneyError("finance_destination_invalid", 422)
 
-    membership = _selected_member_scope(workflow, actor, now)
+    membership = _selected_member_scope(workflow, actor, now, lock=True)
     source = session.scalar(
         select(FinanceWallet)
         .where(FinanceWallet.id == body.source_wallet_id)
@@ -915,7 +924,7 @@ def _quote_allocations_command(
     except ValueError as exc:
         raise JourneyError(str(exc), 422) from None
 
-    membership = _selected_member_scope(workflow, actor, now)
+    membership = _selected_member_scope(workflow, actor, now, lock=True)
     source = session.scalar(
         select(FinanceWallet)
         .where(FinanceWallet.id == body.source_wallet_id)
@@ -1312,7 +1321,7 @@ def validate_client_finance_quote(
                 )
                 return FinanceQuoteValidation(valid=False, reason="policy_changed")
             try:
-                membership = _selected_member_scope(workflow, actor, now)
+                membership = _selected_member_scope(workflow, actor, now, lock=True)
                 source = session.scalar(
                     select(FinanceWallet).where(FinanceWallet.id == row.source_wallet_id)
                 )

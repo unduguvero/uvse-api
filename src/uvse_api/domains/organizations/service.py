@@ -13,7 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.finance.contracts import organization_wallets_clear_for_archive
+from uvse_api.domains.finance.contracts import (
+    group_membership_has_open_commitments,
+    organization_wallets_clear_for_archive,
+)
 from uvse_api.domains.iam.contracts import (
     Audience,
     AuthenticatedActor,
@@ -104,6 +107,10 @@ class GroupPlacementRevisionConflict(ValueError):
     """The caller's Group placement request revision is stale."""
 
 
+class GroupTransferBlocked(ValueError):
+    """A Group transfer would break current Group duties or commitments."""
+
+
 def _aware(now: datetime) -> datetime:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("A timezone-aware clock is required")
@@ -188,20 +195,19 @@ class SqlOrganizationAuthority:
         return AssignmentSnapshot(row.id, row.user_id, role, scope)
 
     def membership(
-        self, membership_id: UUID, user_id: UUID, *, now: datetime
+        self, membership_id: UUID, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> MembershipSnapshot | None:
         clock = _aware(now)
-        row = self.session.scalar(
-            select(Membership)
-            .where(
-                Membership.id == membership_id,
-                Membership.user_id == user_id,
-                Membership.state == "active",
-                Membership.starts_at <= clock,
-                or_(Membership.expires_at.is_(None), Membership.expires_at > clock),
-            )
-            .execution_options(populate_existing=True)
+        statement = select(Membership).where(
+            Membership.id == membership_id,
+            Membership.user_id == user_id,
+            Membership.state == "active",
+            Membership.starts_at <= clock,
+            or_(Membership.expires_at.is_(None), Membership.expires_at > clock),
         )
+        if lock:
+            statement = statement.with_for_update(read=True)
+        row = self.session.scalar(statement.execution_options(populate_existing=True))
         if row is None:
             return None
         scope = self.scope(row.group_id or row.cbo_id)
@@ -1219,7 +1225,7 @@ def decide_group_placement_request(
     expected_version: int,
     decision: str,
 ) -> GroupPlacementRequest:
-    """Review a direct CBO member's request to join a Group."""
+    """Review a direct placement or a same-CBO Group transfer request."""
     require_transaction(session)
     if decision not in {"approve", "reject"}:
         raise OrganizationInvalid("membership_decision_invalid")
@@ -1245,26 +1251,50 @@ def decide_group_placement_request(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    is_transfer = row.source_group_id is not None
     if (
         membership is None
         or membership.user_id != row.user_id
         or membership.cbo_id != row.cbo_id
         or membership.state != "active"
-        or membership.group_id is not None
+        or (
+            membership.group_id != row.source_group_id
+            if is_transfer
+            else membership.group_id is not None
+        )
     ):
         raise OrganizationInvalid("membership_decision_unavailable")
     if actor.user_id == membership.user_id:
         raise OrganizationDenied("placement_self_review_denied")
     clock = _clock(session)
     if decision == "approve":
+        if is_transfer:
+            source_group_id = row.source_group_id
+            if source_group_id is None:
+                raise GroupTransferBlocked("group_transfer_blocked")
+            source_scope = _required_scope(session, source_group_id)
+            if (
+                source_scope.kind is not OrganizationKind.GROUP
+                or source_scope.ancestry[1] != row.cbo_id
+                or _group_transfer_has_blockers(
+                    session,
+                    membership=membership,
+                    source_group_id=source_group_id,
+                )
+            ):
+                raise GroupTransferBlocked("group_transfer_blocked")
         membership.group_id = row.group_id
         membership.group_parent_id = row.cbo_id
         membership.version += 1
         row.state = "approved"
-        action_name = "group_placement_request.approved"
+        action_name = (
+            "group_transfer.approved" if is_transfer else "group_placement_request.approved"
+        )
     else:
         row.state = "rejected"
-        action_name = "group_placement_request.rejected"
+        action_name = (
+            "group_transfer.rejected" if is_transfer else "group_placement_request.rejected"
+        )
     row.decided_at = clock
     row.decided_by = actor.user_id
     row.version += 1
@@ -1279,12 +1309,147 @@ def decide_group_placement_request(
         scope_id=row.group_id,
         request_id=request_id,
         outcome="success",
-        details={"state": row.state, "version": row.version},
+        details={
+            "state": row.state,
+            "version": row.version,
+            **(
+                {
+                    "from_organization_id": str(row.source_group_id),
+                    "to_organization_id": str(row.group_id),
+                }
+                if is_transfer
+                else {}
+            ),
+        },
     )
     enqueue(
         session,
         audit=audit,
         event_type=action_name,
+        resource_type="group_placement_request",
+        resource_id=row.id,
+    )
+    return row
+
+
+def _group_transfer_has_blockers(
+    session: Session,
+    *,
+    membership: Membership,
+    source_group_id: UUID,
+) -> bool:
+    executive_appointment_id = session.scalar(
+        select(ExecutiveAppointment.id)
+        .where(
+            ExecutiveAppointment.membership_id == membership.id,
+            ExecutiveAppointment.organization_id == source_group_id,
+            ExecutiveAppointment.state == "active",
+        )
+        .with_for_update(read=True)
+        .limit(1)
+    )
+    return executive_appointment_id is not None or group_membership_has_open_commitments(
+        session,
+        membership_id=membership.id,
+        member_user_id=membership.user_id,
+        group_id=source_group_id,
+    )
+
+
+def request_group_transfer(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    membership_id: UUID,
+    destination_group_id: UUID,
+    expected_version: int,
+) -> GroupPlacementRequest:
+    """Open a same-CBO Group transfer for destination Group Leader review."""
+    require_transaction(session)
+    membership = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if membership is None:
+        raise OrganizationInvalid("group_transfer_unavailable")
+
+    cbo_scope = _required_scope(session, membership.cbo_id)
+    if cbo_scope.kind is not OrganizationKind.CBO:
+        raise OrganizationInvalid("group_transfer_unavailable")
+    _authorize(session, actor, authorizer, "memberships.manage", cbo_scope)
+    if membership.version != expected_version:
+        raise MembershipRevisionConflict("membership_revision_conflict")
+    if membership.state != "active" or membership.group_id is None:
+        raise OrganizationInvalid("group_transfer_unavailable")
+    if membership.group_id == destination_group_id:
+        raise OrganizationInvalid("group_transfer_destination_invalid")
+
+    source_scope = _required_scope(session, membership.group_id)
+    destination_scope = _required_scope(session, destination_group_id)
+    if (
+        source_scope.kind is not OrganizationKind.GROUP
+        or source_scope.ancestry[1] != membership.cbo_id
+        or destination_scope.kind is not OrganizationKind.GROUP
+        or destination_scope.ancestry[1] != membership.cbo_id
+    ):
+        raise OrganizationInvalid("group_transfer_destination_invalid")
+    if _group_transfer_has_blockers(
+        session,
+        membership=membership,
+        source_group_id=membership.group_id,
+    ):
+        raise GroupTransferBlocked("group_transfer_blocked")
+
+    pending_id = session.scalar(
+        select(GroupPlacementRequest.id)
+        .where(
+            GroupPlacementRequest.membership_id == membership.id,
+            GroupPlacementRequest.state == "pending",
+        )
+        .with_for_update(read=True)
+        .limit(1)
+    )
+    if pending_id is not None:
+        raise GroupTransferBlocked("group_transfer_pending")
+
+    row = GroupPlacementRequest(
+        membership_id=membership.id,
+        user_id=membership.user_id,
+        group_id=destination_group_id,
+        source_group_id=membership.group_id,
+        cbo_id=membership.cbo_id,
+    )
+    try:
+        with session.begin_nested():
+            session.add(row)
+            session.flush()
+    except IntegrityError as error:
+        raise GroupTransferBlocked("group_transfer_pending") from error
+
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor.user_id,
+        action="group_transfer.requested",
+        resource_type="group_placement_request",
+        resource_id=row.id,
+        scope_id=membership.cbo_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "from_organization_id": str(membership.group_id),
+            "to_organization_id": str(destination_group_id),
+            "version": row.version,
+        },
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type="group_transfer.requested",
         resource_type="group_placement_request",
         resource_id=row.id,
     )

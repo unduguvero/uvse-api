@@ -291,7 +291,7 @@ def test_scheduler_is_idempotent_for_new_members_and_snapshots_extensions(
 
 
 @pytest.mark.postgres
-def test_scheduler_excludes_inactive_opted_out_wrong_scope_paid_and_merry_go_round(
+def test_scheduler_excludes_inactive_opted_out_wrong_scope_and_paid_members(
     pg_engine: Engine,
 ) -> None:
     with Session(pg_engine) as session, session.begin():
@@ -306,17 +306,73 @@ def test_scheduler_excludes_inactive_opted_out_wrong_scope_paid_and_merry_go_rou
         assert schedule_missing_contribution_cycle_reminders(session, now=now, limit=10) == 0
 
         merry = _seed_cycle(session, now=now, members=("merry",), program_type="merry_go_round")
-        assert schedule_missing_contribution_cycle_reminders(session, now=now, limit=10) == 0
+        assert schedule_missing_contribution_cycle_reminders(session, now=now, limit=10) == 4
         assert (
             session.scalar(
                 select(func.count()).where(
                     ContributionCycleReminder.cycle_participation_id.in_(
-                        (*seed.snapshot_ids.values(), *merry.snapshot_ids.values())
+                        tuple(seed.snapshot_ids.values()),
                     )
                 )
             )
             == 0
         )
+        assert (
+            session.scalar(
+                select(func.count()).where(
+                    ContributionCycleReminder.cycle_participation_id.in_(
+                        tuple(merry.snapshot_ids.values()),
+                    )
+                )
+            )
+            == 4
+        )
+
+
+@pytest.mark.postgres
+def test_dispatch_delivers_merry_go_round_contribution_reminders(pg_engine: Engine) -> None:
+    protector = _protector()
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        seed = _seed_cycle(
+            session,
+            now=now,
+            members=("merry",),
+            program_type="merry_go_round",
+        )
+        assert schedule_missing_contribution_cycle_reminders(session, now=now, limit=10) == 4
+        session.execute(
+            update(ContributionCycleReminder)
+            .where(ContributionCycleReminder.cycle_participation_id == seed.snapshot_ids["merry"])
+            .values(scheduled_at=now - timedelta(seconds=1))
+        )
+
+    assert dispatch_contribution_cycle_reminders(pg_engine, protector, limit=10) == 4
+    with Session(pg_engine) as session:
+        reminders = list(
+            session.scalars(
+                select(ContributionCycleReminder).where(
+                    ContributionCycleReminder.cycle_participation_id == seed.snapshot_ids["merry"]
+                )
+            )
+        )
+        assert len(reminders) == 4
+        assert all(reminder.state == "completed" for reminder in reminders)
+        notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == seed.identity_ids["merry"],
+                    NotificationInboxItem.notice_kind.like("finance.contribution.deadline_%"),
+                )
+            )
+        )
+        assert {notice.notice_kind for notice in notices} == {
+            "finance.contribution.deadline_72h",
+            "finance.contribution.deadline_24h",
+            "finance.contribution.deadline_6h",
+            "finance.contribution.deadline_1h",
+        }
 
 
 @pytest.mark.postgres

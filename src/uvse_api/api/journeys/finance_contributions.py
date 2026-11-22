@@ -776,7 +776,7 @@ def request_contribution_membership(
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise JourneyError("finance_clock_unavailable", 503)
-            membership_snapshot = _selected_member_scope(workflow, actor, now)
+            membership_snapshot = _selected_member_scope(workflow, actor, now, lock=True)
             obligation = session.scalar(
                 select(ContributionObligation)
                 .where(ContributionObligation.id == obligation_id)
@@ -923,7 +923,7 @@ def decide_contribution_invitation(
             )
             if obligation is None or row is None or row.state != "invited":
                 raise JourneyError("finance_contribution_invitation_unavailable", 409)
-            membership = _selected_member_scope(workflow, actor, now)
+            membership = _selected_member_scope(workflow, actor, now, lock=True)
             if obligation.organization_id not in {membership.cbo_id, membership.group_id}:
                 raise JourneyError("finance_contribution_access_denied", 403)
             row.state = "requested" if body.accept else "declined"

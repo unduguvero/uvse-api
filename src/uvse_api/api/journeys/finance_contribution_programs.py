@@ -18,6 +18,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
     ContributionExtensionRequest,
@@ -68,7 +69,7 @@ IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, m
 
 class ProgramProposal(Contract):
     scope_organization_id: UUID
-    program_type: Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"]
+    program_type: Literal["personal_goal", "organization_goal", "merry_go_round"]
     funding_mode: Literal["fixed_total", "matched_per_participant", "rotation"] = "fixed_total"
     recurrence: Literal["weekly", "monthly"] | None = None
     title: Annotated[str, Field(min_length=3, max_length=160)]
@@ -113,6 +114,7 @@ class ProgramView(Contract):
     version: int
     decline_reason: str | None = None
     cycle_id: UUID | None = None
+    cycle_version: int | None = None
     participation_id: UUID | None = None
     participation_state: str | None = None
     assigned_minor: str | None = None
@@ -125,6 +127,12 @@ class ProgramView(Contract):
     extension_requested_due_at: datetime | None = None
     extension_reason: str | None = None
     can_request_extension: bool = False
+    closeout_request_id: UUID | None = None
+    closeout_request_type: Literal["completion", "end"] | None = None
+    closeout_state: Literal["pending", "approved", "declined"] | None = None
+    closeout_reason: str | None = None
+    can_request_completion: bool = False
+    can_request_end: bool = False
 
 
 class ProgramPage(Contract):
@@ -272,6 +280,38 @@ class ExtensionView(Contract):
     reviewed_at: datetime | None = None
 
 
+class CloseoutRequestBody(Contract):
+    request_type: Literal["completion", "end"]
+    expected_cycle_version: Annotated[int, Field(ge=1)]
+    reason: Annotated[str, Field(min_length=10, max_length=500)]
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        reason = value.strip()
+        if not 10 <= len(reason) <= 500:
+            raise ValueError("contribution_closeout_reason_invalid")
+        return reason
+
+
+class CloseoutDecisionBody(Contract):
+    decision: Literal["approve", "decline"]
+    expected_cycle_version: Annotated[int, Field(ge=1)]
+
+
+class CloseoutView(Contract):
+    closeout_id: UUID
+    cycle_id: UUID
+    request_type: Literal["completion", "end"]
+    state: Literal["pending", "approved", "declined"]
+    cycle_state: str
+    cycle_version: int
+    reason: str
+    resolution_type: Literal["payout", "refund", "cancelled"] | None = None
+    resolution_id: UUID | None = None
+    reviewed_at: datetime | None = None
+
+
 class ParticipationAssignment(Contract):
     assigned_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
     expected_program_version: Annotated[int, Field(ge=1)]
@@ -285,6 +325,7 @@ class ReleaseItemView(Contract):
     release_id: UUID
     release_type: Literal["payout", "refund"]
     program_id: UUID
+    program_type: Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"]
     cycle_id: UUID
     title: str
     amount_minor: str
@@ -304,6 +345,7 @@ class ReleaseQueuePage(Contract):
 class BranchEscrowCycleView(Contract):
     cycle_id: UUID
     program_id: UUID
+    program_type: Literal["personal_goal", "organization_goal", "welfare", "merry_go_round"]
     title: str
     scope_organization_id: UUID
     scope_organization_name: str
@@ -461,11 +503,33 @@ def _view(
     extension: ContributionExtensionRequest | None = None,
     can_request_extension: bool = False,
     cycle_participation: ContributionCycleParticipation | None = None,
+    closeout: ContributionCloseoutRequest | None = None,
+    can_request_completion: bool = False,
+    can_request_end: bool = False,
 ) -> ProgramView:
     target = cycle.target_minor if cycle is not None else program.proposed_target_minor
     due = cycle.due_at if cycle is not None else program.proposed_due_at
     if target is None or due is None:
         raise JourneyError("contribution_program_state_invalid", 503)
+    closeout_request_type: Literal["completion", "end"] | None = None
+    closeout_state: Literal["pending", "approved", "declined"] | None = None
+    if closeout is not None:
+        match closeout.request_type:
+            case "completion":
+                closeout_request_type = "completion"
+            case "end":
+                closeout_request_type = "end"
+            case _:
+                raise JourneyError("contribution_program_state_invalid", 503)
+        match closeout.state:
+            case "pending":
+                closeout_state = "pending"
+            case "approved":
+                closeout_state = "approved"
+            case "declined":
+                closeout_state = "declined"
+            case _:
+                raise JourneyError("contribution_program_state_invalid", 503)
     return ProgramView(
         program_id=program.id,
         scope_organization_id=program.scope_organization_id,
@@ -485,6 +549,7 @@ def _view(
         version=program.version,
         decline_reason=program.decline_reason,
         cycle_id=cycle.id if cycle else None,
+        cycle_version=cycle.version if cycle else None,
         participation_id=participation.id if participation else None,
         participation_state=participation.state if participation else None,
         assigned_minor=(
@@ -503,6 +568,12 @@ def _view(
         extension_requested_due_at=extension.requested_due_at if extension else None,
         extension_reason=extension.reason if extension else None,
         can_request_extension=can_request_extension,
+        closeout_request_id=closeout.id if closeout else None,
+        closeout_request_type=closeout_request_type,
+        closeout_state=closeout_state,
+        closeout_reason=closeout.reason if closeout else None,
+        can_request_completion=can_request_completion,
+        can_request_end=can_request_end,
     )
 
 
@@ -528,6 +599,43 @@ def _pending_extension(
         )
         .order_by(ContributionExtensionRequest.created_at.desc())
         .limit(1)
+    )
+
+
+def _pending_closeout(
+    session: Session, cycle_id: UUID | None
+) -> ContributionCloseoutRequest | None:
+    if cycle_id is None:
+        return None
+    return session.scalar(
+        select(ContributionCloseoutRequest)
+        .where(
+            ContributionCloseoutRequest.cycle_id == cycle_id,
+            ContributionCloseoutRequest.state == "pending",
+        )
+        .order_by(ContributionCloseoutRequest.created_at.desc())
+        .limit(1)
+    )
+
+
+def _closeout_view(
+    closeout: ContributionCloseoutRequest,
+    cycle: ContributionCycle,
+    *,
+    resolution_type: Literal["payout", "refund", "cancelled"] | None = None,
+    resolution_id: UUID | None = None,
+) -> CloseoutView:
+    return CloseoutView(
+        closeout_id=closeout.id,
+        cycle_id=cycle.id,
+        request_type=cast(Literal["completion", "end"], closeout.request_type),
+        state=cast(Literal["pending", "approved", "declined"], closeout.state),
+        cycle_state=cycle.state,
+        cycle_version=cycle.version,
+        reason=closeout.reason,
+        resolution_type=resolution_type,
+        resolution_id=resolution_id,
+        reviewed_at=closeout.reviewed_at,
     )
 
 
@@ -613,7 +721,12 @@ def _identity_for_member_scope(
     *,
     program_id: UUID,
 ) -> UUID | None:
-    membership_row = workflow.session.get(Membership, membership_id, populate_existing=True)
+    membership_row = workflow.session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
     if membership_row is None or not _member_belongs_to_scope(
         workflow,
         membership_row.user_id,
@@ -2564,18 +2677,34 @@ def list_client_programs(
                     else None
                 )
                 is_initiator = row.initiator_identity_id == actor.user_id
+                closeout = _pending_closeout(session, cycle.id if cycle else None)
+                closeout_allowed = (
+                    is_initiator
+                    and row.program_type != "merry_go_round"
+                    and row.state == "active"
+                    and cycle is not None
+                    and cycle.state in {"active", "expired"}
+                    and closeout is None
+                )
                 items.append(
                     _view(
                         row,
                         cycle,
                         participation,
-                        (
+                        extension=(
                             _pending_extension(session, cycle.id if cycle else None)
-                            if is_initiator
+                            if is_initiator and closeout is None
                             else None
                         ),
-                        is_initiator,
-                        cycle_participation,
+                        can_request_extension=is_initiator and closeout is None,
+                        cycle_participation=cycle_participation,
+                        closeout=closeout if is_initiator else None,
+                        can_request_completion=(
+                            closeout_allowed
+                            and cycle is not None
+                            and cycle.collected_minor >= cycle.target_minor
+                        ),
+                        can_request_end=closeout_allowed,
                     )
                 )
             return ProgramPage(items=items)
@@ -2613,6 +2742,7 @@ def list_admin_programs(
                         row,
                         cycle,
                         extension=_pending_extension(session, cycle.id if cycle else None),
+                        closeout=_pending_closeout(session, cycle.id if cycle else None),
                     )
                 )
             return ProgramPage(items=items)
@@ -2921,8 +3051,6 @@ def decline_program(
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
             scope = _admin_scope(workflow, actor, program.scope_organization_id)
-            if program.program_type == "merry_go_round":
-                raise JourneyError("merry_go_round_review_required", 409)
             if program.version != body.expected_version:
                 raise JourneyError("contribution_program_version_conflict", 409)
             if (
@@ -3206,6 +3334,16 @@ def _release_authorizer(
     return authorize
 
 
+def _same_verified_person(
+    workflow: CompletionWorkflow, first_identity_id: UUID, second_identity_id: UUID
+) -> bool:
+    person_links = workflow.person_links
+    person_links.lock_identities((first_identity_id, second_identity_id))
+    return person_links.shared_person(
+        first_identity_id, second_identity_id
+    ) is not None or person_links.ever_shared_person(first_identity_id, second_identity_id)
+
+
 @router.post(
     "/admin/grow/contribution-payouts/{payout_id}/approve/{approval_side}",
     response_model=ApprovalView,
@@ -3228,6 +3366,9 @@ def approve_payout(
                 approval_side=approval_side,
                 authority=workflow.organizations,
                 authorize=_release_authorizer(workflow, actor),
+                same_human=lambda other_id: _same_verified_person(
+                    workflow, actor.user_id, other_id
+                ),
                 request_id=workflow.request_id,
             )
             if payout.state == "posted":
@@ -3326,6 +3467,9 @@ def approve_refund(
                 approval_side=approval_side,
                 authority=workflow.organizations,
                 authorize=_release_authorizer(workflow, actor),
+                same_human=lambda other_id: _same_verified_person(
+                    workflow, actor.user_id, other_id
+                ),
                 request_id=workflow.request_id,
             )
             return ApprovalView(record_id=refund.id, state=refund.state)
@@ -3410,6 +3554,15 @@ def list_admin_contribution_releases(
                         release_id=payout.id,
                         release_type="payout",
                         program_id=program.id,
+                        program_type=cast(
+                            Literal[
+                                "personal_goal",
+                                "organization_goal",
+                                "welfare",
+                                "merry_go_round",
+                            ],
+                            program.program_type,
+                        ),
                         cycle_id=cycle.id,
                         title=program.title,
                         amount_minor=str(payout.amount_minor),
@@ -3426,6 +3579,15 @@ def list_admin_contribution_releases(
                         release_id=refund.id,
                         release_type="refund",
                         program_id=program.id,
+                        program_type=cast(
+                            Literal[
+                                "personal_goal",
+                                "organization_goal",
+                                "welfare",
+                                "merry_go_round",
+                            ],
+                            program.program_type,
+                        ),
                         cycle_id=cycle.id,
                         title=program.title,
                         amount_minor=str(refund.amount_minor),
@@ -3522,6 +3684,15 @@ def list_admin_branch_escrow_cycles(
                 BranchEscrowCycleView(
                     cycle_id=cycle.id,
                     program_id=program.id,
+                    program_type=cast(
+                        Literal[
+                            "personal_goal",
+                            "organization_goal",
+                            "welfare",
+                            "merry_go_round",
+                        ],
+                        program.program_type,
+                    ),
                     title=program.title,
                     scope_organization_id=scope_organization.id,
                     scope_organization_name=scope_organization.name,
@@ -3974,6 +4145,380 @@ def decide_admin_contribution_extension(
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             return ExtensionView.model_validate(result.body)
+
+        return command(request, session, save_once)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/client/grow/contribution-cycles/{cycle_id}/closeout",
+    response_model=CloseoutView,
+    status_code=201,
+)
+def request_client_contribution_closeout(
+    cycle_id: UUID,
+    body: CloseoutRequestBody,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> CloseoutView | JSONResponse:
+    def operation(session: Session) -> CloseoutView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def authorize_initiator() -> tuple[AuthenticatedActor, MembershipSnapshot]:
+            actor, membership = _business_member(workflow)
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            program_ref = (
+                session.get(ContributionProgram, cycle_ref.program_id, populate_existing=True)
+                if cycle_ref is not None
+                else None
+            )
+            scope = (
+                workflow.organizations.scope(program_ref.scope_organization_id)
+                if program_ref is not None
+                else None
+            )
+            if (
+                program_ref is None
+                or scope is None
+                or program_ref.initiator_identity_id != actor.user_id
+                or program_ref.scope_organization_id not in {membership.cbo_id, membership.group_id}
+            ):
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if program_ref.program_type == "merry_go_round":
+                raise JourneyError("merry_go_round_specialized_flow_required", 409)
+            if (
+                program_ref.owner_type == "organization"
+                and workflow.organizations.executive_appointment(
+                    membership.id,
+                    actor.user_id,
+                    scope.organization_id,
+                    now=_now(workflow),
+                    lock=True,
+                )
+                is None
+            ):
+                raise JourneyError("contribution_executive_appointment_required", 403)
+            return actor, membership
+
+        def run() -> CloseoutView:
+            actor, _membership = authorize_initiator()
+            cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+            if cycle_ref is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+            )
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_id,
+                    ContributionCycle.program_id == cycle_ref.program_id,
+                )
+                .with_for_update()
+            )
+            if program is None or cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if cycle.version != body.expected_cycle_version:
+                raise JourneyError("contribution_cycle_version_conflict", 409)
+            pending = session.scalar(
+                select(ContributionCloseoutRequest)
+                .where(
+                    ContributionCloseoutRequest.cycle_id == cycle.id,
+                    ContributionCloseoutRequest.state == "pending",
+                )
+                .with_for_update()
+            )
+            if pending is not None:
+                raise JourneyError("contribution_closeout_already_pending", 409)
+            if (
+                program.state != "active"
+                or cycle.state not in {"active", "expired"}
+                or (
+                    body.request_type == "completion" and cycle.collected_minor < cycle.target_minor
+                )
+            ):
+                raise JourneyError("contribution_closeout_not_requestable", 409)
+            scope = workflow.organizations.scope(program.scope_organization_id, lock=True)
+            if scope is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            closeout_id = uuid4()
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.closeout_requested",
+                resource_type="contribution_closeout_request",
+                resource_id=closeout_id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_closeout",
+                    "request_type": body.request_type,
+                    "state": "pending",
+                    "cycle_version": cycle.version + 1,
+                },
+            )
+            closeout = ContributionCloseoutRequest(
+                id=closeout_id,
+                cycle_id=cycle.id,
+                requester_identity_id=actor.user_id,
+                requester_person_key=workflow.person_links.person_key(actor.user_id),
+                request_type=body.request_type,
+                reason=body.reason,
+                state="pending",
+                reviewed_by=None,
+                reviewed_at=None,
+                created_audit_id=audit.id,
+                decision_audit_id=None,
+            )
+            session.add(closeout)
+            cycle.state = (
+                "completion_requested" if body.request_type == "completion" else "end_requested"
+            )
+            cycle.version += 1
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="contribution_closeout_request",
+                resource_id=closeout.id,
+            )
+            _notify_scope_reviewers(
+                workflow,
+                scope=scope,
+                notice_kind="finance.contribution.closeout_requested",
+                resource_type="contribution_closeout_request",
+                resource_id=closeout.id,
+                audit_id=audit.id,
+            )
+            session.flush()
+            return _closeout_view(closeout, cycle)
+
+        def save_once() -> CloseoutView:
+            actor, _membership = authorize_initiator()
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.closeout.request",
+                    key=idempotency_key,
+                    payload={"cycle_id": str(cycle_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(201, run().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return CloseoutView.model_validate(result.body)
+
+        return command(request, session, save_once)
+
+    return execute(request, operation)
+
+
+@router.post(
+    "/admin/grow/contribution-closeouts/{closeout_id}/decision",
+    response_model=CloseoutView,
+)
+def decide_admin_contribution_closeout(
+    closeout_id: UUID,
+    body: CloseoutDecisionBody,
+    request: Request,
+    idempotency_key: IdempotencyKey,
+) -> CloseoutView | JSONResponse:
+    def operation(session: Session) -> CloseoutView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def run() -> CloseoutView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            closeout_ref = session.get(
+                ContributionCloseoutRequest, closeout_id, populate_existing=True
+            )
+            cycle_ref = (
+                session.get(ContributionCycle, closeout_ref.cycle_id, populate_existing=True)
+                if closeout_ref is not None
+                else None
+            )
+            if closeout_ref is None or cycle_ref is None:
+                raise JourneyError("contribution_closeout_unavailable", 404)
+            program = session.scalar(
+                select(ContributionProgram)
+                .where(ContributionProgram.id == cycle_ref.program_id)
+                .with_for_update()
+            )
+            cycle = session.scalar(
+                select(ContributionCycle)
+                .where(
+                    ContributionCycle.id == cycle_ref.id,
+                    ContributionCycle.program_id == cycle_ref.program_id,
+                )
+                .with_for_update()
+            )
+            closeout = session.scalar(
+                select(ContributionCloseoutRequest)
+                .where(ContributionCloseoutRequest.id == closeout_id)
+                .with_for_update()
+            )
+            if program is None or cycle is None or closeout is None:
+                raise JourneyError("contribution_closeout_unavailable", 404)
+            scope = _admin_scope(workflow, actor, program.scope_organization_id)
+            person_key = workflow.person_links.person_key(actor.user_id)
+            if (
+                actor.user_id == closeout.requester_identity_id
+                or person_key == closeout.requester_person_key
+                or workflow.person_links.shared_person(
+                    actor.user_id, closeout.requester_identity_id
+                )
+                is not None
+                or workflow.person_links.ever_shared_person(
+                    actor.user_id, closeout.requester_identity_id
+                )
+            ):
+                raise JourneyError("contribution_closeout_self_review_denied", 403)
+            expected_cycle_state = (
+                "completion_requested" if closeout.request_type == "completion" else "end_requested"
+            )
+            if closeout.state != "pending" or cycle.state != expected_cycle_state:
+                raise JourneyError("contribution_closeout_not_pending", 409)
+            if cycle.version != body.expected_cycle_version:
+                raise JourneyError("contribution_cycle_version_conflict", 409)
+            if closeout.request_type == "completion" and cycle.collected_minor < cycle.target_minor:
+                raise JourneyError("contribution_cycle_target_not_met", 409)
+
+            now = _now(workflow)
+            next_state = "approved" if body.decision == "approve" else "declined"
+            action = (
+                "finance.contribution.closeout_approved"
+                if body.decision == "approve"
+                else "finance.contribution.closeout_declined"
+            )
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action=action,
+                resource_type="contribution_closeout_request",
+                resource_id=closeout.id,
+                scope_id=scope.organization_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "purpose": "contribution_closeout",
+                    "request_type": closeout.request_type,
+                    "state": next_state,
+                    "version": closeout.version + 1,
+                },
+            )
+            closeout.state = next_state
+            closeout.reviewed_by = actor.user_id
+            closeout.reviewed_at = now
+            closeout.version += 1
+            closeout.decision_audit_id = audit.id
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="contribution_closeout_request",
+                resource_id=closeout.id,
+            )
+            resolution_type: Literal["payout", "refund", "cancelled"] | None = None
+            resolution_id: UUID | None = None
+            if body.decision == "approve":
+                cycle.state = "active" if cycle.due_at > now else "expired"
+                if cycle.collected_minor >= cycle.target_minor:
+                    try:
+                        payout = request_contribution_payout(
+                            session,
+                            cycle_id=cycle.id,
+                            actor_id=actor.user_id,
+                            request_id=workflow.request_id,
+                        )
+                    except ValueError as error:
+                        code = str(error)
+                        if code in {
+                            "contribution_cycle_not_releasable",
+                            "contribution_cycle_not_reconciled",
+                            "contribution_beneficiary_wallet_unavailable",
+                        }:
+                            raise JourneyError(code, 409) from error
+                        raise
+                    resolution_type = "payout"
+                    resolution_id = payout.id
+                else:
+                    try:
+                        refunds = request_contribution_refunds(
+                            session,
+                            cycle_id=cycle.id,
+                            actor_id=actor.user_id,
+                            request_id=workflow.request_id,
+                        )
+                    except ValueError as error:
+                        code = str(error)
+                        if code in {
+                            "contribution_cycle_not_refundable",
+                            "contribution_cycle_target_met",
+                            "contribution_cycle_unreconciled",
+                        }:
+                            raise JourneyError(code, 409) from error
+                        raise
+                    resolution_type = "refund" if refunds else "cancelled"
+                    if not refunds:
+                        program.state = "cancelled"
+                        program.version += 1
+                cycle.version += 1
+            else:
+                cycle.state = "active" if cycle.due_at > now else "expired"
+                cycle.version += 1
+            _notify(
+                workflow,
+                recipient_id=closeout.requester_identity_id,
+                audience=Audience.CLIENT,
+                notice_kind=action,
+                resource_type="contribution_closeout_request",
+                resource_id=closeout.id,
+                scope_id=scope.organization_id,
+                audit_id=audit.id,
+            )
+            session.flush()
+            return _closeout_view(
+                closeout,
+                cycle,
+                resolution_type=resolution_type,
+                resolution_id=resolution_id,
+            )
+
+        def save_once() -> CloseoutView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            closeout_ref = session.get(
+                ContributionCloseoutRequest, closeout_id, populate_existing=True
+            )
+            cycle_ref = (
+                session.get(ContributionCycle, closeout_ref.cycle_id, populate_existing=True)
+                if closeout_ref is not None
+                else None
+            )
+            program_ref = (
+                session.get(ContributionProgram, cycle_ref.program_id, populate_existing=True)
+                if cycle_ref is not None
+                else None
+            )
+            if program_ref is None:
+                raise JourneyError("contribution_closeout_unavailable", 404)
+            _admin_scope(workflow, actor, program_ref.scope_organization_id)
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.contribution.closeout.decide",
+                    key=idempotency_key,
+                    payload={"closeout_id": str(closeout_id), **body.model_dump(mode="json")},
+                    command=lambda _current: StoredResult(200, run().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            return CloseoutView.model_validate(result.body)
 
         return command(request, session, save_once)
 

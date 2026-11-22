@@ -28,12 +28,16 @@ _DETAIL_KEYS = {
     "source_approval_reason_hash",
     "source_renderer_version",
     "document_type",
+    "request_type",
+    "cycle_version",
     "from_organization_id",
     "from_role",
     "to_organization_id",
     "to_role",
 }
 _UUID_DETAIL_KEYS = {"from_organization_id", "to_organization_id"}
+_ENUM_DETAIL_VALUES = {"request_type": {"completion", "end"}}
+_POSITIVE_INT_DETAIL_KEYS = {"cycle_version"}
 
 
 def append_audit(
@@ -54,6 +58,12 @@ def append_audit(
     if set(values) - _DETAIL_KEYS:
         raise ValueError("Audit metadata must use allowlisted machine fields")
     for key, value in values.items():
+        if key in _ENUM_DETAIL_VALUES and (
+            not isinstance(value, str) or value not in _ENUM_DETAIL_VALUES[key]
+        ):
+            raise ValueError("Audit metadata enum value is invalid")
+        if key in _POSITIVE_INT_DETAIL_KEYS and (type(value) is not int or value <= 0):
+            raise ValueError("Audit version metadata must be a positive integer")
         if isinstance(value, str):
             if key in _UUID_DETAIL_KEYS:
                 try:

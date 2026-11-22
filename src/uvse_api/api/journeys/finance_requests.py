@@ -531,7 +531,7 @@ def _revalidate_quote(
     fee_policy, approval_policy = _active_policies(workflow.session, now=now)
     if fee_policy.id != quote.fee_policy_id or approval_policy.id != quote.approval_policy_id:
         raise JourneyError("finance_quote_stale", 409)
-    membership = _selected_member_scope(workflow, actor, now)
+    membership = _selected_member_scope(workflow, actor, now, lock=True)
     source = workflow.session.scalar(
         select(FinanceWallet)
         .where(FinanceWallet.id == quote.source_wallet_id)
@@ -990,14 +990,10 @@ def create_finance_request(
                 approvers = workflow.organizations.assignments_for_scope(
                     scope.organization_id, role, now=now, lock=True
                 )
+                eligible_keys = _eligible_distinct_approver_person_keys(
+                    workflow.person_links, actor.user_id, approvers
+                )
                 requester_person_key = workflow.person_links.person_key(actor.user_id)
-                eligible_keys = {
-                    workflow.person_links.person_key(assignment.user_id)
-                    for assignment in approvers
-                    if assignment.user_id != actor.user_id
-                    and workflow.person_links.shared_person(actor.user_id, assignment.user_id)
-                    is None
-                }
                 if len(eligible_keys) < quote.required_source_approvals:
                     raise JourneyError("finance_approval_unavailable", 409)
                 if requester_person_key in eligible_keys:
@@ -1244,7 +1240,7 @@ def create_finance_request(
             )
             if prior_request is None:
                 raise JourneyError("finance_quote_unavailable", 409)
-            membership = _selected_member_scope(workflow, actor, now)
+            membership = _selected_member_scope(workflow, actor, now, lock=True)
             source = session.get(FinanceWallet, prior_request.source_wallet_id)
             if source is None:
                 raise JourneyError("finance_wallet_unavailable", 404)
@@ -2039,6 +2035,37 @@ def _linked_identity_ids(session: Session, identity_id: UUID) -> tuple[UUID, ...
         )
     )
     return linked or (identity_id,)
+
+
+def _eligible_distinct_approver_person_keys(
+    person_links: SqlPersonLinkAuthority,
+    requester_id: UUID,
+    approvers: tuple[AssignmentSnapshot, ...],
+) -> set[UUID]:
+    """Count eligible approval humans after excluding current and historical links."""
+    approver_ids = tuple(sorted({assignment.user_id for assignment in approvers}))
+    person_links.lock_identities((requester_id, *approver_ids))
+    requester_person_key = person_links.person_key(requester_id)
+    eligible_ids: list[UUID] = []
+    eligible_keys: set[UUID] = set()
+    for approver_id in approver_ids:
+        if approver_id == requester_id:
+            continue
+        if person_links.person_key(approver_id) == requester_person_key:
+            continue
+        if person_links.shared_person(
+            requester_id, approver_id
+        ) is not None or person_links.ever_shared_person(requester_id, approver_id):
+            continue
+        if any(
+            person_links.shared_person(approver_id, other_id) is not None
+            or person_links.ever_shared_person(approver_id, other_id)
+            for other_id in eligible_ids
+        ):
+            continue
+        eligible_ids.append(approver_id)
+        eligible_keys.add(person_links.person_key(approver_id))
+    return eligible_keys
 
 
 @router.post("/finance/recipients/lookup", response_model=FinanceRecipientLookupResponse)
@@ -2857,21 +2884,35 @@ def decide_finance_request(
                 return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
             if not body.approve and not (body.reason and body.reason.strip()):
                 raise JourneyError("finance_decision_reason_required", 422)
+            prior_decisions = session.scalars(
+                select(FinanceApprovalDecision)
+                .where(FinanceApprovalDecision.request_id == row.id)
+                .order_by(FinanceApprovalDecision.approver_id)
+            ).all()
+            workflow.person_links.lock_identities(
+                (
+                    actor.user_id,
+                    row.requester_id,
+                    *(decision.approver_id for decision in prior_decisions),
+                )
+            )
             if (
                 actor.user_id == row.requester_id
                 or workflow.person_links.shared_person(actor.user_id, row.requester_id) is not None
+                or workflow.person_links.ever_shared_person(actor.user_id, row.requester_id)
             ):
                 raise JourneyError("finance_request_self_approval_denied", 403)
             person_key = workflow.person_links.person_key(actor.user_id)
             if person_key == row.requester_person_key:
                 raise JourneyError("finance_request_self_approval_denied", 403)
-            existing = session.scalar(
-                select(FinanceApprovalDecision).where(
-                    FinanceApprovalDecision.request_id == row.id,
-                    FinanceApprovalDecision.approver_person_key == str(person_key),
-                )
-            )
-            if existing is not None:
+            if any(
+                decision.approver_id == actor.user_id
+                or decision.approver_person_key == str(person_key)
+                or workflow.person_links.shared_person(actor.user_id, decision.approver_id)
+                is not None
+                or workflow.person_links.ever_shared_person(actor.user_id, decision.approver_id)
+                for decision in prior_decisions
+            ):
                 raise JourneyError("finance_request_duplicate_approver", 409)
             decision = "approved" if body.approve else "rejected"
             operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"

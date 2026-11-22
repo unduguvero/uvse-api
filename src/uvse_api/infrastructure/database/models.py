@@ -4,6 +4,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview, KycTaxPinReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
     ContributionCycleReminder,
@@ -119,6 +120,7 @@ __all__ = [
     "FactorRecoveryEvidence",
     "FactorRecoveryReview",
     "ContributionExtensionRequest",
+    "ContributionCloseoutRequest",
     "Profile",
     "ProfileAvatar",
     "OnboardingProgress",

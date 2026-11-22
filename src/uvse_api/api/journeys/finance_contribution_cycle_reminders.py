@@ -172,7 +172,6 @@ def _cycle_candidates(session: Session, *, now: datetime, limit: int) -> list[tu
         .join(ContributionCycle, ContributionCycle.program_id == ContributionProgram.id)
         .where(
             ContributionProgram.state == "active",
-            ContributionProgram.program_type != "merry_go_round",
             ContributionCycle.state == "active",
             ContributionCycle.due_at > now,
             or_(ContributionCycle.starts_at.is_(None), ContributionCycle.starts_at <= now),
@@ -205,7 +204,6 @@ def schedule_missing_contribution_cycle_reminders(
             .where(
                 ContributionProgram.id == program_id,
                 ContributionProgram.state == "active",
-                ContributionProgram.program_type != "merry_go_round",
             )
             .with_for_update(skip_locked=True)
             .execution_options(populate_existing=True)
@@ -478,7 +476,6 @@ def dispatch_contribution_cycle_reminders(
                         raise RuntimeError("finance_contribution_cycle_reminder_stage_invalid")
                     if (
                         program.state != "active"
-                        or program.program_type == "merry_go_round"
                         or cycle.state != "active"
                         or (cycle.starts_at is not None and cycle.starts_at > now)
                         or cycle.due_at <= now

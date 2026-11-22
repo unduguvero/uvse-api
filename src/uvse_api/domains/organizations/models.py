@@ -212,6 +212,16 @@ class GroupPlacementRequest(Base):
             ["uvse_organization.id", "uvse_organization.parent_id"],
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["source_group_id", "cbo_id"],
+            ["uvse_organization.id", "uvse_organization.parent_id"],
+            ondelete="RESTRICT",
+            name="fk_group_placement_request_source_group_cbo",
+        ),
+        CheckConstraint(
+            "source_group_id IS NULL OR source_group_id <> group_id",
+            name="distinct_source_destination",
+        ),
         CheckConstraint("state IN ('pending','approved','rejected','cancelled')", name="state"),
         CheckConstraint(
             "(state = 'pending' AND decided_at IS NULL AND decided_by IS NULL) OR "
@@ -232,6 +242,7 @@ class GroupPlacementRequest(Base):
     membership_id: Mapped[UUID]
     user_id: Mapped[UUID]
     group_id: Mapped[UUID]
+    source_group_id: Mapped[UUID | None]
     cbo_id: Mapped[UUID]
     state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
     version: Mapped[int] = mapped_column(default=1, server_default="1")

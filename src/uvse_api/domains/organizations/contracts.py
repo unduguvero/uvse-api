@@ -72,7 +72,7 @@ class OrganizationAuthority(Protocol):
     ) -> AssignmentSnapshot | None: ...
 
     def membership(
-        self, membership_id: UUID, user_id: UUID, *, now: datetime
+        self, membership_id: UUID, user_id: UUID, *, now: datetime, lock: bool = False
     ) -> MembershipSnapshot | None: ...
 
     def current_membership(

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
     ContributionEscrowAccount,
@@ -21,12 +22,17 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
     ContributionRefund,
 )
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionSubscription,
+)
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import (
     JournalLine,
     ensure_account,
     post_journal,
 )
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient
 from uvse_api.domains.finance.merry_go_round.service import (
     cancel_round_after_refunds,
     collecting_round_destination,
@@ -40,6 +46,60 @@ from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
+SameHumanCheck = Callable[[UUID], bool]
+
+
+def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(ContributionCloseoutRequest.id)
+            .where(
+                ContributionCloseoutRequest.cycle_id == cycle_id,
+                ContributionCloseoutRequest.state == "approved",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def group_membership_has_open_commitments(
+    session: Session,
+    *,
+    membership_id: UUID,
+    member_user_id: UUID,
+    group_id: UUID,
+) -> bool:
+    """Return whether moving a member would detach an active Group contribution."""
+    subscription_id = session.scalar(
+        select(ContributionSubscription.id)
+        .join(
+            ContributionObligation,
+            ContributionObligation.id == ContributionSubscription.obligation_id,
+        )
+        .where(
+            ContributionSubscription.member_id == member_user_id,
+            ContributionSubscription.state.in_(("invited", "requested", "active")),
+            ContributionObligation.organization_id == group_id,
+            ContributionObligation.state == "open",
+        )
+        .limit(1)
+    )
+    if subscription_id is not None:
+        return True
+
+    recipient_id = session.scalar(
+        select(MerryGoRoundRecipient.id)
+        .join(ContributionProgram, ContributionProgram.id == MerryGoRoundRecipient.program_id)
+        .where(
+            MerryGoRoundRecipient.membership_id == membership_id,
+            ContributionProgram.scope_organization_id == group_id,
+            ContributionProgram.program_type == "merry_go_round",
+            ContributionProgram.state.in_(("approved", "active", "paused")),
+        )
+        .limit(1)
+    )
+    return recipient_id is not None
 
 
 def ensure_branch_escrow(
@@ -526,6 +586,7 @@ def approve_contribution_payout(
     approval_side: str,
     authority: OrganizationAuthority,
     authorize: ReleasePermissionCheck,
+    same_human: SameHumanCheck | None = None,
     request_id: UUID,
 ) -> ContributionPayout:
     """Record one scoped release approval and post only after the other side approves."""
@@ -607,7 +668,9 @@ def approve_contribution_payout(
         if approval_side == "branch_custodian"
         else payout.branch_approved_by
     )
-    if other_approver == approver_id:
+    if other_approver == approver_id or (
+        other_approver is not None and same_human is not None and same_human(other_approver)
+    ):
         raise PermissionError("contribution_payout_distinct_approver_required")
     setattr(payout, target_field, approver_id)
     complete = payout.branch_approved_by is not None and payout.owner_approved_by is not None
@@ -664,6 +727,11 @@ def approve_contribution_payout(
         payout.posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
         cycle.state = "completed"
         cycle.ended_at = payout.posted_at
+        if program.program_type != "merry_go_round" and (
+            program.recurrence is None or _has_approved_closeout(session, cycle.id)
+        ):
+            program.state = "completed"
+            program.version += 1
         if round_row is not None:
             complete_payout_round(session, program=program, round_row=round_row)
     else:
@@ -743,6 +811,11 @@ def request_contribution_refunds(
         )
         cycle.state = "cancelled"
         cycle.ended_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        if program.program_type != "merry_go_round" and (
+            program.recurrence is None or _has_approved_closeout(session, cycle.id)
+        ):
+            program.state = "cancelled"
+            program.version += 1
         if program.program_type == "merry_go_round":
             cancel_round_after_refunds(session, cycle_id=cycle.id, program=program)
         enqueue(
@@ -795,6 +868,7 @@ def approve_contribution_refund(
     approval_side: str,
     authority: OrganizationAuthority,
     authorize: ReleasePermissionCheck,
+    same_human: SameHumanCheck | None = None,
     request_id: UUID,
 ) -> ContributionRefund:
     """Return a payer's exact source funds after distinct Branch and owner approvals."""
@@ -898,7 +972,9 @@ def approve_contribution_refund(
         if approval_side == "branch_custodian"
         else refund.branch_approved_by
     )
-    if other_approver == approver_id:
+    if other_approver == approver_id or (
+        other_approver is not None and same_human is not None and same_human(other_approver)
+    ):
         raise PermissionError("contribution_refund_distinct_approver_required")
     setattr(refund, target_field, approver_id)
     complete = refund.branch_approved_by is not None and refund.owner_approved_by is not None
@@ -976,6 +1052,11 @@ def approve_contribution_refund(
         if remaining == 0:
             cycle.state = "cancelled"
             cycle.ended_at = refund.posted_at
+            if program.program_type != "merry_go_round" and (
+                program.recurrence is None or _has_approved_closeout(session, cycle.id)
+            ):
+                program.state = "cancelled"
+                program.version += 1
             if program.program_type == "merry_go_round":
                 cancel_round_after_refunds(session, cycle_id=cycle.id, program=program)
     else:

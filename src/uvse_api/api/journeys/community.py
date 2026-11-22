@@ -8,11 +8,12 @@ from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import and_, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
@@ -37,13 +38,16 @@ from uvse_api.domains.organizations.service import (
     ExecutiveAppointmentConflict,
     ExecutiveAppointmentRevisionConflict,
     GroupPlacementRevisionConflict,
+    GroupTransferBlocked,
     MembershipRevisionConflict,
+    OrganizationInvalid,
     _clock,
     appoint_executive,
     change_assignment_role,
     decide_group_placement_request,
     decide_pending_membership,
     demote_executive,
+    request_group_transfer,
     revoke_assignment,
     revoke_membership,
 )
@@ -53,6 +57,56 @@ router = APIRouter(
     tags=["Community"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 422, 429, 503)},
 )
+
+
+def _community_action_audit_id(
+    session: Session, *, request_id: UUID, action: str, resource_id: UUID
+) -> UUID:
+    audit_id = session.scalar(
+        select(AuditRecord.id)
+        .where(
+            AuditRecord.request_id == request_id,
+            AuditRecord.action == action,
+            AuditRecord.resource_type == "group_placement_request",
+            AuditRecord.resource_id == resource_id,
+            AuditRecord.outcome == "success",
+        )
+        .limit(1)
+    )
+    if audit_id is None:
+        raise JourneyError("community_audit_unavailable", 503)
+    return audit_id
+
+
+def _queue_community_action_notice(
+    workflow: CompletionWorkflow,
+    *,
+    event_id: UUID,
+    recipient_id: UUID,
+    audience: Audience,
+    notice_kind: str,
+    resource_id: UUID,
+    organization_id: UUID,
+    audit_id: UUID,
+) -> None:
+    identity = workflow.session.get(Identity, recipient_id, populate_existing=True)
+    if identity is None:
+        raise JourneyError("community_notification_recipient_unavailable", 503)
+    event = NotificationEvent(
+        event_id=event_id,
+        recipient_id=recipient_id,
+        audience=audience,
+        notice_kind=notice_kind,
+        resource_type="group_placement_request",
+        resource_id=resource_id,
+        organization_id=organization_id,
+    )
+    NotificationInboxService(workflow.session).enqueue(event, audit_record_id=audit_id)
+    workflow.email_queue.enqueue_event_email(
+        recipient=identity.email,
+        event=event,
+        audit_record_id=audit_id,
+    )
 
 
 class CommunityOrganizationView(Contract):
@@ -250,6 +304,22 @@ class AdminGroupPlacementRequestView(Contract):
     state: Literal["pending"]
     version: int
     created_at: datetime
+    source_group_id: UUID | None = None
+    source_group_name: str | None = None
+
+
+class AdminGroupTransferRequest(Contract):
+    destination_group_id: UUID
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AdminGroupTransferView(Contract):
+    request_id: UUID
+    membership_id: UUID
+    state: Literal["pending"]
+    version: int
+    source_group_id: UUID
+    destination_group_id: UUID
 
 
 class AdminGroupPlacementDecisionView(Contract):
@@ -1335,6 +1405,123 @@ def end_membership(
     return execute(request, run)
 
 
+@router.post(
+    "/admin/community/people/{membership_id}/group-transfers",
+    response_model=AdminGroupTransferView,
+    status_code=201,
+    responses={409: {"model": ErrorResponse}},
+)
+def create_admin_group_transfer(
+    membership_id: UUID,
+    body: AdminGroupTransferRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminGroupTransferView | JSONResponse:
+    def run(session: Session) -> AdminGroupTransferView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("admin_group_transfer_request", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+
+        def create() -> AdminGroupTransferView:
+            membership = session.scalar(
+                select(Membership)
+                .where(Membership.id == membership_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            scope = (
+                workflow.organizations.scope(membership.cbo_id, lock=True)
+                if membership is not None
+                else None
+            )
+            if membership is None or scope is None or scope.kind is not OrganizationKind.CBO:
+                raise JourneyError("group_transfer_unavailable", 404)
+            if not workflow.authorizer.authorize(
+                actor,
+                "memberships.manage",
+                ResourceScope(
+                    "organization",
+                    resource_id=scope.organization_id,
+                    organization_id=scope.organization_id,
+                    tenant_id=scope.foundation_id,
+                ),
+            ):
+                raise PermissionError("community_people_denied")
+
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = request_group_transfer(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        membership_id=membership_id,
+                        destination_group_id=body.destination_group_id,
+                        expected_version=body.expected_version,
+                    )
+                except MembershipRevisionConflict as error:
+                    raise JourneyError("membership_revision_conflict", 409) from error
+                except GroupTransferBlocked as error:
+                    raise JourneyError(str(error), 409) from error
+                except OrganizationInvalid as error:
+                    status = 422 if str(error) == "group_transfer_destination_invalid" else 404
+                    raise JourneyError(str(error), status) from error
+                if row.source_group_id is None:
+                    raise JourneyError("group_transfer_unavailable", 409)
+                reviewers = workflow.organizations.assignments_for_scope(
+                    row.group_id,
+                    ScopedRole.GROUP_LEADER,
+                    now=_clock(session),
+                    lock=True,
+                )
+                if not reviewers:
+                    raise JourneyError("group_transfer_reviewer_unavailable", 409)
+                audit_id = _community_action_audit_id(
+                    session,
+                    request_id=workflow.request_id,
+                    action="group_transfer.requested",
+                    resource_id=row.id,
+                )
+                for assignment in reviewers:
+                    _queue_community_action_notice(
+                        workflow,
+                        event_id=audit_id,
+                        recipient_id=assignment.user_id,
+                        audience=Audience.ADMIN,
+                        notice_kind="community.group_transfer.requested",
+                        resource_id=row.id,
+                        organization_id=row.cbo_id,
+                        audit_id=audit_id,
+                    )
+                view = AdminGroupTransferView(
+                    request_id=row.id,
+                    membership_id=row.membership_id,
+                    state="pending",
+                    version=row.version,
+                    source_group_id=row.source_group_id,
+                    destination_group_id=row.group_id,
+                )
+                return StoredResult(201, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="memberships.group_transfer_request",
+                key=idempotency_key,
+                payload={
+                    "membership_id": str(membership_id),
+                    **body.model_dump(mode="json"),
+                },
+                command=mutate,
+            )
+            return AdminGroupTransferView.model_validate(stored.body)
+
+        return command(request, session, create)
+
+    return execute(request, run)
+
+
 @router.get("/admin/community/approvals", response_model=AdminApprovalsResponse)
 def admin_membership_approvals(
     request: Request,
@@ -1432,10 +1619,20 @@ def admin_membership_approvals(
             placement_requests: list[AdminGroupPlacementRequestView] = []
             next_placement_request_cursor = None
             if scope.kind is OrganizationKind.GROUP:
+                source_group = aliased(Organization)
                 request_statement = (
-                    select(GroupPlacementRequest, Profile, Organization.name)
+                    select(
+                        GroupPlacementRequest,
+                        Profile,
+                        Organization.name,
+                        source_group.name,
+                    )
                     .outerjoin(Profile, Profile.user_id == GroupPlacementRequest.user_id)
                     .join(Organization, Organization.id == GroupPlacementRequest.group_id)
+                    .outerjoin(
+                        source_group,
+                        source_group.id == GroupPlacementRequest.source_group_id,
+                    )
                     .where(
                         GroupPlacementRequest.group_id == organization_id,
                         GroupPlacementRequest.state == "pending",
@@ -1479,8 +1676,12 @@ def admin_membership_approvals(
                         state="pending",
                         version=placement.version,
                         created_at=placement.created_at,
+                        source_group_id=placement.source_group_id,
+                        source_group_name=source_group_name,
                     )
-                    for placement, profile, organization_name in request_rows[:limit]
+                    for placement, profile, organization_name, source_group_name in request_rows[
+                        :limit
+                    ]
                 ]
                 if len(request_rows) > limit:
                     next_placement_request_cursor = placement_requests[-1].request_id
@@ -1556,9 +1757,33 @@ def decide_group_placement(
                     )
                 except GroupPlacementRevisionConflict as error:
                     raise JourneyError("membership_revision_conflict", 409) from error
+                except GroupTransferBlocked as error:
+                    raise JourneyError(str(error), 409) from error
                 membership = session.get(Membership, row.membership_id)
                 if membership is None:
                     raise JourneyError("membership_decision_unavailable", 409)
+                if row.source_group_id is not None:
+                    action = (
+                        "group_transfer.approved"
+                        if body.decision == "approve"
+                        else "group_transfer.rejected"
+                    )
+                    audit_id = _community_action_audit_id(
+                        session,
+                        request_id=workflow.request_id,
+                        action=action,
+                        resource_id=row.id,
+                    )
+                    _queue_community_action_notice(
+                        workflow,
+                        event_id=audit_id,
+                        recipient_id=membership.user_id,
+                        audience=Audience.CLIENT,
+                        notice_kind=f"community.{action}",
+                        resource_id=row.id,
+                        organization_id=row.group_id,
+                        audit_id=audit_id,
+                    )
                 view = AdminGroupPlacementDecisionView(
                     request_id=row.id,
                     request_state="approved" if body.decision == "approve" else "rejected",
