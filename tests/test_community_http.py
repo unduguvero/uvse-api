@@ -22,6 +22,8 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
+from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
     ExecutiveAppointment,
@@ -563,6 +565,34 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     assert ended.json()["state"] == "revoked" and ended.json()["version"] == 2
     assert replay.status_code == 200 and replay.json() == ended.json()
     assert stale.status_code == 409
+    with Session(pg_engine) as session:
+        member_user_id = session.scalar(
+            select(Membership.user_id).where(Membership.id == membership_id)
+        )
+        assert member_user_id is not None
+        notice_rows = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == member_user_id,
+                    NotificationInboxItem.audience == "client",
+                    NotificationInboxItem.notice_kind == "community.membership.ended",
+                    NotificationInboxItem.resource_type == "membership",
+                    NotificationInboxItem.resource_id == membership_id,
+                )
+            )
+        )
+        email_rows = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "membership",
+                    EmailDelivery.resource_id == membership_id,
+                    EmailDelivery.audience == "client",
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        assert len(notice_rows) == 1
+        assert len(email_rows) == 1
 
 
 def test_membership_suspension_revokes_sessions_and_preserves_financial_obligations(
@@ -572,6 +602,7 @@ def test_membership_suspension_revokes_sessions_and_preserves_financial_obligati
     original_headers, _ = client_business_login(setup, current_totp(pg_engine, secret))
     with Session(pg_engine) as session, session.begin():
         member = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        member_user_id = member.id
         membership = session.scalars(
             select(Membership).where(Membership.user_id == member.id)
         ).one()
@@ -696,6 +727,25 @@ def test_membership_suspension_revokes_sessions_and_preserves_financial_obligati
     assert replay.status_code == 200 and replay.json() == suspended.json()
     assert stale.status_code == 409
     assert setup.client.get("/api/v1/client/community", headers=original_headers).status_code == 401
+    with Session(pg_engine) as session:
+        session.scalars(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == member_user_id,
+                NotificationInboxItem.audience == "client",
+                NotificationInboxItem.notice_kind == "community.membership.suspended",
+                NotificationInboxItem.resource_type == "membership",
+                NotificationInboxItem.resource_id == membership_id,
+            )
+        ).one()
+        suspension_email = session.scalars(
+            select(EmailDelivery).where(
+                EmailDelivery.resource_type == "membership",
+                EmailDelivery.resource_id == membership_id,
+                EmailDelivery.audience == "client",
+                EmailDelivery.template == "notification",
+            )
+        ).all()
+        assert len(suspension_email) == 1
 
     directory = setup.client.get(
         "/api/v1/admin/community/people",
@@ -770,6 +820,39 @@ def test_membership_suspension_revokes_sessions_and_preserves_financial_obligati
     assert replay_reactivation.json() == reactivated.json()
     assert stale_reactivation.status_code == 409
     assert setup.client.get("/api/v1/client/community", headers=original_headers).status_code == 401
+    with Session(pg_engine) as session:
+        session.scalars(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.recipient_id == member_user_id,
+                NotificationInboxItem.audience == "client",
+                NotificationInboxItem.notice_kind == "community.membership.reactivated",
+                NotificationInboxItem.resource_type == "membership",
+                NotificationInboxItem.resource_id == membership_id,
+            )
+        ).one()
+        notice_kinds = set(
+            session.scalars(
+                select(NotificationInboxItem.notice_kind).where(
+                    NotificationInboxItem.recipient_id == member_user_id,
+                    NotificationInboxItem.resource_id == membership_id,
+                )
+            )
+        )
+        lifecycle_emails = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "membership",
+                    EmailDelivery.resource_id == membership_id,
+                    EmailDelivery.audience == "client",
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        assert notice_kinds == {
+            "community.membership.suspended",
+            "community.membership.reactivated",
+        }
+        assert len(lifecycle_emails) == 2
 
     new_headers, _ = client_business_login(setup, fresh_totp(pg_engine, secret))
     assert setup.client.get("/api/v1/client/community", headers=new_headers).status_code == 200

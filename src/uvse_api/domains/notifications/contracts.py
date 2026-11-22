@@ -55,6 +55,29 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "An administrator changed your organization role or workspace. Review your access before continuing.",
         "action_required",
     ),
+    "community.assignment.revoked": NotificationCopy(
+        "organization",
+        "Workspace access removed",
+        "An administrator removed your access to this workspace. Sign in to review your current assignments.",
+        "action_required",
+    ),
+    "community.membership.ended": NotificationCopy(
+        "organization",
+        "Membership ended",
+        "Your membership in this community has ended. Contact an administrator if this was unexpected.",
+        "action_required",
+    ),
+    "community.membership.suspended": NotificationCopy(
+        "organization",
+        "Membership suspended",
+        "Access through this membership is suspended. Contact an administrator if you need help.",
+        "action_required",
+    ),
+    "community.membership.reactivated": NotificationCopy(
+        "organization",
+        "Membership restored",
+        "Your membership is active again. Sign in to continue.",
+    ),
     "community.group_transfer.requested": NotificationCopy(
         "organization",
         "Group transfer needs review",

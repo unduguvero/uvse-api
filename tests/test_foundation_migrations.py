@@ -515,7 +515,7 @@ def test_group_transfer_migration_downgrade_preserves_provenance(pg_engine: Engi
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0056_membership_suspension"
+            "0057_community_access_notices"
         )
         assert (
             connection.scalar(
@@ -577,7 +577,7 @@ def test_group_transfer_migration_downgrade_preserves_notice_history(pg_engine: 
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0056_membership_suspension"
+            "0057_community_access_notices"
         )
         assert (
             connection.scalar(
@@ -671,13 +671,105 @@ def test_closeout_migration_refuses_to_discard_notification_history(pg_engine: E
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0056_membership_suspension"
+            "0057_community_access_notices"
         )
         assert (
             connection.scalar(
                 text(
                     "SELECT count(*) FROM uvse_notification_inbox "
                     "WHERE notice_kind = 'finance.contribution.closeout_requested'"
+                )
+            )
+            == 1
+        )
+
+
+@pytest.mark.postgres
+def test_community_access_notice_migration_downgrade_restores_previous_constraint(
+    pg_engine: Engine,
+) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0056_membership_suspension")
+        constraint = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_uvse_notification_inbox_notice_kind' "
+                "AND conrelid = 'uvse_notification_inbox'::regclass"
+            )
+        )
+        assert isinstance(constraint, str)
+        assert "community.membership.suspended" not in constraint
+        assert "community.assignment.revoked" not in constraint
+        command.upgrade(config, "head")
+        command.check(config)
+
+
+@pytest.mark.postgres
+def test_community_access_notice_migration_refuses_to_discard_notice_history(
+    pg_engine: Engine,
+) -> None:
+    with pg_engine.begin() as connection:
+        _, member_id, cbo_id = _insert_group_transfer_history(connection)
+        membership_id = connection.scalar(
+            text("SELECT id FROM uvse_membership WHERE user_id = :user_id"),
+            {"user_id": member_id},
+        )
+        assert membership_id is not None
+        audit_id = uuid4()
+        notice_request_id = uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO uvse_audit_record "
+                "(id, actor_id, actor_type, action, resource_type, resource_id, scope_id, "
+                "request_id, outcome, details) VALUES "
+                "(:id, :actor_id, 'user', 'memberships.suspend', 'membership', "
+                ":resource_id, :scope_id, :request_id, 'success', '{}'::jsonb)"
+            ),
+            {
+                "id": audit_id,
+                "actor_id": member_id,
+                "resource_id": membership_id,
+                "scope_id": cbo_id,
+                "request_id": notice_request_id,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_notification_inbox "
+                "(id, recipient_id, audit_record_id, audience, notice_kind, category, title, "
+                "message, severity, resource_type, resource_id, organization_id, dedupe_key) "
+                "VALUES (:id, :recipient_id, :audit_id, 'client', "
+                "'community.membership.suspended', 'organization', 'Membership suspended', "
+                "'Access through this membership is suspended.', 'action_required', "
+                "'membership', :resource_id, :organization_id, :dedupe_key)"
+            ),
+            {
+                "id": uuid4(),
+                "recipient_id": member_id,
+                "audit_id": audit_id,
+                "resource_id": membership_id,
+                "organization_id": cbo_id,
+                "dedupe_key": uuid4().hex,
+            },
+        )
+
+    with pytest.raises(RuntimeError, match="Community access notice history must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0056_membership_suspension")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0057_community_access_notices"
+        )
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM uvse_notification_inbox "
+                    "WHERE notice_kind = 'community.membership.suspended'"
                 )
             )
             == 1

@@ -65,6 +65,8 @@ class NotificationInboxItem(Base):
             "'finance.contribution.closeout_declined',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
             "'identity.link.unlinked','identity.link.declined','community.assignment.role_changed',"
+            "'community.assignment.revoked','community.membership.ended',"
+            "'community.membership.suspended','community.membership.reactivated',"
             "'community.group_transfer.requested','community.group_transfer.approved',"
             "'community.group_transfer.rejected',"
             "'finance.policy.changed','finance.wallet.frozen')",

@@ -64,14 +64,19 @@ router = APIRouter(
 
 
 def _community_action_audit_id(
-    session: Session, *, request_id: UUID, action: str, resource_id: UUID
+    session: Session,
+    *,
+    request_id: UUID,
+    action: str,
+    resource_id: UUID,
+    resource_type: str = "group_placement_request",
 ) -> UUID:
     audit_id = session.scalar(
         select(AuditRecord.id)
         .where(
             AuditRecord.request_id == request_id,
             AuditRecord.action == action,
-            AuditRecord.resource_type == "group_placement_request",
+            AuditRecord.resource_type == resource_type,
             AuditRecord.resource_id == resource_id,
             AuditRecord.outcome == "success",
         )
@@ -92,6 +97,7 @@ def _queue_community_action_notice(
     resource_id: UUID,
     organization_id: UUID,
     audit_id: UUID,
+    resource_type: str = "group_placement_request",
 ) -> None:
     identity = workflow.session.get(Identity, recipient_id, populate_existing=True)
     if identity is None:
@@ -101,7 +107,7 @@ def _queue_community_action_notice(
         recipient_id=recipient_id,
         audience=audience,
         notice_kind=notice_kind,
-        resource_type="group_placement_request",
+        resource_type=resource_type,
         resource_id=resource_id,
         organization_id=organization_id,
     )
@@ -889,6 +895,25 @@ def revoke_staff(
                     )
                 except AssignmentRevisionConflict as error:
                     raise JourneyError("assignment_revision_conflict", 409) from error
+                if row.version > body.expected_version:
+                    audit_id = _community_action_audit_id(
+                        session,
+                        request_id=workflow.request_id,
+                        action=f"assignments.revoke.{row.role}",
+                        resource_type="admin_assignment",
+                        resource_id=row.id,
+                    )
+                    _queue_community_action_notice(
+                        workflow,
+                        event_id=audit_id,
+                        recipient_id=row.user_id,
+                        audience=Audience.ADMIN,
+                        notice_kind="community.assignment.revoked",
+                        resource_type="admin_assignment",
+                        resource_id=row.id,
+                        organization_id=row.organization_id,
+                        audit_id=audit_id,
+                    )
                 view = AdminStaffStateView(
                     assignment_id=row.id,
                     user_id=row.user_id,
@@ -998,17 +1023,16 @@ def change_staff_role(
                         raise JourneyError(code, 409) from error
                     raise
 
-                NotificationInboxService(session).enqueue(
-                    NotificationEvent(
-                        event_id=workflow.request_id,
-                        recipient_id=result.assignment.user_id,
-                        audience=Audience.ADMIN,
-                        notice_kind="community.assignment.role_changed",
-                        resource_type="admin_assignment",
-                        resource_id=result.assignment.id,
-                        organization_id=result.source_organization_id,
-                    ),
-                    audit_record_id=result.audit_record_id,
+                _queue_community_action_notice(
+                    workflow,
+                    event_id=workflow.request_id,
+                    recipient_id=result.assignment.user_id,
+                    audience=Audience.ADMIN,
+                    notice_kind="community.assignment.role_changed",
+                    resource_type="admin_assignment",
+                    resource_id=result.assignment.id,
+                    organization_id=result.source_organization_id,
+                    audit_id=result.audit_record_id,
                 )
                 view = AdminStaffStateView(
                     assignment_id=result.assignment.id,
@@ -1413,6 +1437,25 @@ def end_membership(
                     )
                 except MembershipRevisionConflict as error:
                     raise JourneyError("membership_revision_conflict", 409) from error
+                if row.version > body.expected_version:
+                    audit_id = _community_action_audit_id(
+                        session,
+                        request_id=workflow.request_id,
+                        action="memberships.end",
+                        resource_type="membership",
+                        resource_id=row.id,
+                    )
+                    _queue_community_action_notice(
+                        workflow,
+                        event_id=audit_id,
+                        recipient_id=row.user_id,
+                        audience=Audience.CLIENT,
+                        notice_kind="community.membership.ended",
+                        resource_type="membership",
+                        resource_id=row.id,
+                        organization_id=row.group_id or row.cbo_id,
+                        audit_id=audit_id,
+                    )
                 view = AdminMembershipStateView(
                     membership_id=row.id,
                     state=_membership_lifecycle_state(row.state),
@@ -1469,6 +1512,30 @@ def _change_membership_lifecycle(
                     raise JourneyError("membership_state_conflict", 409) from error
                 except OrganizationInvalid as error:
                     raise JourneyError("community_people_denied", 403) from error
+                if row.version > body.expected_version:
+                    audit_id = _community_action_audit_id(
+                        session,
+                        request_id=workflow.request_id,
+                        action=operation,
+                        resource_type="membership",
+                        resource_id=row.id,
+                    )
+                    notice_kind = (
+                        "community.membership.suspended"
+                        if action == "suspend"
+                        else "community.membership.reactivated"
+                    )
+                    _queue_community_action_notice(
+                        workflow,
+                        event_id=audit_id,
+                        recipient_id=row.user_id,
+                        audience=Audience.CLIENT,
+                        notice_kind=notice_kind,
+                        resource_type="membership",
+                        resource_id=row.id,
+                        organization_id=row.group_id or row.cbo_id,
+                        audit_id=audit_id,
+                    )
                 view = AdminMembershipStateView(
                     membership_id=row.id,
                     state=_membership_lifecycle_state(row.state),

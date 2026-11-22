@@ -16,6 +16,7 @@ from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -237,6 +238,7 @@ def test_scoped_staff_listing_and_versioned_revocation(setup: Setup, pg_engine) 
         session.add(assignment)
         session.flush()
         assignment_id = assignment.id
+        staff_user_id = identity.id
         current_admin = session.scalar(
             select(Identity).where(Identity.email == "admin@example.com")
         )
@@ -298,6 +300,29 @@ def test_scoped_staff_listing_and_versioned_revocation(setup: Setup, pg_engine) 
             )
             is not None
         )
+        notice_rows = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.recipient_id == staff_user_id,
+                    NotificationInboxItem.audience == "admin",
+                    NotificationInboxItem.notice_kind == "community.assignment.revoked",
+                    NotificationInboxItem.resource_type == "admin_assignment",
+                    NotificationInboxItem.resource_id == assignment_id,
+                )
+            )
+        )
+        email_rows = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "admin_assignment",
+                    EmailDelivery.resource_id == assignment_id,
+                    EmailDelivery.audience == "admin",
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        assert len(notice_rows) == 1
+        assert len(email_rows) == 1
 
 
 def test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency(
@@ -409,6 +434,17 @@ def test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency(
         assert notices[0].audit_record_id == audit.id
         assert notices[0].organization_id == setup.group_id
         assert notices[0].audience == "admin"
+        emails = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "admin_assignment",
+                    EmailDelivery.resource_id == assignment_id,
+                    EmailDelivery.audience == "admin",
+                    EmailDelivery.template == "notification",
+                )
+            )
+        )
+        assert len(emails) == 1
 
 
 def test_scoped_admin_cannot_change_roles_without_both_assignment_permissions(

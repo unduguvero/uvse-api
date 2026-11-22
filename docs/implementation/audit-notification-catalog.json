@@ -11,7 +11,7 @@
       "test_references": [
         "tests/test_organization_admin_http.py::test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency"
       ],
-      "recipient_channel_policy": "The affected Admin receives a same-transaction inbox notice; the immutable audit records source and destination organization and role.",
+      "recipient_channel_policy": "The affected Admin receives same-transaction inbox and encrypted queued-email notices; the immutable audit records source and destination organization and role.",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/organizations/service.py",
