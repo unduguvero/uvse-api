@@ -21,6 +21,8 @@ from uvse_api.domains.iam.contracts import (
     Audience,
     AuthenticatedActor,
     AuthorizationBackend,
+    LockedMembershipSessions,
+    MembershipSessionAccess,
     ResourceScope,
     SessionPurpose,
 )
@@ -93,6 +95,10 @@ class AssignmentRoleChangeConflict(ValueError):
 
 class MembershipRevisionConflict(ValueError):
     """The caller's membership revision is stale."""
+
+
+class MembershipLifecycleConflict(ValueError):
+    """The requested lifecycle transition is not allowed from the current state."""
 
 
 class ExecutiveAppointmentRevisionConflict(ValueError):
@@ -994,6 +1000,129 @@ def revoke_membership(
             state="revoked",
             version=row.version,
         )
+    return row
+
+
+def _lock_membership_for_lifecycle(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    membership_id: UUID,
+    permission: str,
+    session_access: MembershipSessionAccess,
+) -> tuple[Membership, OrganizationScope, LockedMembershipSessions]:
+    """Lock Client identity, its membership sessions, then the membership row."""
+    candidate = session.get(Membership, membership_id, populate_existing=True)
+    if candidate is None:
+        raise OrganizationInvalid("Membership unavailable")
+    initial_scope = _scope(session, candidate.group_id or candidate.cbo_id)
+    if initial_scope is None:
+        raise OrganizationInvalid("Organization scope is unavailable")
+    _authorize(session, actor, authorizer, permission, initial_scope)
+
+    identity_id = candidate.user_id
+    locked_sessions = session_access.lock(identity_id, membership_id)
+    row = session.scalar(
+        select(Membership)
+        .where(Membership.id == membership_id, Membership.user_id == identity_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise OrganizationInvalid("Membership unavailable")
+    scope = _required_scope(session, row.group_id or row.cbo_id)
+    _authorize(session, actor, authorizer, permission, scope)
+    return row, scope, locked_sessions
+
+
+def suspend_membership(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    membership_id: UUID,
+    expected_version: int,
+    session_access: MembershipSessionAccess,
+) -> Membership:
+    require_transaction(session)
+    row, scope, sessions = _lock_membership_for_lifecycle(
+        session,
+        actor=actor,
+        authorizer=authorizer,
+        membership_id=membership_id,
+        permission="memberships.suspend",
+        session_access=session_access,
+    )
+    if row.version != expected_version:
+        raise MembershipRevisionConflict("membership_revision_conflict")
+    if row.state == "revoked":
+        raise MembershipLifecycleConflict("membership_state_conflict")
+    if row.state == "active":
+        clock = _clock(session)
+        row.state = "suspended"
+        row.version += 1
+        sessions.revoke(clock=clock, reason="security_changed")
+        session.flush()
+        _effects(
+            session,
+            actor=actor,
+            request_id=request_id,
+            action="memberships.suspend",
+            event_type="membership.suspended",
+            resource_type="membership",
+            resource_id=row.id,
+            scope_id=scope.organization_id,
+            state="suspended",
+            version=row.version,
+        )
+    elif row.state != "suspended":
+        raise MembershipLifecycleConflict("membership_state_conflict")
+    return row
+
+
+def reactivate_membership(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    membership_id: UUID,
+    expected_version: int,
+    session_access: MembershipSessionAccess,
+) -> Membership:
+    require_transaction(session)
+    row, scope, _sessions = _lock_membership_for_lifecycle(
+        session,
+        actor=actor,
+        authorizer=authorizer,
+        membership_id=membership_id,
+        permission="memberships.reactivate",
+        session_access=session_access,
+    )
+    if row.version != expected_version:
+        raise MembershipRevisionConflict("membership_revision_conflict")
+    if row.state == "active":
+        return row
+    if row.state != "suspended":
+        raise MembershipLifecycleConflict("membership_state_conflict")
+
+    row.state = "active"
+    row.version += 1
+    session.flush()
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action="memberships.reactivate",
+        event_type="membership.reactivated",
+        resource_type="membership",
+        resource_id=row.id,
+        scope_id=scope.organization_id,
+        state="active",
+        version=row.version,
+    )
     return row
 
 

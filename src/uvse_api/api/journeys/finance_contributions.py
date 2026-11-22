@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -84,6 +84,28 @@ class ContributionObligationView(Contract):
 
 class ContributionObligationPage(Contract):
     items: list[ContributionObligationView]
+
+
+class ContributionObligationPaymentItem(Contract):
+    payment_id: UUID
+    amount_minor: str
+    created_at: datetime
+
+
+class ContributionObligationPaymentPage(Contract):
+    items: list[ContributionObligationPaymentItem]
+    has_more: bool
+    next_before_payment_id: UUID | None
+
+
+class ContributionAdminObligationPaymentItem(ContributionObligationPaymentItem):
+    payer_display_name: str
+
+
+class ContributionAdminObligationPaymentPage(Contract):
+    items: list[ContributionAdminObligationPaymentItem]
+    has_more: bool
+    next_before_payment_id: UUID | None
 
 
 class ContributionInviteCreate(Contract):
@@ -567,6 +589,186 @@ def list_admin_contributions(
             totals = _payments_totals(session, [row.id for row in rows])
             return ContributionObligationPage(
                 items=[_obligation_view(row, paid_minor=totals.get(row.id, 0)) for row in rows]
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+def _contribution_obligation_payment_page(
+    session: Session,
+    *,
+    obligation_id: UUID,
+    payer_id: UUID | None,
+    limit: int,
+    before_payment_id: UUID | None,
+) -> tuple[list[ContributionPayment], bool, UUID | None]:
+    filters = [ContributionPayment.obligation_id == obligation_id]
+    if payer_id is not None:
+        filters.append(ContributionPayment.payer_id == payer_id)
+    cursor = None
+    if before_payment_id is not None:
+        cursor = session.scalar(
+            select(ContributionPayment).where(
+                ContributionPayment.id == before_payment_id,
+                *filters,
+            )
+        )
+        if cursor is None:
+            raise JourneyError("finance_contribution_payment_cursor_unavailable", 404)
+    statement = select(ContributionPayment).where(*filters)
+    if cursor is not None:
+        statement = statement.where(
+            or_(
+                ContributionPayment.created_at < cursor.created_at,
+                and_(
+                    ContributionPayment.created_at == cursor.created_at,
+                    ContributionPayment.id < cursor.id,
+                ),
+            )
+        )
+    rows = list(
+        session.scalars(
+            statement.order_by(
+                ContributionPayment.created_at.desc(), ContributionPayment.id.desc()
+            ).limit(limit + 1)
+        )
+    )
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_before_payment_id = items[-1].id if has_more and items else None
+    return items, has_more, next_before_payment_id
+
+
+@router.get(
+    "/client/finance/contributions/{obligation_id}/payments",
+    response_model=ContributionObligationPaymentPage,
+)
+def list_client_contribution_obligation_payments(
+    obligation_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_payment_id: UUID | None = None,
+) -> ContributionObligationPaymentPage | JSONResponse:
+    def run(session: Session) -> ContributionObligationPaymentPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_contribution_read", str(actor.user_id), limit=120)
+
+        def read() -> ContributionObligationPaymentPage:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_member_scope(workflow, actor, now)
+            obligation = session.get(ContributionObligation, obligation_id)
+            if obligation is None or obligation.organization_id not in {
+                membership.cbo_id,
+                membership.group_id,
+            }:
+                raise JourneyError("finance_contribution_unavailable", 404)
+            scope = workflow.organizations.scope(obligation.organization_id)
+            if scope is None or not workflow.authorizer.authorize(
+                actor,
+                "finance.contribution.read",
+                ResourceScope(
+                    "membership",
+                    resource_id=membership.id,
+                    organization_id=obligation.organization_id,
+                    tenant_id=scope.foundation_id,
+                ),
+            ):
+                raise JourneyError("finance_contribution_access_denied", 403)
+            payments, has_more, next_before_payment_id = _contribution_obligation_payment_page(
+                session,
+                obligation_id=obligation.id,
+                payer_id=actor.user_id,
+                limit=limit,
+                before_payment_id=before_payment_id,
+            )
+            return ContributionObligationPaymentPage(
+                items=[
+                    ContributionObligationPaymentItem(
+                        payment_id=payment.id,
+                        amount_minor=str(payment.amount_minor),
+                        created_at=payment.created_at,
+                    )
+                    for payment in payments
+                ],
+                has_more=has_more,
+                next_before_payment_id=next_before_payment_id,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/admin/finance/contributions/{obligation_id}/payments",
+    response_model=ContributionAdminObligationPaymentPage,
+)
+def list_admin_contribution_obligation_payments(
+    obligation_id: UUID,
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_payment_id: UUID | None = None,
+) -> ContributionAdminObligationPaymentPage | JSONResponse:
+    def run(session: Session) -> ContributionAdminObligationPaymentPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_contribution_read", str(actor.user_id), limit=120)
+
+        def read() -> ContributionAdminObligationPaymentPage:
+            obligation = session.get(ContributionObligation, obligation_id)
+            if obligation is None:
+                raise JourneyError("finance_contribution_unavailable", 404)
+            scope = workflow.organizations.scope(obligation.organization_id)
+            if scope is None or not workflow.authorizer.authorize(
+                actor,
+                "finance.contribution.read",
+                ResourceScope(
+                    "organization",
+                    resource_id=scope.organization_id,
+                    organization_id=scope.organization_id,
+                    tenant_id=scope.foundation_id,
+                ),
+            ):
+                raise JourneyError("finance_contribution_access_denied", 403)
+            payments, has_more, next_before_payment_id = _contribution_obligation_payment_page(
+                session,
+                obligation_id=obligation.id,
+                payer_id=None,
+                limit=limit,
+                before_payment_id=before_payment_id,
+            )
+            items: list[ContributionAdminObligationPaymentItem] = []
+            for payment in payments:
+                profile = session.get(Profile, payment.payer_id)
+                display_name = (
+                    " ".join(
+                        part
+                        for part in (
+                            profile.first_name if profile is not None else None,
+                            profile.middle_name if profile is not None else None,
+                            profile.last_name if profile is not None else None,
+                        )
+                        if part
+                    )
+                    or "Member"
+                )
+                items.append(
+                    ContributionAdminObligationPaymentItem(
+                        payment_id=payment.id,
+                        amount_minor=str(payment.amount_minor),
+                        created_at=payment.created_at,
+                        payer_display_name=display_name,
+                    )
+                )
+            return ContributionAdminObligationPaymentPage(
+                items=items,
+                has_more=has_more,
+                next_before_payment_id=next_before_payment_id,
             )
 
         return command(request, session, read)

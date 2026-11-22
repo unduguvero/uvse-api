@@ -7,7 +7,7 @@ Only a configured server-side authenticator may construct a trusted actor.
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 
@@ -56,3 +56,17 @@ class AuthorizationBackend(Protocol):
     def authorize(self, actor: AuthenticatedActor, action: str, resource: ResourceScope) -> bool:
         """Return False unless current grants and constraints permit the action."""
         ...
+
+
+class LockedMembershipSessions(Protocol):
+    """A transaction-owned lock set for one Client membership's live sessions."""
+
+    def revoke(self, *, clock: datetime, reason: Literal["security_changed"]) -> bool:
+        """Revoke the locked session set and refresh families in the caller's transaction."""
+        ...
+
+
+class MembershipSessionAccess(Protocol):
+    """Lock and revoke sessions bound to one Client membership."""
+
+    def lock(self, user_id: UUID, membership_id: UUID) -> LockedMembershipSessions: ...

@@ -828,3 +828,78 @@ def test_organization_changes_follow_the_admin_role_scope_matrix(setup: Setup, p
     member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
     member_create = create(member, "group", "Member created Group", setup.cbo_id)
     assert member_create.status_code in {401, 403}
+
+
+def test_organization_updates_reject_wrong_role_and_foreign_scope(setup: Setup, pg_engine) -> None:
+    sibling = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": f"org-sibling-{uuid4().hex}"},
+        json={"kind": "foundation", "name": "Separate Foundation"},
+    )
+    assert sibling.status_code == 201, sibling.text
+    sibling_id = UUID(sibling.json()["id"])
+
+    foundation_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    branch_admin, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    cbo_admin, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    group_leader, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+
+    denied_updates = (
+        ("foundation_admin", foundation_admin, sibling_id),
+        ("branch_admin", branch_admin, setup.group_id),
+        ("cbo_admin", cbo_admin, setup.cbo_id),
+        ("group_leader", group_leader, setup.cbo_id),
+        ("member", member, setup.group_id),
+    )
+    for role, headers, organization_id in denied_updates:
+        response = setup.client.patch(
+            f"/api/v1/admin/organizations/{organization_id}",
+            headers={**headers, "Idempotency-Key": f"org-denied-update-{uuid4().hex}"},
+            json={"expected_version": 1, "name": "Unauthorized update"},
+        )
+        expected_statuses = {401, 403} if role == "member" else {403}
+        assert response.status_code in expected_statuses, f"{role}: {response.text}"
+
+
+def test_foundation_branch_and_cbo_admins_can_archive_empty_descendants(
+    setup: Setup, pg_engine
+) -> None:
+    def create(kind: str, name: str, parent_id: UUID) -> UUID:
+        response = setup.client.post(
+            "/api/v1/admin/organizations",
+            headers={**setup.admin_headers, "Idempotency-Key": f"org-archive-{uuid4().hex}"},
+            json={"kind": kind, "name": name, "parent_id": str(parent_id)},
+        )
+        assert response.status_code == 201, response.text
+        return UUID(response.json()["id"])
+
+    branch_id = create("branch", "Archive matrix branch", setup.foundation_id)
+    cbo_id = create("cbo", "Archive matrix CBO", setup.branch_id)
+    group_id = create("group", "Archive matrix Group", setup.cbo_id)
+    roles = (
+        ("foundation_admin", setup.foundation_id, "foundation", branch_id),
+        ("branch_admin", setup.branch_id, "branch", cbo_id),
+        ("cbo_admin", setup.cbo_id, "cbo", group_id),
+    )
+
+    for role, scope_id, kind, organization_id in roles:
+        headers, _ = kyc_reviewer(pg_engine, role=role, organization_id=scope_id, kind=kind)
+        response = setup.client.post(
+            f"/api/v1/admin/organizations/{organization_id}/archive",
+            headers={**headers, "Idempotency-Key": f"org-archive-role-{uuid4().hex}"},
+            json={"expected_version": 1},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["state"] == "inactive"

@@ -167,7 +167,12 @@ def registration_body(setup: Setup, proof: str, audience: str) -> dict[str, obje
 
 
 def invite(
-    setup: Setup, pg_engine: Engine, *, role: str = "member", audience: str = "client"
+    setup: Setup,
+    pg_engine: Engine,
+    *,
+    role: str = "member",
+    audience: str = "client",
+    organization_id: UUID | None = None,
 ) -> tuple[str, str]:
     created = setup.client.post(
         "/api/v1/admin/invitations",
@@ -176,7 +181,8 @@ def invite(
             "recipient_email": "new@example.com",
             "target_role": role,
             "organization_id": str(
-                {
+                organization_id
+                or {
                     "member": setup.cbo_id,
                     "foundation_admin": setup.foundation_id,
                     "branch_admin": setup.branch_id,
@@ -541,6 +547,179 @@ def test_invitation_delivery_and_history_are_authorized_and_resend_rotates_proof
     }
     assert proof not in history.text and fresh not in history.text
     assert setup.client.get(f"/api/v1/admin/invitations/{invitation_id}/history").status_code == 401
+
+    cbo_admin_headers, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    listed = setup.client.get(
+        "/api/v1/admin/invitations",
+        headers=cbo_admin_headers,
+        params={"organization_id": str(setup.cbo_id)},
+    )
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()["invitations"]] == [invitation_id]
+
+    sibling_cbo = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"kind": "cbo", "name": "Invitation Scope CBO", "parent_id": str(setup.branch_id)},
+    )
+    assert sibling_cbo.status_code == 201, sibling_cbo.text
+    foreign_invitation = setup.client.post(
+        "/api/v1/admin/invitations",
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "recipient_email": "foreign-invitation@example.com",
+            "target_role": "member",
+            "organization_id": sibling_cbo.json()["id"],
+        },
+    )
+    assert foreign_invitation.status_code == 201, foreign_invitation.text
+    foreign_id = foreign_invitation.json()["id"]
+    denied_list = setup.client.get(
+        "/api/v1/admin/invitations",
+        headers=cbo_admin_headers,
+        params={"organization_id": sibling_cbo.json()["id"]},
+    )
+    assert denied_list.status_code == 403
+    denied_revoke = setup.client.post(
+        f"/api/v1/admin/invitations/{foreign_id}/revoke",
+        headers={**cbo_admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert denied_revoke.status_code == 403
+    assert (
+        setup.client.get(
+            f"/api/v1/admin/invitations/{foreign_id}", headers=setup.admin_headers
+        ).json()["state"]
+        == "pending"
+    )
+
+    revoke_key = token_urlsafe(24)
+    revoked = setup.client.post(
+        f"/api/v1/admin/invitations/{invitation_id}/revoke",
+        headers={**cbo_admin_headers, "Idempotency-Key": revoke_key},
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["state"] == "revoked"
+    replayed_revoke = setup.client.post(
+        f"/api/v1/admin/invitations/{invitation_id}/revoke",
+        headers={**cbo_admin_headers, "Idempotency-Key": revoke_key},
+    )
+    assert replayed_revoke.status_code == 200, replayed_revoke.text
+    assert replayed_revoke.json() == revoked.json()
+    invalidated = setup.client.post(
+        "/api/v1/invitations/resolve",
+        json={"proof": fresh, "audience": "client"},
+    )
+    assert invalidated.status_code == 404
+    final_history = setup.client.get(
+        f"/api/v1/admin/invitations/{invitation_id}/history", headers=setup.admin_headers
+    )
+    assert final_history.status_code == 200, final_history.text
+    assert {item["action"] for item in final_history.json()["events"]} == {
+        "invitation.created",
+        "invitation.reissued",
+        "invitation.revoked",
+    }
+    assert fresh not in final_history.text
+
+
+@pytest.mark.parametrize(
+    ("admin_role", "admin_organization_id", "admin_kind", "target_role", "target_id"),
+    [
+        ("foundation_admin", "foundation_id", "foundation", "foundation_admin", "foundation_id"),
+        ("branch_admin", "branch_id", "branch", "cbo_admin", "cbo_id"),
+        ("cbo_admin", "cbo_id", "cbo", "group_leader", "group_id"),
+        ("group_leader", "group_id", "group", "member", "group_id"),
+    ],
+)
+def test_invitation_lifecycle_is_available_to_each_scoped_admin_role(
+    setup: Setup,
+    pg_engine: Engine,
+    admin_role: str,
+    admin_organization_id: str,
+    admin_kind: str,
+    target_role: str,
+    target_id: str,
+) -> None:
+    organization_id = getattr(setup, target_id)
+    invitation_id, original_proof = invite(
+        setup,
+        pg_engine,
+        role=target_role,
+        audience="client" if target_role == "member" else "admin",
+        organization_id=organization_id,
+    )
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role=admin_role,
+        organization_id=getattr(setup, admin_organization_id),
+        kind=admin_kind,
+    )
+
+    listed = setup.client.get(
+        "/api/v1/admin/invitations",
+        headers=admin_headers,
+        params={"organization_id": str(organization_id)},
+    )
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()["invitations"]] == [invitation_id]
+
+    resend_key = token_urlsafe(24)
+    resent = setup.client.post(
+        f"/api/v1/admin/invitations/{invitation_id}/resend",
+        headers={**admin_headers, "Idempotency-Key": resend_key},
+    )
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["revision"] == 2
+    assert (
+        setup.client.post(
+            "/api/v1/invitations/resolve",
+            json={
+                "proof": original_proof,
+                "audience": "client" if target_role == "member" else "admin",
+                "email": "new@example.com",
+            },
+        ).status_code
+        == 404
+    )
+    current_proof = private_secret(pg_engine, setup.crypto, invitation_id)
+
+    revoke_key = token_urlsafe(24)
+    revoked = setup.client.post(
+        f"/api/v1/admin/invitations/{invitation_id}/revoke",
+        headers={**admin_headers, "Idempotency-Key": revoke_key},
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["state"] == "revoked"
+    assert (
+        setup.client.post(
+            f"/api/v1/admin/invitations/{invitation_id}/revoke",
+            headers={**admin_headers, "Idempotency-Key": revoke_key},
+        ).json()
+        == revoked.json()
+    )
+    assert (
+        setup.client.post(
+            "/api/v1/invitations/resolve",
+            json={
+                "proof": current_proof,
+                "audience": "client" if target_role == "member" else "admin",
+                "email": "new@example.com",
+            },
+        ).status_code
+        == 404
+    )
+    history = setup.client.get(
+        f"/api/v1/admin/invitations/{invitation_id}/history", headers=admin_headers
+    )
+    assert history.status_code == 200, history.text
+    assert {row["action"] for row in history.json()["events"]} == {
+        "invitation.created",
+        "invitation.reissued",
+        "invitation.revoked",
+    }
+    assert original_proof not in history.text and current_proof not in history.text
 
 
 def test_bootstrap_resume_is_admin_only_and_requires_real_consent(
@@ -3654,6 +3833,13 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     )
     assert replayed_contribution.status_code == 201
     assert replayed_contribution.json() == personal_transfer.json()
+    conflicting_contribution_replay = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers=personal_transfer_headers,
+        json={**personal_transfer_payload, "contribution_obligation_id": join_id},
+    )
+    assert conflicting_contribution_replay.status_code == 409
+    assert conflicting_contribution_replay.json()["error"]["code"] == "idempotency_payload_conflict"
     with Session(pg_engine) as session:
         obligation = session.get(ContributionObligation, UUID(obligation_id))
         payment = session.scalar(
@@ -3753,6 +3939,44 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     )
     assert final_payment.status_code == 201, final_payment.text
     assert final_payment.json()["state"] == "posted"
+    payment_history_path = f"/api/v1/client/finance/contributions/{obligation_id}/payments"
+    first_history_page = setup.client.get(
+        payment_history_path,
+        headers=member_headers,
+        params={"limit": 1},
+    )
+    assert first_history_page.status_code == 200, first_history_page.text
+    first_history = first_history_page.json()
+    assert len(first_history["items"]) == 1
+    assert first_history["items"][0]["amount_minor"] in {"1000", "2000"}
+    assert first_history["has_more"] is True
+    assert first_history["next_before_payment_id"] == first_history["items"][0]["payment_id"]
+    assert "payer_display_name" not in first_history["items"][0]
+    second_history_page = setup.client.get(
+        payment_history_path,
+        headers=member_headers,
+        params={
+            "limit": 1,
+            "before_payment_id": first_history["next_before_payment_id"],
+        },
+    )
+    assert second_history_page.status_code == 200, second_history_page.text
+    second_history = second_history_page.json()
+    assert len(second_history["items"]) == 1
+    assert second_history["items"][0]["payment_id"] != first_history["items"][0]["payment_id"]
+    assert second_history["items"][0]["amount_minor"] in {"1000", "2000"}
+    assert second_history["has_more"] is False
+    admin_history_page = setup.client.get(
+        f"/api/v1/admin/finance/contributions/{obligation_id}/payments",
+        headers=setup.admin_headers,
+    )
+    assert admin_history_page.status_code == 200, admin_history_page.text
+    admin_history = admin_history_page.json()
+    assert {item["payment_id"] for item in admin_history["items"]} == {
+        first_history["items"][0]["payment_id"],
+        second_history["items"][0]["payment_id"],
+    }
+    assert {item["payer_display_name"] for item in admin_history["items"]} == {"Finance Member"}
     with Session(pg_engine) as session:
         obligation = session.get(ContributionObligation, UUID(obligation_id))
         assert obligation is not None and obligation.state == "open"
@@ -5636,6 +5860,8 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
 ) -> None:
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+    from uvse_api.domains.finance.contribution_programs.models import ContributionCycle
+    from uvse_api.domains.finance.money import MAX_MINOR_UNITS
     from uvse_api.domains.iam.persons.models import (
         IdentityLinkRequest,
         IdentityPersonBinding,
@@ -6192,6 +6418,14 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         "assigned_minor": "5000",
         "expected_program_version": approved.json()["version"],
     }
+
+    def read_cycle_version() -> int:
+        with Session(pg_engine) as session:
+            cycle = session.get(ContributionCycle, UUID(approved.json()["cycle_id"]))
+            assert cycle is not None
+            return cycle.version
+
+    cycle_version_before_assignments = read_cycle_version()
     assigned = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
         f"/participants/{invited_membership_id}/approve",
@@ -6201,6 +6435,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     assert assigned.status_code == 200, assigned.text
     assert assigned.json()["state"] == "approved"
     assert assigned.json()["assigned_minor"] == "5000"
+    assert read_cycle_version() == cycle_version_before_assignments + 1
     replayed_assignment = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
         f"/participants/{invited_membership_id}/approve",
@@ -6209,6 +6444,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
     )
     assert replayed_assignment.status_code == 200, replayed_assignment.text
     assert replayed_assignment.json()["participation_id"] == assigned.json()["participation_id"]
+    assert read_cycle_version() == cycle_version_before_assignments + 1
     stale_assignment = setup.client.post(
         f"/api/v1/admin/grow/contribution-programs/{approved.json()['program_id']}"
         f"/participants/{invited_membership_id}/approve",
@@ -6260,6 +6496,7 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         },
     )
     assert suggested_assignment.status_code == 200, suggested_assignment.text
+    assert read_cycle_version() == cycle_version_before_assignments + 2
     expanded_page = setup.client.get(
         "/api/v1/client/grow/contribution-programs", headers=suggested_headers
     )
@@ -6269,6 +6506,53 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
         if row["program_id"] == approved.json()["program_id"]
     )
     assert expanded_program["target_minor"] == "32000"
+
+    overflow_goal_payload = {
+        **payload,
+        "title": "Maximum matched goal",
+        "target_minor": "999999999999900",
+    }
+    overflow_goal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=overflow_goal_payload,
+    )
+    assert overflow_goal.status_code == 201, overflow_goal.text
+    active_overflow_goal = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{overflow_goal.json()['program_id']}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert active_overflow_goal.status_code == 200, active_overflow_goal.text
+    with Session(pg_engine) as session, session.begin():
+        overflow_cycle = session.get(
+            ContributionCycle, UUID(active_overflow_goal.json()["cycle_id"])
+        )
+        assert overflow_cycle is not None
+        overflow_cycle.target_minor = MAX_MINOR_UNITS - 107
+    overflow_invitation = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{overflow_goal.json()['program_id']}"
+        f"/participants/{invited_membership_id}/invite",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert overflow_invitation.status_code == 201, overflow_invitation.text
+    overflow_acceptance = setup.client.post(
+        f"/api/v1/client/grow/contribution-programs/{overflow_goal.json()['program_id']}"
+        "/participation/respond",
+        headers={**invitee_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"decision": "accept"},
+    )
+    assert overflow_acceptance.status_code == 200, overflow_acceptance.text
+    over_limit_assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{overflow_goal.json()['program_id']}"
+        f"/participants/{invited_membership_id}/approve",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "assigned_minor": "108",
+            "expected_program_version": active_overflow_goal.json()["version"],
+        },
+    )
+    assert over_limit_assignment.status_code == 409
+    assert over_limit_assignment.json()["error"]["code"] == "contribution_target_limit_exceeded"
 
     fixed_goal_payload = {
         **payload,

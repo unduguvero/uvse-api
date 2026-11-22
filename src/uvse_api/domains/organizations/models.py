@@ -1,4 +1,4 @@
-"""Typed independent hierarchy and pending/active/revoked scoped authority."""
+"""Typed independent hierarchy and pending/active/suspended/revoked authority."""
 
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -117,7 +117,7 @@ class Membership(Base):
             "(group_id IS NOT NULL AND group_parent_id IS NOT NULL AND group_parent_id = cbo_id)",
             name="group_parent",
         ),
-        CheckConstraint("state IN ('pending','active','revoked')", name="state"),
+        CheckConstraint("state IN ('pending','active','suspended','revoked')", name="state"),
         CheckConstraint("(state = 'revoked') = (revoked_at IS NOT NULL)", name="revocation"),
         CheckConstraint("expires_at IS NULL OR expires_at > starts_at", name="validity"),
         CheckConstraint("version > 0", name="version"),
@@ -127,7 +127,7 @@ class Membership(Base):
             "cbo_id",
             "group_id",
             unique=True,
-            postgresql_where=text("state IN ('pending','active')"),
+            postgresql_where=text("state IN ('pending','active','suspended')"),
             postgresql_nulls_not_distinct=True,
         ),
     )

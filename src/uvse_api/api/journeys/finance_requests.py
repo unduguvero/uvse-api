@@ -1260,7 +1260,15 @@ def create_finance_request(
                 principal_id=actor.user_id,
                 operation=f"finance.{replay_quote.operation}.create",
                 key=key,
-                payload={"quote_id": str(body.quote_id), "justification": body.justification},
+                payload={
+                    "quote_id": str(body.quote_id),
+                    "contribution_obligation_id": (
+                        str(body.contribution_obligation_id)
+                        if body.contribution_obligation_id is not None
+                        else None
+                    ),
+                    "justification": body.justification,
+                },
                 command=lambda current: StoredResult(
                     201, create_authorized().model_dump(mode="json")
                 ),

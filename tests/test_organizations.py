@@ -52,6 +52,18 @@ def test_explicit_role_matrix_prevents_peer_and_platform_escalation() -> None:
     assert "memberships.manage" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
     assert "memberships.end" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
     assert "memberships.end" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "memberships.suspend" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "memberships.reactivate" not in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
+    assert "memberships.suspend" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    assert "memberships.reactivate" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
+    for role in (
+        ScopedRole.FOUNDATION_ADMIN,
+        ScopedRole.BRANCH_ADMIN,
+        ScopedRole.CBO_ADMIN,
+    ):
+        assert "memberships.suspend" in ROLE_PERMISSIONS[role]
+        assert "memberships.reactivate" in ROLE_PERMISSIONS[role]
+        assert "memberships.end" in ROLE_PERMISSIONS[role]
     assert "memberships.approve" in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert "placements.review" not in ROLE_PERMISSIONS[ScopedRole.CBO_ADMIN]
     assert "placements.review" in ROLE_PERMISSIONS[ScopedRole.GROUP_LEADER]
@@ -485,6 +497,38 @@ def test_revocation_is_live_even_in_a_retained_session_and_is_audited_once(
             authority.membership(membership_id, membership_subject_id, now=datetime.now(UTC))
             is None
         )
+
+
+def test_suspended_membership_remains_current_for_unique_membership_constraint(
+    pg_engine: Engine,
+    hierarchy: tuple[UUID, UUID, UUID, UUID, UUID],
+) -> None:
+    from uvse_api.domains.organizations.models import Membership
+
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        identity = Identity(email=f"{uuid4().hex}@example.test", status="active", activated_at=now)
+        session.add(identity)
+        session.flush()
+        membership = Membership(
+            user_id=identity.id,
+            cbo_id=hierarchy[2],
+            state="suspended",
+            starts_at=now - timedelta(minutes=1),
+        )
+        session.add(membership)
+        session.flush()
+        authority = SqlOrganizationAuthority(session)
+        assert authority.membership(membership.id, identity.id, now=now) is None
+        duplicate = Membership(
+            user_id=identity.id,
+            cbo_id=hierarchy[2],
+            state="active",
+            starts_at=now,
+        )
+        session.add(duplicate)
+        with pytest.raises(IntegrityError):
+            session.flush()
 
 
 @pytest.mark.parametrize(

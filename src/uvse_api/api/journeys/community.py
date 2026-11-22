@@ -17,6 +17,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.sessions.management import SqlMembershipSessionAccess
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.contracts import (
@@ -39,6 +40,7 @@ from uvse_api.domains.organizations.service import (
     ExecutiveAppointmentRevisionConflict,
     GroupPlacementRevisionConflict,
     GroupTransferBlocked,
+    MembershipLifecycleConflict,
     MembershipRevisionConflict,
     OrganizationInvalid,
     _clock,
@@ -47,9 +49,11 @@ from uvse_api.domains.organizations.service import (
     decide_group_placement_request,
     decide_pending_membership,
     demote_executive,
+    reactivate_membership,
     request_group_transfer,
     revoke_assignment,
     revoke_membership,
+    suspend_membership,
 )
 from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once
 
@@ -204,7 +208,7 @@ class AdminPeopleMemberView(Contract):
     cbo_id: UUID
     group_id: UUID | None
     organization_name: str
-    state: str
+    state: Literal["pending", "active", "suspended", "revoked"]
     version: int
     starts_at: datetime
     expires_at: datetime | None
@@ -221,6 +225,32 @@ class AdminPeopleResponse(Contract):
 
 class MembershipEndRequest(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+def _membership_directory_state(
+    state: str,
+) -> Literal["pending", "active", "suspended", "revoked"]:
+    match state:
+        case "pending":
+            return "pending"
+        case "active":
+            return "active"
+        case "suspended":
+            return "suspended"
+        case "revoked":
+            return "revoked"
+        case _:
+            raise RuntimeError("Membership state violates its database constraint")
+
+
+def _membership_lifecycle_state(state: str) -> Literal["active", "suspended", "revoked"]:
+    if state == "active":
+        return "active"
+    if state == "suspended":
+        return "suspended"
+    if state == "revoked":
+        return "revoked"
+    raise RuntimeError("Membership lifecycle state violates its database constraint")
 
 
 class ExecutiveAppointmentRequest(Contract):
@@ -272,7 +302,7 @@ def _executive_appointment_state(row: ExecutiveAppointment) -> Literal["active",
 
 class AdminMembershipStateView(Contract):
     membership_id: UUID
-    state: str
+    state: Literal["active", "suspended", "revoked"]
     version: int
 
 
@@ -1137,7 +1167,7 @@ def admin_people(
                         cbo_id=membership.cbo_id,
                         group_id=membership.group_id,
                         organization_name=organization_name,
-                        state=membership.state,
+                        state=_membership_directory_state(membership.state),
                         version=membership.version,
                         starts_at=membership.starts_at,
                         expires_at=membership.expires_at,
@@ -1385,7 +1415,7 @@ def end_membership(
                     raise JourneyError("membership_revision_conflict", 409) from error
                 view = AdminMembershipStateView(
                     membership_id=row.id,
-                    state=row.state,
+                    state=_membership_lifecycle_state(row.state),
                     version=row.version,
                 )
                 return StoredResult(200, view.model_dump(mode="json"))
@@ -1403,6 +1433,102 @@ def end_membership(
         return command(request, session, end)
 
     return execute(request, run)
+
+
+def _change_membership_lifecycle(
+    membership_id: UUID,
+    body: MembershipEndRequest,
+    request: Request,
+    idempotency_key: str,
+    *,
+    action: Literal["suspend", "reactivate"],
+) -> AdminMembershipStateView | JSONResponse:
+    def run(session: Session) -> AdminMembershipStateView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget(f"admin_community_membership_{action}", str(actor.user_id), limit=30)
+        workflow.session_view(actor)
+        operation = f"memberships.{action}"
+
+        def change() -> AdminMembershipStateView:
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    service = suspend_membership if action == "suspend" else reactivate_membership
+                    row = service(
+                        session,
+                        actor=actor,
+                        authorizer=workflow.authorizer,
+                        request_id=workflow.request_id,
+                        membership_id=membership_id,
+                        expected_version=body.expected_version,
+                        session_access=SqlMembershipSessionAccess(session),
+                    )
+                except MembershipRevisionConflict as error:
+                    raise JourneyError("membership_revision_conflict", 409) from error
+                except MembershipLifecycleConflict as error:
+                    raise JourneyError("membership_state_conflict", 409) from error
+                except OrganizationInvalid as error:
+                    raise JourneyError("community_people_denied", 403) from error
+                view = AdminMembershipStateView(
+                    membership_id=row.id,
+                    state=_membership_lifecycle_state(row.state),
+                    version=row.version,
+                )
+                return StoredResult(200, view.model_dump(mode="json"))
+
+            stored = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation=operation,
+                key=idempotency_key,
+                payload={"membership_id": str(membership_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return AdminMembershipStateView.model_validate(stored.body)
+
+        return command(request, session, change)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/community/people/{membership_id}/suspend",
+    response_model=AdminMembershipStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def suspend_admin_membership(
+    membership_id: UUID,
+    body: MembershipEndRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminMembershipStateView | JSONResponse:
+    return _change_membership_lifecycle(
+        membership_id,
+        body,
+        request,
+        idempotency_key,
+        action="suspend",
+    )
+
+
+@router.post(
+    "/admin/community/people/{membership_id}/reactivate",
+    response_model=AdminMembershipStateView,
+    responses={409: {"model": ErrorResponse}},
+)
+def reactivate_admin_membership(
+    membership_id: UUID,
+    body: MembershipEndRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> AdminMembershipStateView | JSONResponse:
+    return _change_membership_lifecycle(
+        membership_id,
+        body,
+        request,
+        idempotency_key,
+        action="reactivate",
+    )
 
 
 @router.post(
@@ -1875,7 +2001,9 @@ def decide_membership_approval(
                 except MembershipRevisionConflict as error:
                     raise JourneyError("membership_revision_conflict", 409) from error
                 view = AdminMembershipStateView(
-                    membership_id=row.id, state=row.state, version=row.version
+                    membership_id=row.id,
+                    state=_membership_lifecycle_state(row.state),
+                    version=row.version,
                 )
                 return StoredResult(200, view.model_dump(mode="json"))
 

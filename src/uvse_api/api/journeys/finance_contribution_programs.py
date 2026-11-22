@@ -2535,9 +2535,12 @@ def approve_admin_contribution_participant(
                             remaining_to_reassign -= reduction
                         if remaining_to_reassign == 0:
                             break
-                else:
+                elif program.funding_mode == "matched_per_participant":
+                    if cycle.target_minor + assigned > MAX_MINOR_UNITS:
+                        raise JourneyError("contribution_target_limit_exceeded", 409)
                     cycle.target_minor += assigned
-                    cycle.version += 1
+                else:
+                    raise JourneyError("contribution_program_unavailable", 409)
                 participation.state = "approved"
                 participation.assigned_minor = assigned
                 participation.approved_by = actor.user_id

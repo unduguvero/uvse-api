@@ -3,19 +3,25 @@
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
-from test_returning_login_http import completed, current_totp
+from test_returning_login_http import completed, current_totp, fresh_totp
 from test_signup_http import Setup
 from test_signup_http import setup as setup
 
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionSubscription,
+)
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
 from uvse_api.domains.organizations.models import (
     AdminAssignment,
     ExecutiveAppointment,
@@ -28,6 +34,11 @@ from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 def client_business_headers(setup: Setup, engine) -> dict[str, str]:
     factor_secret = completed(setup, engine, "client", "member")
+    headers, _ = client_business_login(setup, current_totp(engine, factor_secret))
+    return headers
+
+
+def client_business_login(setup: Setup, code: str) -> tuple[dict[str, str], str]:
     challenge = setup.client.post(
         "/api/v1/auth/login",
         json={
@@ -42,7 +53,7 @@ def client_business_headers(setup: Setup, engine) -> dict[str, str]:
         json={
             "audience": "client",
             "challenge_token": challenge.json()["challenge_token"],
-            "code": current_totp(engine, factor_secret),
+            "code": code,
         },
     )
     assert proof.status_code == 200, proof.text
@@ -56,7 +67,10 @@ def client_business_headers(setup: Setup, engine) -> dict[str, str]:
         },
     )
     assert completed_login.status_code == 200, completed_login.text
-    return {"Authorization": f"Bearer {completed_login.json()['access_token']}"}
+    return (
+        {"Authorization": f"Bearer {completed_login.json()['access_token']}"},
+        completed_login.json()["refresh_token"],
+    )
 
 
 def scoped_admin_headers(
@@ -549,6 +563,226 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     assert ended.json()["state"] == "revoked" and ended.json()["version"] == 2
     assert replay.status_code == 200 and replay.json() == ended.json()
     assert stale.status_code == 409
+
+
+def test_membership_suspension_revokes_sessions_and_preserves_financial_obligations(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    secret = completed(setup, pg_engine, "client", "member")
+    original_headers, _ = client_business_login(setup, current_totp(pg_engine, secret))
+    with Session(pg_engine) as session, session.begin():
+        member = session.scalars(select(Identity).where(Identity.email == "new@example.com")).one()
+        membership = session.scalars(
+            select(Membership).where(Membership.user_id == member.id)
+        ).one()
+        admin = session.scalars(select(Identity).where(Identity.email == "admin@example.com")).one()
+        membership_id = membership.id
+        membership_version = membership.version
+
+        placement = GroupPlacementRequest(
+            membership_id=membership.id,
+            user_id=membership.user_id,
+            group_id=setup.group_id,
+            source_group_id=None,
+            cbo_id=setup.cbo_id,
+            state="pending",
+        )
+        appointment = ExecutiveAppointment(
+            membership_id=membership.id,
+            member_user_id=membership.user_id,
+            organization_id=setup.cbo_id,
+            organization_kind="cbo",
+            office="treasurer",
+            state="active",
+            appointed_by=admin.id,
+        )
+        obligation_id = uuid4()
+        obligation_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=admin.id,
+            action="contribution.obligation.created",
+            resource_type="contribution_obligation",
+            resource_id=obligation_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "open", "version": 1},
+        )
+        obligation = ContributionObligation(
+            id=obligation_id,
+            organization_id=setup.cbo_id,
+            organization_kind="cbo",
+            created_by=admin.id,
+            title="Monthly savings commitment",
+            description=None,
+            target_minor=50_000,
+            due_at=datetime.now(UTC) + timedelta(days=14),
+            state="open",
+            version=1,
+            created_audit_id=obligation_audit.id,
+        )
+        session.add_all([placement, appointment, obligation])
+        session.flush()
+        subscription_id = uuid4()
+        subscription_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=admin.id,
+            action="contribution.subscription.accepted",
+            resource_type="contribution_subscription",
+            resource_id=subscription_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "active", "version": 1},
+        )
+        session.add(
+            ContributionSubscription(
+                id=subscription_id,
+                obligation_id=obligation.id,
+                member_id=member.id,
+                state="active",
+                assigned_amount_minor=5_000,
+                invited_by=None,
+                invitation_audit_id=None,
+                decision_audit_id=subscription_audit.id,
+            )
+        )
+        session.flush()
+
+        sessions = list(
+            session.scalars(
+                select(IdentitySession).where(
+                    IdentitySession.membership_id == membership.id,
+                    IdentitySession.audience == "client",
+                    IdentitySession.purpose == "business",
+                )
+            )
+        )
+        assert sessions
+        session_ids = [row.id for row in sessions]
+        placement_id, appointment_id = placement.id, appointment.id
+
+    assert setup.client.get("/api/v1/client/community", headers=original_headers).status_code == 200
+    suspend_path = f"/api/v1/admin/community/people/{membership_id}/suspend"
+    suspend_headers = {
+        **setup.admin_headers,
+        "Idempotency-Key": "membership-suspend-command-01",
+    }
+    body = {"expected_version": membership_version}
+    group_leader = scoped_admin_headers(
+        setup, pg_engine, role="group_leader", organization_id=setup.group_id
+    )
+    denied = setup.client.post(
+        suspend_path,
+        headers={**group_leader, "Idempotency-Key": "membership-suspend-group-leader"},
+        json=body,
+    )
+    assert denied.status_code == 403, denied.text
+    suspended = setup.client.post(suspend_path, headers=suspend_headers, json=body)
+    replay = setup.client.post(suspend_path, headers=suspend_headers, json=body)
+    stale = setup.client.post(
+        suspend_path,
+        headers={**setup.admin_headers, "Idempotency-Key": "membership-suspend-command-02"},
+        json=body,
+    )
+    assert suspended.status_code == 200, suspended.text
+    assert suspended.json() == {
+        "membership_id": str(membership_id),
+        "state": "suspended",
+        "version": membership_version + 1,
+    }
+    assert replay.status_code == 200 and replay.json() == suspended.json()
+    assert stale.status_code == 409
+    assert setup.client.get("/api/v1/client/community", headers=original_headers).status_code == 401
+
+    directory = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert directory.status_code == 200, directory.text
+    member_view = next(
+        item
+        for item in directory.json()["memberships"]
+        if item["membership_id"] == str(membership_id)
+    )
+    assert member_view["state"] == "suspended"
+
+    with Session(pg_engine) as session:
+        member = session.scalars(select(Membership).where(Membership.id == membership_id)).one()
+        assert member.state == "suspended" and member.revoked_at is None
+        assert all(
+            row.revoked_at is not None
+            for row in session.scalars(
+                select(IdentitySession).where(IdentitySession.id.in_(session_ids))
+            )
+        )
+        families = list(
+            session.scalars(select(RefreshFamily).where(RefreshFamily.session_id.in_(session_ids)))
+        )
+        assert families and all(row.revoked_at is not None for row in families)
+        assert all(row.revocation_reason == "security_changed" for row in families)
+        placement = session.get(GroupPlacementRequest, placement_id)
+        appointment = session.get(ExecutiveAppointment, appointment_id)
+        assert placement is not None and placement.state == "pending"
+        assert appointment is not None and appointment.state == "active"
+        subscription = session.get(ContributionSubscription, subscription_id)
+        obligation = session.get(ContributionObligation, obligation_id)
+        assert subscription is not None and obligation is not None
+        assert subscription.state == "active" and subscription.assigned_amount_minor == 5_000
+        assert obligation.state == "open" and obligation.target_minor == 50_000
+        assert (
+            session.scalar(
+                select(func.count(AuditRecord.id)).where(
+                    AuditRecord.action == "memberships.suspend",
+                    AuditRecord.resource_id == membership_id,
+                )
+            )
+            == 1
+        )
+
+    reactivate_path = f"/api/v1/admin/community/people/{membership_id}/reactivate"
+    reactivate_headers = {
+        **setup.admin_headers,
+        "Idempotency-Key": "membership-reactivate-command-01",
+    }
+    reactivated = setup.client.post(
+        reactivate_path,
+        headers=reactivate_headers,
+        json={"expected_version": membership_version + 1},
+    )
+    replay_reactivation = setup.client.post(
+        reactivate_path,
+        headers=reactivate_headers,
+        json={"expected_version": membership_version + 1},
+    )
+    stale_reactivation = setup.client.post(
+        reactivate_path,
+        headers={**setup.admin_headers, "Idempotency-Key": "membership-reactivate-command-02"},
+        json={"expected_version": membership_version + 1},
+    )
+    assert reactivated.status_code == 200, reactivated.text
+    assert reactivated.json()["state"] == "active"
+    assert reactivated.json()["version"] == membership_version + 2
+    assert replay_reactivation.status_code == 200
+    assert replay_reactivation.json() == reactivated.json()
+    assert stale_reactivation.status_code == 409
+    assert setup.client.get("/api/v1/client/community", headers=original_headers).status_code == 401
+
+    new_headers, _ = client_business_login(setup, fresh_totp(pg_engine, secret))
+    assert setup.client.get("/api/v1/client/community", headers=new_headers).status_code == 200
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count(AuditRecord.id)).where(
+                    AuditRecord.action == "memberships.reactivate",
+                    AuditRecord.resource_id == membership_id,
+                )
+            )
+            == 1
+        )
 
 
 def test_cbo_admin_appoints_and_demotes_member_executive_with_client_visibility(

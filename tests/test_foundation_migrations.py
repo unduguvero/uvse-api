@@ -515,7 +515,7 @@ def test_group_transfer_migration_downgrade_preserves_provenance(pg_engine: Engi
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0055_contribution_closeout"
+            "0056_membership_suspension"
         )
         assert (
             connection.scalar(
@@ -577,7 +577,7 @@ def test_group_transfer_migration_downgrade_preserves_notice_history(pg_engine: 
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0055_contribution_closeout"
+            "0056_membership_suspension"
         )
         assert (
             connection.scalar(
@@ -671,7 +671,7 @@ def test_closeout_migration_refuses_to_discard_notification_history(pg_engine: E
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0055_contribution_closeout"
+            "0056_membership_suspension"
         )
         assert (
             connection.scalar(

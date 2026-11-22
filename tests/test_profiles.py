@@ -360,14 +360,16 @@ def test_profile_update_rechecks_expiry_after_blocking_profile_lock(pg_engine: E
         )
         record = session.get(IdentitySession, actor.session_id)
         assert record is not None
-        record.expires_at = datetime.now(UTC) + timedelta(seconds=2)
+        # Leave enough time for the worker to reach the deliberately blocked
+        # profile lock even when the full xdist suite is under PostgreSQL load.
+        record.expires_at = datetime.now(UTC) + timedelta(seconds=15)
         actor = replace(actor, expires_at=record.expires_at)
     entered = Event()
     pids: list[int] = []
 
     def update() -> bool:
         with Session(pg_engine) as session, session.begin():
-            session.execute(text("SET LOCAL statement_timeout = '8s'"))
+            session.execute(text("SET LOCAL statement_timeout = '25s'"))
             pids.append(session.execute(select(func.pg_backend_pid())).scalar_one())
             entered.set()
             try:
@@ -391,8 +393,8 @@ def test_profile_update_rechecks_expiry_after_blocking_profile_lock(pg_engine: E
                 select(Profile).where(Profile.user_id == actor.user_id).with_for_update()
             )
             future = pool.submit(update)
-            assert entered.wait(timeout=5)
-            deadline = monotonic() + 6
+            assert entered.wait(timeout=10)
+            deadline = monotonic() + 20
             with pg_engine.connect() as monitor:
                 while True:
                     waiting = monitor.execute(

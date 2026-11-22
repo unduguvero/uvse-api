@@ -1,5 +1,6 @@
-"""Identity self-security independent of legal publication and selected tenant authority."""
+"""Identity self-security and caller-owned membership session controls."""
 
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -7,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, SessionPurpose
+from uvse_api.domains.iam.contracts import (
+    Audience,
+    AuthenticatedActor,
+    LockedMembershipSessions,
+    SessionPurpose,
+)
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.management_contracts import OwnSessionPage, OwnSessionView
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -61,6 +67,53 @@ def _family_state(row: RefreshFamily) -> tuple[object, ...]:
         row.device_label,
         row.device_platform,
     )
+
+
+class _LockedMembershipSessions:
+    def __init__(self, session: Session, records: list[IdentitySession]) -> None:
+        self.session, self.records = session, records
+
+    def revoke(self, *, clock: datetime, reason: Literal["security_changed"]) -> bool:
+        return revoke_locked_sessions(
+            self.session,
+            self.records,
+            clock=clock,
+            reason=reason,
+        )
+
+
+class SqlMembershipSessionAccess:
+    """Lock Client identity and bound sessions in the shared revocation order."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def lock(self, user_id: UUID, membership_id: UUID) -> LockedMembershipSessions:
+        require_transaction(self.session)
+        identity = self.session.scalar(
+            select(Identity)
+            .where(Identity.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if identity is None:
+            raise PermissionError("session_revocation_denied")
+        records = list(
+            self.session.scalars(
+                select(IdentitySession)
+                .where(
+                    IdentitySession.user_id == user_id,
+                    IdentitySession.membership_id == membership_id,
+                    IdentitySession.audience == Audience.CLIENT.value,
+                    IdentitySession.purpose == SessionPurpose.BUSINESS.value,
+                    IdentitySession.revoked_at.is_(None),
+                )
+                .order_by(IdentitySession.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        return _LockedMembershipSessions(self.session, records)
 
 
 class SessionManagement:

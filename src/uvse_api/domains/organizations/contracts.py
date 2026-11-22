@@ -111,7 +111,9 @@ class MemberIdentityEligibility(Protocol):
 
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
-_MEMBERSHIP_LIFECYCLE = frozenset({"memberships.end"})
+_MEMBERSHIP_LIFECYCLE = frozenset(
+    {"memberships.end", "memberships.suspend", "memberships.reactivate"}
+)
 _MEMBERSHIP_APPROVAL = frozenset({"memberships.approve"})
 _EXECUTIVE_MANAGEMENT = frozenset({"executives.manage"})
 _GROUP_PLACEMENT_REVIEW = frozenset({"placements.review"})
