@@ -1,9 +1,18 @@
 # Reusable local UI E2E database
 
-This fixture provides a persistent PostgreSQL database for real Client/Admin
-device journeys. It uses the repository's Alembic migrations and normal API
-authentication and authorization. It is not a production data copy and must
+This fixture was prepared as a persistent PostgreSQL database for synthetic
+Client/Admin journeys. It uses the repository's Alembic migrations and normal
+API authentication and authorization. In this workspace its restored volume is
+retained for read-only inspection only. It is not production data and must
 never be pointed at a shared, staging, or production database.
+
+> **Preserved-volume safety:** In the current workspace, the existing `uvse_e2e`
+> volume is retained for read-only inspection. Do not run the setup, migration,
+> seed, login/refresh verifier, or device journeys below against that volume;
+> those steps can alter schema, fixture state, sessions, or audit history. Run
+> mutating flows only against a separately provisioned, explicitly guarded
+> disposable database. The current scripts target the reusable local fixture,
+> so they are not authorized for mutating use against the restored volume.
 
 ## Start and keep data
 
