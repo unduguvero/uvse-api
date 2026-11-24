@@ -494,7 +494,8 @@ class ContributionPayout(Base):
     __table_args__ = (
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint(
-            "state IN ('pending_approval','approved','posted','rejected')", name="state"
+            "state IN ('pending_approval','approved','posted','rejected','held_for_review')",
+            name="state",
         ),
         CheckConstraint(
             "(beneficiary_identity_id IS NOT NULL AND beneficiary_organization_id IS NULL) OR "
@@ -509,6 +510,10 @@ class ContributionPayout(Base):
             "(state = 'posted' AND journal_batch_id IS NOT NULL) OR "
             "(state <> 'posted' AND journal_batch_id IS NULL)",
             name="settlement",
+        ),
+        CheckConstraint(
+            "destination_wallet_id IS NOT NULL OR state = 'held_for_review'",
+            name="destination_wallet_hold",
         ),
         ForeignKeyConstraint(
             ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
@@ -532,7 +537,7 @@ class ContributionPayout(Base):
     cycle_id: Mapped[UUID]
     beneficiary_identity_id: Mapped[UUID | None]
     beneficiary_organization_id: Mapped[UUID | None]
-    destination_wallet_id: Mapped[UUID]
+    destination_wallet_id: Mapped[UUID | None]
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(
         String(24), default="pending_approval", server_default="pending_approval"

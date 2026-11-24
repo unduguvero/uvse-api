@@ -47,7 +47,7 @@ from uvse_api.domains.finance.transfers.allocation import (
     allocate_by_amounts,
     allocate_by_basis_points,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.finance.wallets.service import (
     ensure_organization_wallet,
     ensure_personal_wallet,
@@ -156,9 +156,6 @@ class FinanceTransferDestination(Contract):
     organization_kind: Literal["branch", "cbo", "group"]
     organization_name: str
     can_initiate: bool
-    posted_minor: str
-    held_minor: str
-    available_minor: str
 
 
 class FinanceTransferDestinations(Contract):
@@ -171,7 +168,6 @@ class BranchOrganizationDestination(Contract):
     organization_id: UUID
     organization_kind: Literal["cbo", "group"]
     organization_name: str
-    available_minor: str
 
 
 class BranchFinanceTransferCreate(Contract):
@@ -1380,9 +1376,6 @@ def list_client_transfer_destinations(
                         outcome="success",
                         details={"purpose": "general"},
                     )
-                balance = session.get(FinanceWalletBalance, wallet.id)
-                if balance is None:
-                    raise JourneyError("finance_wallet_balance_unavailable", 503)
                 items.append(
                     FinanceTransferDestination(
                         wallet_id=wallet.id,
@@ -1397,9 +1390,6 @@ def list_client_transfer_destinations(
                             now=now,
                         )
                         is not None,
-                        posted_minor=str(balance.posted_minor),
-                        held_minor=str(balance.held_minor),
-                        available_minor=str(balance.posted_minor - balance.held_minor),
                     )
                 )
             return FinanceTransferDestinations(items=items)
@@ -1471,9 +1461,6 @@ def list_branch_transfer_destinations(
                 )
                 if wallet is None:
                     continue
-                balance = session.get(FinanceWalletBalance, wallet.id)
-                if balance is None:
-                    raise JourneyError("finance_wallet_balance_unavailable", 503)
                 organization_destinations.append(
                     BranchOrganizationDestination(
                         wallet_id=wallet.id,
@@ -1481,7 +1468,6 @@ def list_branch_transfer_destinations(
                         organization_id=scope.organization_id,
                         organization_kind=cast(Literal["cbo", "group"], scope.kind.value),
                         organization_name=scope.name,
-                        available_minor=str(balance.posted_minor - balance.held_minor),
                     )
                 )
 

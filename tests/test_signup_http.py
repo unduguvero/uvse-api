@@ -2429,6 +2429,38 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
             },
         )
         assert denied_lookup.status_code == 403, denied_lookup.text
+
+    from uvse_api.domains.organizations.models import Organization
+
+    with Session(pg_engine) as session, session.begin():
+        sibling_branch = Organization(
+            kind="branch",
+            name="Sibling finance lookup branch",
+            parent_id=setup.foundation_id,
+            parent_kind="foundation",
+        )
+        session.add(sibling_branch)
+        session.flush()
+        sibling_branch_id = sibling_branch.id
+    sibling_branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=sibling_branch_id,
+        kind="branch",
+    )
+    sibling_branch_denial = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "admin"},
+        headers=sibling_branch_headers,
+        json={
+            "source_wallet_id": branch_destination["wallet_id"],
+            "identifier": "member-transfer-recipient@example.com",
+        },
+    )
+    assert sibling_branch_denial.status_code == 403, sibling_branch_denial.text
+    assert sibling_branch_denial.json()["error"]["code"] == "finance_branch_source_unavailable"
+    assert "member-transfer-recipient@example.com" not in sibling_branch_denial.text
+
     platform_denied_lookup = setup.client.post(
         "/api/v1/finance/recipients/lookup",
         params={"audience": "admin"},
@@ -3325,6 +3357,10 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         "/api/v1/client/finance/transfer-destinations", headers=member_headers
     )
     assert destinations.status_code == 200, destinations.text
+    assert all(
+        not {"posted_minor", "held_minor", "available_minor"}.intersection(item)
+        for item in destinations.json()["items"]
+    )
     with Session(pg_engine) as session:
         cbo = session.get(Organization, setup.cbo_id)
         assert cbo is not None and cbo.parent_id is not None
@@ -5684,6 +5720,7 @@ def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engi
         "/api/v1/admin/finance/branch-transfer-destinations", headers=admin_headers
     )
     assert destinations.status_code == 200, destinations.text
+    assert all("available_minor" not in item for item in destinations.json()["organizations"])
     assert any(
         item["wallet_id"] == str(cbo_wallet_id) for item in destinations.json()["organizations"]
     )
@@ -7350,9 +7387,10 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         MerryGoRoundRecipient,
         MerryGoRoundRound,
     )
-    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.organizations.models import ExecutiveAppointment
+    from uvse_api.infrastructure.outbox.models import OutboxEvent
 
     member_id = uuid4()
     token = token_urlsafe(32)
@@ -7529,7 +7567,7 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
             ),
             uuid4(),
         )
-    group_admin, _ = kyc_reviewer(
+    group_admin, group_admin_assignment_id = kyc_reviewer(
         pg_engine,
         role="group_leader",
         organization_id=setup.group_id,
@@ -7819,7 +7857,7 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
             )
         )
     assert branch_id is not None
-    branch_admin, _ = kyc_reviewer(
+    branch_admin, branch_admin_assignment_id = kyc_reviewer(
         pg_engine,
         role="branch_admin",
         organization_id=branch_id,
@@ -7837,19 +7875,152 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         headers={**branch_admin, "Idempotency-Key": token_urlsafe(24)},
     )
     assert invalid_owner_approval.status_code == 403, invalid_owner_approval.text
+    with Session(pg_engine) as session, session.begin():
+        unavailable_recipient_wallet = session.get(FinanceWallet, executive_wallet_id)
+        assert unavailable_recipient_wallet is not None
+        unavailable_recipient_wallet.state = "closed"
     owner_approval_key = token_urlsafe(24)
     owner_approval = setup.client.post(
         f"/api/v1/admin/grow/contribution-payouts/{payout.json()['record_id']}/approve/owner_admin",
         headers={**group_admin, "Idempotency-Key": owner_approval_key},
     )
     assert owner_approval.status_code == 200, owner_approval.text
-    assert owner_approval.json()["state"] == "posted"
+    assert owner_approval.json()["state"] == "held_for_review"
     owner_approval_replay = setup.client.post(
         f"/api/v1/admin/grow/contribution-payouts/{payout.json()['record_id']}/approve/owner_admin",
         headers={**group_admin, "Idempotency-Key": owner_approval_key},
     )
     assert owner_approval_replay.status_code == 200, owner_approval_replay.text
     assert owner_approval_replay.json() == owner_approval.json()
+    with Session(pg_engine) as session:
+        held_payout = session.get(ContributionPayout, UUID(payout.json()["record_id"]))
+        held_cycle = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
+        held_round = session.scalar(
+            select(MerryGoRoundRound).where(
+                MerryGoRoundRound.cycle_id == UUID(approval.json()["cycle_id"])
+            )
+        )
+        assert held_payout is not None and held_payout.state == "held_for_review"
+        assert held_payout.branch_approved_by is not None
+        assert held_payout.owner_approved_by is not None
+        assert held_payout.journal_batch_id is None
+        assert held_cycle is not None and held_cycle.state == "release_pending"
+        assert held_round is not None and held_round.state == "release_pending"
+        hold_audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.contribution.payout_held_for_review",
+                AuditRecord.resource_id == UUID(approval.json()["cycle_id"]),
+            )
+        )
+        assert hold_audit is not None
+        assert hold_audit.details["reason_code"] == "recipient_wallet_unavailable"
+        hold_outbox = session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.audit_record_id == hold_audit.id,
+                OutboxEvent.event_type == hold_audit.action,
+            )
+        )
+        assert hold_outbox is not None
+        expected_reviewer_ids = set(
+            session.scalars(
+                select(AdminAssignment.user_id).where(
+                    AdminAssignment.id.in_((group_admin_assignment_id, branch_admin_assignment_id))
+                )
+            )
+        )
+        hold_notifications = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.audit_record_id == hold_audit.id,
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.payout_held",
+                )
+            )
+        )
+        assert {item.recipient_id for item in hold_notifications} == expected_reviewer_ids
+    owner_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(setup.group_id)},
+        headers=group_admin,
+    )
+    assert owner_release_queue.status_code == 200, owner_release_queue.text
+    assert any(
+        item["release_id"] == payout.json()["record_id"] and item["state"] == "held_for_review"
+        for item in owner_release_queue.json()["items"]
+    )
+    other_group_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="mgr-other-group-admin@example.com",
+    )
+    other_owner_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(setup.group_id)},
+        headers=other_group_admin,
+    )
+    assert other_owner_release_queue.status_code == 200, other_owner_release_queue.text
+    assert any(
+        item["release_id"] == payout.json()["record_id"] and item["state"] == "held_for_review"
+        for item in other_owner_release_queue.json()["items"]
+    )
+    other_owner_retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout.json()['record_id']}/approve/owner_admin",
+        headers={
+            **other_group_admin,
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert other_owner_retry.status_code == 200, other_owner_retry.text
+    assert other_owner_retry.json()["state"] == "held_for_review"
+    branch_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(branch_id)},
+        headers=branch_admin,
+    )
+    assert branch_release_queue.status_code == 200, branch_release_queue.text
+    assert any(
+        item["release_id"] == payout.json()["record_id"] and item["state"] == "held_for_review"
+        for item in branch_release_queue.json()["items"]
+    )
+    other_branch_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=branch_id,
+        kind="branch",
+        email="mgr-other-branch-admin@example.com",
+    )
+    other_branch_release_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(branch_id)},
+        headers=other_branch_admin,
+    )
+    assert other_branch_release_queue.status_code == 200, other_branch_release_queue.text
+    assert any(
+        item["release_id"] == payout.json()["record_id"] and item["state"] == "held_for_review"
+        for item in other_branch_release_queue.json()["items"]
+    )
+    other_branch_retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout.json()['record_id']}/approve/branch_custodian",
+        headers={
+            **other_branch_admin,
+            "Idempotency-Key": token_urlsafe(24),
+        },
+    )
+    assert other_branch_retry.status_code == 200, other_branch_retry.text
+    assert other_branch_retry.json()["state"] == "held_for_review"
+    with Session(pg_engine) as session, session.begin():
+        restored_recipient_wallet = session.get(FinanceWallet, executive_wallet_id)
+        assert restored_recipient_wallet is not None
+        restored_recipient_wallet.state = "active"
+    owner_approval_retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout.json()['record_id']}/approve/owner_admin",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval_retry.status_code == 200, owner_approval_retry.text
+    assert owner_approval_retry.json()["state"] == "posted"
+    assert owner_approval_retry.json()["record_id"] == owner_approval.json()["record_id"]
     with Session(pg_engine) as session:
         completed_cycle_notices = list(
             session.scalars(
@@ -8291,6 +8462,391 @@ def test_group_executive_can_propose_a_rotation_scheme(setup: Setup, pg_engine: 
         )
         assert active_cycle is not None and active_cycle.state == "active"
         assert active_round is not None and active_round.state == "collecting"
+
+
+@pytest.mark.postgres
+def test_merry_go_round_wallet_unavailable_holds_for_scoped_review_and_retry(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCycle,
+        ContributionCycleParticipation,
+        ContributionParticipation,
+        ContributionPaymentAllocation,
+        ContributionPayout,
+        ContributionProgram,
+    )
+    from uvse_api.domains.finance.contribution_programs.service import (
+        ensure_branch_escrow,
+        post_contribution_payment,
+    )
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.merry_go_round.models import (
+        MerryGoRoundRecipient,
+        MerryGoRoundRound,
+    )
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+    from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+    group_owner, group_owner_assignment_id = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="mgr-hold-group-owner@example.com",
+    )
+    group_reviewer, group_reviewer_assignment_id = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="mgr-hold-group-reviewer@example.com",
+    )
+    branch_reviewer, branch_reviewer_assignment_id = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="mgr-hold-branch-reviewer@example.com",
+    )
+    branch_replacement, branch_replacement_assignment_id = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="mgr-hold-branch-replacement@example.com",
+    )
+    payer_id = uuid4()
+    recipient_id = uuid4()
+    payer_wallet_id: UUID
+    recipient_wallet_id: UUID | None = None
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        group_owner_assignment = session.get(AdminAssignment, group_owner_assignment_id)
+        group_reviewer_assignment = session.get(AdminAssignment, group_reviewer_assignment_id)
+        branch_reviewer_assignment = session.get(AdminAssignment, branch_reviewer_assignment_id)
+        branch_replacement_assignment = session.get(
+            AdminAssignment, branch_replacement_assignment_id
+        )
+        assert group_owner_assignment is not None and group_reviewer_assignment is not None
+        assert branch_reviewer_assignment is not None and branch_replacement_assignment is not None
+        group_owner_id = group_owner_assignment.user_id
+        group_reviewer_id = group_reviewer_assignment.user_id
+        branch_reviewer_id = branch_reviewer_assignment.user_id
+        branch_replacement_id = branch_replacement_assignment.user_id
+        payer = Identity(
+            id=payer_id,
+            email="mgr-hold-payer@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        recipient = Identity(
+            id=recipient_id,
+            email="mgr-hold-recipient@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all((payer, recipient))
+        session.flush()
+        payer_membership = Membership(
+            user_id=payer_id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        recipient_membership = Membership(
+            user_id=recipient_id,
+            cbo_id=setup.cbo_id,
+            group_id=setup.group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add_all((payer_membership, recipient_membership))
+        session.flush()
+        payer_wallet = ensure_personal_wallet(session, identity_id=payer_id)
+        payer_wallet_id = payer_wallet.id
+        cash_account_id = ensure_account(
+            session,
+            code="finance:test:merry-go-round:unavailable-recipient",
+            name="MGR unavailable-recipient test funding source",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.wallet_funded",
+            resource_type="finance_wallet",
+            resource_id=payer_wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"purpose": "test_fixture"},
+        )
+        post_journal(
+            session,
+            source_type="test.merry_go_round.funding",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash_account_id, "debit", 5_000),
+                JournalLine(payer_wallet.ledger_account_id, "credit", 5_000),
+            ),
+        )
+        escrow = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=setup.branch_id,
+        )
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=payer_id,
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Unavailable recipient wallet rotation",
+            beneficiary_type="member",
+            beneficiary_identity_id=recipient_id,
+            recurrence="monthly",
+            proposed_target_minor=5_000,
+            proposed_due_at=now + timedelta(days=14),
+            state="active",
+            version=1,
+            approved_by=group_owner_id,
+            approved_at=now,
+        )
+        session.add(program)
+        session.flush()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=program.version,
+            target_minor=5_000,
+            collected_minor=0,
+            state="active",
+            escrow_account_id=escrow.id,
+            starts_at=now,
+            due_at=now + timedelta(days=14),
+        )
+        participation = ContributionParticipation(
+            program_id=program.id,
+            target_type="member",
+            identity_id=payer_id,
+            state="approved",
+            assigned_minor=5_000,
+            approved_by=group_owner_id,
+            approved_at=now,
+        )
+        recipient_row = MerryGoRoundRecipient(
+            program_id=program.id,
+            position=1,
+            membership_id=recipient_membership.id,
+            identity_id=recipient_id,
+            approved_by=group_owner_id,
+            approved_at=now,
+        )
+        session.add_all((cycle, participation, recipient_row))
+        session.flush()
+        snapshot = ContributionCycleParticipation(
+            cycle_id=cycle.id,
+            participation_id=participation.id,
+            assigned_minor=5_000,
+            state="enrolled",
+        )
+        round_row = MerryGoRoundRound(
+            program_id=program.id,
+            cycle_id=cycle.id,
+            round_number=1,
+            recipient_id=recipient_row.id,
+            state="collecting",
+        )
+        session.add_all((snapshot, round_row))
+        session.flush()
+        payment = post_contribution_payment(
+            session,
+            payer_identity_id=payer_id,
+            source_wallet_id=payer_wallet.id,
+            participation_id=participation.id,
+            cycle_id=cycle.id,
+            amount_minor=5_000,
+            idempotency_key=uuid4(),
+            request_id=uuid4(),
+        )
+        cycle_id = cycle.id
+        payment_id = payment.id
+
+    payout_response = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{cycle_id}/payout",
+        headers={**group_owner, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert payout_response.status_code == 200, payout_response.text
+    assert payout_response.json()["state"] == "held_for_review"
+
+    with Session(pg_engine) as session:
+        payout = session.scalar(
+            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
+        )
+        cycle = session.get(ContributionCycle, cycle_id)
+        round_row = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle_id)
+        )
+        assert payout is not None and payout.state == "held_for_review"
+        assert payout.destination_wallet_id is None
+        assert payout.branch_approved_by is None and payout.owner_approved_by is None
+        assert payout.journal_batch_id is None
+        with pytest.raises(IntegrityError):
+            with session.begin_nested():
+                payout.state = "pending_approval"
+                session.flush()
+        assert cycle is not None and cycle.state == "release_pending"
+        assert cycle.collected_minor == 5_000
+        assert round_row is not None and round_row.state == "release_pending"
+        assert session.get(ContributionPaymentAllocation, payment_id) is not None
+        hold_audit = session.scalar(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.contribution.payout_held_for_review",
+                AuditRecord.resource_id == cycle_id,
+            )
+        )
+        assert hold_audit is not None
+        assert hold_audit.details["reason_code"] == "recipient_wallet_unavailable"
+        assert (
+            session.scalar(
+                select(OutboxEvent.id).where(
+                    OutboxEvent.audit_record_id == hold_audit.id,
+                    OutboxEvent.event_type == hold_audit.action,
+                )
+            )
+            is not None
+        )
+        review_notices = list(
+            session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.audit_record_id == hold_audit.id,
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.payout_held",
+                )
+            )
+        )
+        assert {item.recipient_id for item in review_notices} == {
+            group_owner_id,
+            group_reviewer_id,
+            branch_reviewer_id,
+            branch_replacement_id,
+        }
+        review_emails = list(
+            session.scalars(
+                select(EmailDelivery).where(
+                    EmailDelivery.resource_type == "contribution_cycle",
+                    EmailDelivery.resource_id == cycle_id,
+                    EmailDelivery.template == "notification",
+                    EmailDelivery.audience == "admin",
+                )
+            )
+        )
+        assert len(review_emails) == 4
+        payer_balance = session.get(FinanceWalletBalance, payer_wallet_id)
+        assert payer_balance is not None and payer_balance.posted_minor == 0
+
+    owner_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(setup.group_id)},
+        headers=group_reviewer,
+    )
+    assert owner_queue.status_code == 200, owner_queue.text
+    assert any(
+        item["release_id"] == payout_response.json()["record_id"]
+        and item["state"] == "held_for_review"
+        for item in owner_queue.json()["items"]
+    )
+    branch_queue = setup.client.get(
+        "/api/v1/admin/grow/contribution-releases",
+        params={"organization_id": str(setup.branch_id)},
+        headers=branch_reviewer,
+    )
+    assert branch_queue.status_code == 200, branch_queue.text
+    assert any(
+        item["release_id"] == payout_response.json()["record_id"]
+        and item["state"] == "held_for_review"
+        for item in branch_queue.json()["items"]
+    )
+
+    owner_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_response.json()['record_id']}/approve/owner_admin",
+        headers={**group_reviewer, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval.status_code == 200, owner_approval.text
+    assert owner_approval.json()["state"] == "held_for_review"
+    branch_approval = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_response.json()['record_id']}/approve/branch_custodian",
+        headers={**branch_reviewer, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert branch_approval.status_code == 200, branch_approval.text
+    assert branch_approval.json()["state"] == "held_for_review"
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(NotificationInboxItem)
+                .where(
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round.payout_held",
+                    NotificationInboxItem.resource_id == cycle_id,
+                )
+            )
+            == 4
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(EmailDelivery)
+                .where(
+                    EmailDelivery.resource_type == "contribution_cycle",
+                    EmailDelivery.resource_id == cycle_id,
+                    EmailDelivery.template == "notification",
+                    EmailDelivery.audience == "admin",
+                )
+            )
+            == 4
+        )
+
+    with Session(pg_engine) as session, session.begin():
+        recipient_wallet = ensure_personal_wallet(session, identity_id=recipient_id)
+        recipient_wallet_id = recipient_wallet.id
+        recipient_wallet.state = "active"
+
+    retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_response.json()['record_id']}/approve/branch_custodian",
+        headers={**branch_replacement, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        payout = session.scalar(
+            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
+        )
+        cycle = session.get(ContributionCycle, cycle_id)
+        round_row = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle_id)
+        )
+        assert payout is not None and payout.state == "posted"
+        assert payout.destination_wallet_id == recipient_wallet_id
+        assert payout.journal_batch_id is not None
+        assert cycle is not None and cycle.state == "completed"
+        assert round_row is not None and round_row.state == "completed"
+        assert recipient_wallet_id is not None
+        recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
+        assert recipient_balance is not None and recipient_balance.posted_minor == 5_000
 
 
 @pytest.mark.postgres

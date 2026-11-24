@@ -765,6 +765,53 @@ def _notify_scope_reviewers(
         )
 
 
+def _notify_merry_go_round_release_reviewers(
+    workflow: CompletionWorkflow,
+    *,
+    scope_organization_id: UUID,
+    cycle_id: UUID,
+    audit_id: UUID,
+) -> None:
+    group_scope = workflow.organizations.scope(scope_organization_id, lock=True)
+    if group_scope is None or group_scope.kind is not OrganizationKind.GROUP:
+        raise JourneyError("contribution_release_scope_unavailable", 503)
+    branch_id = next(
+        (
+            candidate_id
+            for candidate_id in group_scope.ancestry
+            if (candidate := workflow.organizations.scope(candidate_id, lock=True)) is not None
+            and candidate.kind is OrganizationKind.BRANCH
+        ),
+        None,
+    )
+    if branch_id is None:
+        raise JourneyError("contribution_release_scope_unavailable", 503)
+
+    notified: set[UUID] = set()
+    now = _now(workflow)
+    reviewers = (
+        (group_scope.organization_id, ScopedRole.GROUP_LEADER),
+        (branch_id, ScopedRole.BRANCH_ADMIN),
+    )
+    for reviewer_scope_id, role in reviewers:
+        for assignment in workflow.organizations.assignments_for_scope(
+            reviewer_scope_id, role, now=now
+        ):
+            if assignment.user_id in notified:
+                continue
+            _notify(
+                workflow,
+                recipient_id=assignment.user_id,
+                audience=Audience.ADMIN,
+                notice_kind="finance.contribution.merry_go_round.payout_held",
+                resource_type="contribution_cycle",
+                resource_id=cycle_id,
+                scope_id=scope_organization_id,
+                audit_id=audit_id,
+            )
+            notified.add(assignment.user_id)
+
+
 def _participation_once(
     session: Session,
     *,
@@ -3284,6 +3331,24 @@ def request_payout(
                 }:
                     raise JourneyError(code, 409) from error
                 raise
+            if payout.state == "held_for_review" and program.program_type == "merry_go_round":
+                hold_audit = session.scalar(
+                    select(AuditRecord)
+                    .where(
+                        AuditRecord.action == "finance.contribution.payout_held_for_review",
+                        AuditRecord.resource_type == "contribution_cycle",
+                        AuditRecord.resource_id == cycle.id,
+                    )
+                    .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
+                    .limit(1)
+                )
+                if hold_audit is not None:
+                    _notify_merry_go_round_release_reviewers(
+                        workflow,
+                        scope_organization_id=program.scope_organization_id,
+                        cycle_id=cycle.id,
+                        audit_id=hold_audit.id,
+                    )
             return ApprovalView(record_id=payout.id, state=payout.state)
 
         return command(request, session, run)
@@ -3374,6 +3439,34 @@ def approve_payout(
                 ),
                 request_id=workflow.request_id,
             )
+            if payout.state == "held_for_review":
+                cycle = session.get(ContributionCycle, payout.cycle_id, populate_existing=True)
+                program = (
+                    session.get(ContributionProgram, cycle.program_id, populate_existing=True)
+                    if cycle is not None
+                    else None
+                )
+                hold_audit = (
+                    session.scalar(
+                        select(AuditRecord)
+                        .where(
+                            AuditRecord.action == "finance.contribution.payout_held_for_review",
+                            AuditRecord.resource_type == "contribution_cycle",
+                            AuditRecord.resource_id == payout.cycle_id,
+                        )
+                        .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
+                        .limit(1)
+                    )
+                    if program is not None and program.program_type == "merry_go_round"
+                    else None
+                )
+                if program is not None and hold_audit is not None:
+                    _notify_merry_go_round_release_reviewers(
+                        workflow,
+                        scope_organization_id=program.scope_organization_id,
+                        cycle_id=payout.cycle_id,
+                        audit_id=hold_audit.id,
+                    )
             if payout.state == "posted":
                 cycle = session.get(ContributionCycle, payout.cycle_id, populate_existing=True)
                 program = (
@@ -3512,11 +3605,19 @@ def list_admin_contribution_releases(
                         )
                         .where(
                             ContributionProgram.scope_organization_id.in_(scope_ids),
-                            ContributionPayout.state.in_(("pending_approval", "approved")),
-                            (
-                                ContributionPayout.branch_approved_by.is_(None)
-                                if approval_side == "branch_custodian"
-                                else ContributionPayout.owner_approved_by.is_(None)
+                            or_(
+                                and_(
+                                    ContributionPayout.state.in_(("pending_approval", "approved")),
+                                    (
+                                        ContributionPayout.branch_approved_by.is_(None)
+                                        if approval_side == "branch_custodian"
+                                        else ContributionPayout.owner_approved_by.is_(None)
+                                    ),
+                                ),
+                                and_(
+                                    ContributionPayout.state == "held_for_review",
+                                    ContributionProgram.program_type == "merry_go_round",
+                                ),
                             ),
                         )
                         .order_by(ContributionPayout.created_at.desc(), ContributionPayout.id)

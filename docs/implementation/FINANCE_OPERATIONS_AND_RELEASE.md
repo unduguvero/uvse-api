@@ -22,19 +22,53 @@ The full warning-strict PostgreSQL-backed API suite passed **893 tests with zero
 
 Limited physical-device UI smoke also passed on Samsung SM-A165F: the Client debug build opened the light welcome and login screens; the Admin debug build opened dark login, invitation onboarding step 1, and the expanded pinned “Need help?” footer. Installed debug APK SHA-256 values were Client `cd240869285611ea45071bf3491f2ccab92f01e3e5cf5dbfbdb633742ac4772b` and Admin `fdb83629ad4658496c31dd0e3f1a48ba91cdda07564f888d4e412eacddccad42`. The captured Admin screenshot is a local ignored artifact under `_local/evidence/screenshots/mobile/2026-11-20-wallet-identifiers-qa/`. This smoke does not establish API-backed authentication, completed onboarding, recipient lookup from the device, or a transfer. No real money or provider action was submitted. The remaining onboarding/legal/avatar milestones, broader role/device acceptance, provider settlement and production readiness are still open.
 
+### Client internal-transfer acceptance — 22 November 2026
+
+The Client Android emulator completed seeded password/TOTP sign-in, selected the member workspace, quoted a KES 1.00 internal transfer from the personal wallet to the Ithaca Group wallet, and submitted it with the seeded Wallet PIN and recent authenticator code. The quote showed a KES 0.00 fee; the app reported the transfer posted. Read-only verification against the documented reusable `uvse_e2e` database at `127.0.0.1:5546` found one posted internal-transfer request, a posted two-entry journal, zero held funds on both wallets, a successful `finance.transfer.posted` audit event, and one transactional outbox event. Source and destination posted balances reflected the KES 1.00 debit and credit. No provider endpoint, M-Pesa prompt, or real-money rail was involved.
+
+A preliminary emulator run used the separate `uvse-e2e-qa-copy-20261122` database on port `55436`; that run is not counted as reusable-fixture evidence. The documented reusable fixture was not reset or reseeded, and its pre-existing ambiguous withdrawal record was left untouched. Only the Android emulator was connected during this pass; physical Samsung acceptance remains **NOT_RUN**. The transfer journey does not establish provider settlement or production readiness.
+
+The Admin Android app also completed seeded password/TOTP sign-in and opened the Finance and People routes for Platform Admin, Foundation Admin, Branch Admin, CBO Admin, and Group Leader against the same local API fixture. Only scoped GETs were exercised; each role session was signed out, and no Admin mutation was submitted. This is emulator route acceptance only, not Samsung acceptance or a substitute for the automated authorization and tenant-isolation suite.
+
+### Client physical-device transfer and keyboard acceptance — 23 November 2026
+
+On Samsung SM-A165F, the current Client build kept the transfer-stepper Back and Review controls visible while the Android numeric keyboard was open; Android Back dismissed the keyboard without closing the stepper. The user-authorized app flow then posted one synthetic KES 1.00 internal transfer in the reusable local `uvse_e2e` database. The API returned HTTP 201, the app reported success, and a read-only database query verified a posted request with zero fee and a balanced two-entry journal for 100 minor units. No M-Pesa or other provider endpoint was called, and recipient account details and wallet balances were excluded from evidence. The reusable fixture was not reset or reseeded; it now contains this one additional synthetic transfer. This is one local ledger journey, not provider, Admin, full-device or production acceptance.
+
+### Finance sheet follow-up — 24 November 2026
+
+A further user-authorized Client internal transfer was submitted on Samsung
+SM-A165F against the reusable local E2E API. The app showed success and a
+read-only query confirmed one additional posted request. No provider endpoint
+was called; the fixture was neither reset nor reseeded.
+
+The physical submission preceded the post-success sheet fix and the sheet
+remained open until manually dismissed. The UI now closes the sheet after a
+posted API response while leaving the success notice on the Finance screen. A
+regression test covers that posted response and verifies the closed state.
+After the fix, device inspection confirmed the transfer sheet's Back and
+Continue actions were fully visible above the Android system navigation area;
+the sheet was closed without another submission. Physical post-fix submission,
+deposit/withdrawal provider journeys, Admin financial mutations and MGR payout
+device acceptance remain unverified. No wallet balances or recipient account
+details are included in evidence.
+
 ## Feature and release matrix
 
 | Capability | Implemented | Automated tests | Sandbox/device verified | Production enabled | Release state |
 | --- | --- | --- | --- | --- | --- |
 | Audit, persisted inbox, email outbox | Yes | API and mobile suites | Existing provider/webhook tests; live delivery not part of this pass | No | Internal test use |
-| KES ledger, internal transfers, holds, reconciliation | Yes | PostgreSQL-backed suite | Prior native navigation evidence; current end-to-end transaction evidence is limited | No production ledger | No-go |
+| KES ledger, internal transfers, holds, reconciliation | Yes | PostgreSQL-backed suite | Client emulator and one Samsung Client internal transfer posted and ledger-checked against reusable `uvse_e2e`; provider settlement NOT_RUN | No production ledger | No-go |
 | STK deposit | Yes | Callback, idempotency and ledger tests | No physical payment prompt or settlement evidence in this pass | No | Sandbox verification pending |
 | Withdrawal and B2C status/reconciliation | Yes | Provider, approval, callback and reconciliation tests | No B2C payout submitted | No | Sandbox verification pending; treasury gate |
 | Contribution obligations/partial funding | Implemented for enrolled obligations and legacy aggregate records | PostgreSQL enrollment, assignment, ledger and reminder-worker tests | Automated screens only in this pass | No | Scheduler and release checks pending |
-| Merry-go-round | Yes: scoped Group rotation, escrow contribution, round payout/refund, recurrence and restart/stop APIs | Guarded PostgreSQL journeys cover invitation/acceptance, roster approval, partial funding, reconciliation, payout/refund and next-cycle behavior; Client/Admin mobile Grow tests cover the status screens | No current physical-device MGR transaction journey | No production enablement | NO-GO until full finance/legal/operations acceptance; current workflow does not imply fees or penalties |
+| Merry-go-round | Yes: scoped Group rotation, escrow contribution, round payout/refund, recurrence, restart/stop, and explicit recipient-wallet hold-for-review state | Guarded PostgreSQL journeys cover invitation/acceptance, roster approval, partial funding, reconciliation, payout/refund, recipient-wallet hold and manual retry; Client/Admin mobile Grow tests cover the status screens | No current physical-device MGR transaction journey | No production enablement | NO-GO until full finance/legal/operations acceptance; current workflow does not imply fees or penalties |
 | Savings, fixed deposits, loans and investments | No | None | No | No | Blocked on product, risk and regulatory review |
 
 “Implemented” means code and contracts exist; it does not mean a provider settlement, customer delivery or production approval has occurred.
+
+### MGR recipient wallet unavailable
+
+If a fully collected round reaches its two release approvals while the selected recipient wallet is missing or inactive, the payout enters `held_for_review`. Keep the collected funds in group escrow; the payout has no journal batch and the cycle and round remain `release_pending`. The two identities recorded as the Branch and owning Group approvals are the only reviewers who can retry from their scoped release queues. They must review and resolve the destination-wallet issue first, then submit a new idempotent approval request. The application does not retry automatically, choose another recipient, refund participants, or expire the payout. Preserve the round's assignments, participant obligations, approval history and hold audit event. If the wallet cannot be restored through an authorized account workflow, leave the funds held and escalate through Finance operations; never edit wallet, escrow or journal rows directly.
 
 ## Money state and incident handling
 

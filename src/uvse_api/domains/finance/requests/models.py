@@ -388,6 +388,40 @@ class FinanceDepositIntent(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
 
+class FinanceDepositCallbackReceipt(Base):
+    """Immutable normalized facts received before an STK request is accepted."""
+
+    __tablename__ = "uvse_finance_deposit_callback_receipt"
+    __table_args__ = (
+        CheckConstraint("provider_key = 'mpesa_daraja_stk'", name="provider"),
+        CheckConstraint("length(event_digest) = 64", name="event_digest"),
+        CheckConstraint("length(body_digest) = 64", name="body_digest"),
+        CheckConstraint("result_code IS NULL OR result_code >= 0", name="result_code"),
+        CheckConstraint("amount_minor IS NULL OR amount_minor >= 0", name="amount"),
+        UniqueConstraint("provider_key", "event_digest", name="uq_finance_deposit_callback_digest"),
+        Index("ix_finance_deposit_callback_received", "deposit_intent_id", "received_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    deposit_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_deposit_intent.id", ondelete="RESTRICT")
+    )
+    provider_key: Mapped[str] = mapped_column(String(32))
+    event_digest: Mapped[str] = mapped_column(String(64))
+    body_digest: Mapped[str] = mapped_column(String(64))
+    merchant_request_id: Mapped[str | None] = mapped_column(String(80))
+    checkout_request_id: Mapped[str | None] = mapped_column(String(80))
+    result_code: Mapped[int | None] = mapped_column(Integer)
+    amount_minor: Mapped[int | None] = mapped_column(BigInteger)
+    receipt_id: Mapped[str | None] = mapped_column(String(40))
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class FinanceProviderEvent(Base):
     __tablename__ = "uvse_finance_provider_event"
     __table_args__ = (

@@ -55,6 +55,7 @@ class NotificationInboxItem(Base):
             "'finance.contribution.cycle_prepared','finance.contribution.cycle_scheduled',"
             "'finance.contribution.cycle_started','finance.contribution.cycle_opt_out_confirmed',"
             "'finance.contribution.merry_go_round.turn_scheduled',"
+            "'finance.contribution.merry_go_round.payout_held',"
             "'finance.contribution.merry_go_round.cycle_completed',"
             "'finance.contribution.merry_go_round_restarted','finance.contribution.merry_go_round_stopped',"
             "'finance.contribution.cycle_cancelled',"

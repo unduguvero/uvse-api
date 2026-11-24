@@ -72,6 +72,59 @@ def test_admin_updates_organization_with_revision_and_idempotency(setup: Setup, 
         )
 
 
+def test_group_leader_updates_only_their_assigned_group(setup: Setup, pg_engine) -> None:
+    sibling = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": f"org-group-sibling-{uuid4().hex}"},
+        json={"kind": "group", "name": "Another Group", "parent_id": str(setup.cbo_id)},
+    )
+    assert sibling.status_code == 201, sibling.text
+    sibling_id = UUID(sibling.json()["id"])
+    group_leader, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+    )
+    body = {
+        "expected_version": 1,
+        "name": "Leader Managed Group",
+        "contact_name": "Group Desk",
+        "contact_email": "group@example.test",
+        "contact_phone": "+254700000002",
+        "contact_public": True,
+    }
+
+    updated = setup.client.patch(
+        f"/api/v1/admin/organizations/{setup.group_id}",
+        headers={**group_leader, "Idempotency-Key": f"group-leader-update-{uuid4().hex}"},
+        json=body,
+    )
+    denied = setup.client.patch(
+        f"/api/v1/admin/organizations/{sibling_id}",
+        headers={**group_leader, "Idempotency-Key": f"group-leader-sibling-{uuid4().hex}"},
+        json={**body, "name": "Unauthorized sibling edit"},
+    )
+
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["name"] == body["name"]
+    assert updated.json()["contact_public"] is True
+    assert updated.json()["version"] == 2
+    assert denied.status_code == 403, denied.text
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.action == "organizations.update.group",
+                    AuditRecord.resource_id == setup.group_id,
+                )
+            )
+            is not None
+        )
+        sibling_row = session.get(Organization, sibling_id)
+        assert sibling_row is not None and sibling_row.name == "Another Group"
+
+
 def test_archive_returns_scoped_blockers_and_leaf_archive_is_audited(
     setup: Setup, pg_engine
 ) -> None:
@@ -864,6 +917,70 @@ def test_organization_changes_follow_the_admin_role_scope_matrix(setup: Setup, p
     member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
     member_create = create(member, "group", "Member created Group", setup.cbo_id)
     assert member_create.status_code in {401, 403}
+
+
+def test_organization_archive_rejects_sibling_and_foreign_scopes(setup: Setup, pg_engine) -> None:
+    def create(kind: str, name: str, parent_id: UUID | None) -> UUID:
+        response = setup.client.post(
+            "/api/v1/admin/organizations",
+            headers={**setup.admin_headers, "Idempotency-Key": f"archive-scope-{uuid4().hex}"},
+            json={"kind": kind, "name": name, "parent_id": str(parent_id) if parent_id else None},
+        )
+        assert response.status_code == 201, response.text
+        return UUID(response.json()["id"])
+
+    foreign_foundation_id = create("foundation", "Foreign archive foundation", None)
+    foreign_branch_id = create("branch", "Foreign archive branch", foreign_foundation_id)
+    sibling_branch_id = create("branch", "Sibling archive branch", setup.foundation_id)
+    foreign_branch_cbo_id = create("cbo", "Foreign branch archive CBO", sibling_branch_id)
+    sibling_cbo_id = create("cbo", "Sibling archive CBO", setup.branch_id)
+    foreign_cbo_group_id = create("group", "Foreign CBO archive Group", sibling_cbo_id)
+    sibling_group_id = create("group", "Sibling archive Group", setup.cbo_id)
+
+    assignments = (
+        (
+            "foundation_admin",
+            setup.foundation_id,
+            "foundation",
+            foreign_branch_id,
+        ),
+        ("branch_admin", setup.branch_id, "branch", foreign_branch_cbo_id),
+        ("cbo_admin", setup.cbo_id, "cbo", foreign_cbo_group_id),
+        ("group_leader", setup.group_id, "group", sibling_group_id),
+        ("member", setup.cbo_id, "cbo", setup.group_id),
+    )
+    expected_states: dict[UUID, tuple[str, int]] = {
+        foreign_branch_id: ("active", 1),
+        foreign_branch_cbo_id: ("active", 1),
+        foreign_cbo_group_id: ("active", 1),
+        sibling_group_id: ("active", 1),
+        setup.group_id: ("active", 1),
+    }
+
+    for role, scope_id, kind, target_id in assignments:
+        headers, _ = kyc_reviewer(pg_engine, role=role, organization_id=scope_id, kind=kind)
+        response = setup.client.post(
+            f"/api/v1/admin/organizations/{target_id}/archive",
+            headers={**headers, "Idempotency-Key": f"archive-denied-{role}-{uuid4().hex}"},
+            json={"expected_version": 1},
+        )
+        expected_statuses = {401, 403} if role == "member" else {403}
+        assert response.status_code in expected_statuses, f"{role}: {response.text}"
+
+    with Session(pg_engine) as session:
+        for organization_id, (state, version) in expected_states.items():
+            organization = session.get(Organization, organization_id)
+            assert organization is not None
+            assert (organization.state, organization.version) == (state, version)
+            assert (
+                session.scalar(
+                    select(AuditRecord.id).where(
+                        AuditRecord.action.like("organizations.archive.%"),
+                        AuditRecord.resource_id == organization_id,
+                    )
+                )
+                is None
+            )
 
 
 def test_platform_admin_manages_foundation_roots_but_scoped_admins_do_not(

@@ -65,6 +65,7 @@
     "uvse_finance_request_allocation",
     "uvse_finance_approval_decision",
     "uvse_finance_deposit_intent",
+    "uvse_finance_deposit_callback_receipt",
     "uvse_finance_payout_intent",
     "uvse_finance_payout_reversal_intent",
     "uvse_finance_payout_reversal_event",

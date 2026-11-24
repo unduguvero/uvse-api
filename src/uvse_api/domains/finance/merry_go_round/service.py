@@ -26,8 +26,8 @@ def collecting_round_destination(
     cycle: ContributionCycle,
     now: datetime,
     recipient_is_active: Callable[[UUID, UUID, UUID, datetime], bool],
-) -> tuple[MerryGoRoundRound, MerryGoRoundRecipient, FinanceWallet]:
-    """Resolve the active round's recipient and personal wallet under row locks."""
+) -> tuple[MerryGoRoundRound, MerryGoRoundRecipient, FinanceWallet | None]:
+    """Resolve the active round's recipient and any personal wallet under row locks."""
     round_row = session.scalar(
         select(MerryGoRoundRound)
         .where(
@@ -56,7 +56,6 @@ def collecting_round_destination(
             .where(
                 FinanceWallet.identity_id == recipient.identity_id,
                 FinanceWallet.purpose == "personal",
-                FinanceWallet.state == "active",
                 FinanceWallet.currency == "KES",
             )
             .with_for_update()
@@ -74,7 +73,6 @@ def collecting_round_destination(
             program.scope_organization_id,
             now,
         )
-        or wallet is None
     ):
         raise ValueError("merry_go_round_recipient_unavailable")
     return round_row, recipient, wallet

@@ -277,7 +277,7 @@ Priority definitions: **P0** blocks any production money/account launch; **P1** 
 ### P1 — Complete role and operational workflows
 
 - [x] **Implement baseline organization administration and same-CBO Group transfers.** The existing workspace API creates children, updates names/contact details and archives with safe blockers; Admin Community provides scoped browsing, search, role-aware create/edit/archive and the same-CBO transfer request/review flow. Transfer requests preserve source provenance, are blocked by open commitments, and deny cross-CBO destinations. API and mobile contract tests cover the new transfer path.
-- [ ] **Close remaining organization lifecycle and role gaps.** Clarify the Organizations registry/router boundary; complete Foundation/Branch/CBO/Group and Client negative scope tests and cross-CBO transfer policy, and any required organization document workflow. Membership suspension/reactivation is implemented with guarded PostgreSQL coverage and Admin People controls. Guarded invitation tests verify exact-scope list/resend/revoke, replay, proof invalidation and history across Foundation Admin, Branch Admin, CBO Admin and Group Leader; a separate CBO case denies sibling-CBO list/revoke. Broader role and descendant-scope negatives remain open. Ensure UI error recovery and audit. Do not permit hard deletion of financial/legal history.
+- [ ] **Close remaining organization lifecycle and role gaps.** Clarify the Organizations registry/router boundary; complete Foundation/Branch/CBO/Group and Client negative scope tests and cross-CBO transfer policy, and any required organization document workflow. Membership suspension/reactivation is implemented with guarded PostgreSQL coverage and Admin People controls. Guarded invitation tests verify exact-scope list/resend/revoke, replay, proof invalidation and history across Foundation Admin, Branch Admin, CBO Admin and Group Leader; a separate CBO case denies sibling-CBO list/revoke. Wrong-scope archive denial is now tested across Admin roles and Client Member; broader role, descendant-scope and revocation gaps remain open. Ensure UI error recovery and audit. Do not permit hard deletion of financial/legal history.
 - [ ] **Sign off exact role/scope matrix in executable tests.** Cover Foundation Admin authorized descendants only; Branch Admin exact Branch subtree; CBO Admin exact CBO/child Groups; Group Leader own Group; Client Member own CBO/optional Group and own-group directory; Executive as Client member only; no Member capability on Admin persona. Include wrong-tenant, wrong-ancestor, self-approval and revoked assignment cases.
 - [ ] **Finish first-admin lifecycle.** Keep current one-shot attributed CLI; document verified operator identity, dual control, grant revocation/reactivation, admin-factor reset, emergency recovery, database restore and post-incident evidence without bypassing the singleton safeguard.
 - [ ] **Finalize KYC and photo-ID recovery governance.** Set legal basis, allowed document types, reviewer role/independence, access logging/alerting, retention/deletion, encryption-key rotation, rejection/appeal, retry limits, SLA and case escalation. Test after reviewer revocation and account identity changes.
@@ -329,9 +329,9 @@ The `_local/docs/uvse` source-of-truth register describes a different platform, 
 
 | Area | Latest evidence recorded in repository | Audit interpretation |
 | --- | --- | --- |
-| API | 22 Nov final run: 1,011 passed, zero skipped against guarded disposable PostgreSQL; `uv lock --check`, Ruff lint/format, strict mypy (223 source files), Pyright, architecture checks and `git diff --check` passed. | Current-source automated evidence includes the matched-target and four-role invitation regressions; it does not prove production settings, provider settlement, deployed workers or current native journeys. |
-| Mobile | 22 Nov workspace run: all 12 Turbo test tasks passed (NativeKit boundary 22, Client 151, Admin 137, shared runtime 72, API client 84, auth 64, contracts 4); lint, typecheck, generated OpenAPI parity and both Expo web builds passed. | Current automated/web evidence is not a native release build, money-flow device proof, accessibility or provider settlement. |
-| Native | Samsung SM_A165F screenshots include 11 Nov onboarding/login/community/KYC and 16 Nov Grow tabs + logout. | Evidence set is partial; no end-to-end payment/escrow/payout/reversal. |
+| API | 22 Nov latest run: 1,019 passed, zero skipped against guarded disposable PostgreSQL; `uv lock --check`, Ruff lint/format, strict mypy (223 source files), Pyright, architecture checks and `git diff --check` passed. | Current-source automated evidence includes the held MGR payout path and archive wrong-scope denial; it does not prove production settings, provider settlement, deployed workers or live money movement. |
+| Mobile | 22 Nov latest workspace run: all 12 Turbo test tasks passed (NativeKit boundary 22, Client 160, Admin 146, shared runtime 74, API client 86, auth 64, contracts 4; 556 total); lint, typecheck, generated OpenAPI parity and both Expo web builds passed. | Current automated/web evidence is not a native release build, money-flow device proof, accessibility or provider settlement. |
+| Native | Samsung SM_A165F screenshots include 11 Nov onboarding/login/community/KYC and 16 Nov Grow tabs + logout. On 22 Nov, Android 37 emulator launched current Client and Admin debug builds. | Read-only Client screens and Admin welcome are verified. A seeded Platform Admin login submit remained busy over 15 seconds and did not reach MFA/workspace selection; authenticated Admin role matrix and Samsung acceptance remain open. No business or financial mutation or provider request was submitted. |
 | Provider | Test provider and callback unit/API coverage exists. No successful Daraja sandbox STK/B2C/reversal/settlement proof in latest tracker. | External flow release blocker. Older HTTP 503/pending notes are stale observations, not current status. |
 | Email | Resend provider, encrypted outbox, webhook signature/freshness and delivery state model exist. No live test delivery is reported. | Delivery operational status unknown. Provider acceptance does not prove inbox placement or read. |
 | Workers | systemd service/timer artifacts and read-only monitoring command documented. | Not installed or monitored; host, environment, alert route missing. |
@@ -553,3 +553,83 @@ Revision `0056_membership_suspension` admits the `suspended` membership state an
 ## 22 November 2026 final API and mobile verification
 
 The guarded PostgreSQL API suite passed **1,013 tests with zero skips**. API lock, Ruff check/format, strict mypy, Pyright, architecture and diff checks passed. The mobile workspace passed **550 tests**, OpenAPI parity, lint, typecheck and both Expo web exports. The reusable local E2E database was advanced from `0054_group_transfer_provenance` to head with `alembic upgrade head`; no reset or seed was run. The API served OpenAPI successfully on port 8100. The Client debug build rendered welcome and invitation screens in a Pixel 7 emulator while the local API was available; the invitation form showed no connection warning. Capture: `_local/evidence/screenshots/mobile/2026-11-22-production-workflows/client-invitation-pixel-api-online.png`. Authenticated, Admin-route and physical Samsung checks remain open. No payment or provider call was submitted.
+
+## 22 November 2026 MGR recipient wallet hold policy
+
+Revision `0058_merry_go_round_payout_hold` adds the `held_for_review` MGR payout state. If the recipient wallet is unavailable after a round is fully collected and both scoped approvals are recorded, funds remain in Branch group escrow, no ledger journal is posted, and the cycle and round remain `release_pending`. The same two authorized approvers can review the held item in their scoped Admin release queues and retry manually after resolving the destination wallet; other same-scope Admins cannot see or retry the item. No automatic retry, recipient reassignment or participant refund occurs. Guarded PostgreSQL coverage verifies the hold audit/outbox, preserved approvals and round state, scoped queue visibility, same-scope denial, manual retry and migration rollback/re-upgrade. The full warning-strict API suite passed **1,018 tests with zero skips**. API lock, Ruff check/format, strict mypy, Pyright, architecture and diff checks passed. Mobile passed **552 tests**, generated OpenAPI parity, lint, typecheck and both Expo web exports. Client/Admin cycle history now explains the held state. No reusable E2E data, email delivery, provider action or financial device journey was used. Scheduler and stalled/failed-payout operations, legal/security review and device acceptance remain open; production remains **NO-GO**.
+
+## 22 November 2026 organization archive scope denial
+
+Added `test_organization_archive_rejects_sibling_and_foreign_scopes` to cover
+archive attempts by Foundation Admin, Branch Admin, CBO Admin, Group Leader and
+Client Member against targets outside each actor's authority. The test checks
+the denial response, unchanged organization state/version, and absence of an
+archive audit record. The focused guarded PostgreSQL Community suites passed
+113 tests with zero skips. This closes the archive-denial case only; the exact
+cross-CBO transfer policy, other revoked-session/mutation cases and complete
+device acceptance remain open.
+
+## 22 November 2026 fresh verification and emulator screen review
+
+After the Community archive-scope regression was added, the full warning-strict
+API suite passed **1,019 tests with zero skips** against the guarded disposable
+PostgreSQL database. `uv lock --check`, Ruff lint and format, strict mypy,
+Pyright, architecture checks and `git diff --check` passed. The mobile workspace
+passed **556 tests** (NativeKit boundary 22, Client 160, Admin 146, shared
+runtime 74, API client 86, auth 64 and contracts 4); all 12 Turbo test tasks,
+lint, typecheck, generated OpenAPI parity and both Expo web builds passed.
+
+The Finance recipient lookup scope regression also verifies that a Branch Admin
+assigned to a sibling Branch cannot use another Branch's source wallet to
+search for a recipient; the endpoint returns `403 finance_branch_source_unavailable`
+without exposing the searched email. The focused guarded PostgreSQL test passed.
+
+On the Android 37 emulator, the current Client build rendered Home, Finance,
+Grow, Community and Settings, including the personal-information editor. The
+Deposit, Send and Withdraw sheets opened to their first steps; no form was
+submitted. On the Admin build, seeded Platform Admin, Foundation Admin, Branch
+Admin, CBO Admin and Group Leader accounts each completed password/TOTP login,
+selected their assigned workspace and reached scoped Home, Finance and People
+routes. Platform Admin also rendered Settings, Security & devices, Personal
+account and the personal-information editor. CBO Admin Settings, Home and
+Finance rendered in dark mode; the five role checks used light mode. The final
+Admin session was signed out. These were read-only checks: no profile,
+membership or financial fixture record was changed, and no approval, transfer,
+payment, provider request or payout was triggered. Only the Android 37 emulator
+was connected; physical Samsung acceptance remains outstanding. The MGR
+unavailable-wallet policy remains hold-for-review with manual retry by the two
+recorded approvers. These checks do not close live money-flow, production
+operations or release gates; production remains **NO-GO**.
+
+## 23 November 2026 current code and local acceptance
+
+The selected MGR recipient-wallet policy is implemented in migration
+`0058_merry_go_round_payout_hold`: after full collection and dual approval, an
+unavailable selected wallet leaves funds in Branch escrow with no payout
+journal. The cycle and round remain `release_pending`, and only the same two
+recorded approvers can manually retry after the wallet issue is resolved. Admin
+Grow requires a two-step review and confirmation for payout/refund approvals;
+ambiguous responses retain the same idempotency key. Group Leader profile edits
+are covered for the assigned Group and denied for sibling scopes.
+
+The final guarded disposable-PostgreSQL API suite passed **1,020 tests with zero
+skips**. `uv lock --check`, Ruff lint/format, strict mypy, Pyright, architecture,
+`alembic check` and `git diff --check` passed. The forced mobile workspace suite
+passed **565 tests** across 12/12 tasks; generated OpenAPI parity, lint,
+typecheck and both Expo web exports passed. NativeKit `pnpm verify` passed after
+updating its stale showcase-source assertion to alpha.10.
+
+On Samsung SM-A165F, the Client transfer stepper kept Back and Review controls
+visible above the open Android numeric keyboard. Android Back dismissed the
+keyboard without closing the stepper. The user-authorized Client flow posted
+one synthetic KES 1.00 internal transfer through the local API; HTTP 201 and a
+read-only database check confirmed a zero fee and a balanced two-line journal.
+The reusable `uvse_e2e` database was not reset or reseeded and now contains this
+one additional synthetic transfer. No M-Pesa or other provider endpoint was
+called.
+
+This evidence does not establish full device acceptance, MGR payout acceptance
+or production readiness. Cross-CBO transfer policy, stalled/failed MGR payout
+handling, scheduler installation and alerting, provider sandbox acceptance,
+legal/security review, KYC reviewer acceptance and release approval remain
+open. Production remains **NO-GO**.

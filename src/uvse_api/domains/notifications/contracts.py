@@ -136,6 +136,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "The Group scheduled you as the recipient for an upcoming payout. Review your round in Grow.",
         "action_required",
     ),
+    "finance.contribution.merry_go_round.payout_held": NotificationCopy(
+        "finance",
+        "Merry-go-round payout needs review",
+        "The fully funded round cannot reach its recipient wallet. Review the release in Admin before any payout is posted.",
+        "action_required",
+    ),
     "finance.contribution.merry_go_round.cycle_completed": NotificationCopy(
         "finance",
         "Merry-go-round cycle completed",

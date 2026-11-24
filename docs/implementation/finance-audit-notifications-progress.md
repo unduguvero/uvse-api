@@ -1,6 +1,6 @@
 # Finance, Audit and Notifications implementation progress
 
-**Updated:** 2026-11-16
+**Updated:** 2026-11-22
 **API branch:** `feat/finance-audit-notifications` (Phase 1 base `f73b934`)
 **Mobile branch:** `feat/finance-audit-notifications` (Phase 1 base `7e64858`)
 **Live services:** Resend and M-Pesa disabled; no production database or real customer delivery used.
@@ -13,10 +13,10 @@
 | 1. Audit and Notifications foundations | Complete | Resend adapter (disabled by default), signed webhook ingestion with replay protection and late-event correlation, generic audience-scoped inbox/archive API, safe finance copy, outbox email delivery and migrations 0021–0022 implemented. API and mobile gates passed on the final phase changes. |
 | 2. KES ledger, wallets, holds, reconciliation base | Complete | Exact KES minor-unit helpers; Finance-owned account/journal/wallet/balance/hold/reconciliation tables and migration 0023; balanced source-idempotent append-only postings; concurrent hold reservation; posted and held projection reconciliation; authenticated Client self-wallet and scoped Admin CBO/Group reads; metrics, statement search/filter/pagination; Client/Admin Finance UI and Grow product boundary. Money movement remains disabled. See phase plan for evidence. |
 | 3. Authorization, fee policy and quote workflows | Complete | Versioned KES fee/approval policies, quotes, verified-person linking and policy controls are implemented. See phase 3 plan and API tests. |
-| 4. Internal transfers and organization approvals | Implemented; device acceptance pending | Same-CBO member transfers, Client-to-Branch/CBO/Group, CBO/Group executive-to-member, 2–100 leg split/bulk Client transfers, and exact-scope Branch Admin transfers use the shared Finance ledger path. Branch Admin transfers require recent Admin TOTP and no source approval. |
+| 4. Internal transfers and organization approvals | Implemented; device acceptance pending | Same-CBO member transfers, Client-to-Branch/CBO/Group, CBO/Group executive-to-member, 2–100 leg split/bulk Client transfers, and exact-scope Branch Admin transfers use the shared Finance ledger path. Branch Admin transfers require recent Admin TOTP and no source approval. The scoped Admin approval inbox is available from Finance, the Home quick action, and `/approvals`; approval decisions require fresh authenticator proof. |
 | 5. Deposits, withdrawals and M-Pesa sandbox | Implemented; sandbox acceptance pending | FastAPI-owned STK and B2C intents, one-shot sandbox dispatch, callback settlement, status queries, reconciliation controls and Client/Admin screens are present. No deposit or payout was submitted and no physical payment prompt/settlement is evidenced. Production remains disabled; funded treasury/clearing design is a hard release gate. |
 | 6. Contributions and partial funding | Enrollment, assignment, partial payment and reminder implementation added; broader release gates remain | Members request to join or accept an Admin invitation, then Admin approves and assigns the amount. Partial payments enforce member and obligation remainders. Durable reminders are recipient-filtered to approved active subscribers with unpaid assignments. Distribution plans, schedule policies, receipts/statements and broader adversarial/concurrency acceptance remain. |
-| 7. Merry-go-round | Backend accounting, recurrence, invitation and status APIs implemented; UI/device pending | Finance-owned immutable recipient order, preapproval Admin invitation/acceptance, Branch escrow collection, reconciliation, recipient-bound dual-approved payout, payer-source refunds, recurring recipient advancement, rotation-boundary pause, scoped idempotent restart/stop, and audience-scoped status endpoints are implemented. Dedicated MGR Client/Admin Grow UI and native verification remain pending. |
+| 7. Merry-go-round | Backend accounting, recurrence, invitation and status APIs implemented; Client/Admin Grow screens implemented; device acceptance pending | Finance-owned immutable recipient order, preapproval Admin invitation/acceptance, Branch escrow collection, reconciliation, recipient-bound dual-approved payout, payer-source refunds, recurring recipient advancement, rotation-boundary pause, scoped idempotent restart/stop, and audience-scoped status endpoints are implemented. If the selected recipient wallet is unavailable after collection, the payout stays `held_for_review` in escrow; only the same two authorized approvers can retry manually after review. |
 | 8. Savings, loans and extended finance | Safely gated; not implemented | Grow surfaces must remain unavailable for money operations until product terms, risk/guarantor policy, accounting and Kenyan regulatory/customer-protection review are approved. No speculative API or live money route is exposed. |
 | 9. Release readiness | Partial; no-go for production | Operational/release runbooks and a feature matrix are being recorded. Full API/mobile checks are running against disposable Postgres; physical payment UAT, sandbox transaction settlement, incident rehearsal, independent finance/security review and explicit approvals remain release gates. |
 
@@ -38,6 +38,12 @@
 | Mobile | same | `pnpm build` | Pass; Client/Admin web exports completed |
 
 For this phase, PostgreSQL integration tests use the guarded disposable test database configured through `UVSE_TEST_DATABASE_URL` (`uvse_foundation_test` on localhost port 55432). It contains no production or historical data.
+
+## Admin Finance approvals entry points — 22 November 2026
+
+The Admin Home quick action and the `/approvals` route now open the existing scoped Finance approval sheet. They do not create a separate request queue. Group Leaders and CBO Admins load requests for the assigned organization and can review transfer/withdrawal requests, confirm decisions with a fresh authenticator code, and query eligible payout status. Other Admin roles receive an access message without an approvals request. The API contract and authorization rules are unchanged.
+
+The focused Admin Business Navigation suite passed **85 tests**. The final mobile workspace checks passed generated-contract parity, lint, typecheck, **554 tests across 12 Turbo tasks**, and both Expo web exports. No Finance request, provider action, or wallet mutation was submitted by this UI entry-point change.
 
 ## Source-backed boundaries
 

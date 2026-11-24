@@ -1,6 +1,6 @@
 """Member initiated M-Pesa STK deposits with callback-authoritative crediting."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
@@ -16,7 +16,10 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, execute
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.records.service import append_audit
-from uvse_api.domains.finance.requests.models import FinanceDepositIntent
+from uvse_api.domains.finance.requests.models import (
+    FinanceDepositCallbackReceipt,
+    FinanceDepositIntent,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.contracts import Audience
@@ -127,32 +130,50 @@ def _transition_after_dispatch(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if row is None or row.state != "dispatching":
+        if row is None or row.dispatch_attempts != 1:
             return
-        now = session.scalar(select(func.clock_timestamp()))
-        if now is None:
-            raise RuntimeError("finance_clock_unavailable")
         failure_code: str | None = None
         if acceptance is not None:
+            if row.state not in {"dispatching", "needs_reconciliation"}:
+                return
+            if row.merchant_request_id is not None or row.checkout_request_id is not None:
+                return
             row.state = "processing"
             row.merchant_request_id = acceptance.merchant_request_id
             row.checkout_request_id = acceptance.checkout_request_id
+            row.failure_code = None
             action = "finance.deposit.prompt_sent"
             notice = "finance.deposit.requested"
             outcome: Literal["success", "failure"] = "success"
             failure_code = None
-        elif error is not None and error.code == "provider_rejected":
-            row.state = "failed"
-            action = "finance.deposit.failed"
-            notice = "finance.deposit.failed"
-            outcome = "failure"
-            failure_code = error.code
         else:
-            row.state = "needs_reconciliation"
-            action = "finance.deposit.reconciliation_required"
-            notice = "finance.deposit.reconciliation"
-            outcome = "success"
-            failure_code = "provider_ambiguous"
+            if row.state != "dispatching":
+                return
+            has_early_callback = (
+                session.scalar(
+                    select(FinanceDepositCallbackReceipt.id)
+                    .where(FinanceDepositCallbackReceipt.deposit_intent_id == row.id)
+                    .limit(1)
+                )
+                is not None
+            )
+            if error is not None and error.code == "provider_rejected" and not has_early_callback:
+                row.state = "failed"
+                action = "finance.deposit.failed"
+                notice = "finance.deposit.failed"
+                outcome = "failure"
+                failure_code = error.code
+            else:
+                row.state = "needs_reconciliation"
+                action = "finance.deposit.reconciliation_required"
+                notice = "finance.deposit.reconciliation"
+                outcome = "success"
+                failure_code = (
+                    "callback_before_acceptance" if has_early_callback else "provider_ambiguous"
+                )
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("finance_clock_unavailable")
         row.failure_code = failure_code
         row.revision += 1
         audit = append_audit(
@@ -167,6 +188,10 @@ def _transition_after_dispatch(
         )
         session.flush()
         _notify(session, protector, row=row, audit_id=audit.id, kind=notice)
+        if acceptance is not None:
+            from uvse_api.api.journeys.payment_callbacks import apply_early_stk_deposit_callbacks
+
+            apply_early_stk_deposit_callbacks(session, protector, intent=row, now=now)
 
 
 def dispatch_stk_deposit(
@@ -175,7 +200,7 @@ def dispatch_stk_deposit(
     protector: ProofProtector,
     *,
     deposit_id: UUID,
-) -> None:
+) -> bool:
     """Claim once, call Daraja outside the transaction and persist acceptance safely."""
     with sessions() as session, session.begin():
         row = session.scalar(
@@ -185,7 +210,7 @@ def dispatch_stk_deposit(
             .execution_options(populate_existing=True)
         )
         if row is None or row.state != "ready" or row.dispatch_attempts != 0:
-            return
+            return False
         now = session.scalar(select(func.clock_timestamp()))
         if now is None:
             raise RuntimeError("finance_clock_unavailable")
@@ -218,7 +243,7 @@ def dispatch_stk_deposit(
         _transition_after_dispatch(
             sessions, protector, deposit_id=deposit_id, acceptance=None, error=error
         )
-        return
+        return True
     except Exception:
         _transition_after_dispatch(
             sessions,
@@ -227,10 +252,93 @@ def dispatch_stk_deposit(
             acceptance=None,
             error=ProviderOperationError("provider_ambiguous"),
         )
-        return
+        return True
     _transition_after_dispatch(
         sessions, protector, deposit_id=deposit_id, acceptance=acceptance, error=None
     )
+    return True
+
+
+def dispatch_ready_stk_deposits(
+    sessions: sessionmaker[Session],
+    provider: StkDepositProvider,
+    protector: ProofProtector,
+    *,
+    limit: int = 10,
+) -> int:
+    """Dispatch a bounded batch of persisted ready intents, each with its one allowed attempt."""
+    if not 1 <= limit <= 50:
+        raise ValueError("finance_deposit_dispatch_limit_invalid")
+    with sessions() as session, session.begin():
+        deposit_ids = session.scalars(
+            select(FinanceDepositIntent.id)
+            .where(
+                FinanceDepositIntent.state == "ready",
+                FinanceDepositIntent.dispatch_attempts == 0,
+            )
+            .order_by(FinanceDepositIntent.created_at, FinanceDepositIntent.id)
+            .with_for_update(skip_locked=True)
+            .limit(limit)
+        ).all()
+    return sum(
+        dispatch_stk_deposit(sessions, provider, protector, deposit_id=deposit_id)
+        for deposit_id in deposit_ids
+    )
+
+
+def recover_stale_stk_deposits(
+    sessions: sessionmaker[Session],
+    protector: ProofProtector,
+    *,
+    stale_after: timedelta = timedelta(minutes=5),
+    limit: int = 50,
+) -> int:
+    """Hold stale dispatches for reconciliation without ever retrying the provider call."""
+    if stale_after <= timedelta(0) or not 1 <= limit <= 50:
+        raise ValueError("finance_deposit_recovery_arguments_invalid")
+    with sessions() as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        if now is None:
+            raise RuntimeError("finance_clock_unavailable")
+        cutoff = now - stale_after
+        stale_rows = session.scalars(
+            select(FinanceDepositIntent)
+            .where(
+                FinanceDepositIntent.state == "dispatching",
+                FinanceDepositIntent.dispatch_started_at < cutoff,
+            )
+            .order_by(FinanceDepositIntent.dispatch_started_at, FinanceDepositIntent.id)
+            .with_for_update(skip_locked=True)
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        ).all()
+        for row in stale_rows:
+            row.state = "needs_reconciliation"
+            row.failure_code = "provider_dispatch_stale"
+            row.revision += 1
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="finance.deposit.reconciliation_required",
+                resource_type="finance_deposit",
+                resource_id=row.id,
+                request_id=row.id,
+                outcome="success",
+                details={
+                    "purpose": "mpesa_stk_deposit",
+                    "state": row.state,
+                    "reason_code": row.failure_code,
+                },
+            )
+            session.flush()
+            _notify(
+                session,
+                protector,
+                row=row,
+                audit_id=audit.id,
+                kind="finance.deposit.reconciliation",
+            )
+        return len(stale_rows)
 
 
 @router.post("/client/finance/deposits", response_model=DepositView, status_code=202)

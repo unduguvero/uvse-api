@@ -1,0 +1,462 @@
+"""Deposit callback races and safe recovery on owned disposable schemas."""
+
+import base64
+import hashlib
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import Engine, func, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from uvse_api.api.journeys import application, finance_deposits, transport
+from uvse_api.core.config import Settings
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.compliance.contracts import (
+    AcceptedLegalReference,
+    LegalDocumentType,
+    get_legal_policy,
+)
+from uvse_api.domains.compliance.service import publish_document
+from uvse_api.domains.finance.requests.models import (
+    FinanceDepositCallbackReceipt,
+    FinanceDepositIntent,
+    FinanceProviderEvent,
+)
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import Membership, Organization
+from uvse_api.infrastructure.security.proofs import ProofProtector
+from uvse_api.integrations.payments.providers import StkDepositAcceptance, StkDepositInstruction
+from uvse_api.main import create_app
+
+
+@dataclass
+class DepositSetup:
+    client: TestClient
+    engine: Engine
+    token: str
+    crypto: ProofProtector
+    member_id: UUID
+    wallet_id: UUID
+
+
+@pytest.fixture
+def deposit_setup(pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[DepositSetup]:
+    encryption = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    settings = Settings(
+        environment="test",
+        proof_encryption_key=SecretStr(encryption),
+        proof_integrity_key=SecretStr("i" * 64),
+        daraja_sandbox_enabled=True,
+        daraja_stk_enabled=True,
+        daraja_maximum_amount_minor=10_000,
+        daraja_stk_shortcode="174379",
+        daraja_stk_passkey=SecretStr("test-passkey"),
+        daraja_consumer_key=SecretStr("test-consumer"),
+        daraja_consumer_secret=SecretStr("test-secret"),
+        daraja_callback_base_url="https://api.example.test",
+    )
+    monkeypatch.setattr(transport, "get_engine", lambda: pg_engine)
+    monkeypatch.setattr(application, "get_settings", lambda: settings)
+    monkeypatch.setattr(finance_deposits, "get_settings", lambda: settings)
+    monkeypatch.setattr(finance_deposits, "get_engine", lambda: pg_engine)
+    crypto = ProofProtector(encryption, "i" * 64)
+    token = token_urlsafe(32)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    with Session(pg_engine) as session, session.begin():
+        parent: Organization | None = None
+        organizations: dict[str, Organization] = {}
+        for kind in ("foundation", "branch", "cbo", "group"):
+            organization = Organization(
+                kind=kind,
+                name=f"Test {kind}",
+                parent_id=parent.id if parent is not None else None,
+                parent_kind=parent.kind if parent is not None else None,
+            )
+            session.add(organization)
+            session.flush()
+            organizations[kind] = organization
+            parent = organization
+
+        member = Identity(
+            email="deposit-member@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(member)
+        session.flush()
+        membership = Membership(
+            user_id=member.id,
+            cbo_id=organizations["cbo"].id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add(membership)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=member.id,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="client",
+                purpose="business",
+                security_version=1,
+                membership_id=membership.id,
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        wallet = ensure_personal_wallet(session, identity_id=member.id)
+        wallet_id, member_id = wallet.id, member.id
+        for document_type in LegalDocumentType:
+            publish_document(
+                session,
+                document_type=document_type,
+                version="deposit-test-1",
+                title=f"TEST {document_type}",
+                content=f"TEST ONLY — {document_type}.",
+                operator_id=uuid4(),
+                reason_code="test_fixture",
+                request_id=uuid4(),
+            )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            member.id,
+            tuple(
+                AcceptedLegalReference(
+                    document.id,
+                    document.document_type,
+                    document.version,
+                    document.content_hash,
+                    True,
+                )
+                for document in legal.current_documents()
+            ),
+            uuid4(),
+        )
+
+    with TestClient(create_app()) as client:
+        yield DepositSetup(client, pg_engine, token, crypto, member_id, wallet_id)
+
+
+@pytest.mark.parametrize(
+    (
+        "callback_merchant_id",
+        "callback_checkout_id",
+        "result_code",
+        "callback_metadata",
+        "acceptance_merchant_id",
+        "acceptance_checkout_id",
+        "expected_state",
+        "expected_posted_minor",
+        "expected_receipt",
+    ),
+    [
+        (
+            "merchant-early-1",
+            "checkout-early-1",
+            0,
+            [
+                {"Name": "Amount", "Value": 10},
+                {"Name": "MpesaReceiptNumber", "Value": "EARLY123XYZ"},
+            ],
+            "merchant-early-1",
+            "checkout-early-1",
+            "settled",
+            1_000,
+            "EARLY123XYZ",
+        ),
+        (
+            "merchant-unmatched",
+            "checkout-early-1",
+            0,
+            [
+                {"Name": "Amount", "Value": 10},
+                {"Name": "MpesaReceiptNumber", "Value": "EARLY123XYZ"},
+            ],
+            "merchant-early-1",
+            "checkout-early-1",
+            "needs_reconciliation",
+            0,
+            None,
+        ),
+        (
+            "merchant-early-1",
+            "checkout-early-1",
+            1032,
+            None,
+            "merchant-early-1",
+            "checkout-early-1",
+            "failed",
+            0,
+            None,
+        ),
+    ],
+)
+def test_stk_callback_before_provider_acceptance_is_applied_once(
+    deposit_setup: DepositSetup,
+    monkeypatch: pytest.MonkeyPatch,
+    callback_merchant_id: str,
+    callback_checkout_id: str,
+    result_code: int,
+    callback_metadata: list[dict[str, object]] | None,
+    acceptance_merchant_id: str,
+    acceptance_checkout_id: str,
+    expected_state: str,
+    expected_posted_minor: int,
+    expected_receipt: str | None,
+) -> None:
+    callback_path: str | None = None
+    callback_body = {
+        "Body": {
+            "stkCallback": {
+                "MerchantRequestID": callback_merchant_id,
+                "CheckoutRequestID": callback_checkout_id,
+                "ResultCode": result_code,
+            }
+        }
+    }
+    if callback_metadata is not None:
+        callback_body["Body"]["stkCallback"]["CallbackMetadata"] = {"Item": callback_metadata}
+
+    class EarlyCallbackProvider:
+        provider_key = "mpesa_daraja_stk"
+
+        def initiate_deposit(self, instruction: StkDepositInstruction) -> StkDepositAcceptance:
+            nonlocal callback_path
+            callback_path = (
+                f"/api/v1/integrations/payments/mpesa/stk/callback/{instruction.callback_token}"
+            )
+            callback_response = deposit_setup.client.post(callback_path, json=callback_body)
+            assert callback_response.status_code == 200
+            return StkDepositAcceptance(acceptance_merchant_id, acceptance_checkout_id)
+
+    monkeypatch.setattr(
+        finance_deposits,
+        "configured_daraja_stk_provider",
+        lambda _settings: EarlyCallbackProvider(),
+    )
+    created = deposit_setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers={
+            "Authorization": f"Bearer {deposit_setup.token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+    )
+
+    assert created.status_code == 202, created.text
+    assert callback_path is not None
+    deposit_id = UUID(created.json()["deposit_id"])
+    with Session(deposit_setup.engine) as session:
+        intent = session.get(FinanceDepositIntent, deposit_id)
+        balance = session.get(FinanceWalletBalance, deposit_setup.wallet_id)
+        assert intent is not None and intent.state == expected_state
+        assert intent.provider_receipt_id == expected_receipt
+        assert balance is not None and balance.posted_minor == expected_posted_minor
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceProviderEvent)
+                .where(FinanceProviderEvent.deposit_intent_id == deposit_id)
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceDepositCallbackReceipt)
+                .where(FinanceDepositCallbackReceipt.deposit_intent_id == deposit_id)
+            )
+            == 1
+        )
+
+    duplicate = deposit_setup.client.post(callback_path, json=callback_body)
+    assert duplicate.status_code == 200
+    with Session(deposit_setup.engine) as session:
+        balance = session.get(FinanceWalletBalance, deposit_setup.wallet_id)
+        assert balance is not None and balance.posted_minor == expected_posted_minor
+
+
+def test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches(
+    deposit_setup: DepositSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RecoveryProvider:
+        provider_key = "mpesa_daraja_stk"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def initiate_deposit(self, instruction: StkDepositInstruction) -> StkDepositAcceptance:
+            self.calls += 1
+            return StkDepositAcceptance(
+                f"merchant-recovery-{self.calls}", f"checkout-recovery-{self.calls}"
+            )
+
+    provider = RecoveryProvider()
+    monkeypatch.setattr(
+        finance_deposits, "configured_daraja_stk_provider", lambda _settings: provider
+    )
+    dispatch = finance_deposits.dispatch_stk_deposit
+    monkeypatch.setattr(finance_deposits, "dispatch_stk_deposit", lambda *_args, **_kwargs: None)
+    member_headers = {
+        "Authorization": f"Bearer {deposit_setup.token}",
+        "Idempotency-Key": token_urlsafe(24),
+    }
+    first = deposit_setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers=member_headers,
+        json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+    )
+    assert first.status_code == 202, first.text
+    stale = deposit_setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"amount_minor": "2000", "payer_phone": "+254712345678"},
+    )
+    assert stale.status_code == 202, stale.text
+    first_id, stale_id = UUID(first.json()["deposit_id"]), UUID(stale.json()["deposit_id"])
+    with Session(deposit_setup.engine) as session, session.begin():
+        session.execute(
+            update(FinanceDepositIntent)
+            .where(FinanceDepositIntent.id == stale_id)
+            .values(
+                state="dispatching",
+                dispatch_attempts=1,
+                dispatch_started_at=datetime.now(UTC) - timedelta(minutes=6),
+            )
+        )
+    monkeypatch.setattr(finance_deposits, "dispatch_stk_deposit", dispatch)
+    sessions = sessionmaker(deposit_setup.engine, expire_on_commit=False)
+
+    dispatched = finance_deposits.dispatch_ready_stk_deposits(
+        sessions, provider, deposit_setup.crypto, limit=10
+    )
+    dispatched_again = finance_deposits.dispatch_ready_stk_deposits(
+        sessions, provider, deposit_setup.crypto, limit=10
+    )
+    held = finance_deposits.recover_stale_stk_deposits(
+        sessions,
+        deposit_setup.crypto,
+        stale_after=timedelta(minutes=5),
+        limit=10,
+    )
+
+    assert dispatched == 1
+    assert dispatched_again == 0
+    assert held == 1
+    assert provider.calls == 1
+    with Session(deposit_setup.engine) as session:
+        first_row = session.get(FinanceDepositIntent, first_id)
+        stale_row = session.get(FinanceDepositIntent, stale_id)
+        assert first_row is not None and first_row.state == "processing"
+        assert stale_row is not None and stale_row.state == "needs_reconciliation"
+        assert stale_row.failure_code == "provider_dispatch_stale"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(
+                    AuditRecord.action == "finance.deposit.reconciliation_required",
+                    AuditRecord.resource_id == stale_id,
+                )
+            )
+            == 1
+        )
+
+
+def test_late_acceptance_after_stale_hold_applies_persisted_callback_once(
+    deposit_setup: DepositSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ProviderNotCalled:
+        provider_key = "mpesa_daraja_stk"
+
+        def initiate_deposit(self, _instruction: StkDepositInstruction) -> StkDepositAcceptance:
+            raise AssertionError("a stale dispatch must not be submitted again")
+
+    monkeypatch.setattr(
+        finance_deposits, "configured_daraja_stk_provider", lambda _settings: ProviderNotCalled()
+    )
+    monkeypatch.setattr(finance_deposits, "dispatch_stk_deposit", lambda *_args, **_kwargs: None)
+    created = deposit_setup.client.post(
+        "/api/v1/client/finance/deposits",
+        headers={
+            "Authorization": f"Bearer {deposit_setup.token}",
+            "Idempotency-Key": token_urlsafe(24),
+        },
+        json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+    )
+    assert created.status_code == 202, created.text
+    deposit_id = UUID(created.json()["deposit_id"])
+    with Session(deposit_setup.engine) as session, session.begin():
+        intent = session.get(FinanceDepositIntent, deposit_id)
+        assert intent is not None
+        callback_token = deposit_setup.crypto.open(
+            intent.callback_token_ciphertext, f"finance.deposit.callback:{intent.id}"
+        )
+        intent.state = "dispatching"
+        intent.dispatch_attempts = 1
+        intent.dispatch_started_at = datetime.now(UTC) - timedelta(minutes=6)
+
+    callback_path = f"/api/v1/integrations/payments/mpesa/stk/callback/{callback_token}"
+    callback = deposit_setup.client.post(
+        callback_path,
+        json={
+            "Body": {
+                "stkCallback": {
+                    "MerchantRequestID": "merchant-late-1",
+                    "CheckoutRequestID": "checkout-late-1",
+                    "ResultCode": 0,
+                    "CallbackMetadata": {
+                        "Item": [
+                            {"Name": "Amount", "Value": 10},
+                            {"Name": "MpesaReceiptNumber", "Value": "LATE123XYZ"},
+                        ]
+                    },
+                }
+            }
+        },
+    )
+    assert callback.status_code == 200
+
+    sessions = sessionmaker(deposit_setup.engine, expire_on_commit=False)
+    held = finance_deposits.recover_stale_stk_deposits(
+        sessions,
+        deposit_setup.crypto,
+        stale_after=timedelta(minutes=5),
+        limit=10,
+    )
+    finance_deposits._transition_after_dispatch(
+        sessions,
+        deposit_setup.crypto,
+        deposit_id=deposit_id,
+        acceptance=StkDepositAcceptance("merchant-late-1", "checkout-late-1"),
+        error=None,
+    )
+
+    assert held == 1
+    with Session(deposit_setup.engine) as session:
+        intent = session.get(FinanceDepositIntent, deposit_id)
+        balance = session.get(FinanceWalletBalance, deposit_setup.wallet_id)
+        assert intent is not None and intent.state == "settled"
+        assert intent.dispatch_attempts == 1
+        assert balance is not None and balance.posted_minor == 1_000
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceProviderEvent)
+                .where(FinanceProviderEvent.deposit_intent_id == deposit_id)
+            )
+            == 1
+        )

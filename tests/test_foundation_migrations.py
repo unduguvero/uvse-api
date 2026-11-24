@@ -103,6 +103,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_payout_reversal_intent",
         "uvse_finance_payout_reversal_event",
         "uvse_finance_deposit_intent",
+        "uvse_finance_deposit_callback_receipt",
         "uvse_finance_provider_event",
         "uvse_finance_status_query",
         "uvse_finance_contribution_obligation",
@@ -515,7 +516,7 @@ def test_group_transfer_migration_downgrade_preserves_provenance(pg_engine: Engi
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0057_community_access_notices"
+            "0060_stk_callback_race_recovery"
         )
         assert (
             connection.scalar(
@@ -577,7 +578,7 @@ def test_group_transfer_migration_downgrade_preserves_notice_history(pg_engine: 
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0057_community_access_notices"
+            "0060_stk_callback_race_recovery"
         )
         assert (
             connection.scalar(
@@ -671,7 +672,7 @@ def test_closeout_migration_refuses_to_discard_notification_history(pg_engine: E
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0057_community_access_notices"
+            "0060_stk_callback_race_recovery"
         )
         assert (
             connection.scalar(
@@ -703,6 +704,37 @@ def test_community_access_notice_migration_downgrade_restores_previous_constrain
         assert "community.membership.suspended" not in constraint
         assert "community.assignment.revoked" not in constraint
         command.upgrade(config, "head")
+        command.check(config)
+
+
+@pytest.mark.postgres
+def test_merry_go_round_payout_hold_migration_revises_state_constraint(
+    pg_engine: Engine,
+) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0057_community_access_notices")
+        previous_constraint = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_uvse_finance_contribution_payout_ck_uvse_finance_con_51c9' "
+                "AND conrelid = 'uvse_finance_contribution_payout'::regclass"
+            )
+        )
+        assert isinstance(previous_constraint, str)
+        assert "held_for_review" not in previous_constraint
+
+        command.upgrade(config, "head")
+        revised_constraint = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_uvse_finance_contribution_payout_state' "
+                "AND conrelid = 'uvse_finance_contribution_payout'::regclass"
+            )
+        )
+        assert isinstance(revised_constraint, str)
+        assert "held_for_review" in revised_constraint
         command.check(config)
 
 
@@ -763,7 +795,7 @@ def test_community_access_notice_migration_refuses_to_discard_notice_history(
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0057_community_access_notices"
+            "0060_stk_callback_race_recovery"
         )
         assert (
             connection.scalar(

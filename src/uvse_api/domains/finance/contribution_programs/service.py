@@ -63,6 +63,39 @@ def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
     )
 
 
+def _record_merry_go_round_payout_hold(
+    session: Session,
+    *,
+    actor_id: UUID,
+    cycle_id: UUID,
+    scope_id: UUID,
+    request_id: UUID,
+) -> None:
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor_id,
+        action="finance.contribution.payout_held_for_review",
+        resource_type="contribution_cycle",
+        resource_id=cycle_id,
+        scope_id=scope_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "purpose": "merry_go_round_payout",
+            "state": "held_for_review",
+            "reason_code": "recipient_wallet_unavailable",
+        },
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="contribution_cycle",
+        resource_id=cycle_id,
+    )
+
+
 def group_membership_has_open_commitments(
     session: Session,
     *,
@@ -535,8 +568,12 @@ def request_contribution_payout(
         )
     else:
         wallet = None
-    if wallet is None:
+    if wallet is None and program.program_type != "merry_go_round":
         raise ValueError("contribution_beneficiary_wallet_unavailable")
+    held_for_wallet_review = program.program_type == "merry_go_round" and (
+        wallet is None or wallet.state != "active"
+    )
+    initial_state = "held_for_review" if held_for_wallet_review else "pending_approval"
     audit = append_audit(
         session,
         actor_type="user",
@@ -552,16 +589,17 @@ def request_contribution_payout(
                 "merry_go_round_payout"
                 if program.program_type == "merry_go_round"
                 else "contribution_payout"
-            )
+            ),
+            "state": initial_state,
         },
     )
     payout = ContributionPayout(
         cycle_id=cycle.id,
         beneficiary_identity_id=beneficiary_identity_id,
         beneficiary_organization_id=beneficiary_organization_id,
-        destination_wallet_id=wallet.id,
+        destination_wallet_id=wallet.id if wallet is not None else None,
         amount_minor=cycle.collected_minor,
-        state="pending_approval",
+        state=initial_state,
     )
     session.add(payout)
     cycle.state = "release_pending"
@@ -574,6 +612,14 @@ def request_contribution_payout(
         resource_type="contribution_cycle",
         resource_id=cycle.id,
     )
+    if held_for_wallet_review:
+        _record_merry_go_round_payout_hold(
+            session,
+            actor_id=actor_id,
+            cycle_id=cycle.id,
+            scope_id=program.scope_organization_id,
+            request_id=request_id,
+        )
     session.flush()
     return payout
 
@@ -624,10 +670,14 @@ def approve_contribution_payout(
         cycle is None
         or program is None
         or payout is None
-        or payout.state not in {"pending_approval", "approved", "posted"}
+        or payout.state not in {"pending_approval", "approved", "posted", "held_for_review"}
         or (payout.state != "posted" and cycle.state != "release_pending")
     ):
         raise ValueError("contribution_payout_unavailable")
+    if payout.state == "held_for_review" and program.program_type != "merry_go_round":
+        raise ValueError("contribution_payout_unavailable")
+    escrow: ContributionEscrowAccount | None = None
+    destination: FinanceWallet | None = None
     round_row = (
         lock_payout_round(session, cycle_id=cycle.id, payout=payout)
         if program.program_type == "merry_go_round"
@@ -660,9 +710,11 @@ def approve_contribution_payout(
             return payout
         raise ValueError("contribution_payout_unavailable")
     if previous is not None:
-        if previous != approver_id:
+        if previous != approver_id and payout.state != "held_for_review":
             raise ValueError("contribution_payout_approval_conflict")
-        return payout
+        if previous == approver_id and payout.state != "held_for_review":
+            return payout
+    was_held_for_review = payout.state == "held_for_review"
     other_approver = (
         payout.owner_approved_by
         if approval_side == "branch_custodian"
@@ -674,13 +726,53 @@ def approve_contribution_payout(
         raise PermissionError("contribution_payout_distinct_approver_required")
     setattr(payout, target_field, approver_id)
     complete = payout.branch_approved_by is not None and payout.owner_approved_by is not None
+    if complete:
+        reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id)
+        if reconciled_minor != payout.amount_minor:
+            raise ValueError("contribution_payout_reconciliation_mismatch")
+        escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
+        if program.program_type == "merry_go_round":
+            destination = session.scalar(
+                select(FinanceWallet)
+                .where(
+                    FinanceWallet.identity_id == payout.beneficiary_identity_id,
+                    FinanceWallet.purpose == "personal",
+                    FinanceWallet.currency == "KES",
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            payout.destination_wallet_id = destination.id if destination is not None else None
+        elif payout.destination_wallet_id is not None:
+            destination = session.scalar(
+                select(FinanceWallet)
+                .where(FinanceWallet.id == payout.destination_wallet_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        if escrow is None:
+            raise ValueError("contribution_payout_account_unavailable")
+        if destination is None or destination.state != "active":
+            if program.program_type != "merry_go_round":
+                raise ValueError("contribution_payout_account_unavailable")
+            if not was_held_for_review:
+                payout.state = "held_for_review"
+                _record_merry_go_round_payout_hold(
+                    session,
+                    actor_id=approver_id,
+                    cycle_id=cycle.id,
+                    scope_id=scope_id,
+                    request_id=request_id,
+                )
+                session.flush()
+                return payout
     audit = append_audit(
         session,
         actor_type="user",
         actor_id=approver_id,
         action=(
             "finance.contribution.payout_posted"
-            if complete
+            if complete and destination is not None and destination.state == "active"
             else "finance.contribution.payout_approved"
         ),
         resource_type="contribution_cycle",
@@ -694,7 +786,13 @@ def approve_contribution_payout(
                 if program.program_type == "merry_go_round"
                 else "contribution_payout"
             ),
-            "state": "posted" if complete else "approved",
+            "state": (
+                "posted"
+                if complete and destination is not None and destination.state == "active"
+                else "held_for_review"
+                if payout.state == "held_for_review"
+                else "approved"
+            ),
         },
     )
     enqueue(
@@ -704,13 +802,8 @@ def approve_contribution_payout(
         resource_type="contribution_cycle",
         resource_id=cycle.id,
     )
-    if complete:
-        reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id)
-        if reconciled_minor != payout.amount_minor:
-            raise ValueError("contribution_payout_reconciliation_mismatch")
-        escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
-        destination = session.get(FinanceWallet, payout.destination_wallet_id)
-        if escrow is None or destination is None or destination.state != "active":
+    if complete and destination is not None and destination.state == "active":
+        if escrow is None:
             raise ValueError("contribution_payout_account_unavailable")
         journal_id = post_journal(
             session,
@@ -734,7 +827,7 @@ def approve_contribution_payout(
             program.version += 1
         if round_row is not None:
             complete_payout_round(session, program=program, round_row=round_row)
-    else:
+    elif payout.state != "held_for_review":
         payout.state = "approved"
     session.flush()
     return payout
