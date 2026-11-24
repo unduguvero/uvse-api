@@ -4,7 +4,7 @@
     "policy": "decisions-independent-platform.md",
     "historical_reference_only": "miannilisso/undugufcms@f7a75894be4cee5af13aa905bd059ba791878ff3"
   },
-  "target_repo": "miannilisso/uvse-api",
+  "target_repo": "unduguvero/uvse-api",
   "purpose": "Independent FastAPI ownership and scaffolding plan; not runtime activation or evidence of implemented journeys",
   "policy": {
     "all_new_features_default": "planned",
