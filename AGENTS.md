@@ -90,3 +90,10 @@ git diff --check
 - Supply the guarded `UVSE_TEST_DATABASE_URL` and run real PostgreSQL tests for persistence/security changes. Skipped integration tests must be reported as skipped, not passing. `alembic check` requires a migrated disposable/owned database; migration tests also check metadata drift.
 - CI runs Ruff (including UP052), formatting, strict mypy, Pyright, architecture checks and the full warning-strict suite. Policy tests exercise rejection of deprecated code and acceptance of valid iterators using the real configured tools.
 - Preserve unrelated working-tree changes. Report the dedicated files/fixes, commands and results, skipped checks, upstream compatibility limits and any remaining security risks. Do not claim completion from unexecuted checks, and do not push, merge or deploy without explicit authorization.
+
+## Workspace and database execution
+
+- The workspace is `/home/mianni/Projects/unduguvero`; repositories remain independent. Use `gh-unduguvero` for authenticated GitHub CLI operations and verify the `unduguvero` account. Git remotes use SSH identity `github-unduguvero`.
+- The API uses its checked-in Python 3.13 pin and `uv`. Other JS workspace repositories use Node.js 24.22.3/pnpm 12.21.0 via `fnm exec --using=24.22.3 -- corepack pnpm ...`; do not change global defaults.
+- Never reset, reseed, migrate, or run mutating test flows against reusable `uvse_e2e`. Verification there must use read-only SQL transactions. Persistence and migration tests belong only on the guarded disposable database.
+- Keep `_local` runtime data private and untracked. Preserve the mobile-only launch scope and documented NO-GO decision unless owner-approved evidence changes them.
