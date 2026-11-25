@@ -1,7 +1,7 @@
 # UVSE Production Readiness Audit
 
 **Audit date:** 16 November 2026 (Africa/Nairobi)
-**Workspace:** `/home/mianni/Projects/undugu-vero`
+**Workspace:** `/home/mianni/Projects/unduguvero`
 **Priority:** FastAPI (`uvse-api`) and native Client/Admin (`uvse-mobile`); web, shared UI and legacy repositories included for ownership and future audience parity.
 **Decision:** **Not production ready.** The API and mobile apps have a substantial independent implementation and recent reported automated checks, but money movement, operational workers, legal/compliance policy, audit/notification coverage, Support, and several role-specific organization workflows have not passed release gates.
 

@@ -1,11 +1,11 @@
 # GitHub Actions diagnostic — BuildFailed/startup_failure
 
-Observed on 2026-10-28: `miannilisso/uvse-api` workflow runs terminate with:
+Observed on 2026-10-28: `unduguvero/uvse-api` workflow runs terminate with:
 - `conclusion=startup_failure`
 - `path=BuildFailed`, empty workflow name
 - zero jobs, no runner and no logs
 
-Representative run: https://github.com/miannilisso/uvse-api/actions/runs/40614518395
+Representative run: https://github.com/unduguvero/uvse-api/actions/runs/40614518395
 
 These failures occur **before** any Ruff, mypy, pytest or database steps run. The current `.github/workflows/ci.yml` was parsed successfully by an independent YAML 1.2 parser in isolation. This does **not** prove GitHub Actions processed the workflow or that its jobs would pass.
 
