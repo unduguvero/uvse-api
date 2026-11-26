@@ -25,7 +25,7 @@ from uvse_api.domains.iam.contracts import (
 from uvse_api.domains.iam.credentials.service import verify_identity_password
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.models import MfaFactor, RecoveryBundle, RecoveryCode
-from uvse_api.domains.iam.mfa.service import totp_counter
+from uvse_api.domains.iam.mfa.service import new_totp_provisioning_uri, totp_counter
 from uvse_api.domains.iam.recovery.models import (
     FactorRecoveryCase,
     FactorRecoveryEnrollment,
@@ -729,9 +729,7 @@ class FactorRecoveryService:
             enrollment_id,
             expires_at,
             SecretStr(secret),
-            SecretStr(
-                pyotp.TOTP(secret).provisioning_uri(name=identity.email, issuer_name="Undugu Vero")
-            ),
+            new_totp_provisioning_uri(secret, identity.email),
         )
 
     def _locked_enrollment(
