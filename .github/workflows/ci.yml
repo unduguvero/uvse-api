@@ -2,8 +2,14 @@ name: API Foundation CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [develop, staging, main, "release/**", "rc/**", "hotfix/**"]
   pull_request:
+    branches: [develop, staging, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,8 +32,8 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           python-version: "3.13"
       - name: Install
@@ -42,6 +48,8 @@ jobs:
         run: uv run pyright
       - name: Domain import boundaries
         run: uv run python scripts/check_architecture.py
+      - name: Local production Compose policy
+        run: uv run python scripts/check_local_prod_compose.py
       - name: Warning-strict unit, policy and PostgreSQL tests
         run: uv run pytest -q
         env:

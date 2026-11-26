@@ -85,6 +85,60 @@ The current HTTP surface is:
   authorized organization creation. OpenAPI is the authoritative DTO/route contract.
 - `GET /docs`, `GET /redoc`, and `GET /openapi.json` — API documentation.
 
+## Isolated local-production API rehearsal
+
+`compose.local-prod.yaml` is separate from the existing development and
+protected E2E Compose projects. It uses its own `uvse-localprod` project and
+PostgreSQL volume, binds only the API and PostgreSQL ports to loopback
+(`8500` and `5746` by default), pins PostgreSQL 17, Redis 8, Python 3.13 and
+uv images by digest, and disables outbound IP masquerading on its Docker
+bridge so loopback-published ports remain reachable from the host. This is not
+a strict egress firewall: host-gateway access or environment-specific routing
+may still permit outbound connections. Daraja integrations are explicitly
+disabled, and no email, KYC, payment, or other external provider credentials
+are included. Never use production credentials or data in this rehearsal.
+
+Create a private temporary env file containing a newly generated,
+URL-safe `UVSE_LOCAL_PROD_DB_PASSWORD`; keep it outside the repository and
+never reuse a development or production credential. Do not copy the existing
+E2E environment or volume. Before starting, confirm the selected project is
+the intended local project and that ports `8500` and `5746` are available.
+If using a worktree concurrently, choose a unique Compose project and
+non-conflicting ports.
+
+```bash
+set -eu
+: "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set}"
+install -d -m 700 "$XDG_RUNTIME_DIR/uvse-localprod"
+LOCAL_ENV_FILE="$XDG_RUNTIME_DIR/uvse-localprod/compose.env"
+test ! -e "$LOCAL_ENV_FILE"
+python -c 'import secrets; print("UVSE_LOCAL_PROD_DB_PASSWORD=" + secrets.token_urlsafe(32))' \
+  > "$LOCAL_ENV_FILE"
+chmod 600 "$LOCAL_ENV_FILE"
+
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml config --quiet
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml up -d postgres redis
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml --profile migration run --rm migrate
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml --profile application up -d --wait --wait-timeout 120 api
+curl --fail http://127.0.0.1:8500/health/ready
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml --profile application --profile migration down
+```
+
+Migrations are a separate explicit job and never run automatically on API
+startup. The final `down` stops only this Compose project and preserves its
+local PostgreSQL volume; do not add `-v`. This rehearsal uses synthetic local
+data only. Secrets required by KYC, proof encryption, or Wallet PIN flows
+remain unset and those features must fail closed until separately generated
+for this environment. A dedicated Celery worker is not configured because
+this repository currently supplies the Celery bootstrap but no worker task
+deployment contract. This is not a HOSTAFRICA deployment profile or a
+production acceptance claim.
+
 ## Verification
 
 ```bash
