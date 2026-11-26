@@ -7,6 +7,8 @@ x-api-environment: &api-environment
   DARAJA_SANDBOX_ENABLED: "false"
   DARAJA_STK_ENABLED: "false"
 
+x-api-image: &api-image "uvse-api-localprod:${UVSE_LOCAL_PROD_API_TAG:-local}"
+
 services:
   postgres:
     image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -48,7 +50,7 @@ services:
           memory: 128M
 
   migrate:
-    image: uvse-api-localprod:local
+    image: *api-image
     build:
       context: .
       dockerfile: Dockerfile
@@ -72,7 +74,7 @@ services:
     user: "10001:10001"
 
   api:
-    image: uvse-api-localprod:local
+    image: *api-image
     build:
       context: .
       dockerfile: Dockerfile
