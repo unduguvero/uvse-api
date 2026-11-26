@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ TEST_ENVIRONMENT = {
     "UVSE_LOCAL_PROD_DB_PASSWORD": "local-compose-test-only",
     "UVSE_LOCAL_PROD_POSTGRES_PORT": "5746",
     "UVSE_LOCAL_PROD_API_PORT": "8500",
+    "UVSE_LOCAL_PROD_API_TAG": "policy-test",
 }
 
 
@@ -66,6 +68,7 @@ def validate_compose_config(configuration: dict[str, Any]) -> None:
     redis = services["redis"]
     api = services["api"]
     migration = services["migrate"]
+    validate_local_api_image(api.get("image"), migration.get("image"))
     postgres_digest = "sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
     if not postgres["image"].endswith(f"@{postgres_digest}"):
         raise ValueError("PostgreSQL image must use the reviewed immutable digest")
@@ -115,6 +118,15 @@ def validate_compose_config(configuration: dict[str, Any]) -> None:
     }
     if any("e2e" in name or "uvse-api_" in name for name in volume_names):
         raise ValueError("local production storage must not reuse protected E2E volumes")
+
+
+def validate_local_api_image(api_image: Any, migration_image: Any) -> None:
+    if (
+        not isinstance(api_image, str)
+        or re.fullmatch(r"uvse-api-localprod:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", api_image) is None
+        or migration_image != api_image
+    ):
+        raise ValueError("API and migration services must share a local, worktree-tagged image")
 
 
 def main() -> int:

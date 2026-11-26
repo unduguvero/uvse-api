@@ -114,10 +114,14 @@ LOCAL_ENV_FILE="$XDG_RUNTIME_DIR/uvse-localprod/compose.env"
 test ! -e "$LOCAL_ENV_FILE"
 python -c 'import secrets; print("UVSE_LOCAL_PROD_DB_PASSWORD=" + secrets.token_urlsafe(32))' \
   > "$LOCAL_ENV_FILE"
+printf 'UVSE_LOCAL_PROD_API_TAG=%s\n' "$(git rev-parse --short=12 HEAD)" \
+  >> "$LOCAL_ENV_FILE"
 chmod 600 "$LOCAL_ENV_FILE"
 
 docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
   -f compose.local-prod.yaml config --quiet
+docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
+  -f compose.local-prod.yaml --profile application --profile migration build api migrate
 docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
   -f compose.local-prod.yaml up -d postgres redis
 docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
@@ -129,9 +133,12 @@ docker compose --env-file "$LOCAL_ENV_FILE" -p uvse-localprod \
   -f compose.local-prod.yaml --profile application --profile migration down
 ```
 
-Migrations are a separate explicit job and never run automatically on API
-startup. The final `down` stops only this Compose project and preserves its
-local PostgreSQL volume; do not add `-v`. This rehearsal uses synthetic local
+The API and migration services share an image tagged with the checked-out
+commit, and the explicit build step prevents Docker from silently reusing a
+stale fixed `:local` image tag. Migrations are a separate explicit job and
+never run automatically on API startup. The final `down` stops only this
+Compose project and preserves its local PostgreSQL volume; do not add `-v`.
+This rehearsal uses synthetic local
 data only. Secrets required by KYC, proof encryption, or Wallet PIN flows
 remain unset and those features must fail closed until separately generated
 for this environment. A dedicated Celery worker is not configured because
