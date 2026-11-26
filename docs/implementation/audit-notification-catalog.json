@@ -2256,7 +2256,7 @@
     {
       "source": "src/uvse_api/domains/iam/mfa/service.py",
       "function": "_effects",
-      "line": 181,
+      "line": 188,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'mfa_factor'",
