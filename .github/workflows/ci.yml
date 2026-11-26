@@ -15,6 +15,39 @@ permissions:
   contents: read
 
 jobs:
+  postgres-compatibility:
+    name: PostgreSQL ${{ matrix.version }} compatibility
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["16", "17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}-alpine
+        env:
+          POSTGRES_USER: uvse_test_admin
+          POSTGRES_PASSWORD: temporary-ci-only
+          POSTGRES_DB: uvse_foundation_test
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: uv sync --locked --group dev
+      - name: Migration and database-backed HTTP contract tests
+        run: uv run pytest -q -m postgres tests/test_foundation_migrations.py tests/test_signup_http.py
+        env:
+          UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
+
   verify:
     runs-on: ubuntu-latest
     services:

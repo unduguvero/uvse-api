@@ -174,7 +174,8 @@ Unit and runtime tests run without external services. PostgreSQL integration
 tests require `UVSE_TEST_DATABASE_URL` pointing to a disposable **localhost**
 database named `uvse_foundation_test`. The fixtures refuse other hosts and
 database names. CI supplies its own PostgreSQL 17 service and runs these tests
-alongside the unit suite.
+alongside the unit suite. A separate CI matrix also runs the migration tests
+and database-backed HTTP contract tests against PostgreSQL 16 and 17.
 
 ```bash
 UVSE_TEST_DATABASE_URL='postgresql+psycopg://uvse_test_admin:temporary-local-only@127.0.0.1:5544/uvse_foundation_test' uv run pytest -q -m postgres
