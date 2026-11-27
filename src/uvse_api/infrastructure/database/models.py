@@ -96,6 +96,7 @@ from uvse_api.domains.organizations.models import (
     Organization,
 )
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
+from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
 
@@ -146,6 +147,7 @@ __all__ = [
     "Identity",
     "IdentitySession",
     "IdempotencyRecord",
+    "DurableJob",
     "Membership",
     "GroupPlacementRequest",
     "Organization",

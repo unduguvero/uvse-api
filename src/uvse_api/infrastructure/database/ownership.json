@@ -4,6 +4,7 @@
   "fastapi_owned_tables": [
     "uvse_audit_record",
     "uvse_outbox",
+    "uvse_durable_job",
     "uvse_idempotency_record",
     "uvse_identity",
     "uvse_password_credential",
