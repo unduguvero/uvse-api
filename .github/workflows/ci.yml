@@ -6,6 +6,17 @@ on:
   pull_request:
     branches: [develop, staging, main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Optional broader verification mode; it cannot downgrade automatic selection.
+        required: false
+        type: choice
+        options: [automatic, fast, affected, integration, full-regression, release-candidate]
+        default: automatic
+      base_sha:
+        description: Comparison base SHA for manual tier selection; omitted means full regression.
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -15,9 +26,211 @@ permissions:
   contents: read
 
 jobs:
+  classify:
+    name: classify verification scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      run_affected: ${{ steps.select.outputs.run_affected }}
+      run_compatibility: ${{ steps.select.outputs.run_compatibility }}
+      run_full_regression: ${{ steps.select.outputs.run_full_regression }}
+      run_release_candidate: ${{ steps.select.outputs.run_release_candidate }}
+      compatibility_versions: ${{ steps.select.outputs.compatibility_versions }}
+      reason: ${{ steps.select.outputs.reason }}
+      test_paths_json: ${{ steps.select.outputs.test_paths_json }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths conservatively
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REQUESTED_MODE: ${{ inputs.mode }}
+          RELEASE_CANDIDATE: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/rc/') || startsWith(github.ref, 'refs/heads/hotfix/')) }}
+        run: |
+          args=(classify --base "$BASE_SHA" --head "$HEAD_SHA")
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            args+=(--three-dot)
+          fi
+          if [[ -n "$REQUESTED_MODE" && "$REQUESTED_MODE" != "automatic" ]]; then
+            args+=(--requested-mode "$REQUESTED_MODE")
+          fi
+          if [[ "$RELEASE_CANDIDATE" == "true" ]]; then
+            args+=(--release-candidate)
+          fi
+          python scripts/ci_test_selection.py "${args[@]}" --output "$GITHUB_OUTPUT"
+
+  fast-checks:
+    name: fast policy, static and unit checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [classify]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+          prune-cache: true
+      - name: Install
+        run: uv sync --locked --group dev
+      - name: Lockfile and Ruff
+        run: |
+          uv lock --check
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check .
+      - name: Strict types and architecture policies
+        run: |
+          uv run --frozen mypy src/
+          uv run --frozen pyright
+          uv run --frozen python scripts/check_architecture.py
+          uv run --frozen python scripts/check_local_prod_compose.py
+      - name: Warning-strict unit and policy tests
+        env:
+          UV_PYTEST_WORKERS: "2"
+          UVSE_PYTEST_JUNIT: test-results-unit.xml
+        run: uv run --frozen python scripts/ci_test_selection.py local test-unit
+      - name: Upload failed test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-unit-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results-unit.xml
+          if-no-files-found: ignore
+          retention-days: 3
+
+  affected:
+    name: affected health smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [classify, fast-checks]
+    if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.run_affected == 'true' && needs.fast-checks.result == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+          prune-cache: true
+      - run: uv sync --locked --group dev
+      - name: Show selection reason
+        env:
+          SELECTION_REASON: ${{ needs.classify.outputs.reason }}
+        run: |
+          echo "Affected scope: $SELECTION_REASON"
+      - name: Run expanded affected tests
+        env:
+          UVSE_AFFECTED_TESTS_JSON: ${{ needs.classify.outputs.test_paths_json }}
+        run: uv run --frozen python scripts/ci_test_selection.py run affected --workers 2
+
   postgres-compatibility:
     name: PostgreSQL ${{ matrix.version }} compatibility
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    needs: [classify, fast-checks]
+    if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.run_compatibility == 'true' && needs.fast-checks.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.classify.outputs.compatibility_versions) }}
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}-alpine
+        env:
+          POSTGRES_USER: uvse_test_admin
+          POSTGRES_PASSWORD: temporary-ci-only
+          POSTGRES_DB: uvse_foundation_test
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+          prune-cache: true
+      - run: uv sync --locked --group dev
+      - name: Migration and database-backed HTTP contract tests
+        env:
+          UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
+          UV_PYTEST_WORKERS: "2"
+          UVSE_PYTEST_JUNIT: test-results-postgres-${{ matrix.version }}.xml
+        run: uv run --frozen python scripts/ci_test_selection.py run integration --workers 2
+      - name: Upload failed test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-postgres-${{ matrix.version }}-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results-postgres-${{ matrix.version }}.xml
+          if-no-files-found: ignore
+          retention-days: 3
+
+  full-regression:
+    name: PostgreSQL 17 full regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [classify, fast-checks, postgres-compatibility]
+    if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.run_full_regression == 'true' && needs.classify.outputs.run_release_candidate != 'true' && needs.fast-checks.result == 'success' && (needs.postgres-compatibility.result == 'success' || needs.classify.outputs.run_compatibility != 'true') }}
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: uvse_test_admin
+          POSTGRES_PASSWORD: temporary-ci-only
+          POSTGRES_DB: uvse_foundation_test
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+          prune-cache: true
+      - run: uv sync --locked --group dev
+      - name: Warning-strict full regression on PostgreSQL 17
+        env:
+          UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
+          UV_PYTEST_WORKERS: "2"
+          UVSE_PYTEST_JUNIT: test-results-postgres-17.xml
+        run: uv run --frozen python scripts/ci_test_selection.py run full-regression --workers 2
+      - name: Upload failed test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-regression-postgres-17-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results-postgres-17.xml
+          if-no-files-found: ignore
+          retention-days: 3
+
+  release-regression:
+    name: PostgreSQL ${{ matrix.version }} release regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [classify, fast-checks]
+    if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.run_release_candidate == 'true' && needs.fast-checks.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,53 +250,75 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
-      - name: Install
-        run: uv sync --locked --group dev
-      - name: Migration and database-backed HTTP contract tests
-        run: uv run pytest -q -m postgres tests/test_foundation_migrations.py tests/test_signup_http.py
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+          prune-cache: true
+      - run: uv sync --locked --group dev
+      - name: Full warning-strict candidate regression on PostgreSQL ${{ matrix.version }}
         env:
           UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
+          UV_PYTEST_WORKERS: "2"
+          UVSE_PYTEST_JUNIT: test-results-postgres-${{ matrix.version }}.xml
+        run: uv run --frozen python scripts/ci_test_selection.py run full-regression --workers 2
+      - name: Upload failed test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-release-postgres-${{ matrix.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results-postgres-${{ matrix.version }}.xml
+          if-no-files-found: ignore
+          retention-days: 3
 
   verify:
+    name: verify
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: uvse_test_admin
-          POSTGRES_PASSWORD: temporary-ci-only
-          POSTGRES_DB: uvse_foundation_test
-        ports:
-          - 5544:5432
-        options: >-
-          --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    timeout-minutes: 5
+    if: ${{ always() }}
+    needs:
+      - classify
+      - fast-checks
+      - affected
+      - postgres-compatibility
+      - full-regression
+      - release-regression
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-        with:
-          python-version: "3.13"
-      - name: Install
-        run: uv sync --locked --group dev
-      - name: Ruff including explicit UP052 preview
-        run: uv run ruff check .
-      - name: Format
-        run: uv run ruff format --check .
-      - name: Strict mypy
-        run: uv run mypy src/
-      - name: Pyright and deprecated API diagnostics
-        run: uv run pyright
-      - name: Domain import boundaries
-        run: uv run python scripts/check_architecture.py
-      - name: Local production Compose policy
-        run: uv run python scripts/check_local_prod_compose.py
-      - name: Warning-strict unit, policy and PostgreSQL tests
-        run: uv run pytest -q
+      - name: Require every selected check to finish successfully
         env:
-          UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          SCOPE_MODE: ${{ needs.classify.outputs.mode }}
+          FAST_RESULT: ${{ needs.fast-checks.result }}
+          AFFECTED_EXPECTED: ${{ needs.classify.outputs.run_affected }}
+          AFFECTED_RESULT: ${{ needs.affected.result }}
+          COMPATIBILITY_EXPECTED: ${{ needs.classify.outputs.run_compatibility }}
+          COMPATIBILITY_RESULT: ${{ needs.postgres-compatibility.result }}
+          FULL_EXPECTED: ${{ needs.classify.outputs.run_full_regression }}
+          FULL_RESULT: ${{ needs.full-regression.result }}
+          RELEASE_EXPECTED: ${{ needs.classify.outputs.run_release_candidate }}
+          RELEASE_RESULT: ${{ needs.release-regression.result }}
+        run: |
+          failed=0
+          [[ "$CLASSIFY_RESULT" == "success" ]] || { echo "Scope classification result: $CLASSIFY_RESULT"; failed=1; }
+          case "$SCOPE_MODE" in
+            fast|affected|integration|full-regression|release-candidate) ;;
+            *) echo "Invalid or missing verification mode: $SCOPE_MODE"; failed=1 ;;
+          esac
+          [[ "$FAST_RESULT" == "success" ]] || { echo "Fast checks result: $FAST_RESULT"; failed=1; }
+          for expected in "$AFFECTED_EXPECTED" "$COMPATIBILITY_EXPECTED" "$FULL_EXPECTED" "$RELEASE_EXPECTED"; do
+            if [[ "$expected" != "true" && "$expected" != "false" ]]; then
+              echo "Missing or invalid required-check selection: $expected"
+              failed=1
+            fi
+          done
+          for check in "affected:$AFFECTED_EXPECTED:$AFFECTED_RESULT" "PostgreSQL compatibility:$COMPATIBILITY_EXPECTED:$COMPATIBILITY_RESULT" "full regression:$FULL_EXPECTED:$FULL_RESULT" "release regression:$RELEASE_EXPECTED:$RELEASE_RESULT"; do
+            IFS=: read -r label expected result <<< "$check"
+            if [[ "$expected" == "true" && "$result" != "success" ]]; then
+              echo "$label was required but finished as $result"
+              failed=1
+            fi
+          done
+          exit "$failed"
