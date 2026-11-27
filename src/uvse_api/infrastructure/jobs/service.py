@@ -1,5 +1,6 @@
 """Transactional enqueue, claim and lease-fenced completion for reference jobs."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -225,6 +226,24 @@ def _locked_lease(
     return job, clock
 
 
+def _finish_job(
+    job: DurableJob,
+    *,
+    now: datetime,
+    result_type: str | None,
+    result_id: UUID | None,
+) -> None:
+    job.status = "completed"
+    job.lease_token = None
+    job.lease_owner = None
+    job.leased_until = None
+    job.heartbeat_at = None
+    job.last_error_code = None
+    job.completed_at = now
+    job.result_type = result_type
+    job.result_id = result_id
+
+
 def complete_job(
     session: Session,
     lease: JobLease,
@@ -245,16 +264,48 @@ def complete_job(
     if locked is None:
         return False
     job, clock = locked
-    job.status = "completed"
-    job.lease_token = None
-    job.lease_owner = None
-    job.leased_until = None
-    job.heartbeat_at = None
-    job.last_error_code = None
-    job.completed_at = clock
-    job.result_type = result_type
-    job.result_id = result_id
+    _finish_job(job, now=clock, result_type=result_type, result_id=result_id)
     session.flush()
+    return True
+
+
+def execute_job(
+    session: Session,
+    lease: JobLease,
+    handler: Callable[[Session, JobLease], tuple[str, UUID] | None],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Run a database-only effect and complete its lease in the caller transaction.
+
+    The job row is locked and fenced before the handler runs, then rechecked
+    before completion so an expired lease cannot commit an effect. A savepoint
+    rolls back every handler write when it raises, even if the caller handles
+    the exception and commits its outer transaction. Network work belongs in a
+    separate intent/outbox step and must not run while this transaction is open.
+    """
+    require_transaction(session)
+    with session.begin_nested():
+        if _locked_lease(session, lease, now) is None:
+            return False
+
+        result = handler(session, lease)
+        if result is None:
+            result_type = result_id = None
+        else:
+            if not isinstance(result, tuple) or len(result) != 2:
+                raise ValueError("Durable job result must be a typed reference")
+            result_type, result_id = result
+            result_type = identifier(result_type, limit=80)
+            if not isinstance(result_id, UUID):
+                raise ValueError("Durable job result ID must be a UUID")
+
+        locked = _locked_lease(session, lease, now)
+        if locked is None:
+            raise RuntimeError("durable_job_lease_expired_during_execution")
+        job, clock = locked
+        _finish_job(job, now=clock, result_type=result_type, result_id=result_id)
+        session.flush()
     return True
 
 
