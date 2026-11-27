@@ -2140,7 +2140,7 @@ def test_finance_reads_are_audience_scoped_and_wallets_are_server_owned(
     )
 
 
-def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
+def test_member_transfer_recipient_directory_is_cbo_scoped_but_lookup_is_foundation_scoped(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hmac
@@ -2151,11 +2151,16 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
     from uvse_api.domains.finance.requests.models import FinanceRequestAllocation
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
-    from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+    from uvse_api.domains.finance.wallets.service import (
+        ensure_organization_wallet,
+        ensure_personal_wallet,
+    )
     from uvse_api.domains.iam.credentials.passwords import hash_password
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
     from uvse_api.domains.iam.profiles.models import Profile
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
+    from uvse_api.domains.organizations.models import Organization
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
 
@@ -2195,7 +2200,74 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
             state="active",
             starts_at=now,
         )
-        session.add_all((sender_membership, recipient_membership))
+        sibling_cbo = Organization(
+            kind="cbo",
+            name="Sibling finance transfer CBO",
+            parent_id=setup.branch_id,
+            parent_kind="branch",
+        )
+        session.add(sibling_cbo)
+        session.flush()
+        foundation_recipient = Identity(
+            email="foundation-transfer-recipient@example.com",
+            username="foundxfermember",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add(foundation_recipient)
+        session.flush()
+        foundation_recipient_membership = Membership(
+            user_id=foundation_recipient.id,
+            cbo_id=sibling_cbo.id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        unrelated_foundation = Organization(kind="foundation", name="Unrelated foundation")
+        session.add(unrelated_foundation)
+        session.flush()
+        unrelated_branch = Organization(
+            kind="branch",
+            name="Unrelated branch",
+            parent_id=unrelated_foundation.id,
+            parent_kind="foundation",
+        )
+        session.add(unrelated_branch)
+        session.flush()
+        unrelated_cbo = Organization(
+            kind="cbo",
+            name="Unrelated CBO",
+            parent_id=unrelated_branch.id,
+            parent_kind="branch",
+        )
+        unrelated_recipient = Identity(
+            email="unrelated-transfer-recipient@example.net",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        session.add_all((unrelated_cbo, unrelated_recipient))
+        session.flush()
+        unrelated_recipient_membership = Membership(
+            user_id=unrelated_recipient.id,
+            cbo_id=unrelated_cbo.id,
+            cbo_kind="cbo",
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        session.add_all(
+            (
+                sender_membership,
+                recipient_membership,
+                foundation_recipient_membership,
+                unrelated_recipient_membership,
+            )
+        )
         session.flush()
         session.add_all(
             (
@@ -2213,6 +2285,22 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
                     middle_name="Greek",
                     last_name="Member",
                     phone="+254722222222",
+                    revision=1,
+                ),
+                Profile(
+                    user_id=foundation_recipient.id,
+                    first_name="Foundation",
+                    middle_name="Transfer",
+                    last_name="Recipient",
+                    phone="+254733333333",
+                    revision=1,
+                ),
+                Profile(
+                    user_id=unrelated_recipient.id,
+                    first_name="Unrelated",
+                    middle_name=None,
+                    last_name="Recipient",
+                    phone="+254744444444",
                     revision=1,
                 ),
                 IdentitySession(
@@ -2260,6 +2348,12 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
         )
         source_wallet = ensure_personal_wallet(session, identity_id=sender.id)
         recipient_wallet = ensure_personal_wallet(session, identity_id=recipient.id)
+        foundation_recipient_wallet = ensure_personal_wallet(
+            session, identity_id=foundation_recipient.id
+        )
+        sibling_cbo_scope = SqlOrganizationAuthority(session).scope(sibling_cbo.id)
+        assert sibling_cbo_scope is not None
+        foundation_cbo_wallet = ensure_organization_wallet(session, scope=sibling_cbo_scope)
         pin_digest = hmac.new(
             b"p" * 64,
             b"uvse.wallet-pin.v1\0" + sender.id.bytes + b"\0" + b"123456",
@@ -2318,6 +2412,11 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
         sender_id, recipient_id, source_wallet_id = sender.id, recipient.id, source_wallet.id
         recipient_wallet_id = recipient_wallet.id
         recipient_account_number = recipient_wallet.account_number
+        foundation_recipient_id = foundation_recipient.id
+        foundation_recipient_wallet_id = foundation_recipient_wallet.id
+        foundation_cbo_wallet_id = foundation_cbo_wallet.id
+        foundation_cbo_account_number = foundation_cbo_wallet.account_number
+        unrelated_recipient_id = unrelated_recipient.id
 
     headers = {"Authorization": f"Bearer {sender_token}"}
     recipients = setup.client.get("/api/v1/client/finance/recipients", headers=headers)
@@ -2351,6 +2450,20 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     assert lookup_items[0]["username"] == "recipientxmember"
     assert "member-transfer-recipient@example.com" not in lookup_response.text
 
+    foundation_lookup = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "client"},
+        headers=headers,
+        json={
+            "source_wallet_id": str(source_wallet_id),
+            "identifier": "foundation-transfer-recipient@example.com",
+        },
+    )
+    assert foundation_lookup.status_code == 200, foundation_lookup.text
+    assert [item["wallet_id"] for item in foundation_lookup.json()["items"]] == [
+        str(foundation_recipient_wallet_id)
+    ]
+
     for identifier in ("RECIPIENTXMEMBER", recipient_account_number.replace("-", "")):
         by_identifier = setup.client.post(
             "/api/v1/finance/recipients/lookup",
@@ -2375,6 +2488,85 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     )
     assert selected_wallet_quote.status_code == 201, selected_wallet_quote.text
     assert selected_wallet_quote.json()["destination_account_number"] == recipient_account_number
+
+    foundation_member_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_member_id": str(foundation_recipient_id),
+            "amount_minor": "1000",
+        },
+    )
+    assert foundation_member_quote.status_code == 201, foundation_member_quote.text
+    assert foundation_member_quote.json()["destination_wallet_id"] == str(
+        foundation_recipient_wallet_id
+    )
+    foundation_transfer = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": foundation_member_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert foundation_transfer.status_code == 201, foundation_transfer.text
+    assert foundation_transfer.json()["state"] == "posted"
+
+    organization_lookup = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "client"},
+        headers=headers,
+        json={
+            "source_wallet_id": str(source_wallet_id),
+            "identifier": foundation_cbo_account_number,
+        },
+    )
+    assert organization_lookup.status_code == 200, organization_lookup.text
+    assert [item["wallet_id"] for item in organization_lookup.json()["items"]] == [
+        str(foundation_cbo_wallet_id)
+    ]
+    organization_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_wallet_id": str(foundation_cbo_wallet_id),
+            "amount_minor": "500",
+        },
+    )
+    assert organization_quote.status_code == 201, organization_quote.text
+    organization_transfer = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": organization_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert organization_transfer.status_code == 201, organization_transfer.text
+    assert organization_transfer.json()["state"] == "posted"
+
+    unrelated_lookup = setup.client.post(
+        "/api/v1/finance/recipients/lookup",
+        params={"audience": "client"},
+        headers=headers,
+        json={
+            "source_wallet_id": str(source_wallet_id),
+            "identifier": "unrelated-transfer-recipient@example.net",
+        },
+    )
+    assert unrelated_lookup.status_code == 200, unrelated_lookup.text
+    assert unrelated_lookup.json()["items"] == []
+    assert "unrelated-transfer-recipient@example.net" not in unrelated_lookup.text
+    unrelated_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "destination_member_id": str(unrelated_recipient_id),
+            "amount_minor": "1000",
+        },
+    )
+    assert unrelated_quote.status_code == 422, unrelated_quote.text
+    assert unrelated_quote.json()["error"]["code"] == "finance_destination_invalid"
 
     destinations = setup.client.get("/api/v1/client/finance/transfer-destinations", headers=headers)
     assert destinations.status_code == 200, destinations.text
@@ -2430,8 +2622,6 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
         )
         assert denied_lookup.status_code == 403, denied_lookup.text
 
-    from uvse_api.domains.organizations.models import Organization
-
     with Session(pg_engine) as session, session.begin():
         sibling_branch = Organization(
             kind="branch",
@@ -2483,6 +2673,30 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
     )
     assert branch_quote.status_code == 201, branch_quote.text
     assert branch_quote.json()["platform_fee_minor"] == "0"
+    foundation_allocation_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(source_wallet_id),
+            "amount_minor": "1000",
+            "allocations": [
+                {"destination_member_id": str(foundation_recipient_id), "amount_minor": 500},
+                {"destination_wallet_id": branch_destination["wallet_id"], "amount_minor": 500},
+            ],
+        },
+    )
+    assert foundation_allocation_quote.status_code == 201, foundation_allocation_quote.text
+    foundation_allocation_transfer = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "quote_id": foundation_allocation_quote.json()["quote_id"],
+            "wallet_pin": "123456",
+        },
+    )
+    assert foundation_allocation_transfer.status_code == 201, foundation_allocation_transfer.text
+    assert foundation_allocation_transfer.json()["state"] == "posted"
     split_quote = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers={**headers, "Idempotency-Key": token_urlsafe(24)},
@@ -2527,8 +2741,17 @@ def test_member_transfer_quote_and_recipient_directory_are_cbo_scoped(
         assert recipient_wallet is not None
         recipient_balance = session.get(FinanceWalletBalance, recipient_wallet.id)
         branch_balance = session.get(FinanceWalletBalance, UUID(branch_destination["wallet_id"]))
+        foundation_member_balance = session.get(
+            FinanceWalletBalance, foundation_recipient_wallet_id
+        )
+        foundation_cbo_balance = session.get(FinanceWalletBalance, foundation_cbo_wallet_id)
         assert recipient_balance is not None and recipient_balance.posted_minor == 1_000
-        assert branch_balance is not None and branch_balance.posted_minor == 1_500
+        assert branch_balance is not None and branch_balance.posted_minor == 2_000
+        assert (
+            foundation_member_balance is not None
+            and foundation_member_balance.posted_minor == 1_500
+        )
+        assert foundation_cbo_balance is not None and foundation_cbo_balance.posted_minor == 500
         with pytest.raises(DBAPIError):
             with session.begin_nested():
                 session.execute(

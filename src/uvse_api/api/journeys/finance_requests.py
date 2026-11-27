@@ -18,6 +18,7 @@ from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import (
     FinanceTransferAllocationInput,
+    _active_membership_in_foundation,
     _active_policies,
     _authorize_quote_source,
     _selected_member_scope,
@@ -65,6 +66,7 @@ from uvse_api.domains.notifications.inbox.service import NotificationInboxServic
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
     ExecutiveAppointmentSnapshot,
+    MembershipSnapshot,
     OrganizationKind,
     OrganizationScope,
     ScopedRole,
@@ -547,7 +549,7 @@ def _revalidate_quote(
     if source is None:
         raise JourneyError("finance_wallet_unavailable", 409)
     scope = _authorize_quote_source(workflow, actor, source, membership, now)
-    destination_membership = None
+    destination_membership: Membership | MembershipSnapshot | None = None
     if quote.operation == "withdrawal":
         if (
             destination is not None
@@ -562,19 +564,28 @@ def _revalidate_quote(
             raise JourneyError("finance_destination_invalid", 409)
         destination_scope = None
         if destination.identity_id is not None:
-            destination_membership = workflow.session.scalar(
-                select(Membership)
-                .where(
-                    Membership.user_id == destination.identity_id,
-                    Membership.cbo_id == membership.cbo_id,
-                    Membership.state == "active",
-                    Membership.starts_at <= now,
-                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            if source.identity_id == actor.user_id:
+                destination_membership = _active_membership_in_foundation(
+                    workflow,
+                    destination.identity_id,
+                    membership.scope.foundation_id,
+                    now,
+                    lock=True,
                 )
-                .order_by(Membership.id)
-                .limit(1)
-                .with_for_update(read=True)
-            )
+            else:
+                destination_membership = workflow.session.scalar(
+                    select(Membership)
+                    .where(
+                        Membership.user_id == destination.identity_id,
+                        Membership.cbo_id == membership.cbo_id,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    )
+                    .order_by(Membership.id)
+                    .limit(1)
+                    .with_for_update(read=True)
+                )
             recipient = workflow.session.get(Identity, destination.identity_id)
             if (
                 destination_membership is None
@@ -597,13 +608,13 @@ def _revalidate_quote(
                 raise JourneyError("finance_destination_invalid", 409)
     if source.identity_id is not None:
         valid_personal_destination = (
-            destination_membership is not None
-            and destination_membership.cbo_id == membership.cbo_id
+            isinstance(destination_membership, MembershipSnapshot)
+            and destination_membership.scope.foundation_id == membership.scope.foundation_id
         ) or (
             destination_scope is not None
             and destination_scope.foundation_id == membership.scope.foundation_id
-            and destination_scope.organization_id
-            in {*membership.scope.ancestry, membership.cbo_id, membership.group_id}
+            and destination_scope.kind
+            in {OrganizationKind.BRANCH, OrganizationKind.CBO, OrganizationKind.GROUP}
         )
         if source.identity_id != actor.user_id or (
             quote.operation == "internal_transfer" and not valid_personal_destination
@@ -667,18 +678,28 @@ def _revalidate_quote(
             if leg_wallet is None or leg_wallet.state != "active":
                 raise JourneyError("finance_destination_invalid", 409)
             if leg_wallet.identity_id is not None:
-                leg_member = workflow.session.scalar(
-                    select(Membership)
-                    .where(
-                        Membership.user_id == leg_wallet.identity_id,
-                        Membership.cbo_id == membership.cbo_id,
-                        Membership.state == "active",
-                        Membership.starts_at <= now,
-                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                leg_member: Membership | MembershipSnapshot | None
+                if source.identity_id == actor.user_id:
+                    leg_member = _active_membership_in_foundation(
+                        workflow,
+                        leg_wallet.identity_id,
+                        membership.scope.foundation_id,
+                        now,
+                        lock=True,
                     )
-                    .order_by(Membership.id)
-                    .limit(1)
-                )
+                else:
+                    leg_member = workflow.session.scalar(
+                        select(Membership)
+                        .where(
+                            Membership.user_id == leg_wallet.identity_id,
+                            Membership.cbo_id == membership.cbo_id,
+                            Membership.state == "active",
+                            Membership.starts_at <= now,
+                            or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        )
+                        .order_by(Membership.id)
+                        .limit(1)
+                    )
                 recipient = workflow.session.get(Identity, leg_wallet.identity_id)
                 if (
                     leg_wallet.identity_id == actor.user_id
@@ -716,7 +737,10 @@ def _revalidate_quote(
                 ):
                     raise JourneyError("finance_destination_invalid", 409)
                 if source.identity_id is not None:
-                    allowed = leg_scope.organization_id in membership.scope.ancestry
+                    allowed = leg_scope.foundation_id == membership.scope.foundation_id and (
+                        leg_scope.kind
+                        in {OrganizationKind.BRANCH, OrganizationKind.CBO, OrganizationKind.GROUP}
+                    )
                 else:
                     allowed = scope is not None and (
                         scope.organization_id in leg_scope.ancestry
@@ -2159,11 +2183,11 @@ def lookup_finance_recipients(
                                 permitted = (
                                     destination_scope.foundation_id
                                     == member_scope.scope.foundation_id
-                                    and destination_scope.organization_id
+                                    and destination_scope.kind
                                     in {
-                                        *member_scope.scope.ancestry,
-                                        member_scope.cbo_id,
-                                        member_scope.group_id,
+                                        OrganizationKind.BRANCH,
+                                        OrganizationKind.CBO,
+                                        OrganizationKind.GROUP,
                                     }
                                 )
                             elif source_scope is not None:
@@ -2231,14 +2255,26 @@ def lookup_finance_recipients(
                             .order_by(Membership.id)
                         )
                     )
-                    eligible_membership = None
+                    eligible_membership: Membership | MembershipSnapshot | None = None
+                    if (
+                        audience == Audience.CLIENT
+                        and member_scope is not None
+                        and source.identity_id == actor.user_id
+                    ):
+                        eligible_membership = _active_membership_in_foundation(
+                            workflow,
+                            target_id,
+                            member_scope.scope.foundation_id,
+                            now,
+                        )
                     for candidate_membership in memberships:
+                        if eligible_membership is not None:
+                            break
                         if audience == Audience.CLIENT and member_scope is not None:
+                            if source.identity_id == actor.user_id:
+                                continue
                             if candidate_membership.cbo_id != member_scope.cbo_id:
                                 continue
-                            if source.identity_id == actor.user_id:
-                                eligible_membership = candidate_membership
-                                break
                             if source_scope is not None and (
                                 (
                                     source_scope.kind == OrganizationKind.GROUP

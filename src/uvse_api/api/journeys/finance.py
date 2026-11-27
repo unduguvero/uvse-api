@@ -539,6 +539,46 @@ def _selected_member_scope(
     return membership
 
 
+def _active_membership_in_foundation(
+    workflow: CompletionWorkflow,
+    user_id: UUID,
+    foundation_id: UUID,
+    now: datetime,
+    *,
+    lock: bool = False,
+) -> MembershipSnapshot | None:
+    statement = (
+        select(Membership.id)
+        .where(
+            Membership.user_id == user_id,
+            Membership.state == "active",
+            Membership.starts_at <= now,
+            or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+        )
+        .order_by(Membership.id)
+    )
+    if lock:
+        statement = statement.with_for_update(read=True)
+    for membership_id in workflow.session.scalars(statement):
+        candidate = workflow.organizations.membership(membership_id, user_id, now=now, lock=lock)
+        if candidate is None:
+            continue
+        scope = workflow.organizations.scope(candidate.scope.organization_id, lock=lock)
+        if (
+            scope is not None
+            and scope.foundation_id == foundation_id
+            and candidate.cbo_id in scope.ancestry
+        ):
+            return MembershipSnapshot(
+                candidate.id,
+                candidate.user_id,
+                candidate.cbo_id,
+                candidate.group_id,
+                scope,
+            )
+    return None
+
+
 def _authorize_quote_source(
     workflow: CompletionWorkflow,
     actor: AuthenticatedActor,
@@ -625,24 +665,29 @@ def _quote_command(
         raise JourneyError("finance_wallet_unavailable", 404)
     source_scope = _authorize_quote_source(workflow, actor, source, membership, now)
     destination: FinanceWallet | None = None
-    destination_membership = None
+    destination_membership: Membership | MembershipSnapshot | None = None
     source_is_organization_to_member = False
     if body.destination_member_id is not None:
         if body.destination_member_id == actor.user_id:
             raise JourneyError("finance_destination_invalid", 422)
-        destination_membership = session.scalar(
-            select(Membership)
-            .where(
-                Membership.user_id == body.destination_member_id,
-                Membership.cbo_id == membership.cbo_id,
-                Membership.state == "active",
-                Membership.starts_at <= now,
-                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+        if source.identity_id == actor.user_id:
+            destination_membership = _active_membership_in_foundation(
+                workflow, body.destination_member_id, membership.scope.foundation_id, now, lock=True
             )
-            .order_by(Membership.id)
-            .limit(1)
-            .with_for_update(read=True)
-        )
+        else:
+            destination_membership = session.scalar(
+                select(Membership)
+                .where(
+                    Membership.user_id == body.destination_member_id,
+                    Membership.cbo_id == membership.cbo_id,
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                )
+                .order_by(Membership.id)
+                .limit(1)
+                .with_for_update(read=True)
+            )
         recipient = session.get(Identity, body.destination_member_id)
         profile = session.get(Profile, body.destination_member_id)
         if (
@@ -691,19 +736,28 @@ def _quote_command(
         if destination.id == source.id:
             raise JourneyError("finance_destination_invalid", 422)
         if destination.identity_id is not None:
-            destination_membership = session.scalar(
-                select(Membership)
-                .where(
-                    Membership.user_id == destination.identity_id,
-                    Membership.cbo_id == membership.cbo_id,
-                    Membership.state == "active",
-                    Membership.starts_at <= now,
-                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            if source.identity_id == actor.user_id:
+                destination_membership = _active_membership_in_foundation(
+                    workflow,
+                    destination.identity_id,
+                    membership.scope.foundation_id,
+                    now,
+                    lock=True,
                 )
-                .order_by(Membership.id)
-                .limit(1)
-                .with_for_update(read=True)
-            )
+            else:
+                destination_membership = session.scalar(
+                    select(Membership)
+                    .where(
+                        Membership.user_id == destination.identity_id,
+                        Membership.cbo_id == membership.cbo_id,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    )
+                    .order_by(Membership.id)
+                    .limit(1)
+                    .with_for_update(read=True)
+                )
             recipient = session.get(Identity, destination.identity_id)
             if (
                 destination_membership is None
@@ -734,8 +788,13 @@ def _quote_command(
             if destination_scope.foundation_id != membership.scope.foundation_id:
                 raise JourneyError("finance_destination_invalid", 422)
             source_is_personal_to_membership = source.identity_id == actor.user_id and (
-                destination_scope.organization_id in {membership.cbo_id, membership.group_id}
-                or destination_scope.organization_id in membership.scope.ancestry
+                destination_scope.foundation_id == membership.scope.foundation_id
+                and destination_scope.kind
+                in {
+                    OrganizationKind.BRANCH,
+                    OrganizationKind.CBO,
+                    OrganizationKind.GROUP,
+                }
             )
             source_is_group_to_cbo = (
                 source_scope is not None
@@ -764,10 +823,8 @@ def _quote_command(
             ):
                 raise JourneyError("finance_destination_invalid", 422)
     if destination is not None and destination.identity_id is not None:
-        source_is_member_to_member = (
-            source.identity_id == actor.user_id
-            and destination_membership is not None
-            and destination_membership.cbo_id == membership.cbo_id
+        source_is_member_to_member = source.identity_id == actor.user_id and isinstance(
+            destination_membership, MembershipSnapshot
         )
         if not (source_is_member_to_member or source_is_organization_to_member):
             raise JourneyError("finance_destination_invalid", 422)
@@ -935,25 +992,30 @@ def _quote_allocations_command(
     source_scope = _authorize_quote_source(workflow, actor, source, membership, now)
     quote_legs: list[tuple[FinanceWallet, int]] = []
     for item, leg_amount in zip(allocations, amounts, strict=True):
-        destination_membership = None
+        destination_membership: Membership | MembershipSnapshot | None = None
         destination_scope: OrganizationScope | None = None
         if item.destination_member_id is not None:
             member_id = item.destination_member_id
             if member_id == actor.user_id:
                 raise JourneyError("finance_destination_invalid", 422)
-            destination_membership = session.scalar(
-                select(Membership)
-                .where(
-                    Membership.user_id == member_id,
-                    Membership.cbo_id == membership.cbo_id,
-                    Membership.state == "active",
-                    Membership.starts_at <= now,
-                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            if source.identity_id == actor.user_id:
+                destination_membership = _active_membership_in_foundation(
+                    workflow, member_id, membership.scope.foundation_id, now, lock=True
                 )
-                .order_by(Membership.id)
-                .limit(1)
-                .with_for_update(read=True)
-            )
+            else:
+                destination_membership = session.scalar(
+                    select(Membership)
+                    .where(
+                        Membership.user_id == member_id,
+                        Membership.cbo_id == membership.cbo_id,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    )
+                    .order_by(Membership.id)
+                    .limit(1)
+                    .with_for_update(read=True)
+                )
             recipient = session.get(Identity, member_id)
             if (
                 destination_membership is None
@@ -1006,19 +1068,28 @@ def _quote_allocations_command(
             if destination is None or destination.state != "active" or destination.id == source.id:
                 raise JourneyError("finance_destination_invalid", 422)
             if destination.identity_id is not None:
-                destination_membership = session.scalar(
-                    select(Membership)
-                    .where(
-                        Membership.user_id == destination.identity_id,
-                        Membership.cbo_id == membership.cbo_id,
-                        Membership.state == "active",
-                        Membership.starts_at <= now,
-                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                if source.identity_id == actor.user_id:
+                    destination_membership = _active_membership_in_foundation(
+                        workflow,
+                        destination.identity_id,
+                        membership.scope.foundation_id,
+                        now,
+                        lock=True,
                     )
-                    .order_by(Membership.id)
-                    .limit(1)
-                    .with_for_update(read=True)
-                )
+                else:
+                    destination_membership = session.scalar(
+                        select(Membership)
+                        .where(
+                            Membership.user_id == destination.identity_id,
+                            Membership.cbo_id == membership.cbo_id,
+                            Membership.state == "active",
+                            Membership.starts_at <= now,
+                            or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        )
+                        .order_by(Membership.id)
+                        .limit(1)
+                        .with_for_update(read=True)
+                    )
                 recipient = session.get(Identity, destination.identity_id)
                 if (
                     destination_membership is None
@@ -1058,7 +1129,15 @@ def _quote_allocations_command(
                 ):
                     raise JourneyError("finance_destination_invalid", 422)
                 if source.identity_id is not None:
-                    allowed = destination_scope.organization_id in membership.scope.ancestry
+                    allowed = (
+                        destination_scope.foundation_id == membership.scope.foundation_id
+                        and destination_scope.kind
+                        in {
+                            OrganizationKind.BRANCH,
+                            OrganizationKind.CBO,
+                            OrganizationKind.GROUP,
+                        }
+                    )
                 else:
                     allowed = source_scope is not None and (
                         source_scope.organization_id in destination_scope.ancestry
