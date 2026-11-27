@@ -2,9 +2,11 @@
 
 **Date:** 2026-11-27
 
-**Feature branch:** `feat/p0-api-test-architecture-2026-11-27`
+**Feature branch:** `feat/p0-api-test-architecture-2026-11-27` (local only)
 
 **Base:** `origin/develop` at `a7611f01071166708239a778cd6180f6501854eb`
+
+**Fixture implementation commit:** `1a8ee6bce92957457ce27a15db3c0ae7cd5b0bb1`
 
 ## Change
 
@@ -23,7 +25,42 @@ Runs used Python 3.13.18, uv 0.13.6, pytest-xdist, a 12-CPU workstation, and fre
 | Current fixture tree | 17.11 | 4 / load | 1,031 passed, 0 failed, 0 skipped | 254.63s | Not captured | Not captured |
 | Fixture optimization | 16.16 | 4 / load | 1,031 passed, 0 failed, 0 skipped | 252.93s | 253.46s | 392,504 KB |
 
-The current-tree PG17 run includes both fixture tests. Against the 1,029-test baseline, its pytest time is 54.0% lower despite two additional tests. The preceding timed PG17 profile, with one fewer pure-Python guard test, recorded 29.5% lower peak RSS. The current branch still needs one complete PG17 run after the API workflow and local-command changes are complete. These are workstation timings, not GitHub Actions job or billing measurements.
+The four-worker current-tree PG17 run includes both fixture tests. Against the 1,029-test baseline at the same worker count, its pytest time is 54.0% lower despite two additional tests. The preceding timed PG17 profile, with one fewer pure-Python guard test, recorded 29.5% lower peak RSS. These are workstation timings, not GitHub Actions job or billing measurements.
+
+## Tiered verification and final command integration
+
+The API feature branch adds conservative `fast`, `affected`, `integration`,
+`full-regression`, and `release-candidate` modes plus local Make targets. The
+only automatically narrowed runtime selection is the isolated health endpoint
+and its smoke test. Documentation-only changes select fast checks; shared,
+security, IAM, finance, database, migration, worker, and unknown paths select
+full regression. An empty or failed diff also selects full regression. The
+release-candidate mode requires distinct guarded PostgreSQL 16 and 17 URLs and
+runs the full suite on both.
+
+The final API local command and workflow implementation was exercised with
+these bounded complete-suite runs:
+
+| Final regression run | PostgreSQL | Workers / distribution | Result | Pytest time | Wall time | Peak RSS |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| P0 final tree | 17.11 | 2 / load | 1,051 passed, 0 failed, 0 skipped | 479.46s | 480.23s | 437,180 KB |
+| P0 final tree | 16.16 | 2 / load | 1,051 passed, 0 failed, 0 skipped | 485.15s | 485.89s | 426,880 KB |
+
+The PostgreSQL 16 and 17 final runs overlapped in time, so their resource and
+elapsed figures are contended and are not used as an isolated speed comparison.
+They confirm complete test outcomes on both supported versions after the tiered
+selector and workflow changes. The faster four-worker measurements above are
+the clean fixture comparison; local worker defaults remain configurable rather
+than hardcoded.
+
+The final CI has a cheap deterministic stage, a health-only affected stage,
+conditional PostgreSQL compatibility coverage, a PostgreSQL 17 full regression
+stage, and PostgreSQL 16/17 exact-candidate regression. A stable `verify`
+aggregate fails if any selected check is skipped or unsuccessful. Permissions
+remain read-only, pull-request jobs cancel superseded runs, job timeouts are
+bounded, and failure-only JUnit artifacts retain for three days. GitHub Actions
+were pinned to immutable SHAs. No hosted workflow was triggered from this local
+branch; exact-release HOSTAFRICA verification remains a separate gate.
 
 The API’s hosted baseline is separate evidence: [run 45888234354](https://github.com/unduguvero/uvse-api/actions/runs/45888234354) spent 1,336 seconds in the full verify job, including 1,282 seconds in pytest; [run 45869194167](https://github.com/unduguvero/uvse-api/actions/runs/45869194167) spent 2,185 seconds in verify and 2,113 seconds in pytest. No hosted run was triggered for this fixture change.
 

@@ -2,7 +2,7 @@
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from secrets import token_hex
 
@@ -17,6 +17,28 @@ from alembic import command
 ROOT = Path(__file__).resolve().parents[1]
 _WORKER_ID_PATTERN = r"(?:master|gw[0-9]{1,3})"
 _DATABASE_NAME_PATTERN = rf"uvse_foundation_(?:template|test)_{_WORKER_ID_PATTERN}_[0-9a-f]{{16}}"
+_MIGRATION_TEST_FILES = {"test_foundation_migrations.py", "test_refresh_migrations.py"}
+
+
+def _markers_for_test(fixture_names: Sequence[str], path: Path, node_name: str) -> tuple[str, ...]:
+    if "pg_engine" not in fixture_names:
+        return ()
+    markers = ["database"]
+    if path.name in _MIGRATION_TEST_FILES or "migration" in node_name.lower():
+        markers.append("migration")
+    return tuple(markers)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark database requirements by fixture closure so unit tiers cannot skip them silently."""
+    for item in items:
+        fixture_names = getattr(item, "fixturenames", ())
+        if not isinstance(fixture_names, list) or not all(
+            isinstance(name, str) for name in fixture_names
+        ):
+            continue
+        for marker_name in _markers_for_test(fixture_names, Path(item.path), item.name):
+            item.add_marker(getattr(pytest.mark, marker_name))
 
 
 def checked_test_url(raw: str) -> str:
