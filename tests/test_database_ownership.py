@@ -15,6 +15,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
         {
             "uvse_audit_record",
             "uvse_outbox",
+            "uvse_durable_job",
+            "uvse_durable_schedule",
             "uvse_idempotency_record",
             "uvse_identity",
             "uvse_password_credential",
@@ -63,6 +65,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_wallet_balance",
             "uvse_finance_hold",
             "uvse_finance_fee_policy",
+            "uvse_finance_eligibility_policy",
             "uvse_finance_approval_policy",
             "uvse_finance_approval_tier",
             "uvse_finance_quote",

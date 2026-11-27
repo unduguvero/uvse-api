@@ -5,9 +5,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -89,6 +91,89 @@ class FinanceApprovalPolicy(Base):
     )
     published_audit_record_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceEligibilityPolicy(Base):
+    """Immutable Branch-scoped optional finance requirements and grace schedule."""
+
+    __tablename__ = "uvse_finance_eligibility_policy"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["branch_organization_id", "branch_organization_kind"],
+            ["uvse_organization.id", "uvse_organization.kind"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_policy_branch",
+        ),
+        UniqueConstraint(
+            "branch_organization_id",
+            "version",
+            name="uq_finance_eligibility_policy_branch_version",
+        ),
+        CheckConstraint("branch_organization_kind = 'branch'", name="branch_kind"),
+        CheckConstraint("version > 0", name="version"),
+        CheckConstraint("state IN ('draft','published')", name="state"),
+        CheckConstraint("grace_period_seconds >= 0", name="grace_period"),
+        CheckConstraint(
+            "(kyc_required OR activation_fee_required) = (notice_effective_at IS NOT NULL)",
+            name="notice_required",
+        ),
+        CheckConstraint(
+            "(state = 'draft' AND published_at IS NULL AND effective_at IS NULL AND published_audit_record_id IS NULL) OR "
+            "(state = 'published' AND published_at IS NOT NULL AND effective_at IS NOT NULL AND published_audit_record_id IS NOT NULL)",
+            name="publication",
+        ),
+        CheckConstraint(
+            "state = 'draft' OR (effective_at >= published_at AND ("
+            "(kyc_required OR activation_fee_required) AND "
+            "effective_at >= notice_effective_at + make_interval(secs => grace_period_seconds::double precision) "
+            "OR NOT (kyc_required OR activation_fee_required)))",
+            name="effective_schedule",
+        ),
+        Index(
+            "ix_finance_eligibility_policy_effective",
+            "branch_organization_id",
+            "state",
+            "effective_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    branch_organization_id: Mapped[UUID]
+    branch_organization_kind: Mapped[str] = mapped_column(
+        String(16), default="branch", server_default="branch"
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
+    kyc_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    activation_fee_required: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    grace_period_seconds: Mapped[int] = mapped_column(BigInteger)
+    notice_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "uvse_identity.id",
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_policy_creator",
+        )
+    )
+    created_audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "uvse_audit_record.id",
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_policy_created_audit",
+        )
+    )
+    published_audit_record_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_audit_record.id",
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_policy_published_audit",
+        )
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

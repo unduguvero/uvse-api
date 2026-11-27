@@ -36,6 +36,7 @@ from uvse_api.domains.finance.merry_go_round.models import (
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
+    FinanceEligibilityPolicy,
     FinanceFeePolicy,
     FinanceQuote,
     FinanceQuoteAllocation,
@@ -166,6 +167,7 @@ __all__ = [
     "FinanceFeePolicy",
     "FinanceApprovalPolicy",
     "FinanceApprovalTier",
+    "FinanceEligibilityPolicy",
     "FinanceQuote",
     "FinanceQuoteAllocation",
     "FinanceRequest",

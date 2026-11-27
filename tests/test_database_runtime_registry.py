@@ -15,6 +15,7 @@ assert "uvse_finance_request" in Base.metadata.tables
 assert "uvse_organization" in Base.metadata.tables
 assert "uvse_durable_job" in Base.metadata.tables
 assert "uvse_durable_schedule" in Base.metadata.tables
+assert "uvse_finance_eligibility_policy" in Base.metadata.tables
 engine.dispose()
 """
     environment = os.environ.copy()

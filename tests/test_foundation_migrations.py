@@ -100,6 +100,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_wallet_balance",
         "uvse_finance_hold",
         "uvse_finance_fee_policy",
+        "uvse_finance_eligibility_policy",
         "uvse_finance_approval_policy",
         "uvse_finance_approval_tier",
         "uvse_finance_quote",
@@ -185,6 +186,95 @@ def test_foundation_wallet_migration_refuses_to_remove_persisted_owner(pg_engine
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0062_durable_jobs_leases")
+
+
+@pytest.mark.postgres
+def test_eligibility_policy_migration_preserves_published_policy_history(
+    pg_engine: Engine,
+) -> None:
+    foundation_id, branch_id, actor_id, policy_id = (uuid4() for _ in range(4))
+    created_audit_id, published_audit_id = uuid4(), uuid4()
+    created_request_id, published_request_id = uuid4(), uuid4()
+    published_at = datetime.now(UTC)
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'foundation',NULL,NULL,'Eligibility Policy Foundation')"
+            ),
+            {"id": foundation_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'branch',:foundation_id,'foundation','Eligibility Policy Branch')"
+            ),
+            {"id": branch_id, "foundation_id": foundation_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_identity (id,email,status,security_version,created_at) "
+                "VALUES (:id,'eligibility-policy-migration@example.com','pending',1,:now)"
+            ),
+            {"id": actor_id, "now": published_at},
+        )
+        for audit_id, request_id, action in (
+            (created_audit_id, created_request_id, "finance.eligibility_policy.draft.created"),
+            (published_audit_id, published_request_id, "finance.eligibility_policy.published"),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO uvse_audit_record "
+                    "(id,actor_id,actor_type,action,resource_type,resource_id,scope_id,request_id,"
+                    "outcome,details) VALUES (:id,:actor_id,'user',:action,"
+                    "'finance_eligibility_policy',:resource_id,:scope_id,:request_id,'success','{}'::jsonb)"
+                ),
+                {
+                    "id": audit_id,
+                    "actor_id": actor_id,
+                    "action": action,
+                    "resource_id": policy_id,
+                    "scope_id": branch_id,
+                    "request_id": request_id,
+                },
+            )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_eligibility_policy "
+                "(id,branch_organization_id,branch_organization_kind,version,state,kyc_required,"
+                "activation_fee_required,grace_period_seconds,created_by,created_audit_record_id,"
+                "published_audit_record_id,published_at,effective_at) "
+                "VALUES (:id,:branch_id,'branch',1,'published',false,false,0,:actor_id,:created_audit,"
+                ":published_audit,:published_at,:published_at)"
+            ),
+            {
+                "id": policy_id,
+                "branch_id": branch_id,
+                "actor_id": actor_id,
+                "created_audit": created_audit_id,
+                "published_audit": published_audit_id,
+                "published_at": published_at,
+            },
+        )
+
+    with pytest.raises(DBAPIError, match="published finance eligibility policy is immutable"):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_eligibility_policy SET grace_period_seconds=1 "
+                    "WHERE id=:policy_id"
+                ),
+                {"policy_id": policy_id},
+            )
+
+    with pytest.raises(DBAPIError, match="Finance eligibility policy history must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0063_foundation_wallets")
+
+    with pg_engine.connect() as connection:
+        _assert_migration_head(connection)
 
 
 @pytest.mark.postgres
