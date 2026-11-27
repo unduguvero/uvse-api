@@ -45,6 +45,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_audit_record",
         "uvse_outbox",
         "uvse_durable_job",
+        "uvse_durable_schedule",
         "uvse_idempotency_record",
         "uvse_identity",
         "uvse_password_credential",

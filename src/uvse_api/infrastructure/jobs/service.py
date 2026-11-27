@@ -34,6 +34,11 @@ class JobLease:
     subject_id: UUID
     scope_id: UUID | None
     generation: int | None
+    payload_schema_version: int
+    priority: int
+    correlation_id: UUID
+    worker_id: str
+    lease_generation: int
     attempt: int
     expires_at: datetime
 
@@ -61,7 +66,10 @@ def enqueue_job(
     subject_id: UUID,
     scope_id: UUID | None = None,
     generation: int | None = None,
-    available_at: datetime | None = None,
+    payload_schema_version: int = 1,
+    priority: int = 0,
+    correlation_id: UUID | None = None,
+    scheduled_at: datetime | None = None,
 ) -> DurableJob:
     """Enqueue a typed resource reference; arbitrary payloads are not accepted."""
     require_transaction(session)
@@ -70,7 +78,15 @@ def enqueue_job(
     subject_type = identifier(subject_type, limit=80)
     if generation is not None and (type(generation) is not int or generation < 1):
         raise ValueError("Job generation must be a positive integer")
-    scheduled_at = _time(available_at) if available_at is not None else None
+    if type(payload_schema_version) is not int or payload_schema_version != 1:
+        raise ValueError("Unsupported durable job reference schema version")
+    if type(priority) is not int or not 0 <= priority <= 100:
+        raise ValueError("Durable job priority is outside the supported bounds")
+    if correlation_id is not None and not isinstance(correlation_id, UUID):
+        raise ValueError("Job correlation ID must be a UUID")
+    requested_schedule = _time(scheduled_at) if scheduled_at is not None else None
+    job_correlation_id = correlation_id or uuid4()
+    scheduled_time = requested_schedule or _clock(session, None)
 
     inserted_id = session.scalar(
         pg_insert(DurableJob)
@@ -81,7 +97,11 @@ def enqueue_job(
             subject_id=subject_id,
             scope_id=scope_id,
             generation=generation,
-            available_at=scheduled_at or func.clock_timestamp(),
+            payload_schema_version=payload_schema_version,
+            priority=priority,
+            correlation_id=job_correlation_id,
+            scheduled_at=scheduled_time,
+            next_attempt_at=scheduled_time,
         )
         .on_conflict_do_nothing(constraint="uq_uvse_durable_job_stable_key")
         .returning(DurableJob.id)
@@ -103,6 +123,9 @@ def enqueue_job(
         or row.subject_id != subject_id
         or row.scope_id != scope_id
         or row.generation != generation
+        or row.payload_schema_version != payload_schema_version
+        or row.priority != priority
+        or (requested_schedule is not None and row.scheduled_at != requested_schedule)
     ):
         raise JobKeyConflict("Stable job key already identifies a different reference")
     return row
@@ -111,6 +134,7 @@ def enqueue_job(
 def claim_jobs(
     session: Session,
     *,
+    worker_id: str,
     now: datetime | None = None,
     limit: int = 25,
     lease_seconds: int = 60,
@@ -122,6 +146,7 @@ def claim_jobs(
     if not 1 <= limit <= 100 or not 1 <= lease_seconds <= 3600 or not 1 <= max_attempts <= 100:
         raise ValueError("Invalid durable job claim bounds")
     clock = _clock(session, now)
+    worker_id = identifier(worker_id, limit=96)
     if job_type is not None:
         job_type = identifier(job_type, limit=96)
     rows = session.scalars(
@@ -129,11 +154,11 @@ def claim_jobs(
         .where(
             DurableJob.job_type == job_type if job_type is not None else true(),
             or_(
-                and_(DurableJob.status == "pending", DurableJob.available_at <= clock),
+                and_(DurableJob.status == "pending", DurableJob.next_attempt_at <= clock),
                 and_(DurableJob.status == "leased", DurableJob.leased_until <= clock),
             ),
         )
-        .order_by(DurableJob.available_at, DurableJob.id)
+        .order_by(DurableJob.priority.desc(), DurableJob.next_attempt_at, DurableJob.id)
         .limit(limit)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
@@ -144,14 +169,19 @@ def claim_jobs(
         if job.attempts >= max_attempts:
             job.status = "dead_letter"
             job.lease_token = None
+            job.lease_owner = None
             job.leased_until = None
+            job.heartbeat_at = None
             job.last_error_code = "attempts_exhausted"
             continue
         token = uuid4()
         job.status = "leased"
         job.attempts += 1
+        job.lease_generation += 1
         job.lease_token = token
+        job.lease_owner = worker_id
         job.leased_until = expires_at
+        job.heartbeat_at = clock
         leases.append(
             JobLease(
                 job_id=job.id,
@@ -161,6 +191,11 @@ def claim_jobs(
                 subject_id=job.subject_id,
                 scope_id=job.scope_id,
                 generation=job.generation,
+                payload_schema_version=job.payload_schema_version,
+                priority=job.priority,
+                correlation_id=job.correlation_id,
+                worker_id=worker_id,
+                lease_generation=job.lease_generation,
                 attempt=job.attempts,
                 expires_at=expires_at,
             )
@@ -178,6 +213,8 @@ def _locked_lease(
             DurableJob.id == lease.job_id,
             DurableJob.status == "leased",
             DurableJob.lease_token == lease.lease_token,
+            DurableJob.lease_generation == lease.lease_generation,
+            DurableJob.lease_owner == lease.worker_id,
         )
         .with_for_update()
         .execution_options(populate_existing=True)
@@ -188,18 +225,56 @@ def _locked_lease(
     return job, clock
 
 
-def complete_job(session: Session, lease: JobLease, *, now: datetime | None = None) -> bool:
+def complete_job(
+    session: Session,
+    lease: JobLease,
+    *,
+    now: datetime | None = None,
+    result_type: str | None = None,
+    result_id: UUID | None = None,
+) -> bool:
     """Complete under the same caller-owned transaction as the job's domain effect."""
     require_transaction(session)
+    if (result_type is None) != (result_id is None):
+        raise ValueError("A result reference requires both type and ID")
+    if result_type is not None:
+        result_type = identifier(result_type, limit=80)
+    if result_id is not None and not isinstance(result_id, UUID):
+        raise ValueError("Result reference ID must be a UUID")
     locked = _locked_lease(session, lease, now)
     if locked is None:
         return False
     job, clock = locked
     job.status = "completed"
     job.lease_token = None
+    job.lease_owner = None
     job.leased_until = None
+    job.heartbeat_at = None
     job.last_error_code = None
     job.completed_at = clock
+    job.result_type = result_type
+    job.result_id = result_id
+    session.flush()
+    return True
+
+
+def heartbeat_job(
+    session: Session,
+    lease: JobLease,
+    *,
+    now: datetime | None = None,
+    lease_seconds: int = 60,
+) -> bool:
+    """Extend a live owned lease without weakening its fencing generation."""
+    require_transaction(session)
+    if not 1 <= lease_seconds <= 3600:
+        raise ValueError("Invalid durable job heartbeat lease bounds")
+    locked = _locked_lease(session, lease, now)
+    if locked is None:
+        return False
+    job, clock = locked
+    job.heartbeat_at = clock
+    job.leased_until = clock + timedelta(seconds=lease_seconds)
     session.flush()
     return True
 
@@ -236,9 +311,11 @@ def retry_job(
     if job.status == "pending":
         exponent = min(job.attempts - 1, 30)
         delay = min(max_backoff_seconds, backoff_base_seconds * (2**exponent))
-        job.available_at = clock + timedelta(seconds=delay)
+        job.next_attempt_at = clock + timedelta(seconds=delay)
     job.lease_token = None
     job.leased_until = None
+    job.lease_owner = None
+    job.heartbeat_at = None
     job.last_error_code = error_code
     session.flush()
     return True
