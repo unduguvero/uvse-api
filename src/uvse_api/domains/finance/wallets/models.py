@@ -39,7 +39,7 @@ class FinanceWallet(Base):
         ),
         CheckConstraint(
             "(identity_id IS NOT NULL AND organization_id IS NULL AND organization_kind IS NULL AND purpose = 'personal') OR "
-            "(identity_id IS NULL AND organization_id IS NOT NULL AND organization_kind IN ('branch','cbo','group') AND purpose = 'general')",
+            "(identity_id IS NULL AND organization_id IS NOT NULL AND organization_kind IN ('foundation','branch','cbo','group') AND purpose = 'general')",
             name="owner",
         ),
         ForeignKeyConstraint(

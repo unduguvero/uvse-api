@@ -6,12 +6,18 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.script import ScriptDirectory
 from conftest import checked_test_url, migrate, migration_config
 from psycopg import Error
 from sqlalchemy import Connection, Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
 
 from alembic import command
+
+
+def _assert_migration_head(connection: Connection) -> None:
+    head = ScriptDirectory.from_config(migration_config()).get_current_head()
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head
 
 
 @pytest.mark.parametrize(
@@ -140,6 +146,45 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_foundation_wallet_migration_refuses_to_remove_persisted_owner(pg_engine: Engine) -> None:
+    foundation_id, account_id, wallet_id = uuid4(), uuid4(), uuid4()
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'foundation',NULL,NULL,'Migration Test Foundation')"
+            ),
+            {"id": foundation_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_account (id,code,name,account_type,normal_side) "
+                "VALUES (:id,'wallet:migration:foundation','Migration test Foundation wallet',"
+                "'liability','credit')"
+            ),
+            {"id": account_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_wallet "
+                "(id,organization_id,organization_kind,purpose,ledger_account_id,account_number) "
+                "VALUES (:id,:organization_id,'foundation','general',:account_id,'F0ND-0000-0000-0001')"
+            ),
+            {"id": wallet_id, "organization_id": foundation_id, "account_id": account_id},
+        )
+        connection.execute(
+            text("INSERT INTO uvse_finance_wallet_balance (wallet_id) VALUES (:wallet_id)"),
+            {"wallet_id": wallet_id},
+        )
+
+    with pytest.raises(DBAPIError, match="Foundation wallet ownership must be settled"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0062_durable_jobs_leases")
 
 
 @pytest.mark.postgres
@@ -517,9 +562,7 @@ def test_group_transfer_migration_downgrade_preserves_provenance(pg_engine: Engi
             command.downgrade(config, "0053_merry_go_round_notices")
 
     with pg_engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0060_stk_callback_race_recovery"
-        )
+        _assert_migration_head(connection)
         assert (
             connection.scalar(
                 text("SELECT source_group_id FROM uvse_group_placement_request WHERE id = :id"),
@@ -579,9 +622,7 @@ def test_group_transfer_migration_downgrade_preserves_notice_history(pg_engine: 
             command.downgrade(config, "0053_merry_go_round_notices")
 
     with pg_engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0060_stk_callback_race_recovery"
-        )
+        _assert_migration_head(connection)
         assert (
             connection.scalar(
                 text(
@@ -673,9 +714,7 @@ def test_closeout_migration_refuses_to_discard_notification_history(pg_engine: E
             command.downgrade(config, "0054_group_transfer_provenance")
 
     with pg_engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0060_stk_callback_race_recovery"
-        )
+        _assert_migration_head(connection)
         assert (
             connection.scalar(
                 text(
@@ -796,9 +835,7 @@ def test_community_access_notice_migration_refuses_to_discard_notice_history(
             command.downgrade(config, "0056_membership_suspension")
 
     with pg_engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0060_stk_callback_race_recovery"
-        )
+        _assert_migration_head(connection)
         assert (
             connection.scalar(
                 text(

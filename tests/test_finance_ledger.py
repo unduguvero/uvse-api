@@ -73,6 +73,31 @@ def test_branch_wallet_is_distinct_and_idempotent(pg_engine) -> None:
 
 
 @pytest.mark.postgres
+def test_foundation_wallet_is_distinct_and_idempotent(pg_engine) -> None:
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        cbo_scope = _scope(session)
+        foundation = session.get(Organization, cbo_scope.foundation_id)
+        assert foundation is not None
+        foundation_scope = OrganizationScope(
+            organization_id=foundation.id,
+            foundation_id=foundation.id,
+            ancestry=(foundation.id,),
+            kind=OrganizationKind.FOUNDATION,
+            name=foundation.name,
+        )
+        first = ensure_organization_wallet(session, scope=foundation_scope)
+        second = ensure_organization_wallet(session, scope=foundation_scope)
+        cbo = ensure_organization_wallet(session, scope=cbo_scope)
+
+        assert first.id == second.id
+        assert first.organization_id == foundation.id
+        assert first.organization_kind == OrganizationKind.FOUNDATION.value
+        assert first.purpose == "general"
+        assert first.id != cbo.id
+        assert first.ledger_account_id != cbo.ledger_account_id
+
+
+@pytest.mark.postgres
 def test_journal_posting_is_balanced_idempotent_and_keeps_projection_consistent(pg_engine) -> None:
     with Session(pg_engine, expire_on_commit=False) as session, session.begin():
         scope = _scope(session)
