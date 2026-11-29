@@ -16,6 +16,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.models import FinanceCboSubscriptionPolicy
 from uvse_api.domains.finance.policies.service import (
+    MAX_CBO_NOTICE_DELAY_DAYS,
     create_cbo_subscription_policy_draft,
     get_effective_cbo_subscription_policy,
     publish_cbo_subscription_policy,
@@ -48,6 +49,12 @@ class CboSubscriptionPolicyDraftRequest(Contract):
     expected_version: Annotated[StrictInt, Field(ge=0)]
     amount_minor: Annotated[StrictInt, Field(ge=1, le=MAX_MINOR_UNITS)]
     period_months: Annotated[StrictInt, Field(ge=1, le=MAX_PERIOD_MONTHS)]
+    reminder_after_days: Annotated[StrictInt, Field(ge=1, le=MAX_CBO_NOTICE_DELAY_DAYS)] | None = (
+        None
+    )
+    escalation_after_days: (
+        Annotated[StrictInt, Field(ge=1, le=MAX_CBO_NOTICE_DELAY_DAYS)] | None
+    ) = None
     rationale: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
     ]
@@ -68,6 +75,8 @@ class CboSubscriptionPolicyView(Contract):
     currency: Literal["KES"] = "KES"
     amount_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
     period_months: int
+    reminder_after_days: int | None = None
+    escalation_after_days: int | None = None
     rationale: str
     created_at: datetime
     published_at: datetime | None
@@ -208,6 +217,8 @@ def _policy_view(row: FinanceCboSubscriptionPolicy) -> CboSubscriptionPolicyView
         state=cast(Literal["draft", "published"], row.state),
         amount_minor=str(row.amount_minor),
         period_months=row.period_months,
+        reminder_after_days=row.reminder_after_days,
+        escalation_after_days=row.escalation_after_days,
         rationale=row.rationale,
         created_at=row.created_at,
         published_at=row.published_at,
@@ -333,7 +344,7 @@ def create_cbo_subscription_policy_draft_route(
                     key=idempotency_key,
                     payload={
                         "foundation_organization_id": str(foundation_organization_id),
-                        **body.model_dump(mode="json"),
+                        **body.model_dump(mode="json", exclude_none=True),
                     },
                     command=lambda current: StoredResult(
                         201,
@@ -345,6 +356,8 @@ def create_cbo_subscription_policy_draft_route(
                                 expected_version=body.expected_version,
                                 amount_minor=body.amount_minor,
                                 period_months=body.period_months,
+                                reminder_after_days=body.reminder_after_days,
+                                escalation_after_days=body.escalation_after_days,
                                 rationale=body.rationale,
                                 effective_at=body.effective_at,
                                 actor_id=actor.user_id,

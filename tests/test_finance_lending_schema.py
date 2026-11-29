@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import migration_config
+from conftest import migration_config, migration_head
 from sqlalchemy import Engine, func, inspect, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -564,6 +564,7 @@ def test_empty_loan_application_migration_downgrades_and_reupgrades(pg_engine: E
         command.check(config)
 
     with pg_engine.connect() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT version_num FROM alembic_version"
-        ).scalar_one() == ("0086_loan_applications")
+        assert (
+            connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+            == migration_head()
+        )

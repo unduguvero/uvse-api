@@ -300,6 +300,13 @@ class FinanceCboSubscriptionPolicy(Base):
         CheckConstraint("version > 0", name="version"),
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("period_months > 0", name="period_months"),
+        CheckConstraint(
+            "(reminder_after_days IS NULL AND escalation_after_days IS NULL) OR "
+            "(reminder_after_days IS NOT NULL AND escalation_after_days IS NOT NULL AND "
+            "reminder_after_days > 0 AND escalation_after_days > reminder_after_days "
+            "AND escalation_after_days <= 365)",
+            name="notice_schedule",
+        ),
         CheckConstraint("length(btrim(rationale)) BETWEEN 1 AND 500", name="rationale"),
         CheckConstraint("state IN ('draft','published')", name="state"),
         CheckConstraint(
@@ -353,6 +360,8 @@ class FinanceCboSubscriptionPolicy(Base):
     state: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     period_months: Mapped[int] = mapped_column(Integer)
+    reminder_after_days: Mapped[int | None] = mapped_column(Integer)
+    escalation_after_days: Mapped[int | None] = mapped_column(Integer)
     rationale: Mapped[str] = mapped_column(String(500))
     previous_policy_id: Mapped[UUID | None] = mapped_column()
     created_by: Mapped[UUID | None] = mapped_column(

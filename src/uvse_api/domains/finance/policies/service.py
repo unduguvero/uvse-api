@@ -20,6 +20,8 @@ from uvse_api.domains.organizations.contracts import (
 )
 from uvse_api.infrastructure.database.transactions import require_transaction
 
+MAX_CBO_NOTICE_DELAY_DAYS = 365
+
 
 @dataclass(frozen=True, slots=True)
 class FeeBreakdown:
@@ -185,9 +187,17 @@ def create_cbo_subscription_policy_draft(
     effective_at: datetime,
     actor_id: UUID,
     request_id: UUID,
+    reminder_after_days: int | None = None,
+    escalation_after_days: int | None = None,
 ) -> FinanceCboSubscriptionPolicy:
     """Create one audited Foundation override without changing current obligations."""
     require_transaction(session)
+    notice_schedule_unset = reminder_after_days is None and escalation_after_days is None
+    notice_schedule_ordered = (
+        type(reminder_after_days) is int
+        and type(escalation_after_days) is int
+        and 1 <= reminder_after_days < escalation_after_days <= MAX_CBO_NOTICE_DELAY_DAYS
+    )
     if (
         foundation_scope.kind is not OrganizationKind.FOUNDATION
         or type(expected_version) is not int
@@ -196,6 +206,7 @@ def create_cbo_subscription_policy_draft(
         or not 1 <= amount_minor <= MAX_MINOR_UNITS
         or type(period_months) is not int
         or not 1 <= period_months <= 2_147_483_647
+        or not (notice_schedule_unset or notice_schedule_ordered)
         or not isinstance(rationale, str)
         or not rationale.strip()
         or len(rationale.strip()) > 500
@@ -273,6 +284,8 @@ def create_cbo_subscription_policy_draft(
         state="draft",
         amount_minor=amount_minor,
         period_months=period_months,
+        reminder_after_days=reminder_after_days,
+        escalation_after_days=escalation_after_days,
         rationale=rationale.strip(),
         previous_policy_id=previous_policy_id,
         created_by=actor_id,

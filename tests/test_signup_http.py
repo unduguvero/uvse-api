@@ -5593,7 +5593,10 @@ def test_finance_policy_changes_require_platform_grant_and_recent_totp(
     assert revoked_replay.json()["error"]["code"] == "finance_policy_access_denied"
 
 
-def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engine: Engine) -> None:
+@pytest.mark.parametrize("notice_days", [None, (7, 14)])
+def test_foundation_admin_versions_cbo_subscription_policy(
+    setup: Setup, pg_engine: Engine, notice_days: tuple[int, int] | None
+) -> None:
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 
     headers, _ = kyc_reviewer(
@@ -5613,6 +5616,8 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
         "rationale": "Synthetic policy-change rationale for PostgreSQL acceptance.",
         "effective_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
     }
+    if notice_days is not None:
+        draft_body["reminder_after_days"], draft_body["escalation_after_days"] = notice_days
     no_mfa = setup.client.post(
         draft_url,
         headers={**headers, "Idempotency-Key": token_urlsafe(24)},
@@ -5677,6 +5682,20 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
     assert effective["amount_minor"] == "300000"
     assert effective["period_months"] == 4
 
+    assert effective["reminder_after_days"] is None
+    assert effective["escalation_after_days"] is None
+
+    for invalid in [
+        {"reminder_after_days": 7, "escalation_after_days": None},
+        {"reminder_after_days": 14, "escalation_after_days": 7},
+    ]:
+        rejected = setup.client.post(
+            draft_url,
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={**draft_body, **invalid},
+        )
+        assert rejected.status_code == 422, rejected.text
+
     draft_key = token_urlsafe(24)
     draft = setup.client.post(
         draft_url,
@@ -5687,6 +5706,9 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
     draft_row = draft.json()
     assert draft_row["version"] == 1 and draft_row["state"] == "draft"
     assert draft_row["rationale"] == draft_body["rationale"]
+    assert (draft_row["reminder_after_days"], draft_row["escalation_after_days"]) == (
+        notice_days or (None, None)
+    )
     replay = setup.client.post(
         draft_url,
         headers={**headers, "Idempotency-Key": draft_key},
@@ -5737,6 +5759,9 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
             now=datetime.fromisoformat(draft_body["effective_at"]) + timedelta(seconds=1),
         )
         assert effective_after is not None and effective_after.id == policy_row.id
+        assert (effective_after.reminder_after_days, effective_after.escalation_after_days) == (
+            notice_days or (None, None)
+        )
 
     with pytest.raises(DBAPIError, match="CBO subscription policy history is immutable"):
         with pg_engine.begin() as connection:
@@ -5747,6 +5772,17 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
                 ),
                 {"policy_id": draft_row["policy_id"]},
             )
+
+    if notice_days is not None:
+        with pytest.raises(DBAPIError, match="CBO subscription notice policy history is immutable"):
+            with pg_engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE uvse_finance_cbo_subscription_policy "
+                        "SET reminder_after_days = 9 WHERE id = :policy_id"
+                    ),
+                    {"policy_id": draft_row["policy_id"]},
+                )
 
     cbo_headers, _ = kyc_reviewer(
         pg_engine,
@@ -5765,18 +5801,23 @@ def test_foundation_admin_versions_cbo_subscription_policy(setup: Setup, pg_engi
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "finance_cbo_subscription_revision_conflict"
 
-    from conftest import migration_config
+    from conftest import migration_config, migration_head
 
     from alembic import command
 
     with pg_engine.begin() as connection:
         config = migration_config()
         config.attributes["connection"] = connection
-        with pytest.raises(RuntimeError, match="CBO subscription policy history must be retained"):
+        error = (
+            "CBO subscription notice policy history must be retained"
+            if notice_days is not None
+            else "CBO subscription policy history must be retained"
+        )
+        with pytest.raises(RuntimeError, match=error):
             command.downgrade(config, "0077_finance_missing_stmt")
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0078_cbo_sub_policy"
+            migration_head() if notice_days is not None else "0078_cbo_sub_policy"
         )
 
 
