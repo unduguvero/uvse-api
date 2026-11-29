@@ -13239,13 +13239,39 @@ def test_activation_fee_installments_hold_and_allocate_exactly_300_300(
 
     first_key = token_urlsafe(24)
     first_headers = {**headers, "Idempotency-Key": first_key}
-    first_body = {"amount_minor": "25000", "wallet_pin": "123456"}
-    first = setup.client.post(
+    first_body = {
+        "amount_minor": "25000",
+        "wallet_pin": "123456",
+        "review": {"membership_id": str(membership_id), "expected_version": None},
+    }
+    wrong_scope = setup.client.post(
         "/api/v1/client/finance/activation-fee/payments",
-        headers=first_headers,
-        json=first_body,
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            **first_body,
+            "review": {"membership_id": str(setup.group_id), "expected_version": None},
+        },
     )
+    assert wrong_scope.status_code == 409, wrong_scope.text
+    assert wrong_scope.json()["error"]["code"] == "finance_activation_fee_review_stale"
+    other_headers = {**headers, "Idempotency-Key": token_urlsafe(24)}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        opening_reviews = tuple(
+            executor.map(
+                lambda request_headers: setup.client.post(
+                    "/api/v1/client/finance/activation-fee/payments",
+                    headers=request_headers,
+                    json=first_body,
+                ),
+                (first_headers, other_headers),
+            )
+        )
+    first, stale_review = sorted(opening_reviews, key=lambda response: response.status_code)
     assert first.status_code == 201, first.text
+    assert stale_review.status_code == 409, stale_review.text
+    assert stale_review.json()["error"]["code"] == "finance_activation_fee_review_stale"
+    if opening_reviews[1] is first:
+        first_headers = other_headers
     assert first.json()["funded_minor"] == "25000"
     assert first.json()["remaining_minor"] == "35000"
     assert first.json()["satisfied"] is False

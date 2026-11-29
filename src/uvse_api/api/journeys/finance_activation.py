@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, JsonValue, SecretStr, StrictInt, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from uvse_api.domains.finance.activation.service import (
     activation_fee_for_membership,
     activation_fee_window,
     fund_activation_fee_installment,
+    lock_activation_fee_membership,
     total_activation_fee_payments,
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -45,9 +46,15 @@ router = APIRouter(
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 
 
+class ActivationFeePaymentReview(Contract):
+    membership_id: UUID
+    expected_version: Annotated[StrictInt, Field(ge=1)] | None
+
+
 class ActivationFeePaymentRequest(Contract):
     amount_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
     wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
+    review: ActivationFeePaymentReview | None = None
 
     @field_validator("wallet_pin")
     @classmethod
@@ -105,7 +112,7 @@ def _load_status(
     if fee is not None and total_activation_fee_payments(session, fee.id) != funded_minor:
         raise JourneyError("finance_activation_fee_reconciliation_required", 503)
     satisfied = fee is not None and fee.completed_at is not None
-    payment_available = window.payment_available or (funded_minor > 0 and not satisfied)
+    payment_available = not satisfied and (window.payment_available or funded_minor > 0)
     return (
         branch_id,
         ActivationFeeStatusResponse(
@@ -188,6 +195,8 @@ def pay_activation_fee_installment(
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_member_scope(workflow, actor, now, lock=True)
+            lock_activation_fee_membership(session, membership.id)
             branch_id, status, _ = _load_status(session, workflow, actor, now=now, lock=True)
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
@@ -197,7 +206,6 @@ def pay_activation_fee_installment(
                 request_id=workflow.request_id,
             ):
                 return error_response(request, JourneyError("wallet_pin_invalid", 422))
-            membership = _selected_member_scope(workflow, actor, now, lock=True)
             wallet = session.scalar(
                 select(FinanceWallet)
                 .where(FinanceWallet.identity_id == actor.user_id)
@@ -214,6 +222,13 @@ def pay_activation_fee_installment(
                 raise JourneyError("finance_amount_invalid", 422)
 
             def mutate(_current: Session) -> StoredResult:
+                if body.review is not None and (
+                    body.review.membership_id != membership.id
+                    or body.review.expected_version != status.version
+                ):
+                    raise JourneyError("finance_activation_fee_review_stale", 409)
+                if status.satisfied:
+                    raise JourneyError("finance_activation_fee_already_satisfied", 409)
                 if not status.payment_available:
                     raise JourneyError("finance_activation_fee_not_required", 409)
                 try:
@@ -243,13 +258,19 @@ def pay_activation_fee_installment(
                 )
                 return StoredResult(201, response_body.model_dump(mode="json"))
 
+            payload: dict[str, JsonValue] = {
+                "amount_minor": body.amount_minor,
+                "branch_id": str(branch_id),
+            }
+            if body.review is not None:
+                payload["review"] = body.review.model_dump(mode="json")
             try:
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation=f"finance.activation_fee.pay:{membership.id}",
                     key=idempotency_key,
-                    payload={"amount_minor": body.amount_minor, "branch_id": str(branch_id)},
+                    payload=payload,
                     command=mutate,
                 )
             except IdempotencyConflict:
