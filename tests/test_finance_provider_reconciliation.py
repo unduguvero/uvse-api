@@ -350,6 +350,30 @@ def test_statement_import_and_reconciliation_replay_are_idempotent(statement_set
 
 
 @pytest.mark.postgres
+def test_statement_import_rejects_new_rows_under_existing_digest(statement_setup) -> None:
+    engine, _intent_id, _wallet_id = statement_setup
+    first = _record(line_number=1, reference="RCPSTATEMENT001")
+    now = datetime.now(UTC)
+    with Session(engine) as session, session.begin():
+        values = {
+            "provider_key": "mpesa_daraja_stk",
+            "statement_reference": "normalized-statement-frozen",
+            "source_sha256": "e" * 64,
+            "window_start": now - timedelta(days=1),
+            "window_end": now + timedelta(seconds=1),
+            "imported_audit_id": _audit(session, action="finance.provider_statement.import.freeze"),
+        }
+        import_provider_statement(session, **values, records=(first,))
+        with pytest.raises(ValueError, match="finance_provider_statement_content_conflict"):
+            import_provider_statement(
+                session,
+                **values,
+                records=(first, _record(line_number=2, reference="RCPSTATEMENT002")),
+            )
+        assert session.scalar(select(func.count()).select_from(FinanceProviderStatementLine)) == 1
+
+
+@pytest.mark.postgres
 def test_statement_import_atomically_enqueues_one_durable_reconciliation_job(
     statement_setup,
 ) -> None:

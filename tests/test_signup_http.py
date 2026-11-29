@@ -14775,3 +14775,130 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     )
     assert restricted.status_code == 403, restricted.text
     assert restricted.json()["error"]["code"] == "finance_member_restricted"
+
+
+def test_platform_imports_immutable_statement_and_reads_reconciliation(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.api.journeys.finance_provider_statement_worker import (
+        dispatch_provider_statement_reconciliation_jobs,
+    )
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+    from uvse_api.domains.finance.reconciliation.models import FinanceProviderStatementBatch
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.infrastructure.jobs.models import DurableJob
+
+    route = "/api/v1/admin/finance/provider-statements"
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    start = end - timedelta(hours=2)
+    receipt = "SANDBOX-RECEIPT-9835"
+    payload = {
+        "provider_key": "mpesa_daraja_stk",
+        "statement_reference": "SANDBOX-STK-SAMPLE",
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
+        "records": [
+            {
+                "line_number": 1,
+                "record_kind": "deposit",
+                "provider_reference": receipt,
+                "direction": "credit",
+                "amount_minor": "1000",
+                "currency": "KES",
+                "occurred_at": start.isoformat(),
+            }
+        ],
+    }
+    key = token_urlsafe(24)
+    headers = {**setup.admin_headers, "Idempotency-Key": key}
+    denied = setup.client.post(route, headers=headers, json=payload)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "mfa_recent_proof_required"
+    assigned, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    assert setup.client.get(route, headers=assigned).status_code == 403
+
+    with Session(pg_engine) as session, session.begin():
+        identity_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest
+                == hashlib.sha256(setup.admin_token.encode()).hexdigest()
+            )
+        )
+        assert identity_session is not None
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        factor = MfaFactor(
+            user_id=identity_session.user_id,
+            enrollment_session_id=identity_session.id,
+            state="verified",
+            sealed_secret="encrypted-test-secret",
+            created_at=clock - timedelta(days=1),
+            expires_at=clock + timedelta(days=1),
+            verified_at=clock,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=identity_session.id,
+                user_id=identity_session.user_id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=identity_session.security_version,
+                audience="admin",
+                method="totp",
+                verified_at=clock,
+            )
+        )
+
+    invalid = setup.client.post(
+        route,
+        headers=setup.admin_headers,
+        json={**payload, "window_end": (end + timedelta(days=1)).isoformat()},
+    )
+    assert invalid.status_code == 422
+    imported = setup.client.post(route, headers=headers, json=payload)
+    assert imported.status_code == 201, imported.text
+    batch = imported.json()
+    assert batch["job_status"] == "pending"
+    assert batch["line_count"] == 1
+    assert len(batch["source_sha256"]) == 64
+    assert receipt not in imported.text
+    replay = setup.client.post(route, headers=headers, json=payload)
+    assert replay.status_code == 201 and replay.json() == batch
+    same_file = setup.client.post(route, headers=setup.admin_headers, json=payload)
+    assert same_file.status_code == 201 and same_file.json() == batch
+    conflict = setup.client.post(
+        route, headers=setup.admin_headers, json={**payload, "records": []}
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "finance_provider_statement_source_conflict"
+
+    results_route = f"{route}/{batch['batch_id']}/findings"
+    assert setup.client.get(results_route, headers=assigned).status_code == 403
+    assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
+    page = setup.client.get(results_route, headers=setup.admin_headers)
+    assert page.status_code == 200, page.text
+    assert page.json()["batch"]["job_status"] == "completed"
+    assert page.json()["items"][0]["outcome"] == "missing_internal_intent"
+    assert page.json()["items"][0]["receipt_suffix"] == "9835"
+    assert receipt not in page.text
+    assert (
+        setup.client.get(route, headers=setup.admin_headers).json()["items"][0]["batch_id"]
+        == batch["batch_id"]
+    )
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceProviderStatementBatch)) == 1
+        assert session.scalar(select(func.count()).select_from(DurableJob)) == 1
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.action == "finance.provider_statement.imported")
+            )
+            == 1
+        )

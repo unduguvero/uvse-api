@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import InstrumentedAttribute
@@ -396,6 +396,17 @@ def _validate_provider_statement(
             raise ValueError("finance_provider_statement_time_invalid")
 
 
+PROVIDER_STATEMENT_JOB_TYPE = "finance.provider_statement.reconcile"
+
+
+def lock_provider_statement(session: Session, provider_key: str, statement_reference: str) -> None:
+    require_transaction(session)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:source, 0))"),
+        {"source": f"finance:provider-statement:{provider_key}:{statement_reference}"},
+    )
+
+
 def import_provider_statement(
     session: Session,
     *,
@@ -406,6 +417,7 @@ def import_provider_statement(
     window_end: datetime,
     imported_audit_id: UUID,
     records: tuple[NormalizedProviderStatementRecord, ...],
+    candidate_id: UUID | None = None,
 ) -> FinanceProviderStatementBatch:
     """Persist a digest-identified normalized source without storing provider payloads."""
     require_transaction(session)
@@ -417,7 +429,8 @@ def import_provider_statement(
         window_end=window_end,
         records=records,
     )
-    candidate_id = uuid4()
+    lock_provider_statement(session, provider_key, statement_reference)
+    candidate_id = candidate_id or uuid4()
     inserted_id = session.scalar(
         pg_insert(FinanceProviderStatementBatch)
         .values(
@@ -457,28 +470,29 @@ def import_provider_statement(
     ):
         raise ValueError("finance_provider_statement_source_conflict")
 
-    for record in records:
-        session.execute(
-            pg_insert(FinanceProviderStatementLine)
-            .values(
-                id=uuid4(),
-                batch_id=batch.id,
-                source_line_number=record.line_number,
-                record_kind=record.record_kind,
-                provider_reference=record.provider_reference,
-                direction=record.direction,
-                amount_minor=record.amount_minor,
-                currency=record.currency,
-                occurred_at=record.occurred_at,
-                normalized_sha256=_normalized_statement_digest(record),
+    if inserted_id is not None:
+        for record in records:
+            session.execute(
+                pg_insert(FinanceProviderStatementLine)
+                .values(
+                    id=uuid4(),
+                    batch_id=batch.id,
+                    source_line_number=record.line_number,
+                    record_kind=record.record_kind,
+                    provider_reference=record.provider_reference,
+                    direction=record.direction,
+                    amount_minor=record.amount_minor,
+                    currency=record.currency,
+                    occurred_at=record.occurred_at,
+                    normalized_sha256=_normalized_statement_digest(record),
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        FinanceProviderStatementLine.batch_id,
+                        FinanceProviderStatementLine.source_line_number,
+                    ]
+                )
             )
-            .on_conflict_do_nothing(
-                index_elements=[
-                    FinanceProviderStatementLine.batch_id,
-                    FinanceProviderStatementLine.source_line_number,
-                ]
-            )
-        )
     persisted_lines = session.scalars(
         select(FinanceProviderStatementLine)
         .where(FinanceProviderStatementLine.batch_id == batch.id)
@@ -490,7 +504,7 @@ def import_provider_statement(
         raise ValueError("finance_provider_statement_content_conflict")
     enqueue_job(
         session,
-        job_type="finance.provider_statement.reconcile",
+        job_type=PROVIDER_STATEMENT_JOB_TYPE,
         dedupe_key=f"provider-statement:{batch.id}",
         subject_type="provider_statement_batch",
         subject_id=batch.id,

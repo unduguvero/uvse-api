@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 116,
-  "literal_call_site_count": 132,
+  "literal_action_count": 117,
+  "literal_call_site_count": 133,
   "dynamic_call_site_count": 36,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1248,12 +1248,32 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.provider_statement.imported",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
+          "function": "persist",
+          "line": 255,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_provider_statement'",
+          "resource_id": "candidate_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_platform_imports_immutable_statement_and_reads_reconciliation"
+      ],
+      "recipient_channel_policy": "Audit and authorized operator status only for normalized sandbox statement intake."
+    },
+    {
       "action": "finance.provider_statement.reconcile.worker",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statement_worker.py",
           "function": "_execute_statement_reconciliation",
-          "line": 34,
+          "line": 37,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_provider_statement'",
