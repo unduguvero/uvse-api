@@ -146,6 +146,90 @@ this repository currently supplies the Celery bootstrap but no worker task
 deployment contract. This is not a HOSTAFRICA deployment profile or a
 production acceptance claim.
 
+## Finance sandbox with Daraja
+
+Use `compose.finance-sandbox.yaml` as an explicit override of
+`compose.local-prod.yaml` with Docker Compose 2.33.1 or later. It shares the
+same API image and migration job and uses a separate project and PostgreSQL
+volume. PostgreSQL listens on `127.0.0.1:5747` and the API on
+`127.0.0.1:8501` by default. The API uses staging settings. The image binds the platform-provided `PORT`
+when present and defaults to 8000 for this local stack. Only the API
+joins the outbound bridge, and the payment adapter targets Daraja sandbox.
+
+Create a new private env file outside the checkout with a generated
+`UVSE_LOCAL_PROD_DB_PASSWORD` and an `UVSE_LOCAL_PROD_API_TAG` for the
+current commit. Supply these sandbox-specific names through the local secret
+store:
+
+- `UVSE_FINANCE_SANDBOX_CONSUMER_KEY`, `UVSE_FINANCE_SANDBOX_CONSUMER_SECRET`,
+  `UVSE_FINANCE_SANDBOX_STK_SHORTCODE` and `UVSE_FINANCE_SANDBOX_STK_PASSKEY`.
+- `UVSE_FINANCE_SANDBOX_CALLBACK_BASE_URL` for an HTTPS ingress restricted to
+  the sandbox callback routes. Disable request-path logging on the ingress,
+  since callback paths contain credentials. The API access log is disabled
+  for this runtime.
+- Newly generated `UVSE_FINANCE_SANDBOX_PROOF_ENCRYPTION_KEY` (base64url
+  32 bytes), `UVSE_FINANCE_SANDBOX_PROOF_INTEGRITY_KEY` (64 hex characters),
+  and `UVSE_FINANCE_SANDBOX_WALLET_PIN_PEPPERS` (JSON with a private `v1` value).
+  Generate a distinct 32-byte base64url `UVSE_FINANCE_SANDBOX_PRIVATE_ASSET_ENCRYPTION_KEY`
+  to exercise synthetic identity-document flows.
+- For B2C tests only, add `UVSE_FINANCE_SANDBOX_B2C_INITIATOR`,
+  `UVSE_FINANCE_SANDBOX_B2C_SECURITY_CREDENTIAL` and
+  `UVSE_FINANCE_SANDBOX_B2C_SHORTCODE` from the sandbox provider account.
+
+The fixture uses Africa/Nairobi and a KES 5,000 provider cap by default.
+Use synthetic accounts and separate sandbox secrets. Keep the env file
+private and use `config --quiet` to avoid printing credential values.
+
+```bash
+compose=(docker compose --env-file "$FINANCE_SANDBOX_ENV" \
+  -f compose.local-prod.yaml -f compose.finance-sandbox.yaml)
+"${compose[@]}" --profile application --profile migration config --quiet
+"${compose[@]}" --profile application build api
+"${compose[@]}" up --wait postgres redis
+"${compose[@]}" --profile migration run -T --rm --no-deps migrate
+"${compose[@]}" --profile application up --no-build --wait api
+curl --fail http://127.0.0.1:8501/health/ready
+```
+
+To seed the sandbox roles, create a private local directory with mode 0700 and
+set `UVSE_FINANCE_SANDBOX_STATE_DIR` to its absolute path in the sandbox env
+file. With the sandbox databases migrated, run:
+
+```bash
+"${compose[@]}" --profile fixtures build seed
+"${compose[@]}" --profile fixtures run -T --rm --no-deps --user "$(id -u):$(id -g)" seed
+```
+
+The opt-in fixture image has the test client dependencies. It receives database
+and proof settings without provider keys and writes the synthetic login and
+authenticator setup to its private `accounts.json`. It provisions member and
+scoped organization wallets with synthetic funding, and appoints the three
+Group executive offices through the Group Leader's normal Admin session. Keep the same private
+state and keys when reusing the sandbox volume.
+
+To run the database-only Finance jobs, start the opt-in worker after migration:
+
+```bash
+"${compose[@]}" --profile workers up -d --no-build worker
+# Or run one batch and check each handler's exit status:
+"${compose[@]}" --profile workers run -T --rm --no-deps worker \
+  python -m uvse_api.api.journeys.finance_sandbox_worker --once
+```
+
+The worker uses the same image as the API. It runs request expiry,
+contribution and CBO subscription scheduling, due notices, MGR payouts and
+imported statement reconciliation in bounded batches. It has no Daraja
+credentials or provider egress. Stop it with
+`"${compose[@]}" --profile workers stop worker` before shutting down
+PostgreSQL.
+
+Health checks verify the local API, PostgreSQL and Redis. Provider acceptance
+also requires exercising the payment, callback, resulting ledger entries
+and reconciliation. Use the production Compose file alone for the empty
+database rehearsal with providers disabled. When finished, stop the sandbox
+with `"${compose[@]}" --profile application --profile migration --profile fixtures --profile workers down`
+to preserve its dedicated volume.
+
 ## Verification
 
 ```bash

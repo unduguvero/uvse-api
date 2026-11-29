@@ -10,6 +10,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = ROOT / "compose.local-prod.yaml"
+FINANCE_SANDBOX_FILE = ROOT / "compose.finance-sandbox.yaml"
 TEST_ENVIRONMENT = {
     "UVSE_LOCAL_PROD_DB_PASSWORD": "local-compose-test-only",
     "UVSE_LOCAL_PROD_POSTGRES_PORT": "5746",
@@ -17,21 +18,43 @@ TEST_ENVIRONMENT = {
     "UVSE_LOCAL_PROD_API_TAG": "policy-test",
 }
 
+SANDBOX_TEST_ENVIRONMENT = {
+    "UVSE_FINANCE_SANDBOX_CONSUMER_KEY": "fixture-key",
+    "UVSE_FINANCE_SANDBOX_CONSUMER_SECRET": "fixture-secret",
+    "UVSE_FINANCE_SANDBOX_STK_SHORTCODE": "174379",
+    "UVSE_FINANCE_SANDBOX_STK_PASSKEY": "fixture-passkey",
+    "UVSE_FINANCE_SANDBOX_CALLBACK_BASE_URL": "https://callback.example.invalid",
+    "UVSE_FINANCE_SANDBOX_PROOF_ENCRYPTION_KEY": "fixture-proof",
+    "UVSE_FINANCE_SANDBOX_PROOF_INTEGRITY_KEY": "fixture-integrity",
+    "UVSE_FINANCE_SANDBOX_PRIVATE_ASSET_ENCRYPTION_KEY": "",
+    "UVSE_FINANCE_SANDBOX_WALLET_PIN_PEPPERS": '{"v1":"fixture-pepper"}',
+    "UVSE_FINANCE_SANDBOX_POSTGRES_PORT": "5747",
+    "UVSE_FINANCE_SANDBOX_API_PORT": "8501",
+    "UVSE_FINANCE_SANDBOX_MAXIMUM_AMOUNT_MINOR": "500000",
+    "UVSE_FINANCE_SANDBOX_CALENDAR_TIMEZONE": "Africa/Nairobi",
+    "UVSE_FINANCE_SANDBOX_STATE_DIR": "/tmp/uvse-sandbox-state-fixture",
+    "UVSE_FINANCE_SANDBOX_B2C_INITIATOR": "",
+    "UVSE_FINANCE_SANDBOX_B2C_SECURITY_CREDENTIAL": "",
+    "UVSE_FINANCE_SANDBOX_B2C_SHORTCODE": "",
+}
 
-def load_compose_config() -> dict[str, Any]:
+
+def load_compose_config(*, finance_sandbox: bool = False) -> dict[str, Any]:
     environment = os.environ.copy()
     environment.pop("UVSE_COMPOSE_PROJECT_NAME", None)
     environment.update(TEST_ENVIRONMENT)
+    files = ["--file", str(COMPOSE_FILE)]
+    profiles = ["--profile", "application", "--profile", "migration"]
+    if finance_sandbox:
+        files.extend(["--file", str(FINANCE_SANDBOX_FILE)])
+        profiles.extend(["--profile", "fixtures", "--profile", "workers"])
+        environment.update(SANDBOX_TEST_ENVIRONMENT)
     result = subprocess.run(
         [
             "docker",
             "compose",
-            "--file",
-            str(COMPOSE_FILE),
-            "--profile",
-            "application",
-            "--profile",
-            "migration",
+            *files,
+            *profiles,
             "config",
             "--format",
             "json",
@@ -120,6 +143,89 @@ def validate_compose_config(configuration: dict[str, Any]) -> None:
         raise ValueError("local production storage must not reuse protected E2E volumes")
 
 
+def validate_finance_sandbox_config(configuration: dict[str, Any]) -> None:
+    project = "uvse-finance-sandbox"
+    if configuration.get("name") != project:
+        raise ValueError("Finance sandbox must use its own Compose project")
+    services = configuration["services"]
+    if set(services) != {"api", "migrate", "postgres", "redis", "seed", "worker"}:
+        raise ValueError("Unexpected Finance sandbox services")
+    api = services["api"]
+    migrate = services["migrate"]
+    validate_local_api_image(api["image"], migrate["image"])
+    api_environment = api["environment"]
+    migrate_environment = migrate["environment"]
+    if (
+        api_environment.get("ENVIRONMENT") != "staging"
+        or api_environment.get("DARAJA_SANDBOX_ENABLED") != "true"
+        or api_environment.get("DARAJA_STK_ENABLED") != "true"
+        or migrate_environment.get("DARAJA_SANDBOX_ENABLED") != "false"
+        or migrate_environment.get("DARAJA_STK_ENABLED") != "false"
+        or any(
+            key.startswith("DARAJA_")
+            and key not in {"DARAJA_SANDBOX_ENABLED", "DARAJA_STK_ENABLED"}
+            for key in migrate_environment
+        )
+    ):
+        raise ValueError("Daraja must be enabled only on the local staging runtime")
+    if api.get("command") != ["python", "-m", "uvse_api.server"]:
+        raise ValueError("Daraja callback paths must be kept out of access logs")
+
+    sandbox_database = services["postgres"]["environment"].get("POSTGRES_DB")
+    database_url = api_environment.get("DATABASE_URL", "")
+    if (
+        sandbox_database != "uvse_finance_sandbox"
+        or not database_url.endswith("@postgres:5432/uvse_finance_sandbox")
+        or migrate_environment.get("DATABASE_URL") != database_url
+        or api_environment.get("REDIS_URL") != "redis://redis:6379/0"
+        or configuration["volumes"]["postgres_data"].get("name") != f"{project}_postgres_data"
+        or configuration["volumes"]["postgres_data"].get("external")
+    ):
+        raise ValueError("Finance sandbox must use its dedicated local sandbox database and cache")
+    seed = services["seed"]
+    seed_environment = seed["environment"]
+    if (
+        seed.get("profiles") != ["fixtures"]
+        or seed["build"].get("target") != "finance-fixture-tools"
+        or seed_environment.get("UVSE_FINANCE_SANDBOX_SEED") != "1"
+        or seed_environment.get("ENVIRONMENT") != "staging"
+        or seed_environment.get("DATABASE_URL") != database_url
+        or any(key.startswith("DARAJA_") for key in seed_environment)
+        or seed.get("ports")
+    ):
+        raise ValueError(
+            "Finance fixture service must use the opt-in local sandbox without providers"
+        )
+    worker = services["worker"]
+    worker_environment = worker["environment"]
+    if (
+        worker.get("profiles") != ["workers"]
+        or worker.get("image") != api["image"]
+        or worker_environment.get("ENVIRONMENT") != "staging"
+        or worker_environment.get("DATABASE_URL") != database_url
+        or any(key.startswith("DARAJA_") for key in worker_environment)
+        or worker.get("ports")
+    ):
+        raise ValueError("Finance worker must use the opt-in local sandbox without providers")
+    ports = [port for service in services.values() for port in service.get("ports", [])]
+    if {(int(port["published"]), port["target"]) for port in ports} != {
+        (5747, 5432),
+        (8501, 8000),
+    } or any(port.get("host_ip") != "127.0.0.1" for port in ports):
+        raise ValueError("Finance sandbox services must bind only their reviewed loopback ports")
+
+    egress = "daraja_egress"
+    if (
+        set(api["networks"]) != {"localprod", egress}
+        or api["networks"][egress].get("gw_priority") != 1
+        or any(
+            set(services[service]["networks"]) != {"localprod"}
+            for service in ("postgres", "redis", "migrate", "seed", "worker")
+        )
+    ):
+        raise ValueError("Only the sandbox API may use the Daraja egress network")
+
+
 def validate_local_api_image(api_image: Any, migration_image: Any) -> None:
     if (
         not isinstance(api_image, str)
@@ -132,6 +238,7 @@ def validate_local_api_image(api_image: Any, migration_image: Any) -> None:
 def main() -> int:
     try:
         validate_compose_config(load_compose_config())
+        validate_finance_sandbox_config(load_compose_config(finance_sandbox=True))
     except (
         OSError,
         RuntimeError,
@@ -141,7 +248,7 @@ def main() -> int:
     ) as error:
         print(f"FAIL local production Compose policy: {error}", file=sys.stderr)
         return 1
-    print("PASS local production Compose isolation and provider policy")
+    print("PASS local production and Finance sandbox Compose isolation and provider policy")
     return 0
 
 

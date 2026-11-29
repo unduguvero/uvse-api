@@ -1,0 +1,61 @@
+import subprocess
+from threading import Event
+
+import pytest
+
+from uvse_api.api.journeys import finance_sandbox_worker
+from uvse_api.core.config import Settings
+
+
+def test_local_worker_keeps_processing_other_jobs_after_one_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def run(
+        command: tuple[str, ...],
+        *,
+        check: bool,
+        timeout: int,
+        stdin: int,
+    ) -> subprocess.CompletedProcess[str]:
+        assert not check and timeout == 60 and stdin == subprocess.DEVNULL
+        calls.append(command[0])
+        return subprocess.CompletedProcess(command, int(len(calls) == 1))
+
+    monkeypatch.setattr(finance_sandbox_worker.subprocess, "run", run)
+    assert not finance_sandbox_worker.run_batch(Event())
+    assert "uvse-schedule-cbo-subscriptions" in calls
+    assert "uvse-dispatch-merry-go-round-payouts" in calls
+    assert "uvse-reconcile-provider-statements" in calls
+    assert "uvse-dispatch-finance-payouts" not in calls
+    assert "uvse-dispatch-email" not in calls
+
+
+def test_requested_stop_prevents_starting_another_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop = Event()
+    stop.set()
+
+    def run(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("No new command may start once the worker has received a stop")
+
+    monkeypatch.setattr(finance_sandbox_worker.subprocess, "run", run)
+    assert finance_sandbox_worker.run_batch(stop)
+
+
+@pytest.mark.parametrize(
+    ("environment", "database"),
+    (
+        ("production", "uvse_finance_sandbox"),
+        ("staging", "uvse_e2e"),
+        ("staging", "uvse_localprod"),
+    ),
+)
+def test_local_worker_rejects_other_environments_or_data(environment: str, database: str) -> None:
+    settings = Settings.model_validate(
+        {
+            "environment": environment,
+            "database_url": f"postgresql+psycopg://fixture@postgres:5432/{database}",
+        }
+    )
+    assert not finance_sandbox_worker.is_local_sandbox(settings)
