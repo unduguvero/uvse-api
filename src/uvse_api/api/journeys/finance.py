@@ -46,6 +46,7 @@ from uvse_api.domains.organizations.contracts import (
     MembershipSnapshot,
     OrganizationKind,
     OrganizationScope,
+    ScopedRole,
 )
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
@@ -65,7 +66,7 @@ MAX_APPROVAL_TTL_SECONDS = 2_147_483_647
 class FinanceWalletView(Contract):
     wallet_id: UUID
     account_number: str
-    owner_kind: Literal["personal", "branch", "cbo", "group"]
+    owner_kind: Literal["personal", "foundation", "branch", "cbo", "group"]
     organization_id: UUID | None
     organization_name: str | None
     currency: Literal["KES"]
@@ -270,7 +271,7 @@ def _overview(
                         outcome="success",
                         details={"purpose": "personal"},
                     )
-                owner_kind: Literal["personal", "branch", "cbo", "group"] = "personal"
+                owner_kind: Literal["personal", "foundation", "branch", "cbo", "group"] = "personal"
                 wallet_organization_id, organization_name = None, None
             else:
                 target_id = organization_id or selected.organization_id
@@ -278,10 +279,16 @@ def _overview(
                     raise PermissionError("finance_wallet_scope_denied")
                 scope = workflow.organizations.scope(target_id, lock=True)
                 if scope is None or scope.kind not in {
+                    OrganizationKind.FOUNDATION,
                     OrganizationKind.BRANCH,
                     OrganizationKind.CBO,
                     OrganizationKind.GROUP,
                 }:
+                    raise PermissionError("finance_wallet_scope_denied")
+                if scope.kind == OrganizationKind.FOUNDATION and (
+                    selected.role != ScopedRole.FOUNDATION_ADMIN.value
+                    or selected.organization_id != scope.organization_id
+                ):
                     raise PermissionError("finance_wallet_scope_denied")
                 if not workflow.authorizer.authorize(
                     actor,
@@ -314,7 +321,7 @@ def _overview(
                         outcome="success",
                         details={"purpose": "general"},
                     )
-                owner_kind = cast(Literal["branch", "cbo", "group"], scope.kind.value)
+                owner_kind = scope.kind.value
                 wallet_organization_id, organization_name = scope.organization_id, scope.name
 
             balance = session.get(FinanceWalletBalance, wallet.id)

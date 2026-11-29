@@ -6067,6 +6067,65 @@ def test_admin_finance_wallet_selection_stays_within_assigned_cbo(
     )
 
 
+def test_foundation_wallet_requires_its_selected_foundation_admin_scope(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    foundation_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        kind="foundation",
+        organization_id=setup.foundation_id,
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        kind="branch",
+        organization_id=setup.branch_id,
+    )
+    with Session(pg_engine) as session, session.begin():
+        other_foundation = Organization(kind="foundation", name="Other Foundation")
+        session.add(other_foundation)
+        session.flush()
+        other_id = other_foundation.id
+
+    route = "/api/v1/admin/finance"
+    own = setup.client.get(route, headers=foundation_headers)
+    assert own.status_code == 200, own.text
+    wallet = own.json()["wallet"]
+    assert wallet["owner_kind"] == "foundation"
+    assert wallet["organization_id"] == str(setup.foundation_id)
+    assert wallet["available_minor"] == "0"
+    assert own.json()["items"] == []
+
+    same = setup.client.get(
+        route,
+        headers=foundation_headers,
+        params={"organization_id": str(setup.foundation_id)},
+    )
+    assert same.status_code == 200, same.text
+    assert same.json()["wallet"]["wallet_id"] == wallet["wallet_id"]
+
+    for headers, target in (
+        (foundation_headers, other_id),
+        (branch_headers, setup.foundation_id),
+        (setup.admin_headers, setup.foundation_id),
+    ):
+        denied = setup.client.get(route, headers=headers, params={"organization_id": str(target)})
+        assert denied.status_code == 403, denied.text
+        assert wallet["account_number"] not in denied.text
+
+    transfer = setup.client.post(
+        "/api/v1/admin/finance/branch-transfers",
+        headers={**foundation_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "source_wallet_id": wallet["wallet_id"],
+            "amount_minor": "100",
+            "destination_wallet_id": str(uuid4()),
+        },
+    )
+    assert transfer.status_code == 403, transfer.text
+
+
 def test_notification_inbox_isolated_by_identity_and_audience(
     setup: Setup, pg_engine: Engine
 ) -> None:

@@ -728,7 +728,7 @@ def main() -> None:
             if role == "group_leader":
                 group_leader_access = access
             if finance_sandbox and (
-                audience == "client" or scope_kind in {"branch", "cbo", "group"}
+                audience == "client" or scope_kind in {"foundation", "branch", "cbo", "group"}
             ):
                 _checked(
                     client.get(
