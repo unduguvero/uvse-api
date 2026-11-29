@@ -101,6 +101,7 @@ class Membership(Base):
     __tablename__ = "uvse_membership"
     __table_args__ = (
         UniqueConstraint("id", "user_id"),
+        UniqueConstraint("id", "cbo_id", name="uq_membership_id_cbo"),
         ForeignKeyConstraint(
             ["cbo_id", "cbo_kind"],
             ["uvse_organization.id", "uvse_organization.kind"],

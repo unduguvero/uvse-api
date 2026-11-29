@@ -55,6 +55,7 @@ class FinanceWallet(Base):
             name="fk_finance_wallet_ledger_account",
         ),
         UniqueConstraint("ledger_account_id", name="uq_uvse_finance_wallet_account"),
+        UniqueConstraint("id", "identity_id", name="uq_finance_wallet_id_identity"),
         Index("uq_finance_wallet_account_number", "account_number", unique=True),
         Index(
             "uq_finance_wallet_personal_owner",

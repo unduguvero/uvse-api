@@ -12,9 +12,16 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.holds.service import create_hold, release_hold
-from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
 from uvse_api.domains.finance.reconciliation.service import (
+    journal_batch_mismatches,
+    persist_journal_batch_mismatches,
     persist_wallet_balance_mismatches,
     wallet_balance_mismatches,
 )
@@ -462,6 +469,146 @@ def test_journal_is_append_only_and_reconciliation_detects_projection_drift(pg_e
         with pytest.raises(DBAPIError, match="append-only"):
             with pg_engine.begin() as connection:
                 connection.execute(text(statement), parameters)
+
+
+@pytest.mark.postgres
+def test_reconciliation_persists_unbalanced_posted_journal_findings(pg_engine) -> None:
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        scope = _scope(session)
+        wallet = ensure_organization_wallet(session, scope=scope)
+        cash_account = ensure_account(
+            session,
+            code="finance:test:unbalanced-reconciliation-cash",
+            name="Finance test unbalanced reconciliation cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.unbalanced_journal",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            scope_id=scope.organization_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        batch = FinanceJournalBatch(
+            source_type="test.unbalanced_reconciliation",
+            source_id=uuid4(),
+            fingerprint="a" * 64,
+            audit_record_id=audit.id,
+        )
+        session.add(batch)
+        session.flush()
+        session.add(
+            FinanceJournalEntry(
+                journal_batch_id=batch.id,
+                line_number=1,
+                account_id=cash_account,
+                direction="debit",
+                amount_minor=250,
+            )
+        )
+        session.flush()
+
+        mismatches = journal_batch_mismatches(session)
+        assert [
+            (item.journal_batch_id, item.debit_minor, item.credit_minor) for item in mismatches
+        ] == [(batch.id, 250, 0)]
+
+        assert persist_journal_batch_mismatches(session, detected_at=datetime.now(UTC)) == 1
+        assert persist_journal_batch_mismatches(session, detected_at=datetime.now(UTC)) == 0
+        finding = session.scalar(
+            select(FinanceReconciliationFinding).where(
+                FinanceReconciliationFinding.journal_batch_id == batch.id,
+                FinanceReconciliationFinding.finding_type == "journal_batch_unbalanced",
+                FinanceReconciliationFinding.state == "open",
+            )
+        )
+        assert finding is not None
+        assert finding.expected_minor == 250
+        assert finding.observed_minor == 0
+
+
+@pytest.mark.postgres
+def test_journal_imbalance_finding_requires_a_batch_link(pg_engine) -> None:
+    with pytest.raises(DBAPIError, match="finding_target"):
+        with Session(pg_engine) as session, session.begin():
+            session.add(
+                FinanceReconciliationFinding(
+                    finding_type="journal_batch_unbalanced",
+                    expected_minor=250,
+                    observed_minor=0,
+                    state="open",
+                )
+            )
+            session.flush()
+
+
+@pytest.mark.postgres
+def test_concurrent_journal_reconciliation_creates_one_open_finding(pg_engine) -> None:
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        scope = _scope(session)
+        wallet = ensure_organization_wallet(session, scope=scope)
+        account_id = ensure_account(
+            session,
+            code="finance:test:concurrent-unbalanced-cash",
+            name="Finance test concurrent unbalanced cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        batch_id = uuid4()
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.concurrent_unbalanced_journal",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            scope_id=scope.organization_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceJournalBatch(
+                id=batch_id,
+                source_type="test.concurrent_unbalanced_reconciliation",
+                source_id=uuid4(),
+                fingerprint="b" * 64,
+                audit_record_id=audit.id,
+            )
+        )
+        session.flush()
+        session.add(
+            FinanceJournalEntry(
+                journal_batch_id=batch_id,
+                line_number=1,
+                account_id=account_id,
+                direction="debit",
+                amount_minor=125,
+            )
+        )
+
+    barrier = Barrier(2)
+
+    def persist_findings() -> int:
+        with Session(pg_engine) as session, session.begin():
+            barrier.wait(timeout=10)
+            return persist_journal_batch_mismatches(session)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: persist_findings(), range(2)))
+
+    assert sorted(results) == [0, 1]
+    with Session(pg_engine) as session:
+        findings = session.scalars(
+            select(FinanceReconciliationFinding).where(
+                FinanceReconciliationFinding.journal_batch_id == batch_id,
+                FinanceReconciliationFinding.finding_type == "journal_batch_unbalanced",
+                FinanceReconciliationFinding.state == "open",
+            )
+        ).all()
+    assert len(findings) == 1
 
 
 @pytest.mark.postgres

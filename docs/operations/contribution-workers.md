@@ -31,6 +31,18 @@ prevents the run from being reported as successful. The APIs recheck each
 target's current state, membership, assignment and balance before creating a
 notice, so duplicate timer runs do not duplicate reminder or cycle actions.
 
+## Merry-Go-Round payout worker
+
+The API package also provides `uvse-dispatch-merry-go-round-payouts --limit 25`.
+It repairs missing enqueue records for fully funded cycles, claims fenced payout
+jobs, reconciles the cycle ledger and scheduled recipient's own obligation, and
+posts only the isolated cycle pot. Posting, job completion, audit, outbox and
+participant inbox/email notices share a database transaction. An unavailable
+recipient wallet is held for scoped review. The bounded command is not attached
+to a systemd timer in this checkout, and has not been deployed or enabled. Any
+future schedule needs a separately reviewed unit, cadence, host monitoring and
+release approval; this documentation does not enable real-money services.
+
 ## Enable only after deployment approval
 
 The repository only contains installable artifacts. No service or timer has

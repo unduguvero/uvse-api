@@ -118,6 +118,10 @@ _MEMBERSHIP_APPROVAL = frozenset({"memberships.approve"})
 _EXECUTIVE_MANAGEMENT = frozenset({"executives.manage"})
 _GROUP_PLACEMENT_REVIEW = frozenset({"placements.review"})
 _FINANCE_CONTRIBUTIONS = frozenset({"finance.contribution.read", "finance.contribution.manage"})
+_FINANCE_GROW_CATALOGUE = frozenset({"finance.grow.program_catalogue.manage"})
+_FINANCE_ELIGIBILITY = frozenset({"finance.eligibility.manage"})
+_FINANCE_SUBSCRIPTION_POLICY = frozenset({"finance.subscription_policy.manage"})
+_FINANCE_LOAN_PRODUCT_POLICY = frozenset({"finance.loan.product.manage"})
 _ADMIN_OPERATIONS = _SCOPED_READ | _MEMBER_MANAGEMENT | frozenset({"audit.read", "kyc.review"})
 _RECOVERY_REVIEW = frozenset({"factor_recovery.review"})
 
@@ -164,9 +168,13 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _ORGANIZATION_ARCHIVE[ScopedRole.FOUNDATION_ADMIN]
     | _MEMBERSHIP_LIFECYCLE
     | _MEMBERSHIP_APPROVAL
+    | _FINANCE_SUBSCRIPTION_POLICY
+    | _FINANCE_GROW_CATALOGUE
     | _delegation(tuple(ScopedRole)),
     ScopedRole.BRANCH_ADMIN: _ADMIN_OPERATIONS
     | _FINANCE_CONTRIBUTIONS
+    | _FINANCE_ELIGIBILITY
+    | _FINANCE_GROW_CATALOGUE
     | frozenset({"finance.branch.transfer"})
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
@@ -177,6 +185,7 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _delegation((ScopedRole.CBO_ADMIN, ScopedRole.GROUP_LEADER)),
     ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS
     | _FINANCE_CONTRIBUTIONS
+    | _FINANCE_LOAN_PRODUCT_POLICY
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.CBO_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.CBO_ADMIN]

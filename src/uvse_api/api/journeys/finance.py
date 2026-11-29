@@ -59,6 +59,7 @@ router = APIRouter(
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 422, 429, 503)},
 )
 _FINANCE_POLICY_LOCK = 438_170_112
+MAX_APPROVAL_TTL_SECONDS = 2_147_483_647
 
 
 class FinanceWalletView(Contract):
@@ -198,6 +199,7 @@ class FinanceApprovalTierView(Contract):
 class FinanceApprovalPolicyDraftRequest(Contract):
     expected_version: Annotated[StrictInt, Field(ge=1)]
     tiers: Annotated[list[FinanceApprovalTierInput], Field(min_length=1, max_length=32)]
+    approval_ttl_seconds: Annotated[StrictInt, Field(ge=1, le=MAX_APPROVAL_TTL_SECONDS)] = 259_200
 
 
 class FinancePolicyPublishRequest(Contract):
@@ -210,6 +212,7 @@ class FinancePolicyVersionResponse(Contract):
     version: int
     state: Literal["draft", "published"]
     effective_at: datetime | None
+    approval_ttl_seconds: int | None = None
 
 
 class FinancePolicyHistoryItem(Contract):
@@ -220,6 +223,7 @@ class FinancePolicyHistoryItem(Contract):
     effective_at: datetime | None
     threshold_minor: str | None = None
     rate_basis_points: int | None = None
+    approval_ttl_seconds: int | None = None
     tiers: list[FinanceApprovalTierView] = Field(default_factory=list)
 
 
@@ -1482,6 +1486,7 @@ def read_finance_policy_history(request: Request) -> FinancePolicyHistoryRespons
                         version=row.version,
                         state=cast(Literal["draft", "published", "retired"], row.state),
                         effective_at=row.effective_at,
+                        approval_ttl_seconds=row.approval_ttl_seconds,
                         tiers=[
                             FinanceApprovalTierView(
                                 minimum_amount_minor=str(tier.minimum_amount_minor),
@@ -1639,6 +1644,7 @@ def create_finance_approval_policy_draft(
                 id=policy_id,
                 policy_key="finance.organization.source_approval",
                 version=latest.version + 1,
+                approval_ttl_seconds=body.approval_ttl_seconds,
                 state="draft",
                 created_by=actor.user_id,
                 created_audit_record_id=audit.id,
@@ -1660,6 +1666,7 @@ def create_finance_approval_policy_draft(
                 version=row.version,
                 state="draft",
                 effective_at=None,
+                approval_ttl_seconds=row.approval_ttl_seconds,
             )
 
         def create() -> FinancePolicyVersionResponse:
@@ -1764,6 +1771,9 @@ def publish_finance_policy(
                 version=row.version,
                 state="published",
                 effective_at=now,
+                approval_ttl_seconds=(
+                    row.approval_ttl_seconds if isinstance(row, FinanceApprovalPolicy) else None
+                ),
             )
 
         def publish() -> FinancePolicyVersionResponse:

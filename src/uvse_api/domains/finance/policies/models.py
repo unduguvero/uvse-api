@@ -70,6 +70,7 @@ class FinanceApprovalPolicy(Base):
     __table_args__ = (
         UniqueConstraint("policy_key", "version", name="uq_finance_approval_policy_version"),
         CheckConstraint("version > 0", name="version"),
+        CheckConstraint("approval_ttl_seconds > 0", name="approval_ttl"),
         CheckConstraint("state IN ('draft','published','retired')", name="state"),
         CheckConstraint(
             "(state = 'draft' AND published_at IS NULL AND effective_at IS NULL) OR "
@@ -82,6 +83,9 @@ class FinanceApprovalPolicy(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     policy_key: Mapped[str] = mapped_column(String(80))
     version: Mapped[int] = mapped_column(Integer)
+    approval_ttl_seconds: Mapped[int] = mapped_column(
+        Integer, default=259_200, server_default="259200"
+    )
     state: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
     created_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_identity.id", ondelete="RESTRICT")
@@ -112,6 +116,11 @@ class FinanceEligibilityPolicy(Base):
             "branch_organization_id",
             "version",
             name="uq_finance_eligibility_policy_branch_version",
+        ),
+        UniqueConstraint(
+            "id",
+            "branch_organization_id",
+            name="uq_finance_eligibility_policy_id_branch",
         ),
         CheckConstraint("branch_organization_kind = 'branch'", name="branch_kind"),
         CheckConstraint("version > 0", name="version"),
@@ -178,6 +187,186 @@ class FinanceEligibilityPolicy(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceEligibilityMemberSnapshot(Base):
+    """Immutable per-member copy of a published Branch requirement and notice."""
+
+    __tablename__ = "uvse_finance_eligibility_member_snapshot"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["policy_id", "branch_organization_id"],
+            [
+                "uvse_finance_eligibility_policy.id",
+                "uvse_finance_eligibility_policy.branch_organization_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_policy_branch",
+        ),
+        ForeignKeyConstraint(
+            ["branch_organization_id", "branch_organization_kind"],
+            ["uvse_organization.id", "uvse_organization.kind"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_branch",
+        ),
+        ForeignKeyConstraint(
+            ["membership_id", "member_user_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_membership",
+        ),
+        ForeignKeyConstraint(
+            ["membership_id", "cbo_organization_id"],
+            ["uvse_membership.id", "uvse_membership.cbo_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_membership_cbo",
+        ),
+        ForeignKeyConstraint(
+            ["cbo_organization_id", "branch_organization_id"],
+            ["uvse_organization.id", "uvse_organization.parent_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_cbo_branch",
+        ),
+        ForeignKeyConstraint(
+            ["notification_inbox_item_id"],
+            ["uvse_notification_inbox.id"],
+            ondelete="RESTRICT",
+            name="fk_finance_eligibility_member_snapshot_notice",
+        ),
+        UniqueConstraint(
+            "policy_id", "member_user_id", name="uq_finance_eligibility_member_snapshot_member"
+        ),
+        CheckConstraint("branch_organization_kind = 'branch'", name="branch_kind"),
+        CheckConstraint("grace_period_seconds >= 0", name="grace_period"),
+        CheckConstraint(
+            "(kyc_required OR activation_fee_required) = (notice_effective_at IS NOT NULL)",
+            name="notice_schedule",
+        ),
+        CheckConstraint(
+            "(kyc_required OR activation_fee_required) = (notification_inbox_item_id IS NOT NULL)",
+            name="notice_evidence",
+        ),
+        CheckConstraint(
+            "(notification_inbox_item_id IS NULL) = (notified_at IS NULL)",
+            name="notified_time",
+        ),
+        Index(
+            "ix_finance_eligibility_member_snapshot_branch_member_effective",
+            "branch_organization_id",
+            "member_user_id",
+            "effective_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    policy_id: Mapped[UUID]
+    branch_organization_id: Mapped[UUID]
+    branch_organization_kind: Mapped[str] = mapped_column(
+        String(16), default="branch", server_default="branch"
+    )
+    membership_id: Mapped[UUID]
+    member_user_id: Mapped[UUID]
+    cbo_organization_id: Mapped[UUID]
+    kyc_required: Mapped[bool]
+    activation_fee_required: Mapped[bool]
+    grace_period_seconds: Mapped[int] = mapped_column(BigInteger)
+    notice_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notification_inbox_item_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FinanceCboSubscriptionPolicy(Base):
+    """Versioned default or Foundation override for recurring CBO subscriptions."""
+
+    __tablename__ = "uvse_finance_cbo_subscription_policy"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["foundation_organization_id", "foundation_organization_kind"],
+            ["uvse_organization.id", "uvse_organization.kind"],
+            ondelete="RESTRICT",
+            name="fk_finance_cbo_subscription_policy_foundation",
+        ),
+        ForeignKeyConstraint(
+            ["previous_policy_id"],
+            ["uvse_finance_cbo_subscription_policy.id"],
+            ondelete="RESTRICT",
+            name="fk_finance_cbo_subscription_policy_previous",
+        ),
+        UniqueConstraint(
+            "id", "foundation_organization_id", name="uq_finance_cbo_sub_policy_id_scope"
+        ),
+        CheckConstraint("version > 0", name="version"),
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("period_months > 0", name="period_months"),
+        CheckConstraint("length(btrim(rationale)) BETWEEN 1 AND 500", name="rationale"),
+        CheckConstraint("state IN ('draft','published')", name="state"),
+        CheckConstraint(
+            "(foundation_organization_id IS NULL AND foundation_organization_kind IS NULL) OR "
+            "(foundation_organization_id IS NOT NULL AND foundation_organization_kind = 'foundation')",
+            name="foundation_scope",
+        ),
+        CheckConstraint(
+            "(foundation_organization_id IS NULL AND created_by IS NULL "
+            "AND created_audit_record_id IS NULL AND version = 1 AND previous_policy_id IS NULL) OR "
+            "(foundation_organization_id IS NOT NULL AND created_by IS NOT NULL "
+            "AND created_audit_record_id IS NOT NULL AND previous_policy_id IS NOT NULL)",
+            name="policy_provenance",
+        ),
+        CheckConstraint(
+            "(state = 'draft' AND published_at IS NULL AND published_audit_record_id IS NULL) OR "
+            "(state = 'published' AND published_at IS NOT NULL "
+            "AND effective_at >= published_at)",
+            name="publication",
+        ),
+        CheckConstraint(
+            "foundation_organization_id IS NULL OR state = 'draft' "
+            "OR published_audit_record_id IS NOT NULL",
+            name="published_audit",
+        ),
+        Index(
+            "uq_finance_cbo_sub_policy_global_version",
+            "version",
+            unique=True,
+            postgresql_where="foundation_organization_id IS NULL",
+        ),
+        Index(
+            "uq_finance_cbo_sub_policy_foundation_version",
+            "foundation_organization_id",
+            "version",
+            unique=True,
+            postgresql_where="foundation_organization_id IS NOT NULL",
+        ),
+        Index(
+            "ix_finance_cbo_sub_policy_effective",
+            "foundation_organization_id",
+            "state",
+            "effective_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    foundation_organization_id: Mapped[UUID | None] = mapped_column()
+    foundation_organization_kind: Mapped[str | None] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    period_months: Mapped[int] = mapped_column(Integer)
+    rationale: Mapped[str] = mapped_column(String(500))
+    previous_policy_id: Mapped[UUID | None] = mapped_column()
+    created_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    created_audit_record_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    published_audit_record_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class FinanceApprovalTier(Base):

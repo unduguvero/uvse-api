@@ -11,8 +11,15 @@ from conftest import checked_test_url, migrate, migration_config
 from psycopg import Error
 from sqlalchemy import Connection, Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from alembic import command
+from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.reconciliation.models import (
+    FinanceProviderStatementBatch,
+    FinanceReconciliationFinding,
+)
 
 
 def _assert_migration_head(connection: Connection) -> None:
@@ -101,6 +108,21 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_hold",
         "uvse_finance_fee_policy",
         "uvse_finance_eligibility_policy",
+        "uvse_finance_cbo_subscription_policy",
+        "uvse_finance_cbo_subscription",
+        "uvse_finance_cbo_subscription_obligation",
+        "uvse_finance_grow_program",
+        "uvse_finance_grow_program_enrollment",
+        "uvse_finance_grow_program_proposal",
+        "uvse_finance_grow_program_terms_acceptance",
+        "uvse_finance_grow_program_version",
+        "uvse_finance_share_capital_purchase",
+        "uvse_finance_loan_product_policy",
+        "uvse_finance_loan_application",
+        "uvse_finance_loan",
+        "uvse_finance_eligibility_member_snapshot",
+        "uvse_finance_activation_fee",
+        "uvse_finance_activation_fee_payment",
         "uvse_finance_approval_policy",
         "uvse_finance_approval_tier",
         "uvse_finance_quote",
@@ -131,6 +153,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_contribution_payment_command",
         "uvse_finance_contribution_payout",
         "uvse_finance_contribution_refund",
+        "uvse_finance_merry_go_round_obligation_allocation",
         "uvse_finance_merry_go_round_recipient",
         "uvse_finance_merry_go_round_round",
         "uvse_verified_person",
@@ -138,6 +161,14 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_identity_link_request",
         "uvse_identity_person_event",
         "uvse_finance_reconciliation_finding",
+        "uvse_finance_provider_statement_batch",
+        "uvse_finance_provider_statement_line",
+        "uvse_finance_provider_statement_reference",
+        "uvse_finance_provider_statement_run",
+        "uvse_finance_provider_statement_result",
+        "uvse_finance_savings_account",
+        "uvse_finance_goal_withdrawal_quota",
+        "uvse_finance_goal_withdrawal",
         "uvse_factor_recovery_case",
         "uvse_factor_recovery_evidence",
         "uvse_factor_recovery_review",
@@ -147,6 +178,23 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         config = migration_config()
         config.attributes["connection"] = connection
         command.check(config)
+
+
+@pytest.mark.postgres
+def test_empty_grow_catalogue_migration_downgrades_and_reupgrades(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0079_finance_cbo_subscriptions")
+        assert not inspect(connection).has_table("uvse_finance_grow_program")
+        assert not inspect(connection).has_table("uvse_finance_grow_program_enrollment")
+        assert not inspect(connection).has_table("uvse_finance_grow_program_proposal")
+        assert not inspect(connection).has_table("uvse_finance_grow_program_terms_acceptance")
+        assert not inspect(connection).has_table("uvse_finance_grow_program_version")
+        assert not inspect(connection).has_table("uvse_finance_share_capital_purchase")
+        command.upgrade(config, "head")
+        command.check(config)
+        _assert_migration_head(connection)
 
 
 @pytest.mark.postgres
@@ -272,6 +320,151 @@ def test_eligibility_policy_migration_preserves_published_policy_history(
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0063_foundation_wallets")
+
+    with pg_engine.connect() as connection:
+        _assert_migration_head(connection)
+
+
+@pytest.mark.postgres
+def test_finance_eligibility_member_snapshot_is_immutable_and_blocks_downgrade(
+    pg_engine: Engine,
+) -> None:
+    foundation_id, branch_id, cbo_id, actor_id, member_id, membership_id, policy_id, snapshot_id = (
+        uuid4() for _ in range(8)
+    )
+    created_audit_id, published_audit_id = uuid4(), uuid4()
+    created_request_id, published_request_id = uuid4(), uuid4()
+    published_at = datetime.now(UTC)
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'foundation',NULL,NULL,'Eligibility Snapshot Foundation')"
+            ),
+            {"id": foundation_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'branch',:parent_id,'foundation','Eligibility Snapshot Branch')"
+            ),
+            {"id": branch_id, "parent_id": foundation_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_organization (id,kind,parent_id,parent_kind,name) "
+                "VALUES (:id,'cbo',:parent_id,'branch','Eligibility Snapshot CBO')"
+            ),
+            {"id": cbo_id, "parent_id": branch_id},
+        )
+        for identity_id, email, status in (
+            (actor_id, "eligibility-snapshot-admin@example.com", "pending"),
+            (member_id, "eligibility-snapshot-member@example.com", "active"),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO uvse_identity "
+                    "(id,email,status,security_version,activated_at,created_at) "
+                    "VALUES (:id,:email,:status,1,:activated_at,:now)"
+                ),
+                {
+                    "id": identity_id,
+                    "email": email,
+                    "status": status,
+                    "activated_at": published_at if status == "active" else None,
+                    "now": published_at,
+                },
+            )
+        for audit_id, request_id, action in (
+            (created_audit_id, created_request_id, "finance.eligibility_policy.draft.created"),
+            (published_audit_id, published_request_id, "finance.eligibility_policy.published"),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO uvse_audit_record "
+                    "(id,actor_id,actor_type,action,resource_type,resource_id,scope_id,request_id,"
+                    "outcome,details) VALUES (:id,:actor_id,'user',:action,"
+                    "'finance_eligibility_policy',:resource_id,:scope_id,:request_id,'success','{}'::jsonb)"
+                ),
+                {
+                    "id": audit_id,
+                    "actor_id": actor_id,
+                    "action": action,
+                    "resource_id": policy_id,
+                    "scope_id": branch_id,
+                    "request_id": request_id,
+                },
+            )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_eligibility_policy "
+                "(id,branch_organization_id,branch_organization_kind,version,state,kyc_required,"
+                "activation_fee_required,grace_period_seconds,created_by,created_audit_record_id,"
+                "published_audit_record_id,published_at,effective_at) "
+                "VALUES (:id,:branch_id,'branch',1,'published',false,false,0,:actor_id,:created_audit,"
+                ":published_audit,:published_at,:published_at)"
+            ),
+            {
+                "id": policy_id,
+                "branch_id": branch_id,
+                "actor_id": actor_id,
+                "created_audit": created_audit_id,
+                "published_audit": published_audit_id,
+                "published_at": published_at,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_membership "
+                "(id,user_id,cbo_id,cbo_kind,group_id,group_parent_id,state,starts_at) "
+                "VALUES (:id,:user_id,:cbo_id,'cbo',NULL,NULL,'active',:starts_at)"
+            ),
+            {
+                "id": membership_id,
+                "user_id": member_id,
+                "cbo_id": cbo_id,
+                "starts_at": published_at,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO uvse_finance_eligibility_member_snapshot "
+                "(id,policy_id,branch_organization_id,branch_organization_kind,membership_id,"
+                "member_user_id,cbo_organization_id,kyc_required,activation_fee_required,"
+                "grace_period_seconds,effective_at) "
+                "VALUES (:id,:policy_id,:branch_id,'branch',:membership_id,:member_id,:cbo_id,"
+                "false,false,0,:effective_at)"
+            ),
+            {
+                "id": snapshot_id,
+                "policy_id": policy_id,
+                "branch_id": branch_id,
+                "membership_id": membership_id,
+                "member_id": member_id,
+                "cbo_id": cbo_id,
+                "effective_at": published_at,
+            },
+        )
+
+    with pytest.raises(
+        DBAPIError, match="Finance eligibility member requirement snapshots are immutable"
+    ):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_eligibility_member_snapshot "
+                    "SET grace_period_seconds=1 WHERE id=:snapshot_id"
+                ),
+                {"snapshot_id": snapshot_id},
+            )
+
+    with pytest.raises(
+        DBAPIError, match="Finance eligibility member requirement snapshots must be retained"
+    ):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0065_approval_policy_ttl")
 
     with pg_engine.connect() as connection:
         _assert_migration_head(connection)
@@ -1252,3 +1445,105 @@ def test_outbox_rejects_missing_audit_and_invalid_lifecycle(pg_engine: Engine) -
                 )
         assert isinstance(failure.value.orig, Error)
         assert failure.value.orig.sqlstate == sqlstate
+
+
+@pytest.mark.postgres
+def test_journal_reconciliation_migration_refuses_to_discard_findings(
+    pg_engine: Engine,
+) -> None:
+    batch_id = uuid4()
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.reconciliation_finding",
+            resource_type="finance_journal_batch",
+            resource_id=batch_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceJournalBatch(
+                id=batch_id,
+                source_type="test.reconciliation_finding_migration",
+                source_id=uuid4(),
+                fingerprint="c" * 64,
+                audit_record_id=audit.id,
+            )
+        )
+        session.flush()
+        session.add(
+            FinanceReconciliationFinding(
+                journal_batch_id=batch_id,
+                finding_type="journal_batch_unbalanced",
+                expected_minor=250,
+                observed_minor=0,
+                state="open",
+            )
+        )
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="Journal reconciliation finding history"):
+            command.downgrade(config, "0074_goal_withdrawal_notice")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0075_finance_journal_recon"
+        )
+        assert "journal_batch_id" in {
+            column["name"]
+            for column in inspect(connection).get_columns("uvse_finance_reconciliation_finding")
+        }
+
+
+@pytest.mark.postgres
+def test_provider_statement_migration_refuses_to_discard_imported_evidence(
+    pg_engine: Engine,
+) -> None:
+    with Session(pg_engine, expire_on_commit=False) as session, session.begin():
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.provider_statement_migration",
+            resource_type="finance_provider_statement",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceProviderStatementBatch(
+                provider_key="mpesa_daraja_stk",
+                statement_reference="migration-retention-test",
+                source_sha256="a" * 64,
+                window_start=datetime(2026, 11, 27, tzinfo=UTC),
+                window_end=datetime(2026, 11, 28, tzinfo=UTC),
+                imported_audit_id=audit.id,
+            )
+        )
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="Provider statement reconciliation evidence"):
+            command.downgrade(config, "0075_finance_journal_recon")
+
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0076_provider_statement_recon"
+        )
+        assert "uvse_finance_provider_statement_line" in inspect(connection).get_table_names()
+
+
+@pytest.mark.postgres
+def test_empty_provider_statement_migration_downgrades_and_reupgrades(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0075_finance_journal_recon")
+        assert "uvse_finance_provider_statement_line" not in inspect(connection).get_table_names()
+        command.upgrade(config, "head")
+        command.check(config)
+    with pg_engine.connect() as connection:
+        _assert_migration_head(connection)
+        assert "uvse_finance_provider_statement_line" in inspect(connection).get_table_names()

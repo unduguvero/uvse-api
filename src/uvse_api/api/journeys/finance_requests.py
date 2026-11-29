@@ -23,9 +23,10 @@ from uvse_api.api.journeys.finance import (
     _authorize_quote_source,
     _selected_member_scope,
 )
+from uvse_api.api.journeys.finance_restrictions import selected_member_eligibility
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.core.config import get_settings
-from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
 from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionPayment,
@@ -36,7 +37,11 @@ from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import consume_hold, create_hold, release_hold
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.policies.models import FinanceQuote, FinanceQuoteAllocation
+from uvse_api.domains.finance.policies.models import (
+    FinanceApprovalPolicy,
+    FinanceQuote,
+    FinanceQuoteAllocation,
+)
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinancePayoutIntent,
@@ -85,7 +90,6 @@ router = APIRouter(
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
 )
 RequestKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
-FINANCE_REQUEST_TTL = timedelta(hours=24)
 FINANCE_STATUS_QUERY_MINIMUM_AGE = timedelta(minutes=2)
 
 
@@ -880,6 +884,9 @@ def create_finance_request(
             if quote is None or quote.operation not in {"internal_transfer", "withdrawal"}:
                 raise JourneyError("finance_quote_unavailable", 404)
             source, destination, scope, appointment = _revalidate_quote(workflow, actor, quote, now)
+            approval_policy = session.get(FinanceApprovalPolicy, quote.approval_policy_id)
+            if approval_policy is None or approval_policy.version != quote.approval_policy_version:
+                raise JourneyError("finance_policy_unavailable", 503)
             contribution_obligation: ContributionObligation | None = None
             contribution_remaining_minor: int | None = None
             if body.contribution_obligation_id is not None:
@@ -984,6 +991,33 @@ def create_finance_request(
                         raise JourneyError(
                             "finance_contribution_member_amount_exceeds_remaining", 409
                         )
+            if source.identity_id == actor.user_id:
+                eligibility = selected_member_eligibility(
+                    workflow, actor, now=now, lock=True
+                ).status
+                if eligibility.restricted:
+                    commitment_audit = (
+                        get_audit_reference(session, contribution_obligation.created_audit_id)
+                        if contribution_obligation is not None
+                        else None
+                    )
+                    existing_commitment = (
+                        contribution_obligation is not None
+                        and commitment_audit is not None
+                        and commitment_audit.action == "finance.contribution.obligation.created"
+                        and commitment_audit.resource_type == "finance_contribution_obligation"
+                        and commitment_audit.resource_id == contribution_obligation.id
+                        and commitment_audit.scope_id == contribution_obligation.organization_id
+                        and commitment_audit.outcome == "success"
+                        and eligibility.effective_at is not None
+                        and commitment_audit.occurred_at < eligibility.effective_at
+                    )
+                    if not existing_commitment:
+                        raise JourneyError(
+                            "finance_member_restricted",
+                            403,
+                            blockers=list(eligibility.pending_requirements),
+                        )
             if quote.operation == "internal_transfer":
                 if (
                     destination is None
@@ -1065,7 +1099,7 @@ def create_finance_request(
                 if body.justification and body.justification.strip()
                 else None,
                 state=initial_state,
-                expires_at=now + FINANCE_REQUEST_TTL,
+                expires_at=now + timedelta(seconds=approval_policy.approval_ttl_seconds),
                 created_audit_id=audit.id,
                 created_at=now,
                 settled_at=None,
@@ -1862,7 +1896,7 @@ def create_branch_finance_transfer(
                 if body.justification and body.justification.strip()
                 else None,
                 state="pending_approval",
-                expires_at=now + FINANCE_REQUEST_TTL,
+                expires_at=now + timedelta(seconds=approval_policy.approval_ttl_seconds),
                 created_audit_id=audit.id,
                 created_at=now,
                 revision=1,

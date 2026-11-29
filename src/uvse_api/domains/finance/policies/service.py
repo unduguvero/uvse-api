@@ -9,7 +9,10 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.policies.models import FinanceEligibilityPolicy
+from uvse_api.domains.finance.policies.models import (
+    FinanceCboSubscriptionPolicy,
+    FinanceEligibilityPolicy,
+)
 from uvse_api.domains.organizations.contracts import (
     OrganizationAuthority,
     OrganizationKind,
@@ -168,6 +171,199 @@ def publish_eligibility_policy(
     row.published_audit_record_id = audit.id
     session.flush()
     return row
+
+
+def create_cbo_subscription_policy_draft(
+    session: Session,
+    *,
+    authority: OrganizationAuthority,
+    foundation_scope: OrganizationScope,
+    expected_version: int,
+    amount_minor: int,
+    period_months: int,
+    rationale: str,
+    effective_at: datetime,
+    actor_id: UUID,
+    request_id: UUID,
+) -> FinanceCboSubscriptionPolicy:
+    """Create one audited Foundation override without changing current obligations."""
+    require_transaction(session)
+    if (
+        foundation_scope.kind is not OrganizationKind.FOUNDATION
+        or type(expected_version) is not int
+        or expected_version < 0
+        or type(amount_minor) is not int
+        or not 1 <= amount_minor <= MAX_MINOR_UNITS
+        or type(period_months) is not int
+        or not 1 <= period_months <= 2_147_483_647
+        or not isinstance(rationale, str)
+        or not rationale.strip()
+        or len(rationale.strip()) > 500
+    ):
+        raise ValueError("finance_cbo_subscription_policy_invalid")
+    _require_aware(effective_at)
+    current_scope = authority.scope(foundation_scope.organization_id, lock=True)
+    if (
+        current_scope is None
+        or current_scope.kind is not OrganizationKind.FOUNDATION
+        or current_scope != foundation_scope
+    ):
+        raise ValueError("finance_cbo_subscription_scope_changed")
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, :seed))"),
+        {
+            "key": f"finance:cbo-subscription-policy:{foundation_scope.organization_id}",
+            "seed": 0,
+        },
+    )
+    now = session.scalar(select(func.clock_timestamp()))
+    if now is None:
+        raise ValueError("finance_clock_unavailable")
+    if effective_at < now:
+        raise ValueError("finance_cbo_subscription_effective_not_future")
+
+    latest = session.scalar(
+        select(FinanceCboSubscriptionPolicy)
+        .where(
+            FinanceCboSubscriptionPolicy.foundation_organization_id
+            == foundation_scope.organization_id
+        )
+        .order_by(FinanceCboSubscriptionPolicy.version.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    latest_version = latest.version if latest is not None else 0
+    if expected_version != latest_version:
+        raise ValueError("finance_cbo_subscription_revision_conflict")
+    previous_policy_id = (
+        latest.id
+        if latest is not None
+        else session.scalar(
+            select(FinanceCboSubscriptionPolicy.id).where(
+                FinanceCboSubscriptionPolicy.foundation_organization_id.is_(None),
+                FinanceCboSubscriptionPolicy.version == 1,
+                FinanceCboSubscriptionPolicy.state == "published",
+            )
+        )
+    )
+    if previous_policy_id is None:
+        raise ValueError("finance_cbo_subscription_default_unavailable")
+
+    policy_id = uuid4()
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor_id,
+        action="finance.cbo_subscription_policy.draft.created",
+        resource_type="finance_cbo_subscription_policy",
+        resource_id=policy_id,
+        scope_id=foundation_scope.organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "purpose": "cbo_subscription",
+            "version": latest_version + 1,
+        },
+    )
+    row = FinanceCboSubscriptionPolicy(
+        id=policy_id,
+        foundation_organization_id=foundation_scope.organization_id,
+        foundation_organization_kind=OrganizationKind.FOUNDATION.value,
+        version=latest_version + 1,
+        state="draft",
+        amount_minor=amount_minor,
+        period_months=period_months,
+        rationale=rationale.strip(),
+        previous_policy_id=previous_policy_id,
+        created_by=actor_id,
+        created_audit_record_id=audit.id,
+        effective_at=effective_at,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def publish_cbo_subscription_policy(
+    session: Session,
+    *,
+    policy_id: UUID,
+    foundation_organization_id: UUID,
+    expected_version: int,
+    actor_id: UUID,
+    request_id: UUID,
+) -> FinanceCboSubscriptionPolicy:
+    """Publish one future-dated Foundation policy as immutable configuration."""
+    require_transaction(session)
+    row = session.scalar(
+        select(FinanceCboSubscriptionPolicy)
+        .where(
+            FinanceCboSubscriptionPolicy.id == policy_id,
+            FinanceCboSubscriptionPolicy.foundation_organization_id == foundation_organization_id,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        raise ValueError("finance_cbo_subscription_policy_not_found")
+    if row.state != "draft" or row.version != expected_version:
+        raise ValueError("finance_cbo_subscription_revision_conflict")
+    now = session.scalar(select(func.clock_timestamp()))
+    if now is None:
+        raise ValueError("finance_clock_unavailable")
+    if row.effective_at < now:
+        raise ValueError("finance_cbo_subscription_effective_not_future")
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor_id,
+        action="finance.cbo_subscription_policy.published",
+        resource_type="finance_cbo_subscription_policy",
+        resource_id=row.id,
+        scope_id=foundation_organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "purpose": "cbo_subscription",
+            "version": row.version,
+        },
+    )
+    row.state = "published"
+    row.published_at = now
+    row.published_audit_record_id = audit.id
+    session.flush()
+    return row
+
+
+def get_effective_cbo_subscription_policy(
+    session: Session, *, foundation_organization_id: UUID, now: datetime
+) -> FinanceCboSubscriptionPolicy | None:
+    """Resolve an effective Foundation override, then the approved global default."""
+    _require_aware(now)
+    local = session.scalar(
+        select(FinanceCboSubscriptionPolicy)
+        .where(
+            FinanceCboSubscriptionPolicy.foundation_organization_id == foundation_organization_id,
+            FinanceCboSubscriptionPolicy.state == "published",
+            FinanceCboSubscriptionPolicy.effective_at <= now,
+        )
+        .order_by(
+            FinanceCboSubscriptionPolicy.effective_at.desc(),
+            FinanceCboSubscriptionPolicy.version.desc(),
+        )
+        .limit(1)
+    )
+    if local is not None:
+        return local
+    return session.scalar(
+        select(FinanceCboSubscriptionPolicy)
+        .where(
+            FinanceCboSubscriptionPolicy.foundation_organization_id.is_(None),
+            FinanceCboSubscriptionPolicy.state == "published",
+            FinanceCboSubscriptionPolicy.effective_at <= now,
+        )
+        .order_by(FinanceCboSubscriptionPolicy.version.desc())
+        .limit(1)
+    )
 
 
 def get_effective_eligibility_policy(
