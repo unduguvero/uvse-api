@@ -406,6 +406,7 @@ def test_personal_savings_funding_is_audited_scoped_and_counts_toward_wallet_lim
     statement = setup.client.get(route, headers=member)
     assert statement.status_code == 200, statement.text
     assert statement.json()["items"][0]["journal_batch_id"] == receipt["journal_batch_id"]
+    assert statement.json()["items"][0]["movement"] == "funding"
     assert statement.json()["principal_minor"] == "25000"
     assert setup.client.get(route, headers=other).json() == empty.json()
     foreign_cursor = setup.client.get(
@@ -453,6 +454,43 @@ def test_personal_savings_funding_is_audited_scoped_and_counts_toward_wallet_lim
     )
     assert over_daily.status_code == 409
     assert over_daily.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+
+    withdrawal = f"{route}/withdrawals"
+    withdrawal_body = {"amount_minor": 10_000, "wallet_pin": "123456"}
+    withdrawal_headers = {**member, "Idempotency-Key": token_urlsafe(24)}
+    returned = setup.client.post(withdrawal, headers=withdrawal_headers, json=withdrawal_body)
+    assert returned.status_code == 201, returned.text
+    assert returned.json()["movement"] == "withdrawal"
+    assert returned.json()["principal_minor"] == "15000"
+    same_return = setup.client.post(withdrawal, headers=withdrawal_headers, json=withdrawal_body)
+    assert same_return.status_code == 201 and same_return.json() == returned.json()
+
+    def overlapping_return(_: int) -> tuple[int, str | None]:
+        response = setup.client.post(
+            withdrawal,
+            headers={**member, "Idempotency-Key": token_urlsafe(24)},
+            json=withdrawal_body,
+        )
+        return response.status_code, response.json().get("error", {}).get("code")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = dict(executor.map(overlapping_return, range(2)))
+    assert results == {201: None, 409: "finance_savings_insufficient_available_principal"}
+
+    movement_page = setup.client.get(route, params={"limit": 2}, headers=member).json()
+    assert movement_page["principal_minor"] == "5000"
+    assert {item["movement"] for item in movement_page["items"]} == {"withdrawal"}
+    older_page = setup.client.get(
+        route,
+        params={"before": movement_page["next_before"]},
+        headers=member,
+    )
+    assert [item["movement"] for item in older_page.json()["items"]] == ["funding"]
+    assert older_page.json()["next_before"] is None
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and balance.posted_minor == 95_000 and balance.held_minor == 0
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 4
 
     production = application.get_settings().model_copy(update={"environment": "production"})
     monkeypatch.setattr(application, "get_settings", lambda: production)

@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 129,
-  "literal_call_site_count": 145,
-  "dynamic_call_site_count": 38,
+  "literal_action_count": 128,
+  "literal_call_site_count": 144,
+  "dynamic_call_site_count": 39,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1571,26 +1571,6 @@
       "recipient_channel_policy": "review_required"
     },
     {
-      "action": "finance.savings.personal_funded",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/domains/finance/savings/personal.py",
-          "function": "fund_personal_savings",
-          "line": 180,
-          "actor_type": "'user'",
-          "actor_id": "owner",
-          "resource_type": "'finance_savings_account'",
-          "resource_id": "account.id",
-          "scope_id": "membership.scope.organization_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_finance_savings.py::test_personal_savings_funding_is_audited_scoped_and_counts_toward_wallet_limits"
-      ],
-      "recipient_channel_policy": "review_required"
-    },
-    {
       "action": "finance.share_capital.direct_purchase_posted",
       "call_sites": [
         {
@@ -3004,6 +2984,18 @@
       "scope_id": "proposal.publisher_organization_id",
       "outcome": "'success'",
       "action_expression": "f'finance.grow.program_proposal.{next_state}'"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/savings/personal.py",
+      "function": "move_personal_savings",
+      "line": 223,
+      "actor_type": "'user'",
+      "actor_id": "owner",
+      "resource_type": "'finance_savings_account'",
+      "resource_id": "account.id",
+      "scope_id": "membership.scope.organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.savings.personal_funded' if funding else 'finance.savings.personal_withdrawn'"
     },
     {
       "source": "src/uvse_api/domains/iam/authentication/service.py",

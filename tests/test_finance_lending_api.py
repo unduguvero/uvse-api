@@ -21,7 +21,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanProductPolicy,
 )
-from uvse_api.domains.finance.savings.personal import fund_personal_savings
+from uvse_api.domains.finance.savings.personal import move_personal_savings
 from uvse_api.domains.finance.share_capital.service import purchase_share_capital
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
@@ -494,10 +494,11 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
             actor_identity_id=borrower_id,
             request_id=uuid4(),
         )
-        fund_personal_savings(
+        move_personal_savings(
             session,
             membership=membership,
             amount_minor=20_000,
+            movement="funding",
             environment="test",
             request_id=uuid4(),
         )

@@ -19,8 +19,9 @@ from uvse_api.api.journeys.transport import JourneyError, command, error_respons
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.personal import (
     PersonalSavingsReceipt,
+    SavingsMovement,
     SavingsState,
-    fund_personal_savings,
+    move_personal_savings,
     read_personal_savings_statement,
 )
 from uvse_api.domains.iam.contracts import Audience
@@ -38,7 +39,7 @@ _PATH = "/client/finance/personal-savings"
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 
 
-class PersonalSavingsFundingRequest(Contract):
+class PersonalSavingsMovementRequest(Contract):
     amount_minor: Annotated[StrictInt, Field(gt=0, le=MAX_MINOR_UNITS)]
     wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
 
@@ -55,9 +56,10 @@ class PersonalSavingsReceiptView(Contract):
     journal_batch_id: UUID
     amount_minor: str
     posted_at: datetime
+    movement: SavingsMovement
 
 
-class PersonalSavingsFundingView(PersonalSavingsReceiptView):
+class PersonalSavingsMovementView(PersonalSavingsReceiptView):
     principal_minor: str
     currency: Literal["KES"]
 
@@ -75,6 +77,7 @@ def _receipt_view(receipt: PersonalSavingsReceipt) -> PersonalSavingsReceiptView
         journal_batch_id=receipt.journal_batch_id,
         amount_minor=str(receipt.amount_minor),
         posted_at=receipt.posted_at,
+        movement=receipt.movement,
     )
 
 
@@ -86,7 +89,8 @@ def _sandbox(workflow: RequestWorkflow) -> None:
 def _raise_savings_error(error: ValueError) -> NoReturn:
     status_by_code = {
         "finance_personal_savings_receipt_unavailable": 404,
-        "finance_personal_savings_funding_invalid": 422,
+        "finance_personal_savings_amount_invalid": 422,
+        "finance_savings_insufficient_available_principal": 409,
         "finance_personal_savings_reconciliation_required": 409,
         "finance_savings_account_unavailable": 409,
         "finance_wallet_unavailable": 409,
@@ -138,19 +142,38 @@ def read_member_personal_savings(
     return execute(request, run)
 
 
-@router.post(f"{_PATH}/funding", response_model=PersonalSavingsFundingView, status_code=201)
+@router.post(f"{_PATH}/funding", response_model=PersonalSavingsMovementView, status_code=201)
 def fund_member_personal_savings(
     request: Request,
-    body: PersonalSavingsFundingRequest,
+    body: PersonalSavingsMovementRequest,
     key: IdempotencyKey,
-) -> PersonalSavingsFundingView | JSONResponse:
-    def run(session: Session) -> PersonalSavingsFundingView | JSONResponse:
+) -> PersonalSavingsMovementView | JSONResponse:
+    return _move_member_savings(request, body, key, movement="funding")
+
+
+@router.post(f"{_PATH}/withdrawals", response_model=PersonalSavingsMovementView, status_code=201)
+def withdraw_member_personal_savings(
+    request: Request,
+    body: PersonalSavingsMovementRequest,
+    key: IdempotencyKey,
+) -> PersonalSavingsMovementView | JSONResponse:
+    return _move_member_savings(request, body, key, movement="withdrawal")
+
+
+def _move_member_savings(
+    request: Request,
+    body: PersonalSavingsMovementRequest,
+    key: IdempotencyKey,
+    *,
+    movement: SavingsMovement,
+) -> PersonalSavingsMovementView | JSONResponse:
+    def run(session: Session) -> PersonalSavingsMovementView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.CLIENT, business=True)
         _sandbox(workflow)
-        workflow.budget("finance_personal_savings_funding", str(actor.user_id), limit=10)
+        workflow.budget(f"finance_personal_savings_{movement}", str(actor.user_id), limit=10)
 
-        def charge() -> PersonalSavingsFundingView | JSONResponse:
+        def charge() -> PersonalSavingsMovementView | JSONResponse:
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
             if not workflow.pin.verify(
@@ -175,14 +198,15 @@ def fund_member_personal_savings(
                 )
 
             def persist(current: Session) -> StoredResult:
-                position, receipt = fund_personal_savings(
+                position, receipt = move_personal_savings(
                     current,
                     membership=membership,
                     amount_minor=body.amount_minor,
+                    movement=movement,
                     environment=workflow.settings.environment,
                     request_id=workflow.request_id,
                 )
-                result = PersonalSavingsFundingView(
+                result = PersonalSavingsMovementView(
                     **_receipt_view(receipt).model_dump(),
                     principal_minor=str(position.principal_minor),
                     currency="KES",
@@ -193,7 +217,9 @@ def fund_member_personal_savings(
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
-                    operation="finance.savings.personal.fund",
+                    operation="finance.savings.personal.fund"
+                    if movement == "funding"
+                    else "finance.savings.personal.withdraw",
                     key=key,
                     payload={
                         "amount_minor": body.amount_minor,
@@ -205,7 +231,7 @@ def fund_member_personal_savings(
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             except ValueError as error:
                 _raise_savings_error(error)
-            return PersonalSavingsFundingView.model_validate(stored.body)
+            return PersonalSavingsMovementView.model_validate(stored.body)
 
         return command(request, session, charge)
 

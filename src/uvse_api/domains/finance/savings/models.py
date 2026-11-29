@@ -17,6 +17,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from uvse_api.infrastructure.database.base import Base
 
 PERSONAL_SAVINGS_FUNDING_SOURCE = "finance.savings.personal.funding"
+PERSONAL_SAVINGS_WITHDRAWAL_SOURCE = "finance.savings.personal.withdrawal"
 
 
 class FinanceSavingsAccount(Base):
