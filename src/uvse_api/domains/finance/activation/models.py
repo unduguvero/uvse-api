@@ -7,8 +7,10 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
+    String,
     UniqueConstraint,
     func,
 )
@@ -17,6 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from uvse_api.infrastructure.database.base import Base
 
 ACTIVATION_FEE_MINOR = 60_000
+ACTIVATION_FEE_HELD_ACCOUNT = "finance.system.activation_fee.held"
 
 
 class FinanceActivationFee(Base):
@@ -146,4 +149,49 @@ class FinanceActivationFeePayment(Base):
     audit_record_id: Mapped[UUID]
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(default="KES", server_default="KES")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FinanceActivationFeeRecovery(Base):
+    """Refund or unresolved exception for the original fee and its installments."""
+
+    __tablename__ = "uvse_finance_activation_fee_recovery"
+    __table_args__ = (
+        CheckConstraint(f"amount_minor BETWEEN 1 AND {ACTIVATION_FEE_MINOR - 1}", name="amount"),
+        CheckConstraint(
+            "(reason = 'membership_ended' AND journal_batch_id IS NOT NULL "
+            "AND original_wallet_id IS NOT NULL) OR "
+            "(reason = 'original_wallet_unavailable' AND journal_batch_id IS NULL "
+            "AND original_wallet_id IS NOT NULL) OR "
+            "(reason = 'installment_evidence_invalid' AND journal_batch_id IS NULL "
+            "AND original_wallet_id IS NULL)",
+            name="outcome",
+        ),
+        ForeignKeyConstraint(
+            ["activation_fee_id", "member_user_id"],
+            ["uvse_finance_activation_fee.id", "uvse_finance_activation_fee.member_user_id"],
+            name="fk_finance_activation_recovery_fee_member",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["original_wallet_id", "member_user_id"],
+            ["uvse_finance_wallet.id", "uvse_finance_wallet.identity_id"],
+            name="fk_finance_activation_recovery_wallet_member",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("journal_batch_id", name="uq_finance_activation_recovery_journal"),
+        UniqueConstraint("audit_record_id", name="uq_finance_activation_recovery_audit"),
+    )
+
+    activation_fee_id: Mapped[UUID] = mapped_column(primary_key=True)
+    member_user_id: Mapped[UUID]
+    original_wallet_id: Mapped[UUID | None]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(String(32))
+    journal_batch_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

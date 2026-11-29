@@ -34,6 +34,7 @@ uvse-dispatch-contribution-reminders = "uvse_api.api.journeys.finance_contributi
 uvse-dispatch-merry-go-round-payouts = "uvse_api.api.journeys.finance_merry_go_round_payout_cli:main"
 uvse-reconcile-provider-statements = "uvse_api.api.journeys.finance_provider_statement_reconciliation_cli:main"
 uvse-schedule-contribution-cycles = "uvse_api.api.journeys.finance_contribution_recurrence_cli:main"
+uvse-refund-ended-activation-fees = "uvse_api.api.journeys.finance_activation_refunds:main"
 uvse-assess-group-penalties = "uvse_api.api.journeys.finance_group_penalties:main"
 uvse-schedule-cbo-subscriptions = "uvse_api.api.journeys.finance_cbo_subscription_cli:main"
 uvse-check-contribution-workers = "uvse_api.infrastructure.workers.monitoring:main"

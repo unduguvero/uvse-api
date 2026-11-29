@@ -130,6 +130,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_eligibility_member_snapshot",
         "uvse_finance_activation_fee",
         "uvse_finance_activation_fee_payment",
+        "uvse_finance_activation_fee_recovery",
         "uvse_finance_approval_policy",
         "uvse_finance_approval_tier",
         "uvse_finance_quote",

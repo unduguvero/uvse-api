@@ -26,6 +26,7 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
     monkeypatch.setattr(finance_sandbox_worker.subprocess, "run", run)
     assert not finance_sandbox_worker.run_batch(Event())
     assert "uvse-schedule-cbo-subscriptions" in calls
+    assert "uvse-refund-ended-activation-fees" in calls
     assert "uvse-assess-group-penalties" in calls
     assert "uvse-dispatch-merry-go-round-payouts" in calls
     assert "uvse-reconcile-provider-statements" in calls

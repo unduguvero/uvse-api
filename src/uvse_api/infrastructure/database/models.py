@@ -6,6 +6,7 @@ from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, Le
 from uvse_api.domains.finance.activation.models import (
     FinanceActivationFee,
     FinanceActivationFeePayment,
+    FinanceActivationFeeRecovery,
 )
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
@@ -238,6 +239,7 @@ __all__ = [
     "FinanceEligibilityMemberSnapshot",
     "FinanceActivationFee",
     "FinanceActivationFeePayment",
+    "FinanceActivationFeeRecovery",
     "FinanceQuote",
     "FinanceQuoteAllocation",
     "FinanceRequest",

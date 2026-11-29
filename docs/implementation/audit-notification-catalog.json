@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 122,
-  "literal_call_site_count": 138,
+  "literal_action_count": 124,
+  "literal_call_site_count": 140,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -283,7 +283,7 @@
         {
           "source": "src/uvse_api/domains/finance/activation/service.py",
           "function": "fund_activation_fee_installment",
-          "line": 199,
+          "line": 204,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_activation_fee'",
@@ -303,7 +303,7 @@
         {
           "source": "src/uvse_api/domains/finance/activation/service.py",
           "function": "fund_activation_fee_installment",
-          "line": 157,
+          "line": 162,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_activation_fee_payment'",
@@ -316,6 +316,46 @@
         "tests/test_signup_http.py::test_activation_fee_installments_hold_and_allocate_exactly_300_300"
       ],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.activation_fee.refund_exception",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_activation_refunds.py",
+          "function": "_record_exception",
+          "line": 115,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_activation_fee'",
+          "resource_id": "fee.id",
+          "scope_id": "fee.branch_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_activation_refunds.py::test_frozen_original_wallet_records_one_exception_without_refund"
+      ],
+      "recipient_channel_policy": "internal_outbox_only_no_recipient_resolution"
+    },
+    {
+      "action": "finance.activation_fee.refunded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_activation_refunds.py",
+          "function": "_post_refund",
+          "line": 156,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_activation_fee'",
+          "resource_id": "fee.id",
+          "scope_id": "fee.branch_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_activation_refunds.py::test_revoked_membership_refunds_original_installments_once"
+      ],
+      "recipient_channel_policy": "internal_outbox_only_no_recipient_resolution"
     },
     {
       "action": "finance.cbo_subscription.obligation_created",

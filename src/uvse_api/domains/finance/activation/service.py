@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.activation.models import (
+    ACTIVATION_FEE_HELD_ACCOUNT,
     ACTIVATION_FEE_MINOR,
     FinanceActivationFee,
     FinanceActivationFeePayment,
@@ -88,6 +89,13 @@ def activation_fee_for_membership(
     return session.scalar(statement.execution_options(populate_existing=True))
 
 
+def lock_activation_fee_membership(session: Session, membership_id: UUID) -> None:
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, :seed))"),
+        {"key": f"finance:activation-fee:{membership_id}", "seed": 0},
+    )
+
+
 def fund_activation_fee_installment(
     session: Session,
     *,
@@ -111,10 +119,7 @@ def fund_activation_fee_installment(
     ):
         raise ValueError("finance_activation_fee_payment_invalid")
 
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, :seed))"),
-        {"key": f"finance:activation-fee:{membership.id}", "seed": 0},
-    )
+    lock_activation_fee_membership(session, membership.id)
 
     fee = activation_fee_for_membership(
         session,
@@ -168,7 +173,7 @@ def fund_activation_fee_installment(
     )
     held_account = ensure_account(
         session,
-        code="finance.system.activation_fee.held",
+        code=ACTIVATION_FEE_HELD_ACCOUNT,
         name="Activation fee held funds",
         account_type="liability",
         normal_side="credit",
