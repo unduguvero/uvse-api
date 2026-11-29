@@ -34,6 +34,7 @@ from uvse_api.domains.finance.transfers.allocation import (
     allocate_by_amounts,
     allocate_by_basis_points,
 )
+from uvse_api.domains.finance.wallets.destinations import active_withdrawal_destination
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import (
     ensure_organization_wallet,
@@ -640,6 +641,37 @@ def _authorize_quote_source(
     return scope
 
 
+def _require_verified_withdrawal_destination(
+    workflow: CompletionWorkflow, quote: FinanceQuote
+) -> None:
+    if quote.operation != "withdrawal":
+        return
+    if (
+        workflow.settings.environment == "production"
+        or quote.withdrawal_destination_id is None
+        or quote.recipient_ciphertext is None
+        or quote.recipient_digest is None
+    ):
+        raise JourneyError("finance_withdrawal_destination_unverified", 409)
+    context = f"finance.quote.recipient:{quote.id}"
+    protector = workflow.protector
+    try:
+        phone = protector.open(quote.recipient_ciphertext, context)
+    except ValueError:
+        raise JourneyError("finance_withdrawal_destination_unverified", 409) from None
+    if protector.digest(phone, context) != quote.recipient_digest or (
+        active_withdrawal_destination(
+            workflow.session,
+            protector,
+            wallet_id=quote.source_wallet_id,
+            phone=phone,
+            destination_id=quote.withdrawal_destination_id,
+        )
+        is None
+    ):
+        raise JourneyError("finance_withdrawal_destination_unverified", 409)
+
+
 def _quote_command(
     session: Session,
     workflow: CompletionWorkflow,
@@ -887,12 +919,22 @@ def _quote_command(
     recipient_ciphertext: str | None = None
     recipient_digest: str | None = None
     recipient_last_four: str | None = None
+    withdrawal_destination_id: UUID | None = None
     if body.operation == "withdrawal":
         if body.recipient_phone is None:
             raise JourneyError("finance_withdrawal_recipient_required", 422)
+        if workflow.settings.environment == "production":
+            raise JourneyError("finance_withdrawal_destination_unverified", 409)
+        protector = workflow.protector
+        verification = active_withdrawal_destination(
+            session, protector, wallet_id=source.id, phone=body.recipient_phone
+        )
+        if verification is None:
+            raise JourneyError("finance_withdrawal_destination_unverified", 409)
+        withdrawal_destination_id = verification.id
         context = f"finance.quote.recipient:{quote_id}"
-        recipient_ciphertext = workflow.protector.seal(body.recipient_phone, context)
-        recipient_digest = workflow.protector.digest(body.recipient_phone, context)
+        recipient_ciphertext = protector.seal(body.recipient_phone, context)
+        recipient_digest = protector.digest(body.recipient_phone, context)
         recipient_last_four = body.recipient_phone[-4:]
 
     stable = {
@@ -910,6 +952,8 @@ def _quote_command(
         "approval_policy_version": approval_policy.version,
         "required_source_approvals": approvals,
     }
+    if withdrawal_destination_id is not None:
+        stable["withdrawal_destination_id"] = str(withdrawal_destination_id)
     digest = hashlib.sha256(
         json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -929,6 +973,7 @@ def _quote_command(
         actor_id=actor.user_id,
         source_wallet_id=source.id,
         destination_wallet_id=destination.id if destination else None,
+        withdrawal_destination_id=withdrawal_destination_id,
         recipient_ciphertext=recipient_ciphertext,
         recipient_digest=recipient_digest,
         recipient_last_four=recipient_last_four,
@@ -1418,6 +1463,7 @@ def validate_client_finance_quote(
                 if source is None:
                     raise JourneyError("finance_wallet_unavailable", 404)
                 _authorize_quote_source(workflow, actor, source, membership, now)
+                _require_verified_withdrawal_destination(workflow, row)
             except JourneyError as error:
                 if error.status not in {403, 404, 409}:
                     raise

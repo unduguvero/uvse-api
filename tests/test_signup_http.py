@@ -28,6 +28,10 @@ from uvse_api.domains.finance.contributions.models import (
     ContributionSubscription,
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.wallets.destinations import (
+    record_sandbox_withdrawal_destination,
+    revoke_withdrawal_destination,
+)
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
@@ -2946,6 +2950,87 @@ def test_client_finance_quote_waits_for_membership_revocation_lock(
         )
 
 
+def test_withdrawal_quote_requires_current_verification_for_the_exact_wallet(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    headers, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    foreign_headers, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
+    )
+    href = "/api/v1/client/finance"
+    wallet = setup.client.get(href, headers=headers).json()["wallet"]
+    foreign_wallet = setup.client.get(href, headers=foreign_headers).json()["wallet"]
+    phone = "+254712345678"
+
+    def make_quote():
+        return setup.client.post(
+            f"{href}/quotes",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={
+                "operation": "withdrawal",
+                "source_wallet_id": wallet["wallet_id"],
+                "amount_minor": "100",
+                "recipient_phone": phone,
+            },
+        )
+
+    denied = make_quote()
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == "finance_withdrawal_destination_unverified"
+
+    with Session(pg_engine) as session, session.begin():
+        record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=UUID(foreign_wallet["wallet_id"]), phone=phone
+        )
+    assert make_quote().status_code == 409
+
+    with Session(pg_engine) as session, session.begin():
+        first = record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=UUID(wallet["wallet_id"]), phone=phone
+        )
+        replay = record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=UUID(wallet["wallet_id"]), phone=phone
+        )
+        destination_id = first.id
+        assert replay.id == destination_id
+        audit = session.get(AuditRecord, first.verification_audit_id)
+        assert audit is not None
+        assert audit.action == "finance.withdrawal_destination.sandbox_verified"
+        assert phone not in str(audit.details)
+
+    quote = make_quote()
+    assert quote.status_code == 201, quote.text
+    assert phone not in quote.text
+    assert quote.json()["recipient_preview"] == "••••••5678"
+    quote_id = quote.json()["quote_id"]
+    with pytest.raises(DBAPIError, match="(?:withdrawal|finance) quote .+ is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                text(
+                    "UPDATE uvse_finance_quote SET withdrawal_destination_id = NULL WHERE id = :id"
+                ),
+                {"id": UUID(quote_id)},
+            )
+    with pytest.raises(DBAPIError, match="withdrawal destination evidence is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                text("DELETE FROM uvse_finance_withdrawal_destination WHERE id = :id"),
+                {"id": destination_id},
+            )
+    url = f"{href}/quotes/{quote_id}/validate"
+    assert setup.client.post(url, headers=headers).json()["valid"] is True
+    with Session(pg_engine) as session, session.begin():
+        revoke_withdrawal_destination(session, destination_id)
+        replacement = record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=UUID(wallet["wallet_id"]), phone=phone
+        )
+        assert replacement.id != destination_id
+    response = setup.client.post(url, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"valid": False, "reason": "authorization_changed"}
+    assert make_quote().status_code == 201
+
+
 def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
     setup: Setup, pg_engine: Engine
 ) -> None:
@@ -3036,6 +3121,10 @@ def test_client_finance_quotes_snapshot_fee_and_source_approval_policy(
             group_wallet.id,
             cbo_wallet.id,
         )
+        for wallet_id in (personal_wallet_id, group_wallet_id):
+            record_sandbox_withdrawal_destination(
+                session, setup.crypto, wallet_id=wallet_id, phone="+254712345678"
+            )
 
     withdrawal_key = token_urlsafe(24)
     headers = {"Authorization": f"Bearer {member_token}", "Idempotency-Key": withdrawal_key}
@@ -4648,6 +4737,17 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             ),
         )
 
+        record_sandbox_withdrawal_destination(
+            session, withdrawal_crypto, wallet_id=personal_wallet_id, phone="+254712345678"
+        )
+        record_sandbox_withdrawal_destination(
+            session, withdrawal_crypto, wallet_id=group_wallet_id, phone="+254799000111"
+        )
+        high_value_destination = record_sandbox_withdrawal_destination(
+            session, withdrawal_crypto, wallet_id=group_wallet_id, phone="+254799000222"
+        )
+        high_value_destination_id = high_value_destination.id
+
     withdrawal_quote = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
@@ -4686,10 +4786,13 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             f"finance.payout.callback:{request_row.id}",
         )
 
+    dispatched_phones: list[str] = []
+
     class AcceptedSandboxProvider:
         provider_key = "mpesa_daraja_b2c"
 
         def initiate_payout(self, instruction):
+            dispatched_phones.append(instruction.phone_number)
             assert instruction.phone_number == "254712345678"
             assert instruction.amount_minor == 20_100
             return PayoutAcceptance(
@@ -5280,6 +5383,25 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
             )
             == 0
         )
+
+    with Session(pg_engine) as session, session.begin():
+        revoke_withdrawal_destination(session, high_value_destination_id)
+    assert (
+        dispatch_next_payout(sessions, AcceptedSandboxProvider(), withdrawal_crypto)
+        == high_value_payout.id
+    )
+    assert dispatched_phones == ["254712345678"]
+    assert dispatch_next_payout(sessions, AcceptedSandboxProvider(), withdrawal_crypto) is None
+    with Session(pg_engine) as session:
+        cancelled_payout = session.get(FinancePayoutIntent, high_value_payout.id)
+        failed_request = session.get(FinanceRequest, UUID(high_value_request_id))
+        balance = session.get(FinanceWalletBalance, group_wallet_id)
+        assert cancelled_payout is not None and failed_request is not None and balance is not None
+        assert cancelled_payout.state == "cancelled"
+        assert cancelled_payout.dispatch_attempts == 0
+        assert cancelled_payout.failure_code == "destination_unverified"
+        assert failed_request.state == "failed" and failed_request.journal_batch_id is None
+        assert (balance.posted_minor, balance.held_minor) == (19_000, 0)
 
 
 def test_client_stk_deposit_credits_only_after_matching_callback(
@@ -12939,6 +13061,11 @@ def test_activation_fee_installments_hold_and_allocate_exactly_300_300(
     assert blocked_transfer.status_code == 403, blocked_transfer.text
     assert blocked_transfer.json()["error"]["code"] == "finance_member_restricted"
     assert blocked_transfer.json()["error"]["blockers"] == ["kyc", "activation_fee"]
+
+    with Session(pg_engine) as session, session.begin():
+        record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=wallet_id, phone="+254712345678"
+        )
 
     withdrawal_quote = setup.client.post(
         "/api/v1/client/finance/quotes",

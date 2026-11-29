@@ -21,6 +21,7 @@ from uvse_api.api.journeys.finance import (
     _active_membership_in_foundation,
     _active_policies,
     _authorize_quote_source,
+    _require_verified_withdrawal_destination,
     _selected_member_scope,
 )
 from uvse_api.api.journeys.finance_restrictions import selected_member_eligibility
@@ -562,6 +563,7 @@ def _revalidate_quote(
             or quote.recipient_last_four is None
         ):
             raise JourneyError("finance_withdrawal_recipient_invalid", 409)
+        _require_verified_withdrawal_destination(workflow, quote)
         destination_scope = None
     else:
         if destination is None or destination.state != "active":

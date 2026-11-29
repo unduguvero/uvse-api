@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 114,
-  "literal_call_site_count": 128,
+  "literal_action_count": 116,
+  "literal_call_site_count": 130,
   "dynamic_call_site_count": 36,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -796,7 +796,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1202,
+          "line": 1204,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -1184,7 +1184,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1544,
+          "line": 1590,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1195,7 +1195,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1639,
+          "line": 1685,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1213,7 +1213,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "publish_policy",
-          "line": 1758,
+          "line": 1804,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1251,7 +1251,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 916,
+          "line": 960,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1262,7 +1262,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1198,
+          "line": 1243,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1273,7 +1273,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1819,
+          "line": 1821,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1291,7 +1291,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_invalidate_quote",
-          "line": 1252,
+          "line": 1297,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1349,7 +1349,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 802,
+          "line": 804,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -1369,7 +1369,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1864,
+          "line": 1866,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1390,7 +1390,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 691,
+          "line": 722,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_wallet'",
@@ -1408,7 +1408,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 263,
+          "line": 264,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1419,7 +1419,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 312,
+          "line": 313,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1430,7 +1430,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 718,
+          "line": 750,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1441,7 +1441,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1045,
+          "line": 1090,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1452,7 +1452,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1425,
+          "line": 1427,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1463,7 +1463,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1776,
+          "line": 1778,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1483,7 +1483,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_payout",
-          "line": 215,
+          "line": 246,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1501,7 +1501,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 709,
+          "line": 740,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1519,7 +1519,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 633,
+          "line": 664,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1537,7 +1537,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "record_payout_timeout",
-          "line": 965,
+          "line": 996,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1555,7 +1555,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 736,
+          "line": 767,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1573,7 +1573,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 752,
+          "line": 783,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1702,7 +1702,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 853,
+          "line": 884,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1738,7 +1738,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 473,
+          "line": 504,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1756,7 +1756,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2651,
+          "line": 2653,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1767,7 +1767,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2795,
+          "line": 2797,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1787,7 +1787,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_status_query",
-          "line": 330,
+          "line": 361,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1805,7 +1805,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_failure",
-          "line": 403,
+          "line": 434,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1816,7 +1816,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 457,
+          "line": 488,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1827,6 +1827,46 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.withdrawal_destination.revoked",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/wallets/destinations.py",
+          "function": "revoke_withdrawal_destination",
+          "line": 86,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_withdrawal_destination'",
+          "resource_id": "destination_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_withdrawal_quote_requires_current_verification_for_the_exact_wallet"
+      ],
+      "recipient_channel_policy": "Audit only for verification or revocation by a trusted operator of the isolated synthetic fixture."
+    },
+    {
+      "action": "finance.withdrawal_destination.sandbox_verified",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/wallets/destinations.py",
+          "function": "record_sandbox_withdrawal_destination",
+          "line": 53,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_withdrawal_destination'",
+          "resource_id": "destination_id",
+          "scope_id": "wallet.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_withdrawal_quote_requires_current_verification_for_the_exact_wallet"
+      ],
+      "recipient_channel_policy": "Audit only for verification or revocation by a trusted operator of the isolated synthetic fixture."
     },
     {
       "action": "group_placement_request.cancelled",
@@ -2479,7 +2519,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_payouts.py",
       "function": "_failure_transition",
-      "line": 110,
+      "line": 112,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -2491,7 +2531,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "_expire_pending_requests",
-      "line": 482,
+      "line": 483,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -2503,7 +2543,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "create_authorized",
-      "line": 1066,
+      "line": 1068,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2515,7 +2555,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2910,
+      "line": 2912,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2527,7 +2567,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2983,
+      "line": 2985,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2539,7 +2579,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "cancel",
-      "line": 3191,
+      "line": 3193,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",

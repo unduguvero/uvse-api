@@ -63,6 +63,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_journal_entry",
             "uvse_finance_wallet",
             "uvse_finance_wallet_balance",
+            "uvse_finance_withdrawal_destination",
             "uvse_finance_hold",
             "uvse_finance_fee_policy",
             "uvse_finance_cbo_subscription_policy",

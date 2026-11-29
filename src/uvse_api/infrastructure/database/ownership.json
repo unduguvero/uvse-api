@@ -56,6 +56,7 @@
     "uvse_finance_journal_entry",
     "uvse_finance_wallet",
     "uvse_finance_wallet_balance",
+    "uvse_finance_withdrawal_destination",
     "uvse_finance_hold",
     "uvse_finance_reconciliation_finding",
     "uvse_finance_provider_statement_batch",

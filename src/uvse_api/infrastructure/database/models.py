@@ -88,7 +88,11 @@ from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
     FinanceCboSubscriptionObligation,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import (
+    FinanceWallet,
+    FinanceWalletBalance,
+    FinanceWithdrawalDestination,
+)
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
@@ -196,6 +200,7 @@ __all__ = [
     "FinanceJournalEntry",
     "FinanceWallet",
     "FinanceWalletBalance",
+    "FinanceWithdrawalDestination",
     "FinanceHold",
     "FinanceReconciliationFinding",
     "FinanceProviderStatementBatch",

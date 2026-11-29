@@ -400,6 +400,19 @@ class FinanceApprovalTier(Base):
 class FinanceQuote(Base):
     __tablename__ = "uvse_finance_quote"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["withdrawal_destination_id", "source_wallet_id"],
+            [
+                "uvse_finance_withdrawal_destination.id",
+                "uvse_finance_withdrawal_destination.wallet_id",
+            ],
+            name="fk_finance_quote_withdrawal_destination",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "withdrawal_destination_id IS NULL OR operation = 'withdrawal'",
+            name="withdrawal_destination",
+        ),
         CheckConstraint("operation IN ('internal_transfer','withdrawal')", name="operation"),
         CheckConstraint("currency = 'KES'", name="currency"),
         CheckConstraint("amount_minor > 0", name="amount"),
@@ -437,6 +450,7 @@ class FinanceQuote(Base):
     destination_wallet_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
     )
+    withdrawal_destination_id: Mapped[UUID | None]
     recipient_ciphertext: Mapped[str | None] = mapped_column(String(2048))
     recipient_digest: Mapped[str | None] = mapped_column(String(64))
     recipient_last_four: Mapped[str | None] = mapped_column(String(4))
