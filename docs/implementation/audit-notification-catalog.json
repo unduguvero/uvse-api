@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 117,
-  "literal_call_site_count": 133,
-  "dynamic_call_site_count": 36,
+  "literal_action_count": 120,
+  "literal_call_site_count": 136,
+  "dynamic_call_site_count": 37,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -336,6 +336,69 @@
         "tests/test_finance_cbo_subscriptions.py::test_subscription_scheduler_creates_one_due_obligation_and_notifies_cbo_admin"
       ],
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
+    },
+    {
+      "action": "finance.cbo_subscription.payment_cancelled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
+          "function": "cancel_subscription_funding",
+          "line": 502,
+          "actor_type": "'user'",
+          "actor_id": "requester_id",
+          "resource_type": "'finance_cbo_subscription_payment'",
+          "resource_id": "row.id",
+          "scope_id": "cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_cbo_subscriptions.py::test_subscription_partial_funding_holds_until_exact_settlement",
+        "tests/test_signup_http.py::test_cbo_subscription_payment_routes_require_scoped_mfa_and_pin"
+      ],
+      "recipient_channel_policy": "Audit evidence and authorized CBO or Branch Finance status."
+    },
+    {
+      "action": "finance.cbo_subscription.payment_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
+          "function": "request_subscription_funding",
+          "line": 239,
+          "actor_type": "'user'",
+          "actor_id": "requester_id",
+          "resource_type": "'finance_cbo_subscription_payment'",
+          "resource_id": "payment_id",
+          "scope_id": "cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_cbo_subscriptions.py::test_subscription_partial_funding_holds_until_exact_settlement",
+        "tests/test_signup_http.py::test_cbo_subscription_payment_routes_require_scoped_mfa_and_pin"
+      ],
+      "recipient_channel_policy": "Audit evidence and authorized CBO or Branch Finance status."
+    },
+    {
+      "action": "finance.cbo_subscription.settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
+          "function": "_settle_subscription",
+          "line": 331,
+          "actor_type": "'user'",
+          "actor_id": "reviewer_id",
+          "resource_type": "'finance_cbo_subscription_obligation'",
+          "resource_id": "obligation.id",
+          "scope_id": "obligation.cbo_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_cbo_subscriptions.py::test_subscription_partial_funding_holds_until_exact_settlement",
+        "tests/test_signup_http.py::test_cbo_subscription_payment_routes_require_scoped_mfa_and_pin"
+      ],
+      "recipient_channel_policy": "Audit evidence and authorized CBO or Branch Finance status."
     },
     {
       "action": "finance.cbo_subscription.started",
@@ -2438,6 +2501,18 @@
     }
   ],
   "dynamic_call_sites": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
+      "function": "decide_subscription_funding",
+      "line": 443,
+      "actor_type": "'user'",
+      "actor_id": "reviewer_id",
+      "resource_type": "'finance_cbo_subscription_payment'",
+      "resource_id": "row.id",
+      "scope_id": "cbo_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.cbo_subscription.payment_approved' if approve else 'finance.cbo_subscription.payment_rejected'"
+    },
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_cycle_reminders.py",
       "function": "dispatch_contribution_cycle_reminders",

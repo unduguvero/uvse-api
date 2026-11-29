@@ -9,6 +9,9 @@ from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
 from uvse_api.api.journeys.finance import router as finance_router
 from uvse_api.api.journeys.finance_activation import router as finance_activation_router
+from uvse_api.api.journeys.finance_cbo_subscription_funding import (
+    router as finance_cbo_subscription_funding_router,
+)
 from uvse_api.api.journeys.finance_cbo_subscription_policies import (
     router as finance_cbo_subscription_policies_router,
 )
@@ -54,6 +57,7 @@ api_router.include_router(finance_router)
 api_router.include_router(finance_wallet_limits_router)
 api_router.include_router(finance_activation_router)
 api_router.include_router(finance_cbo_subscription_policies_router)
+api_router.include_router(finance_cbo_subscription_funding_router)
 api_router.include_router(finance_requests_router)
 api_router.include_router(finance_provider_statements_router)
 api_router.include_router(finance_restrictions_router)

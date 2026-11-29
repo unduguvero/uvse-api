@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
+from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.infrastructure.database.transactions import require_transaction
 
@@ -76,30 +77,47 @@ def authorize_wallet_debit(
 
     now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     today, month = _boundaries(now, ZoneInfo(policy.time_zone))
-    reserved = FinanceRequest.state.in_(_RESERVED_STATES)
+    request_reserved = FinanceRequest.state.in_(_RESERVED_STATES)
+    request_usage = select(
+        FinanceRequest.total_debit_minor.label("amount_minor"),
+        FinanceRequest.settled_at,
+        request_reserved.label("reserved"),
+    ).where(
+        FinanceRequest.source_wallet_id == source.id,
+        or_(
+            request_reserved,
+            (FinanceRequest.state == "posted") & (FinanceRequest.settled_at >= month),
+        ),
+    )
+    subscription = FinanceCboSubscriptionPayment
+    subscription_reserved = subscription.state == "held"
+    subscription_usage = select(
+        subscription.amount_minor,
+        subscription.settled_at,
+        subscription_reserved.label("reserved"),
+    ).where(
+        subscription.source_wallet_id == source.id,
+        or_(
+            subscription_reserved,
+            (subscription.state == "settled") & (subscription.settled_at >= month),
+        ),
+    )
+    usage = request_usage.union_all(subscription_usage).subquery()
     daily_used, monthly_used = session.execute(
         select(
             func.coalesce(
                 func.sum(
                     case(
-                        (
-                            or_(reserved, FinanceRequest.settled_at >= today),
-                            FinanceRequest.total_debit_minor,
-                        ),
+                        (or_(usage.c.reserved, usage.c.settled_at >= today), usage.c.amount_minor),
                         else_=0,
                     )
                 ),
                 0,
             ),
-            func.coalesce(func.sum(FinanceRequest.total_debit_minor), 0),
-        ).where(
-            FinanceRequest.source_wallet_id == source.id,
-            or_(
-                reserved,
-                (FinanceRequest.state == "posted") & (FinanceRequest.settled_at >= month),
-            ),
+            func.coalesce(func.sum(usage.c.amount_minor), 0),
         )
     ).one()
+
     if daily_used + total_debit_minor > daily:
         raise ValueError("finance_debit_daily_limit_exceeded")
     if monthly_used + total_debit_minor > monthly:

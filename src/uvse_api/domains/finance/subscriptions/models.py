@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -209,3 +210,104 @@ class FinanceCboSubscriptionObligation(Base):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_audit_record_id: Mapped[UUID]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FinanceCboSubscriptionPayment(Base):
+    """A designated partial payment with independent approval and hold evidence."""
+
+    __tablename__ = "uvse_finance_cbo_subscription_payment"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("expires_at > created_at", name="approval_window"),
+        CheckConstraint(
+            "state IN ('pending','held','settled','rejected','cancelled')", name="state"
+        ),
+        CheckConstraint(
+            "(reviewer_id IS NULL AND reviewer_assignment_id IS NULL AND decision_audit_id IS NULL) OR "
+            "(reviewer_id IS NOT NULL AND reviewer_id <> requester_id AND "
+            "reviewer_assignment_id IS NOT NULL AND decision_audit_id IS NOT NULL)",
+            name="reviewer",
+        ),
+        CheckConstraint(
+            "(state = 'pending' AND decision_audit_id IS NULL AND hold_id IS NULL) OR "
+            "(state = 'rejected' AND decision_audit_id IS NOT NULL AND hold_id IS NULL) OR "
+            "(state IN ('held','settled') AND decision_audit_id IS NOT NULL AND hold_id IS NOT NULL) OR "
+            "(state = 'cancelled' AND (decision_audit_id IS NULL) = (hold_id IS NULL))",
+            name="decision_evidence",
+        ),
+        CheckConstraint(
+            "(state = 'cancelled') = (cancellation_audit_id IS NOT NULL)", name="cancellation"
+        ),
+        CheckConstraint("(state = 'settled') = (settled_at IS NOT NULL)", name="settlement"),
+        CheckConstraint(
+            "hold_id IS NOT NULL OR debit_limit_policy_id IS NULL", name="debit_policy"
+        ),
+        UniqueConstraint("hold_id", name="uq_finance_cbo_sub_payment_hold"),
+        Index("ix_finance_cbo_sub_payment_obligation", "obligation_id", "state", "expires_at"),
+        Index("ix_finance_cbo_sub_payment_wallet_usage", "source_wallet_id", "state", "settled_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    obligation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_cbo_subscription_obligation.id", ondelete="RESTRICT")
+    )
+    source_wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(12))
+    requester_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
+    requester_assignment_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")
+    )
+    requester_person_key: Mapped[UUID]
+    reviewer_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    reviewer_assignment_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")
+    )
+    decision_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    cancellation_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    hold_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_hold.id", ondelete="RESTRICT")
+    )
+    debit_limit_policy_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_debit_limit_policy.id", ondelete="RESTRICT")
+    )
+    created_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceCboSubscriptionReceipt(Base):
+    """The single immutable receipt for a fully posted subscription period."""
+
+    __tablename__ = "uvse_finance_cbo_subscription_receipt"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        UniqueConstraint("journal_batch_id", name="uq_finance_cbo_sub_receipt_journal"),
+    )
+
+    obligation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_cbo_subscription_obligation.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    journal_batch_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    foundation_subscription_account_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_account.id", ondelete="RESTRICT")
+    )
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

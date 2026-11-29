@@ -113,6 +113,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_cbo_subscription_policy",
         "uvse_finance_cbo_subscription",
         "uvse_finance_cbo_subscription_obligation",
+        "uvse_finance_cbo_subscription_payment",
+        "uvse_finance_cbo_subscription_receipt",
         "uvse_finance_grow_program",
         "uvse_finance_grow_program_enrollment",
         "uvse_finance_grow_program_proposal",

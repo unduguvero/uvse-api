@@ -342,3 +342,240 @@ def test_subscription_scheduler_catches_up_and_applies_policy_at_next_period_bou
         assert [row.period_months for row in obligations] == [4, 2, 2]
         assert [row.period_start_at for row in obligations] == [anchor, first_due, second_due]
         assert [row.due_at for row in obligations] == [first_due, second_due, third_due]
+
+
+@pytest.mark.postgres
+def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) -> None:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.api.journeys.finance_cbo_subscription_funding import (
+        cancel_subscription_funding,
+        decide_subscription_funding,
+        request_subscription_funding,
+    )
+    from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
+    from uvse_api.domains.audit.contracts import append_audit
+    from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+    from uvse_api.domains.finance.subscriptions.models import (
+        FinanceCboSubscriptionObligation,
+        FinanceCboSubscriptionPayment,
+        FinanceCboSubscriptionReceipt,
+    )
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+    from uvse_api.domains.iam.identities.service import create_identity
+    from uvse_api.domains.organizations.contracts import OrganizationKind, OrganizationScope
+    from uvse_api.domains.organizations.models import AdminAssignment
+
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        foundation, cbo = _create_cbo(session, name="Funding", created_at=now - timedelta(days=30))
+        cbo_id, foundation_id, branch_id = cbo.id, foundation.id, cbo.parent_id
+        assert branch_id is not None
+        requester = create_identity(session, email="funding-cbo@example.com", request_id=uuid4())
+        reviewer = create_identity(session, email="funding-branch@example.com", request_id=uuid4())
+        requester.status = reviewer.status = "active"
+        requester.activated_at = reviewer.activated_at = now
+        cbo_assignment = AdminAssignment(
+            user_id=requester.id,
+            organization_id=cbo_id,
+            scope_kind="cbo",
+            role="cbo_admin",
+            state="active",
+            starts_at=now,
+        )
+        branch_assignment = AdminAssignment(
+            user_id=reviewer.id,
+            organization_id=branch_id,
+            scope_kind="branch",
+            role="branch_admin",
+            state="active",
+            starts_at=now,
+        )
+        session.add_all([cbo_assignment, branch_assignment])
+        session.flush()
+        requester_id, reviewer_id = requester.id, reviewer.id
+        cbo_assignment_id, branch_assignment_id = cbo_assignment.id, branch_assignment.id
+        source = ensure_organization_wallet(
+            session,
+            scope=OrganizationScope(
+                cbo_id, foundation_id, (cbo_id, branch_id, foundation_id), OrganizationKind.CBO
+            ),
+        )
+        wallet_id = source.id
+        cash = ensure_account(
+            session,
+            code="subscription:fixture:cash",
+            name="Test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            actor_id=None,
+            action="finance.test.funding",
+            resource_type="finance_wallet",
+            resource_id=wallet_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=100_000,
+                member_daily_minor=100_000,
+                member_monthly_minor=100_000,
+                organization_transaction_minor=300_000,
+                organization_daily_minor=300_000,
+                organization_monthly_minor=300_000,
+                created_audit_id=audit.id,
+                published_audit_id=audit.id,
+                created_at=now,
+                published_at=now,
+            )
+        )
+        post_journal(
+            session,
+            source_type="finance.test.funding",
+            source_id=wallet_id,
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash, "debit", 380_000),
+                JournalLine(source.ledger_account_id, "credit", 380_000),
+            ),
+        )
+
+    assert (
+        run_cbo_subscription_scheduler(
+            pg_engine, _subscription_protector(), now=now + timedelta(days=130), limit=10
+        )
+        == 1
+    )
+    with Session(pg_engine) as session, session.begin():
+        obligation = session.scalar(
+            select(FinanceCboSubscriptionObligation).where(
+                FinanceCboSubscriptionObligation.cbo_organization_id == cbo_id
+            )
+        )
+        assert obligation is not None
+        obligation_id = obligation.id
+        first = request_subscription_funding(
+            session,
+            obligation_id=obligation_id,
+            cbo_id=cbo_id,
+            requester_id=requester_id,
+            assignment_id=cbo_assignment_id,
+            amount_minor=175_000,
+            request_id=uuid4(),
+        )
+        first_id = first.id
+        assert first.state == "pending"
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (380_000, 0)
+
+    with Session(pg_engine) as session, session.begin():
+        reviewed = decide_subscription_funding(
+            session,
+            payment_id=first_id,
+            cbo_id=cbo_id,
+            reviewer_id=reviewer_id,
+            assignment_id=branch_assignment_id,
+            approve=True,
+            request_id=uuid4(),
+            environment="test",
+        )
+        assert reviewed.state == "held"
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (
+            380_000,
+            175_000,
+        )
+        assert session.get(FinanceCboSubscriptionReceipt, obligation_id) is None
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 1
+        from uvse_api.domains.finance.wallets.models import FinanceWallet
+
+        wallet = session.get(FinanceWallet, wallet_id)
+        assert wallet is not None
+        with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
+            authorize_wallet_debit(
+                session, source=wallet, total_debit_minor=125_001, environment="staging"
+            )
+        with pytest.raises(ValueError, match="finance_cbo_subscription_overpayment"):
+            request_subscription_funding(
+                session,
+                obligation_id=obligation_id,
+                cbo_id=cbo_id,
+                requester_id=requester_id,
+                assignment_id=cbo_assignment_id,
+                amount_minor=125_001,
+                request_id=uuid4(),
+            )
+
+        cancelled = cancel_subscription_funding(
+            session,
+            payment_id=first_id,
+            cbo_id=cbo_id,
+            requester_id=requester_id,
+            assignment_id=cbo_assignment_id,
+            request_id=uuid4(),
+        )
+        assert cancelled.state == "cancelled"
+        assert (balance.posted_minor, balance.held_minor) == (380_000, 0)
+        first = request_subscription_funding(
+            session,
+            obligation_id=obligation_id,
+            cbo_id=cbo_id,
+            requester_id=requester_id,
+            assignment_id=cbo_assignment_id,
+            amount_minor=175_000,
+            request_id=uuid4(),
+        )
+        first_id = first.id
+        reviewed = decide_subscription_funding(
+            session,
+            payment_id=first_id,
+            cbo_id=cbo_id,
+            reviewer_id=reviewer_id,
+            assignment_id=branch_assignment_id,
+            approve=True,
+            request_id=uuid4(),
+            environment="staging",
+        )
+        assert reviewed.state == "held"
+
+    with Session(pg_engine) as session, session.begin():
+        second = request_subscription_funding(
+            session,
+            obligation_id=obligation_id,
+            cbo_id=cbo_id,
+            requester_id=requester_id,
+            assignment_id=cbo_assignment_id,
+            amount_minor=125_000,
+            request_id=uuid4(),
+        )
+        final = decide_subscription_funding(
+            session,
+            payment_id=second.id,
+            cbo_id=cbo_id,
+            reviewer_id=reviewer_id,
+            assignment_id=branch_assignment_id,
+            approve=True,
+            request_id=uuid4(),
+            environment="test",
+        )
+        assert final.state == "settled"
+        first = session.get(FinanceCboSubscriptionPayment, first_id)
+        assert first is not None and first.state == "settled"
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (80_000, 0)
+        receipt = session.get(FinanceCboSubscriptionReceipt, obligation_id)
+        assert receipt is not None and receipt.amount_minor == 300_000
+        account = session.get(FinanceAccount, receipt.foundation_subscription_account_id)
+        assert account is not None and account.code == f"subscription:foundation:{foundation_id}"
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 2

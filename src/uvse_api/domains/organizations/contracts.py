@@ -175,7 +175,7 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _FINANCE_CONTRIBUTIONS
     | _FINANCE_ELIGIBILITY
     | _FINANCE_GROW_CATALOGUE
-    | frozenset({"finance.branch.transfer"})
+    | frozenset({"finance.branch.transfer", "finance.subscription_payment.approve"})
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.BRANCH_ADMIN]
@@ -186,6 +186,7 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     ScopedRole.CBO_ADMIN: _ADMIN_OPERATIONS
     | _FINANCE_CONTRIBUTIONS
     | _FINANCE_LOAN_PRODUCT_POLICY
+    | frozenset({"finance.subscription_payment.request"})
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.CBO_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.CBO_ADMIN]

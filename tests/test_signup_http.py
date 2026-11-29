@@ -14902,3 +14902,185 @@ def test_platform_imports_immutable_statement_and_reads_reconciliation(
             )
             == 1
         )
+
+
+@pytest.mark.postgres
+def test_cbo_subscription_payment_routes_require_scoped_mfa_and_pin(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hmac
+
+    from uvse_api.api.journeys import finance_requests
+    from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
+    from uvse_api.domains.audit.contracts import append_audit
+    from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionObligation
+    from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    cbo_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+        email="subscription-cbo-admin@example.com",
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    foundation_headers, _ = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=setup.foundation_id, kind="foundation"
+    )
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.cbo_id)
+        assert scope is not None
+        wallet = ensure_organization_wallet(session, scope=scope)
+        cash = ensure_account(
+            session,
+            code="subscription:http:cash",
+            name="HTTP fixture cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.subscription_funded",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.subscription_funded",
+            source_id=wallet.id,
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash, "debit", 325_000),
+                JournalLine(wallet.ledger_account_id, "credit", 325_000),
+            ),
+        )
+    assert (
+        run_cbo_subscription_scheduler(
+            pg_engine, setup.crypto, now=datetime.now(UTC) + timedelta(days=150), limit=10
+        )
+        == 1
+    )
+    with Session(pg_engine) as session:
+        obligation = session.scalar(select(FinanceCboSubscriptionObligation))
+        assert obligation is not None
+        obligation_id = obligation.id
+
+    base = f"/api/v1/admin/finance/cbos/{setup.cbo_id}"
+    collection = f"{base}/subscription-obligations/{obligation_id}/payments"
+    queue = "/api/v1/admin/finance/cbo-subscription-approvals"
+    key = token_urlsafe(24)
+    proposal = {"amount_minor": "175000", "wallet_pin": "123456"}
+    headers = {**cbo_headers, "Idempotency-Key": key}
+
+    denied = setup.client.post(collection, headers=headers, json=proposal)
+    assert (
+        denied.status_code == 403 and denied.json()["error"]["code"] == "mfa_recent_proof_required"
+    )
+    assert setup.client.get(collection, headers=branch_headers).status_code == 403
+    assert setup.client.get(queue, headers=foundation_headers).status_code == 403
+    assert setup.client.get(queue, headers=cbo_headers).status_code == 403
+
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        for selected in (cbo_headers, branch_headers):
+            token = selected["Authorization"].split(" ", 1)[1]
+            persisted = session.scalar(
+                select(IdentitySession).where(
+                    IdentitySession.token_digest == hashlib.sha256(token.encode()).hexdigest()
+                )
+            )
+            assert persisted is not None
+            factor = MfaFactor(
+                user_id=persisted.user_id,
+                enrollment_session_id=persisted.id,
+                state="verified",
+                sealed_secret="test-factor",
+                created_at=now - timedelta(hours=1),
+                expires_at=now + timedelta(hours=1),
+                verified_at=now,
+                last_counter=1,
+                revision=1,
+            )
+            session.add(factor)
+            session.flush()
+            session.add(
+                MfaSessionProof(
+                    session_id=persisted.id,
+                    user_id=persisted.user_id,
+                    factor_id=factor.id,
+                    factor_revision=1,
+                    security_version=persisted.security_version,
+                    audience="admin",
+                    method="totp",
+                    verified_at=now,
+                )
+            )
+            if selected is cbo_headers:
+                pin_digest = hmac.new(
+                    b"p" * 64,
+                    b"uvse.wallet-pin.v1\0" + persisted.user_id.bytes + b"\0" + b"123456",
+                    hashlib.sha256,
+                ).hexdigest()
+                session.add(
+                    WalletPin(
+                        user_id=persisted.user_id,
+                        password_hash=hash_password(pin_digest),
+                        pepper_version="v1",
+                        revision=1,
+                        failed_attempts=0,
+                    )
+                )
+
+    wrong_pin = setup.client.post(
+        collection, headers=headers, json={**proposal, "wallet_pin": "654321"}
+    )
+    assert (
+        wrong_pin.status_code == 422 and wrong_pin.json()["error"]["code"] == "wallet_pin_invalid"
+    )
+    pending = setup.client.post(collection, headers=headers, json=proposal)
+    assert pending.status_code == 201, pending.text
+    assert pending.json()["state"] == "pending"
+    assert setup.client.post(collection, headers=headers, json=proposal).json() == pending.json()
+    conflict = setup.client.post(
+        collection, headers=headers, json={**proposal, "amount_minor": "175001"}
+    )
+    assert conflict.status_code == 409
+
+    payment = pending.json()["payment_id"]
+    decision = f"{base}/subscription-payments/{payment}/decision"
+    rejected_scope = setup.client.post(decision, headers=headers, json={"approve": True})
+    assert rejected_scope.status_code == 403
+    item = setup.client.get(queue, headers=branch_headers).json()["items"][0]
+    assert item["payment"]["payment_id"] == payment
+    assert item["payment"]["is_own_request"] is False
+    branch_key = {**branch_headers, "Idempotency-Key": token_urlsafe(24)}
+    held = setup.client.post(decision, headers=branch_key, json={"approve": True})
+    assert held.status_code == 200, held.text
+    assert held.json()["state"] == "held"
+    assert (
+        setup.client.post(decision, headers=branch_key, json={"approve": True}).json()
+        == held.json()
+    )
+    summary = setup.client.get(collection, headers=cbo_headers)
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["pending_minor"] == "0"
+    assert summary.json()["held_minor"] == "175000"
+    assert summary.json()["receipt"] is None
+
+    cancelled = setup.client.post(f"{base}/subscription-payments/{payment}/cancel", headers=headers)
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["state"] == "cancelled"
+    assert setup.client.get(collection, headers=cbo_headers).json()["held_minor"] == "0"

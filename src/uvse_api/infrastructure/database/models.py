@@ -88,6 +88,8 @@ from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPur
 from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
     FinanceCboSubscriptionObligation,
+    FinanceCboSubscriptionPayment,
+    FinanceCboSubscriptionReceipt,
 )
 from uvse_api.domains.finance.wallets.models import (
     FinanceWallet,
@@ -221,6 +223,8 @@ __all__ = [
     "FinanceDebitLimitPolicy",
     "FinanceCboSubscription",
     "FinanceCboSubscriptionObligation",
+    "FinanceCboSubscriptionPayment",
+    "FinanceCboSubscriptionReceipt",
     "FinanceGrowProgram",
     "FinanceGrowProgramEnrollment",
     "FinanceGrowProgramProposal",
