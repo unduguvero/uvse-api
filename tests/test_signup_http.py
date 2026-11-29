@@ -15084,3 +15084,34 @@ def test_cbo_subscription_payment_routes_require_scoped_mfa_and_pin(
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["state"] == "cancelled"
     assert setup.client.get(collection, headers=cbo_headers).json()["held_minor"] == "0"
+
+
+@pytest.mark.postgres
+def test_group_penalty_views_use_selected_audience_and_require_step_up_for_payment(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    group, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    cbo, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
+    personal = "/api/v1/client/finance/group-penalties"
+    group_route = f"/api/v1/admin/finance/groups/{setup.group_id}/penalties"
+    assert setup.client.get(personal, headers=member).json() == {"items": [], "next_before": None}
+    assert setup.client.get(group_route, headers=group).json() == {"items": [], "next_before": None}
+    assert setup.client.get(group_route, headers=cbo).status_code == 403
+    assert (
+        setup.client.get(
+            f"/api/v1/admin/finance/groups/{uuid4()}/penalties", headers=group
+        ).status_code
+        == 403
+    )
+    assert setup.client.get(personal, headers=group).status_code in {401, 403}
+    denied = setup.client.post(
+        f"{personal}/{uuid4()}/pay",
+        headers={**member, "Idempotency-Key": token_urlsafe(24)},
+        json={"wallet_pin": "123456"},
+    )
+    assert (
+        denied.status_code == 403 and denied.json()["error"]["code"] == "mfa_recent_proof_required"
+    )

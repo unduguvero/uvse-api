@@ -30,6 +30,7 @@ from uvse_api.domains.finance.contributions.models import (
     ContributionReminder,
     ContributionSubscription,
     FinanceGroupPenaltyAssessment,
+    FinanceGroupPenaltyPayment,
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import (
@@ -251,6 +252,7 @@ __all__ = [
     "FinanceStatusQuery",
     "ContributionObligation",
     "FinanceGroupPenaltyAssessment",
+    "FinanceGroupPenaltyPayment",
     "ContributionPayment",
     "ContributionSubscription",
     "ContributionReminder",

@@ -30,14 +30,7 @@ from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
-@pytest.mark.postgres
-@pytest.mark.parametrize("payments_posted_after_deadline", (False, True))
-def test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle(
-    pg_engine, payments_posted_after_deadline: bool
-) -> None:
-    from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
-    from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
-
+def _enrolled_fixture(pg_engine, *, payments_posted_after_deadline: bool):
     with Session(pg_engine) as session, session.begin():
         parent = None
         branch_id = None
@@ -187,6 +180,20 @@ def test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle(
                     amount_minor=amount_minor,
                 )
             )
+    return group_id, enrolled_members, due_at
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("payments_posted_after_deadline", (False, True))
+def test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle(
+    pg_engine, payments_posted_after_deadline: bool
+) -> None:
+    from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+    from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
+
+    group_id, enrolled_members, due_at = _enrolled_fixture(
+        pg_engine, payments_posted_after_deadline=payments_posted_after_deadline
+    )
 
     assert run_group_penalty_assessments(pg_engine, now=due_at, limit=10) == 0
     now = due_at + timedelta(microseconds=1)
@@ -229,3 +236,122 @@ def test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle(
         config.attributes["connection"] = connection
         with pytest.raises(RuntimeError, match="Group penalty assessment history must be retained"):
             command.downgrade(config, "0091_cbo_subscription_overdue")
+
+
+@pytest.mark.postgres
+def test_payment_credits_exact_group_general_funds_once_and_denies_other_member(pg_engine) -> None:
+    from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+    from uvse_api.api.journeys.finance_group_penalty_payments import pay_group_penalty
+    from uvse_api.api.journeys.transport import JourneyError
+    from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+    from uvse_api.domains.organizations.contracts import MembershipSnapshot
+
+    group_id, enrolled_members, _ = _enrolled_fixture(
+        pg_engine, payments_posted_after_deadline=True
+    )
+    assert run_group_penalty_assessments(pg_engine, limit=10) == 2
+    assessment_id, member_id = enrolled_members[1]
+    other_id = enrolled_members[0][1]
+    with Session(pg_engine) as session, session.begin():
+        group = SqlOrganizationAuthority(session).scope(group_id)
+        assert group is not None
+        member = MembershipSnapshot(uuid4(), member_id, group.ancestry[1], group_id, group)
+        other = MembershipSnapshot(uuid4(), other_id, group.ancestry[1], group_id, group)
+        source = ensure_personal_wallet(session, identity_id=member_id)
+        source_id = source.id
+        cash = ensure_account(
+            session,
+            code="test:penalty:cash",
+            name="Penalty fixture cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.penalty_wallet_seed",
+            resource_type="finance_wallet",
+            resource_id=source.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        now = datetime.now(UTC)
+        session.add(
+            FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=10_000,
+                member_daily_minor=10_000,
+                member_monthly_minor=10_000,
+                organization_transaction_minor=300_000,
+                organization_daily_minor=300_000,
+                organization_monthly_minor=300_000,
+                created_at=now,
+                published_at=now,
+                created_audit_id=audit.id,
+                published_audit_id=audit.id,
+            )
+        )
+        post_journal(
+            session,
+            source_type="test.penalty.wallet_seed",
+            source_id=source_id,
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash, "debit", 15_000),
+                JournalLine(source.ledger_account_id, "credit", 15_000),
+            ),
+        )
+        with pytest.raises(JourneyError, match="finance_group_penalty_assessment_unavailable"):
+            pay_group_penalty(
+                session,
+                assessment_id=assessment_id,
+                membership=other,
+                request_id=uuid4(),
+                environment="test",
+            )
+        with pytest.raises(JourneyError, match="finance_group_penalty_payment_unavailable"):
+            pay_group_penalty(
+                session,
+                assessment_id=assessment_id,
+                membership=member,
+                request_id=uuid4(),
+                environment="production",
+            )
+
+    def pay(_worker: int):
+        with Session(pg_engine) as session, session.begin():
+            _, payment = pay_group_penalty(
+                session,
+                assessment_id=assessment_id,
+                membership=member,
+                request_id=uuid4(),
+                environment="test",
+            )
+            return payment.journal_batch_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        journals = list(pool.map(pay, range(2)))
+    assert journals[0] == journals[1]
+    with Session(pg_engine) as session:
+        receipt = session.scalars(select(FinanceGroupPenaltyPayment)).one()
+        assert receipt.amount_minor == 10_000
+        assert receipt.source_wallet_id == source_id
+        group_wallet = session.get(FinanceWallet, receipt.destination_wallet_id)
+        assert group_wallet is not None and group_wallet.organization_id == group_id
+        assert group_wallet.purpose == "general"
+        source_balance = session.get(FinanceWalletBalance, source_id)
+        group_balance = session.get(FinanceWalletBalance, group_wallet.id)
+        assert source_balance is not None and source_balance.posted_minor == 5_000
+        assert group_balance is not None and group_balance.posted_minor == 10_000
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 6
+
+        paying_wallet = session.get(FinanceWallet, source_id)
+        assert paying_wallet is not None
+        with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
+            authorize_wallet_debit(
+                session, source=paying_wallet, total_debit_minor=1, environment="test"
+            )

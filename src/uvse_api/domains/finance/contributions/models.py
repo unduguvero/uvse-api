@@ -240,3 +240,40 @@ class FinanceGroupPenaltyAssessment(Base):
     audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )
+
+
+class FinanceGroupPenaltyPayment(Base):
+    """One authorized payment and balanced receipt for a recorded penalty."""
+
+    __tablename__ = "uvse_finance_group_penalty_payment"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("source_wallet_id <> destination_wallet_id", name="distinct_wallets"),
+        UniqueConstraint("audit_record_id", name="uq_finance_group_penalty_payment_audit"),
+        UniqueConstraint("journal_batch_id", name="uq_finance_group_penalty_payment_journal"),
+        Index("ix_finance_group_penalty_payment_wallet_usage", "source_wallet_id", "posted_at"),
+    )
+
+    assessment_id: Mapped[UUID] = mapped_column(
+        ForeignKey(
+            "uvse_finance_group_penalty_assessment.cycle_participation_id", ondelete="RESTRICT"
+        ),
+        primary_key=True,
+    )
+    source_wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    destination_wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    debit_limit_policy_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_debit_limit_policy.id", ondelete="RESTRICT")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    journal_batch_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

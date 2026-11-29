@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 121,
-  "literal_call_site_count": 137,
+  "literal_action_count": 122,
+  "literal_call_site_count": 138,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -741,6 +741,26 @@
           "resource_type": "'finance_contribution_cycle_participation'",
           "resource_id": "current_snapshot.id",
           "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.contribution.mgr.penalty_paid",
+      "test_references": [
+        "tests/test_finance_group_penalties.py::test_payment_credits_exact_group_general_funds_once_and_denies_other_member"
+      ],
+      "recipient_channel_policy": "Immutable receipt with owner- and Group-scoped Finance read access.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
+          "function": "pay_group_penalty",
+          "line": 147,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'finance_contribution_cycle_participation'",
+          "resource_id": "assessment_id",
+          "scope_id": "assessment.group_id",
           "outcome": "'success'"
         }
       ]

@@ -4,9 +4,10 @@ from datetime import UTC, datetime, time
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import case, false, func, or_, select, text
 from sqlalchemy.orm import Session
 
+from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
@@ -102,7 +103,11 @@ def authorize_wallet_debit(
             (subscription.state == "settled") & (subscription.settled_at >= month),
         ),
     )
-    usage = request_usage.union_all(subscription_usage).subquery()
+    penalty = FinanceGroupPenaltyPayment
+    penalty_usage = select(
+        penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
+    ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
+    usage = request_usage.union_all(subscription_usage, penalty_usage).subquery()
     daily_used, monthly_used = session.execute(
         select(
             func.coalesce(
