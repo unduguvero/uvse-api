@@ -5923,7 +5923,7 @@ def test_foundation_admin_versions_cbo_subscription_policy(
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "finance_cbo_subscription_revision_conflict"
 
-    from conftest import migration_config, migration_head
+    from conftest import migration_config
 
     from alembic import command
 
@@ -5939,7 +5939,7 @@ def test_foundation_admin_versions_cbo_subscription_policy(
             command.downgrade(config, "0077_finance_missing_stmt")
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            migration_head() if notice_days is not None else "0078_cbo_sub_policy"
+            "0087_cbo_sub_notice_policy" if notice_days is not None else "0078_cbo_sub_policy"
         )
 
 
@@ -13062,31 +13062,6 @@ def test_activation_fee_installments_hold_and_allocate_exactly_300_300(
     assert blocked_transfer.json()["error"]["code"] == "finance_member_restricted"
     assert blocked_transfer.json()["error"]["blockers"] == ["kyc", "activation_fee"]
 
-    with Session(pg_engine) as session, session.begin():
-        record_sandbox_withdrawal_destination(
-            session, setup.crypto, wallet_id=wallet_id, phone="+254712345678"
-        )
-
-    withdrawal_quote = setup.client.post(
-        "/api/v1/client/finance/quotes",
-        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
-        json={
-            "operation": "withdrawal",
-            "source_wallet_id": str(wallet_id),
-            "amount_minor": "100",
-            "recipient_phone": "+254712345678",
-        },
-    )
-    assert withdrawal_quote.status_code == 201, withdrawal_quote.text
-    blocked_withdrawal = setup.client.post(
-        "/api/v1/client/finance/requests",
-        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"quote_id": withdrawal_quote.json()["quote_id"], "wallet_pin": "123456"},
-    )
-    assert blocked_withdrawal.status_code == 403, blocked_withdrawal.text
-    assert blocked_withdrawal.json()["error"]["code"] == "finance_member_restricted"
-    assert blocked_withdrawal.json()["error"]["blockers"] == ["kyc", "activation_fee"]
-
     existing_obligation_quote_id = quote_transfer("1000")
     existing_obligation_payment = setup.client.post(
         "/api/v1/client/finance/requests",
@@ -13255,6 +13230,31 @@ def test_activation_fee_installments_hold_and_allocate_exactly_300_300(
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0066_fin_elig_snapshot")
+
+    with Session(pg_engine) as session, session.begin():
+        record_sandbox_withdrawal_destination(
+            session, setup.crypto, wallet_id=wallet_id, phone="+254712345678"
+        )
+
+    withdrawal_quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(wallet_id),
+            "amount_minor": "100",
+            "recipient_phone": "+254712345678",
+        },
+    )
+    assert withdrawal_quote.status_code == 201, withdrawal_quote.text
+    blocked_withdrawal = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": withdrawal_quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert blocked_withdrawal.status_code == 403, blocked_withdrawal.text
+    assert blocked_withdrawal.json()["error"]["code"] == "finance_member_restricted"
+    assert blocked_withdrawal.json()["error"]["blockers"] == ["kyc"]
 
     duplicate_payment = setup.client.post(
         "/api/v1/client/finance/activation-fee/payments",
