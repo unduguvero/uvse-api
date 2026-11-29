@@ -220,6 +220,18 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "A subscription period is due. Open Finance to review its approved amount and due date.",
         "action_required",
     ),
+    "finance.cbo_subscription.overdue_reminder": NotificationCopy(
+        "finance",
+        "CBO subscription payment overdue",
+        "Open Finance to review the outstanding amount for this subscription period.",
+        "action_required",
+    ),
+    "finance.cbo_subscription.overdue_escalation": NotificationCopy(
+        "finance",
+        "CBO subscription requires Branch follow-up",
+        "A CBO subscription is overdue. Contact the CBO to review its payment status.",
+        "action_required",
+    ),
     "sessions.refresh_reused": NotificationCopy(
         "security",
         "Account security update",

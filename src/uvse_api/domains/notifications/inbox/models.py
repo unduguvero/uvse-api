@@ -66,6 +66,7 @@ class NotificationInboxItem(Base):
             "'finance.contribution.closeout_requested','finance.contribution.closeout_approved',"
             "'finance.contribution.closeout_declined',"
             "'finance.cbo_subscription.obligation_due',"
+            "'finance.cbo_subscription.overdue_reminder','finance.cbo_subscription.overdue_escalation',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
             "'identity.link.unlinked','identity.link.declined','community.assignment.role_changed',"
             "'community.assignment.revoked','community.membership.ended',"

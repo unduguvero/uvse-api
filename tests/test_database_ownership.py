@@ -69,6 +69,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_debit_limit_policy",
             "uvse_finance_cbo_subscription_policy",
             "uvse_finance_cbo_subscription",
+            "uvse_finance_cbo_subscription_notice",
             "uvse_finance_cbo_subscription_obligation",
             "uvse_finance_cbo_subscription_payment",
             "uvse_finance_cbo_subscription_receipt",

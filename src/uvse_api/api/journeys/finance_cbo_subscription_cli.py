@@ -1,9 +1,11 @@
-"""Run one bounded CBO subscription obligation generation batch."""
+"""Run bounded subscription obligation and overdue notice batches."""
 
 import argparse
+import sys
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from uvse_api.api.journeys.finance_cbo_subscription_overdue import run_cbo_subscription_overdue
 from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
 from uvse_api.core.config import get_settings
 from uvse_api.infrastructure.database.session import get_engine
@@ -37,9 +39,11 @@ def main() -> None:
             limit=args.limit,
             obligation_limit=args.obligation_limit,
         )
+        overdue = run_cbo_subscription_overdue(get_engine(), protector, limit=args.limit)
     except (SQLAlchemyError, ValueError, RuntimeError):
         parser.error("finance_cbo_subscription_batch_failed")
     print(f"generated={generated}")
+    print(f"overdue_notices={overdue}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 120,
   "literal_call_site_count": 136,
-  "dynamic_call_site_count": 37,
+  "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -2512,6 +2512,18 @@
       "scope_id": "cbo_id",
       "outcome": "'success'",
       "action_expression": "'finance.cbo_subscription.payment_approved' if approve else 'finance.cbo_subscription.payment_rejected'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_cbo_subscription_overdue.py",
+      "function": "_emit",
+      "line": 49,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "_REMAINING_SCOPE",
+      "resource_id": "obligation.id",
+      "scope_id": "organization_id",
+      "outcome": "'success'",
+      "action_expression": "notice_kind"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_cycle_reminders.py",

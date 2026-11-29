@@ -87,6 +87,7 @@ from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
 from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
+    FinanceCboSubscriptionNotice,
     FinanceCboSubscriptionObligation,
     FinanceCboSubscriptionPayment,
     FinanceCboSubscriptionReceipt,
@@ -222,6 +223,7 @@ __all__ = [
     "FinanceCboSubscriptionPolicy",
     "FinanceDebitLimitPolicy",
     "FinanceCboSubscription",
+    "FinanceCboSubscriptionNotice",
     "FinanceCboSubscriptionObligation",
     "FinanceCboSubscriptionPayment",
     "FinanceCboSubscriptionReceipt",

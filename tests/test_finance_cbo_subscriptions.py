@@ -354,26 +354,34 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         decide_subscription_funding,
         request_subscription_funding,
     )
+    from uvse_api.api.journeys.finance_cbo_subscription_overdue import run_cbo_subscription_overdue
     from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
     from uvse_api.domains.audit.contracts import append_audit
     from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
     from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
     from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+    from uvse_api.domains.finance.policies.service import (
+        create_cbo_subscription_policy_draft,
+        publish_cbo_subscription_policy,
+    )
     from uvse_api.domains.finance.subscriptions.models import (
+        FinanceCboSubscriptionNotice,
         FinanceCboSubscriptionObligation,
         FinanceCboSubscriptionPayment,
         FinanceCboSubscriptionReceipt,
     )
-    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
     from uvse_api.domains.iam.identities.service import create_identity
     from uvse_api.domains.organizations.contracts import OrganizationKind, OrganizationScope
     from uvse_api.domains.organizations.models import AdminAssignment
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
     now = datetime.now(UTC)
     with Session(pg_engine) as session, session.begin():
-        foundation, cbo = _create_cbo(session, name="Funding", created_at=now - timedelta(days=30))
+        period_start = now + timedelta(hours=2)
+        foundation, cbo = _create_cbo(session, name="Funding", created_at=period_start)
         cbo_id, foundation_id, branch_id = cbo.id, foundation.id, cbo.parent_id
         assert branch_id is not None
         requester = create_identity(session, email="funding-cbo@example.com", request_id=uuid4())
@@ -407,6 +415,31 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
             ),
         )
         wallet_id = source.id
+        authority = SqlOrganizationAuthority(session)
+        foundation_scope = authority.scope(foundation_id)
+        assert foundation_scope is not None
+        policy = create_cbo_subscription_policy_draft(
+            session,
+            authority=authority,
+            foundation_scope=foundation_scope,
+            expected_version=0,
+            amount_minor=300_000,
+            period_months=4,
+            reminder_after_days=7,
+            escalation_after_days=14,
+            rationale="Synthetic subscription timing for held-fund receipt checks.",
+            effective_at=now + timedelta(hours=1),
+            actor_id=reviewer_id,
+            request_id=uuid4(),
+        )
+        publish_cbo_subscription_policy(
+            session,
+            policy_id=policy.id,
+            foundation_organization_id=foundation_id,
+            expected_version=1,
+            actor_id=reviewer_id,
+            request_id=uuid4(),
+        )
         cash = ensure_account(
             session,
             code="subscription:fixture:cash",
@@ -465,6 +498,7 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         )
         assert obligation is not None
         obligation_id = obligation.id
+        due_at = obligation.due_at
         first = request_subscription_funding(
             session,
             obligation_id=obligation_id,
@@ -498,8 +532,6 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         )
         assert session.get(FinanceCboSubscriptionReceipt, obligation_id) is None
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 1
-        from uvse_api.domains.finance.wallets.models import FinanceWallet
-
         wallet = session.get(FinanceWallet, wallet_id)
         assert wallet is not None
         with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
@@ -549,6 +581,20 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         )
         assert reviewed.state == "held"
 
+    protector = _subscription_protector()
+    assert (
+        run_cbo_subscription_overdue(
+            pg_engine,
+            protector,
+            now=due_at + timedelta(days=7),
+            limit=10,
+        )
+        == 1
+    )
+    with Session(pg_engine) as session:
+        reminder = session.get(FinanceCboSubscriptionNotice, (obligation_id, "reminder"))
+        assert reminder is not None and reminder.remaining_minor == 125_000
+
     with Session(pg_engine) as session, session.begin():
         second = request_subscription_funding(
             session,
@@ -579,3 +625,144 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         account = session.get(FinanceAccount, receipt.foundation_subscription_account_id)
         assert account is not None and account.code == f"subscription:foundation:{foundation_id}"
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 2
+
+    assert (
+        run_cbo_subscription_overdue(
+            pg_engine,
+            protector,
+            now=due_at + timedelta(days=14),
+            limit=10,
+        )
+        == 0
+    )
+
+
+@pytest.mark.postgres
+def test_subscription_overdue_worker_uses_policy_timing_and_recipient_scope(pg_engine) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from conftest import migration_config
+    from sqlalchemy import func, select, text
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.orm import Session
+
+    from alembic import command
+    from uvse_api.api.journeys.finance_cbo_subscription_overdue import run_cbo_subscription_overdue
+    from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
+    from uvse_api.domains.finance.holds.models import FinanceHold
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+    from uvse_api.domains.finance.policies.service import (
+        create_cbo_subscription_policy_draft,
+        publish_cbo_subscription_policy,
+    )
+    from uvse_api.domains.finance.subscriptions.schedule import advance_cbo_subscription_period
+    from uvse_api.domains.iam.identities.service import create_identity
+    from uvse_api.domains.notifications.delivery.models import EmailDelivery
+    from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+    from uvse_api.domains.organizations.models import AdminAssignment
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        starts_at = now + timedelta(hours=2)
+        foundation, cbo = _create_cbo(session, name="OverdueNotices", created_at=starts_at)
+        branch_id = cbo.parent_id
+        assert branch_id is not None
+        administrators = {}
+        for role, organization_id, kind in (
+            ("foundation_admin", foundation.id, "foundation"),
+            ("branch_admin", branch_id, "branch"),
+            ("cbo_admin", cbo.id, "cbo"),
+        ):
+            user = create_identity(session, email=f"overdue-{role}@example.com", request_id=uuid4())
+            user.status = "active"
+            user.activated_at = now
+            administrators[role] = user.id
+            session.add(
+                AdminAssignment(
+                    user_id=user.id,
+                    organization_id=organization_id,
+                    scope_kind=kind,
+                    role=role,
+                    state="active",
+                    starts_at=now,
+                )
+            )
+        authority = SqlOrganizationAuthority(session)
+        scope = authority.scope(foundation.id)
+        assert scope is not None
+        policy = create_cbo_subscription_policy_draft(
+            session,
+            authority=authority,
+            foundation_scope=scope,
+            expected_version=0,
+            amount_minor=300_000,
+            period_months=4,
+            reminder_after_days=7,
+            escalation_after_days=14,
+            rationale="Synthetic overdue rules for PostgreSQL acceptance.",
+            effective_at=now + timedelta(hours=1),
+            actor_id=administrators["foundation_admin"],
+            request_id=uuid4(),
+        )
+        publish_cbo_subscription_policy(
+            session,
+            policy_id=policy.id,
+            foundation_organization_id=foundation.id,
+            expected_version=1,
+            actor_id=administrators["foundation_admin"],
+            request_id=uuid4(),
+        )
+        cbo_id = cbo.id
+        due = advance_cbo_subscription_period(starts_at, period_months=4, periods=1)
+
+    protector = _subscription_protector()
+    assert run_cbo_subscription_scheduler(pg_engine, protector, now=due, limit=5) == 1
+    assert (
+        run_cbo_subscription_overdue(
+            pg_engine,
+            protector,
+            now=due + timedelta(days=7, microseconds=-1),
+            limit=5,
+        )
+        == 0
+    )
+    target = due + timedelta(days=7)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(
+                lambda _: run_cbo_subscription_overdue(pg_engine, protector, now=target, limit=5),
+                range(2),
+            )
+        )
+    assert sum(results) == 1
+    assert run_cbo_subscription_overdue(pg_engine, protector, now=target, limit=5) == 0
+    target = due + timedelta(days=14)
+    assert run_cbo_subscription_overdue(pg_engine, protector, now=target, limit=5) == 1
+    assert run_cbo_subscription_overdue(pg_engine, protector, now=target, limit=5) == 0
+
+    with Session(pg_engine) as session:
+        notices = {
+            row.notice_kind: (row.recipient_id, row.organization_id, row.audit_record_id)
+            for row in session.scalars(select(NotificationInboxItem))
+        }
+        reminder = notices["finance.cbo_subscription.overdue_reminder"]
+        escalation = notices["finance.cbo_subscription.overdue_escalation"]
+        assert reminder[:2] == (administrators["cbo_admin"], cbo_id)
+        assert escalation[:2] == (administrators["branch_admin"], branch_id)
+        assert reminder[2] != escalation[2]
+        assert session.scalar(select(func.count()).select_from(EmailDelivery)) == 3
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
+        assert session.scalar(select(func.count()).select_from(FinanceHold)) == 0
+
+        with pytest.raises(DBAPIError, match="subscription notice evidence is immutable"):
+            with session.begin_nested():
+                session.execute(
+                    text("UPDATE uvse_finance_cbo_subscription_notice SET remaining_minor = 1")
+                )
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="subscription notice evidence must be retained"):
+            command.downgrade(config, "0090_cbo_subscription_funding")

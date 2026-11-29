@@ -311,3 +311,25 @@ class FinanceCboSubscriptionReceipt(Base):
     )
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceCboSubscriptionNotice(Base):
+    """One durable record per overdue action on a policy-snapshotted period."""
+
+    __tablename__ = "uvse_finance_cbo_subscription_notice"
+    __table_args__ = (
+        CheckConstraint("notice_type IN ('reminder','escalation')", name="notice_type"),
+        CheckConstraint("remaining_minor > 0", name="remaining"),
+        UniqueConstraint("audit_record_id", name="uq_finance_cbo_sub_notice_audit"),
+    )
+
+    obligation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_cbo_subscription_obligation.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    notice_type: Mapped[str] = mapped_column(String(12), primary_key=True)
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    remaining_minor: Mapped[int] = mapped_column(BigInteger)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

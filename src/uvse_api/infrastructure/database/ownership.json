@@ -70,6 +70,7 @@
     "uvse_finance_eligibility_policy",
     "uvse_finance_cbo_subscription_policy",
     "uvse_finance_cbo_subscription",
+    "uvse_finance_cbo_subscription_notice",
     "uvse_finance_cbo_subscription_obligation",
     "uvse_finance_cbo_subscription_payment",
     "uvse_finance_cbo_subscription_receipt",
