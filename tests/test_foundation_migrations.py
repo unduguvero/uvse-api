@@ -107,6 +107,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_wallet_balance",
         "uvse_finance_withdrawal_destination",
         "uvse_finance_hold",
+        "uvse_finance_group_penalty_assessment",
         "uvse_finance_fee_policy",
         "uvse_finance_debit_limit_policy",
         "uvse_finance_eligibility_policy",

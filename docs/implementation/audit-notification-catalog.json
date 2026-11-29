@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 120,
-  "literal_call_site_count": 136,
+  "literal_action_count": 121,
+  "literal_call_site_count": 137,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -724,6 +724,26 @@
         "tests/test_signup_http.py::test_merry_go_round_generates_audited_order_for_each_full_rotation"
       ],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.penalty_assessed",
+      "test_references": [
+        "tests/test_finance_group_penalties.py::test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle"
+      ],
+      "recipient_channel_policy": "Scoped audit evidence for the sandbox assessment. Collection and notifications require their own authority.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
+          "function": "materialize_group_penalty_assessments",
+          "line": 150,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_cycle_participation'",
+          "resource_id": "current_snapshot.id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ]
     },
     {
       "action": "finance.contribution.obligation.cancelled",

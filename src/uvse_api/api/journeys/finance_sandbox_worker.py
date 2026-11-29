@@ -16,6 +16,7 @@ _COMMANDS = (
     "uvse-schedule-contribution-cycles",
     "uvse-schedule-cbo-subscriptions",
     "uvse-dispatch-contribution-reminders",
+    "uvse-assess-group-penalties",
     "uvse-dispatch-merry-go-round-payouts",
     "uvse-reconcile-provider-statements",
 )

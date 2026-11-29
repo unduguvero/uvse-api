@@ -58,6 +58,7 @@
     "uvse_finance_wallet_balance",
     "uvse_finance_withdrawal_destination",
     "uvse_finance_hold",
+    "uvse_finance_group_penalty_assessment",
     "uvse_finance_reconciliation_finding",
     "uvse_finance_provider_statement_batch",
     "uvse_finance_provider_statement_line",

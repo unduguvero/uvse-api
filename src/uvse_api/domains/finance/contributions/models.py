@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     String,
@@ -207,3 +208,35 @@ class ContributionReminder(Base):
     state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FinanceGroupPenaltyAssessment(Base):
+    """Immutable assessment for an exact enrolled Group rotation obligation."""
+
+    __tablename__ = "uvse_finance_group_penalty_assessment"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("outstanding_at_due_minor > 0", name="outstanding"),
+        CheckConstraint("assessed_at > due_at", name="assessed_after_due"),
+        CheckConstraint("policy_version > 0", name="policy_version"),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        UniqueConstraint("audit_record_id", name="uq_finance_group_penalty_assessment_audit"),
+        Index("ix_finance_group_penalty_member_due", "member_id", "due_at"),
+        Index("ix_finance_group_penalty_group_due", "group_id", "due_at"),
+    )
+
+    cycle_participation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_cycle_participation.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    member_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
+    group_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_organization.id", ondelete="RESTRICT"))
+    currency: Mapped[str] = mapped_column(String(3))
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    outstanding_at_due_minor: Mapped[int] = mapped_column(BigInteger)
+    policy_version: Mapped[int]
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    assessed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
