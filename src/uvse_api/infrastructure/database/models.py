@@ -42,6 +42,7 @@ from uvse_api.domains.finance.ledger.models import (
 from uvse_api.domains.finance.lending.models import (
     FinanceLoan,
     FinanceLoanApplication,
+    FinanceLoanGuaranteeDecision,
     FinanceLoanGuaranteeOffer,
     FinanceLoanProductPolicy,
 )
@@ -222,6 +223,7 @@ __all__ = [
     "FinanceShareCapitalPurchase",
     "FinanceLoanProductPolicy",
     "FinanceLoanApplication",
+    "FinanceLoanGuaranteeDecision",
     "FinanceLoanGuaranteeOffer",
     "FinanceLoan",
     "FinanceFeePolicy",

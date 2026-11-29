@@ -625,3 +625,93 @@ def test_guarantee_offer_binds_exact_application_amount_scope_and_seven_day_disc
         with pytest.raises(ValueError, match="finance_loan_guarantee_offer_exists"):
             offer(guarantor, guarantor_membership, 20_000)
         assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0
+
+
+@pytest.mark.postgres
+def test_guarantee_consent_requires_the_invited_membership_and_exact_unexpired_disclosure(
+    pg_engine: Engine,
+) -> None:
+    from uvse_api.domains.finance.lending.guarantees import decide_loan_guarantee_offer
+
+    with Session(pg_engine) as session, session.begin():
+        foundation, branch, cbo = _loan_scope(session)
+        policy, audit_id = _enabled_synthetic_policy(
+            session, foundation=foundation, branch=branch, cbo=cbo
+        )
+        borrower, borrower_membership = _loan_member(session, cbo_id=cbo.id)
+        guarantor, guarantor_membership = _loan_member(session, cbo_id=cbo.id)
+        another, another_membership = _loan_member(session, cbo_id=cbo.id)
+        draft = _loan_application(
+            policy=policy,
+            audit_id=audit_id,
+            identity=borrower,
+            membership=borrower_membership,
+        )
+        session.add(draft)
+        session.flush()
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        authority = SqlOrganizationAuthority(session)
+        owner = authority.membership(borrower_membership.id, borrower.id, now=now)
+        target = authority.membership(guarantor_membership.id, guarantor.id, now=now)
+        outsider = authority.membership(another_membership.id, another.id, now=now)
+        assert owner is not None and target is not None and outsider is not None
+        offer = offer_loan_guarantee(
+            session,
+            authority=authority,
+            application_id=draft.id,
+            borrower=owner,
+            guarantor_id=target.user_id,
+            guarantor_membership_id=target.id,
+            maximum_liability_minor=20_000,
+            now=now,
+            request_id=uuid4(),
+        )
+
+        with pytest.raises(ValueError, match="finance_loan_guarantee_offer_unavailable"):
+            decide_loan_guarantee_offer(
+                session,
+                authority=authority,
+                offer_id=offer.id,
+                guarantor=outsider,
+                decision="accepted",
+                disclosure_digest=offer.disclosure_digest,
+                now=now,
+                request_id=uuid4(),
+            )
+        with pytest.raises(ValueError, match="finance_loan_guarantee_disclosure_changed"):
+            decide_loan_guarantee_offer(
+                session,
+                authority=authority,
+                offer_id=offer.id,
+                guarantor=target,
+                decision="accepted",
+                disclosure_digest="0" * 64,
+                now=now,
+                request_id=uuid4(),
+            )
+        with pytest.raises(ValueError, match="finance_loan_guarantee_offer_expired"):
+            decide_loan_guarantee_offer(
+                session,
+                authority=authority,
+                offer_id=offer.id,
+                guarantor=target,
+                decision="accepted",
+                disclosure_digest=offer.disclosure_digest,
+                now=offer.expires_at,
+                request_id=uuid4(),
+            )
+
+        response = decide_loan_guarantee_offer(
+            session,
+            authority=authority,
+            offer_id=offer.id,
+            guarantor=target,
+            decision="accepted",
+            disclosure_digest=offer.disclosure_digest,
+            now=now,
+            request_id=uuid4(),
+        )
+        assert response.state == "accepted"
+        assert response.offer_id == offer.id and response.decision_audit_record_id is not None
+        assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0

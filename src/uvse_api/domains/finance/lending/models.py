@@ -481,3 +481,28 @@ class FinanceLoanGuaranteeOffer(Base):
     offer_audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )
+
+
+class FinanceLoanGuaranteeDecision(Base):
+    """Immutable response to one exact sandbox risk disclosure."""
+
+    __tablename__ = "uvse_finance_loan_guarantee_decision"
+    __table_args__ = (
+        CheckConstraint("state IN ('accepted','declined')", name="state"),
+        CheckConstraint("disclosure_digest ~ '^[a-f0-9]{64}$'", name="disclosure_digest"),
+        UniqueConstraint("decision_audit_record_id", name="uq_finance_guarantee_decision_audit"),
+    )
+
+    offer_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_loan_guarantee_offer.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    guarantor_identity_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    disclosure_digest: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(8))
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decision_audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )

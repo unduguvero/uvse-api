@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 126,
-  "literal_call_site_count": 142,
+  "literal_action_count": 127,
+  "literal_call_site_count": 143,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1302,12 +1302,32 @@
       ]
     },
     {
+      "action": "finance.loan.guarantee.decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/lending/guarantees.py",
+          "function": "decide_loan_guarantee_offer",
+          "line": 246,
+          "actor_type": "'user'",
+          "actor_id": "guarantor.user_id",
+          "resource_type": "'finance_loan_guarantee_offer'",
+          "resource_id": "offer.id",
+          "scope_id": "guarantor.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_lending_schema.py::test_guarantee_consent_requires_the_invited_membership_and_exact_unexpired_disclosure"
+      ],
+      "recipient_channel_policy": "Exact member-scoped decision receipt, immutable audit and internal event. No payment or external delivery."
+    },
+    {
       "action": "finance.loan.guarantee.offered",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/lending/guarantees.py",
           "function": "offer_loan_guarantee",
-          "line": 137,
+          "line": 139,
           "actor_type": "'user'",
           "actor_id": "borrower.user_id",
           "resource_type": "'finance_loan_guarantee_offer'",

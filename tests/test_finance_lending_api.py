@@ -88,7 +88,7 @@ def _add_synthetic_enabled_product(pg_engine: Engine, setup: Setup) -> None:
                 version=1,
                 state="published",
                 interest_enabled=False,
-                interest_rate_basis_points=0,
+                interest_rate_basis_points=None,
                 tenor_days=30,
                 repayment_frequency="synthetic-monthly",
                 product_limit_minor=100_000,
@@ -327,7 +327,40 @@ def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
     received = setup.client.get(received_route, headers=other_member)
     assert received.status_code == 200 and received.json()["items"] == [invitation]
     assert setup.client.get(received_route, headers=member).json()["items"] == []
+    decision_route = f"{received_route}/{invitation['offer_id']}/decision"
+    disclosed = setup.client.get(decision_route, headers=other_member)
+    assert disclosed.json()["terms"] == {
+        "terms_digest": "d" * 64,
+        "loan_principal_minor": "50000",
+        "interest_enabled": False,
+        "interest_rate_basis_points": None,
+        "tenor_days": 30,
+        "repayment_frequency": "synthetic-monthly",
+    }
+    decision_body = {"decision": "accepted", "disclosure_digest": invitation["disclosure_digest"]}
+    missing_step_up = setup.client.post(
+        decision_route,
+        headers={**other_member, "Idempotency-Key": token_urlsafe(24)},
+        json=decision_body,
+    )
+    assert missing_step_up.status_code == 403
+    assert missing_step_up.json()["error"]["code"] == "mfa_recent_proof_required"
+
     _add_recent_totp_proof(pg_engine, other_member)
+    decision_headers = {**other_member, "Idempotency-Key": token_urlsafe(24)}
+    responded = setup.client.post(decision_route, headers=decision_headers, json=decision_body)
+    assert responded.status_code == 201, responded.text
+    assert responded.json()["decision"] == "accepted"
+    assert (
+        setup.client.post(decision_route, headers=decision_headers, json=decision_body).json()
+        == responded.json()
+    )
+    assert (
+        setup.client.get(decision_route, headers=other_member).json()["decision"]
+        == responded.json()
+    )
+    assert setup.client.get(decision_route, headers=member).status_code == 404
+
     nonowner = setup.client.post(
         offer_route,
         headers={**other_member, "Idempotency-Key": token_urlsafe(24)},
