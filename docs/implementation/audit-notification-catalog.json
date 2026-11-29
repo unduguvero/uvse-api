@@ -1576,7 +1576,7 @@
         {
           "source": "src/uvse_api/domains/finance/share_capital/service.py",
           "function": "purchase_share_capital",
-          "line": 309,
+          "line": 321,
           "actor_type": "'user'",
           "actor_id": "actor_identity_id",
           "resource_type": "'finance_share_capital_purchase'",

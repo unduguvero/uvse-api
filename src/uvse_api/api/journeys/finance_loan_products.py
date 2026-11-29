@@ -38,6 +38,11 @@ from uvse_api.domains.finance.lending.service import (
     create_loan_product_policy_draft,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.share_capital.models import SHARE_UNIT_PRICE_MINOR
+from uvse_api.domains.finance.share_capital.service import (
+    ShareCapitalPosition,
+    read_member_share_capital_history,
+)
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.organizations.contracts import (
     MembershipSnapshot,
@@ -235,6 +240,16 @@ class LoanApplicationView(Contract):
     ]
     terms_digest: str
     created_at: datetime
+
+
+class LoanCollateralPreview(Contract):
+    application_id: UUID
+    currency: Literal["KES"]
+    share_capital_minor: str
+    whole_share_units: int
+    residual_minor: str
+    share_factor_basis_points: int
+    share_collateral_estimate_minor: str
 
 
 class LoanApplicationHistoryResponse(Contract):
@@ -518,6 +533,84 @@ def read_own_loan_applications(request: Request) -> LoanApplicationHistoryRespon
             )
             return LoanApplicationHistoryResponse(
                 items=[_loan_application_view(row) for row in rows]
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/client/finance/loan-applications/{application_id}/collateral-preview",
+    response_model=LoanCollateralPreview,
+)
+def read_own_loan_collateral_preview(
+    application_id: UUID, request: Request, response: Response
+) -> LoanCollateralPreview | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> LoanCollateralPreview | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+            raise JourneyError("finance_loan_collateral_sandbox_unavailable", 503)
+
+        def read() -> LoanCollateralPreview:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_loan_member_scope(workflow, actor, now=now)
+            branch_id = membership.scope.ancestry[1]
+            owned_application_id = session.scalar(
+                select(FinanceLoanApplication.id)
+                .join(
+                    FinanceLoanProductPolicy,
+                    FinanceLoanProductPolicy.id == FinanceLoanApplication.loan_product_policy_id,
+                )
+                .where(
+                    FinanceLoanApplication.id == application_id,
+                    FinanceLoanApplication.borrower_identity_id == actor.user_id,
+                    FinanceLoanApplication.membership_id == membership.id,
+                    FinanceLoanApplication.cbo_organization_id == membership.cbo_id,
+                    FinanceLoanApplication.branch_organization_id == branch_id,
+                    FinanceLoanApplication.foundation_organization_id
+                    == membership.scope.foundation_id,
+                    FinanceLoanApplication.state.in_(
+                        ("draft", "security_pending", "review_pending")
+                    ),
+                    FinanceLoanProductPolicy.version
+                    == FinanceLoanApplication.product_policy_version,
+                    FinanceLoanProductPolicy.terms_digest == FinanceLoanApplication.terms_digest,
+                    FinanceLoanProductPolicy.state == "published",
+                    FinanceLoanProductPolicy.is_enabled.is_(True),
+                )
+            )
+            if owned_application_id is None:
+                raise JourneyError("finance_loan_application_unavailable", 404)
+
+            try:
+                positions = read_member_share_capital_history(
+                    session, member_identity_id=actor.user_id, branch_organization_id=branch_id
+                )
+            except ValueError as error:
+                if str(error) != "finance_share_capital_reconciliation_required":
+                    raise
+                raise JourneyError("finance_share_capital_reconciliation_required", 409) from None
+
+            position = positions[0].position if positions else ShareCapitalPosition(0, 0, 0)
+            # The sandbox values whole shares at 50%. Residual capital has no preview value.
+            share_factor_basis_points = 5_000
+            share_value = (
+                position.owned_share_units * SHARE_UNIT_PRICE_MINOR * share_factor_basis_points
+            ) // 10_000
+            return LoanCollateralPreview(
+                application_id=owned_application_id,
+                currency="KES",
+                share_capital_minor=str(position.total_capital_minor),
+                whole_share_units=position.owned_share_units,
+                residual_minor=str(position.residual_minor),
+                share_factor_basis_points=share_factor_basis_points,
+                share_collateral_estimate_minor=str(share_value),
             )
 
         return command(request, session, read)

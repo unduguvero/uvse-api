@@ -3,26 +3,30 @@
 import hashlib
 from datetime import timedelta
 from secrets import token_urlsafe
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
-from test_signup_http import Setup, kyc_reviewer
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application as application_workflow
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.lending.models import (
     FinanceLoan,
     FinanceLoanApplication,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.share_capital.service import purchase_share_capital
+from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
 def _add_recent_totp_proof(pg_engine: Engine, headers: dict[str, str]) -> None:
@@ -441,6 +445,121 @@ def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
         assert session.scalar(select(func.count()).select_from(FinanceLoanApplication)) == 1
         assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 1
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
+
+
+@pytest.mark.postgres
+def test_borrower_collateral_preview_uses_reconciled_branch_shares(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    borrower, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    other, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    _add_synthetic_enabled_product(pg_engine, setup)
+    _add_recent_totp_proof(pg_engine, borrower)
+    created = setup.client.post(
+        "/api/v1/client/finance/loan-applications/drafts",
+        headers={**borrower, "Idempotency-Key": token_urlsafe(24)},
+        json={"product_code": "synthetic.member.loan", "requested_principal_minor": 90_000},
+    )
+    assert created.status_code == 201, created.text
+    application_id = created.json()["application_id"]
+    route = f"/api/v1/client/finance/loan-applications/{application_id}/collateral-preview"
+
+    empty = setup.client.get(route, headers=borrower)
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["share_collateral_estimate_minor"] == "0"
+
+    with Session(pg_engine) as session, session.begin():
+        application = session.get(FinanceLoanApplication, UUID(application_id))
+        assert application is not None
+        borrower_id = application.borrower_identity_id
+        membership_id = application.membership_id
+        _fund_synthetic_personal_wallet(session, identity_id=borrower_id, amount_minor=150_000)
+
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        membership = SqlOrganizationAuthority(session).membership(
+            membership_id, borrower_id, now=now, lock=True
+        )
+        assert membership is not None
+        purchase_share_capital(
+            session,
+            membership=membership,
+            branch_organization_id=setup.branch_id,
+            source_wallet=ensure_personal_wallet(session, identity_id=borrower_id),
+            units=2,
+            actor_identity_id=borrower_id,
+            request_id=uuid4(),
+        )
+        journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    preview = setup.client.get(route, headers=borrower)
+    assert preview.status_code == 200, preview.text
+    assert preview.headers["cache-control"] == "no-store"
+    assert preview.json() == {
+        "application_id": application_id,
+        "currency": "KES",
+        "share_capital_minor": "100000",
+        "whole_share_units": 2,
+        "residual_minor": "0",
+        "share_factor_basis_points": 5_000,
+        "share_collateral_estimate_minor": "50000",
+    }
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
+        )
+
+    assert setup.client.get(route, headers=other).status_code == 404
+    with monkeypatch.context() as override:
+        production = application_workflow.get_settings().model_copy(
+            update={"environment": "production"}
+        )
+        override.setattr(application_workflow, "get_settings", lambda: production)
+        fenced = setup.client.get(route, headers=borrower)
+        assert fenced.status_code == 503
+        assert fenced.json()["error"]["code"] == "finance_loan_collateral_sandbox_unavailable"
+
+    with Session(pg_engine) as session, session.begin():
+        cash_account = ensure_account(
+            session,
+            code="finance:test:collateral:cash",
+            name="Synthetic collateral test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        share_account = ensure_account(
+            session,
+            code=f"finance:mgr:share:{setup.branch_id}:{borrower_id}",
+            name="MGR member attributed Branch share capital",
+            account_type="liability",
+            normal_side="credit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.unmatched_share_credit",
+            resource_type="finance_loan_application",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.collateral.unmatched_share_credit",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash_account, "debit", 250),
+                JournalLine(share_account, "credit", 250),
+            ),
+        )
+
+    unreconciled = setup.client.get(route, headers=borrower)
+    assert unreconciled.status_code == 409
+    assert unreconciled.json()["error"]["code"] == "finance_share_capital_reconciliation_required"
 
 
 @pytest.mark.postgres

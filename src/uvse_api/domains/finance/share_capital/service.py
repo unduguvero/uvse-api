@@ -213,7 +213,10 @@ def read_member_share_capital(
 
 
 def read_member_share_capital_history(
-    session: Session, *, member_identity_id: UUID
+    session: Session,
+    *,
+    member_identity_id: UUID,
+    branch_organization_id: UUID | None = None,
 ) -> tuple[ShareCapitalBranchPosition, ...]:
     """Return the member's retained Branch positions after reconciling each ledger account."""
     direct_statement = (
@@ -224,10 +227,6 @@ def read_member_share_capital_history(
         .where(FinanceShareCapitalPurchase.member_identity_id == member_identity_id)
         .group_by(FinanceShareCapitalPurchase.branch_organization_id)
     )
-    source_amounts: dict[UUID, int] = {
-        branch_id: int(amount_minor or 0)
-        for branch_id, amount_minor in session.execute(direct_statement)
-    }
     mgr_statement = (
         select(
             MerryGoRoundObligationAllocation.branch_organization_id,
@@ -236,17 +235,30 @@ def read_member_share_capital_history(
         .where(MerryGoRoundObligationAllocation.member_identity_id == member_identity_id)
         .group_by(MerryGoRoundObligationAllocation.branch_organization_id)
     )
-    for branch_id, amount_minor in session.execute(mgr_statement):
-        source_amounts[branch_id] = source_amounts.get(branch_id, 0) + int(amount_minor or 0)
-
     account_prefix = "finance:mgr:share:"
     member_suffix = f":{member_identity_id}"
-    account_codes = session.scalars(
-        select(FinanceAccount.code).where(
-            FinanceAccount.code.startswith(account_prefix),
-            FinanceAccount.code.endswith(member_suffix),
-        )
+    account_statement = select(FinanceAccount.code).where(
+        FinanceAccount.code.startswith(account_prefix),
+        FinanceAccount.code.endswith(member_suffix),
     )
+    if branch_organization_id is not None:
+        direct_statement = direct_statement.where(
+            FinanceShareCapitalPurchase.branch_organization_id == branch_organization_id
+        )
+        mgr_statement = mgr_statement.where(
+            MerryGoRoundObligationAllocation.branch_organization_id == branch_organization_id
+        )
+        account_statement = account_statement.where(
+            FinanceAccount.code == f"{account_prefix}{branch_organization_id}{member_suffix}"
+        )
+
+    source_amounts: dict[UUID, int] = {
+        branch_id: int(amount_minor or 0)
+        for branch_id, amount_minor in session.execute(direct_statement)
+    }
+    for branch_id, amount_minor in session.execute(mgr_statement):
+        source_amounts[branch_id] = source_amounts.get(branch_id, 0) + int(amount_minor or 0)
+    account_codes = session.scalars(account_statement)
     branch_ids = set(source_amounts)
     for code in account_codes:
         branch_value = code.removeprefix(account_prefix).removesuffix(member_suffix)
