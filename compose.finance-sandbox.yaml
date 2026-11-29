@@ -74,7 +74,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: finance-fixture-tools
-    command: ["/opt/venv/bin/python", "scripts/e2e/seed_database.py", "--finance-sandbox-state", "/seed-state"]
+    command: ["/opt/venv/bin/python", "/app/seed_database.py", "--finance-sandbox-state", "/seed-state"]
     environment:
       <<: *sandbox-fixture-environment
       REDIS_URL: redis://redis:6379/0
