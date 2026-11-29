@@ -128,6 +128,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_loan_application",
         "uvse_finance_loan_guarantee_offer",
         "uvse_finance_loan_guarantee_decision",
+        "uvse_finance_loan_guarantee_withdrawal",
         "uvse_finance_loan",
         "uvse_finance_eligibility_member_snapshot",
         "uvse_finance_activation_fee",

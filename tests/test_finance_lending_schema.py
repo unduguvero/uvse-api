@@ -631,7 +631,10 @@ def test_guarantee_offer_binds_exact_application_amount_scope_and_seven_day_disc
 def test_guarantee_consent_requires_the_invited_membership_and_exact_unexpired_disclosure(
     pg_engine: Engine,
 ) -> None:
-    from uvse_api.domains.finance.lending.guarantees import decide_loan_guarantee_offer
+    from uvse_api.domains.finance.lending.guarantees import (
+        decide_loan_guarantee_offer,
+        withdraw_loan_guarantee_consent,
+    )
 
     with Session(pg_engine) as session, session.begin():
         foundation, branch, cbo = _loan_scope(session)
@@ -714,4 +717,31 @@ def test_guarantee_consent_requires_the_invited_membership_and_exact_unexpired_d
         )
         assert response.state == "accepted"
         assert response.offer_id == offer.id and response.decision_audit_record_id is not None
+        withdrawn_at = now + timedelta(seconds=1)
+        with pytest.raises(ValueError, match="finance_loan_guarantee_consent_unavailable"):
+            withdraw_loan_guarantee_consent(
+                session,
+                offer_id=offer.id,
+                guarantor_identity_id=outsider.user_id,
+                now=withdrawn_at,
+                request_id=uuid4(),
+            )
+        receipt = withdraw_loan_guarantee_consent(
+            session,
+            offer_id=offer.id,
+            guarantor_identity_id=target.user_id,
+            now=withdrawn_at,
+            request_id=uuid4(),
+        )
+        assert receipt.offer_id == offer.id and receipt.withdrawn_at == withdrawn_at
+        assert receipt.withdrawal_audit_record_id != response.decision_audit_record_id
+        assert response.state == "accepted"
+        with pytest.raises(ValueError, match="finance_loan_guarantee_consent_withdrawn"):
+            withdraw_loan_guarantee_consent(
+                session,
+                offer_id=offer.id,
+                guarantor_identity_id=target.user_id,
+                now=withdrawn_at,
+                request_id=uuid4(),
+            )
         assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0

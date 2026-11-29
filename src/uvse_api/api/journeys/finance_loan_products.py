@@ -20,11 +20,13 @@ from uvse_api.domains.finance.lending.guarantees import (
     GUARANTEE_DISCLOSURE_VERSION,
     decide_loan_guarantee_offer,
     offer_loan_guarantee,
+    withdraw_loan_guarantee_consent,
 )
 from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanGuaranteeDecision,
     FinanceLoanGuaranteeOffer,
+    FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.lending.policy import (
@@ -159,6 +161,16 @@ class LoanGuaranteeDisclosureTerms(Contract):
 class LoanGuaranteeDecisionResponse(Contract):
     decision: LoanGuaranteeDecisionView | None
     terms: LoanGuaranteeDisclosureTerms
+
+
+class LoanGuaranteeWithdrawalView(Contract):
+    offer_id: UUID
+    withdrawn_at: datetime
+
+
+class LoanGuaranteeWithdrawalResponse(Contract):
+    can_withdraw: bool
+    withdrawal: LoanGuaranteeWithdrawalView | None
 
 
 class LoanProductPolicyView(Contract):
@@ -383,6 +395,9 @@ def _raise_policy_error(error: ValueError) -> NoReturn:
         "finance_loan_guarantee_disclosure_changed": 409,
         "finance_loan_guarantee_offer_decided": 409,
         "finance_loan_guarantee_decision_invalid": 422,
+        "finance_loan_guarantee_consent_unavailable": 404,
+        "finance_loan_guarantee_consent_withdrawn": 409,
+        "finance_loan_guarantee_consent_committed": 409,
         "finance_loan_policy_scope_changed": 409,
         "finance_loan_policy_revision_conflict": 409,
         "finance_loan_membership_changed": 409,
@@ -952,6 +967,111 @@ def submit_loan_guarantee_decision(
             except ValueError as error:
                 _raise_policy_error(error)
             return LoanGuaranteeDecisionView.model_validate(stored.body)
+
+        return command(request, session, submit)
+
+    return execute(request, run)
+
+
+def _guarantee_withdrawal_view(row: FinanceLoanGuaranteeWithdrawal) -> LoanGuaranteeWithdrawalView:
+    return LoanGuaranteeWithdrawalView(offer_id=row.offer_id, withdrawn_at=row.withdrawn_at)
+
+
+@router.get(
+    "/client/finance/loan-guarantee-offers/{offer_id}/withdrawal",
+    response_model=LoanGuaranteeWithdrawalResponse,
+)
+def read_own_loan_guarantee_withdrawal(
+    offer_id: UUID, request: Request, response: Response
+) -> LoanGuaranteeWithdrawalResponse | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> LoanGuaranteeWithdrawalResponse | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _check_guarantee_sandbox(workflow)
+
+        def read() -> LoanGuaranteeWithdrawalResponse:
+            offer = FinanceLoanGuaranteeOffer
+            decision = FinanceLoanGuaranteeDecision
+            application = FinanceLoanApplication
+            row = session.execute(
+                select(application.state, decision.state)
+                .select_from(offer)
+                .join(application, application.id == offer.application_id)
+                .outerjoin(decision, decision.offer_id == offer.id)
+                .where(offer.id == offer_id, offer.guarantor_identity_id == actor.user_id)
+            ).one_or_none()
+            if row is None:
+                raise JourneyError("finance_loan_guarantee_consent_unavailable", 404)
+            application_state, decision_state = row
+            withdrawal = session.get(FinanceLoanGuaranteeWithdrawal, offer_id)
+            return LoanGuaranteeWithdrawalResponse(
+                can_withdraw=(
+                    decision_state == "accepted"
+                    and withdrawal is None
+                    and application_state in {"draft", "security_pending", "review_pending"}
+                ),
+                withdrawal=_guarantee_withdrawal_view(withdrawal)
+                if withdrawal is not None
+                else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/client/finance/loan-guarantee-offers/{offer_id}/withdrawal",
+    response_model=LoanGuaranteeWithdrawalView,
+    status_code=201,
+)
+def withdraw_own_loan_guarantee_consent(
+    offer_id: UUID,
+    request: Request,
+    response: Response,
+    idempotency_key: IdempotencyKey,
+) -> LoanGuaranteeWithdrawalView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> LoanGuaranteeWithdrawalView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _check_guarantee_sandbox(workflow)
+        workflow.budget("finance_loan_guarantee_withdrawal", str(actor.user_id), limit=10)
+
+        def submit() -> LoanGuaranteeWithdrawalView:
+            if not workflow.mfa.require_recent(actor):
+                raise JourneyError("mfa_recent_proof_required", 403)
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+
+            def mutate(current: Session) -> StoredResult:
+                row = withdraw_loan_guarantee_consent(
+                    current,
+                    offer_id=offer_id,
+                    guarantor_identity_id=actor.user_id,
+                    now=now,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(201, _guarantee_withdrawal_view(row).model_dump(mode="json"))
+
+            try:
+                stored = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.loan.guarantee.withdrawal:{offer_id}",
+                    key=idempotency_key,
+                    payload={"offer_id": str(offer_id)},
+                    command=mutate,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            except ValueError as error:
+                _raise_policy_error(error)
+            return LoanGuaranteeWithdrawalView.model_validate(stored.body)
 
         return command(request, session, submit)
 

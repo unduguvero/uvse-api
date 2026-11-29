@@ -14,6 +14,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanGuaranteeDecision,
     FinanceLoanGuaranteeOffer,
+    FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.lending.policy import evaluate_guarantor_scope
@@ -273,3 +274,72 @@ def decide_loan_guarantee_offer(
         resource_id=offer.id,
     )
     return result_row
+
+
+def withdraw_loan_guarantee_consent(
+    session: Session,
+    *,
+    offer_id: UUID,
+    guarantor_identity_id: UUID,
+    now: datetime,
+    request_id: UUID,
+) -> FinanceLoanGuaranteeWithdrawal:
+    """Withdraw one's own consent before any application commitment."""
+    require_transaction(session)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("finance_loan_guarantee_time_invalid")
+    clock = now.astimezone(UTC)
+    result = session.execute(
+        select(FinanceLoanGuaranteeDecision, FinanceLoanApplication)
+        .join(
+            FinanceLoanGuaranteeOffer,
+            FinanceLoanGuaranteeOffer.id == FinanceLoanGuaranteeDecision.offer_id,
+        )
+        .join(
+            FinanceLoanApplication,
+            FinanceLoanApplication.id == FinanceLoanGuaranteeOffer.application_id,
+        )
+        .where(
+            FinanceLoanGuaranteeDecision.offer_id == offer_id,
+            FinanceLoanGuaranteeDecision.guarantor_identity_id == guarantor_identity_id,
+            FinanceLoanGuaranteeDecision.state == "accepted",
+        )
+        .with_for_update(of=(FinanceLoanApplication, FinanceLoanGuaranteeDecision))
+    ).one_or_none()
+    if result is None:
+        raise ValueError("finance_loan_guarantee_consent_unavailable")
+    decision, application = result
+    if session.get(FinanceLoanGuaranteeWithdrawal, offer_id) is not None:
+        raise ValueError("finance_loan_guarantee_consent_withdrawn")
+    if application.state not in {"draft", "security_pending", "review_pending"}:
+        raise ValueError("finance_loan_guarantee_consent_committed")
+    if clock < decision.decided_at:
+        raise ValueError("finance_loan_guarantee_time_invalid")
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=guarantor_identity_id,
+        action="finance.loan.guarantee.withdrawn",
+        resource_type="finance_loan_guarantee_offer",
+        resource_id=offer_id,
+        scope_id=application.cbo_organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={"purpose": "sandbox_guarantee_consent_withdrawal"},
+    )
+    receipt = FinanceLoanGuaranteeWithdrawal(
+        offer_id=offer_id,
+        guarantor_identity_id=guarantor_identity_id,
+        withdrawn_at=clock,
+        withdrawal_audit_record_id=audit.id,
+    )
+    session.add(receipt)
+    session.flush()
+    enqueue(
+        session,
+        audit=audit,
+        event_type="finance.loan.guarantee.withdrawn",
+        resource_type="finance_loan_guarantee_offer",
+        resource_id=offer_id,
+    )
+    return receipt

@@ -44,6 +44,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanGuaranteeDecision,
     FinanceLoanGuaranteeOffer,
+    FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
@@ -225,6 +226,7 @@ __all__ = [
     "FinanceLoanApplication",
     "FinanceLoanGuaranteeDecision",
     "FinanceLoanGuaranteeOffer",
+    "FinanceLoanGuaranteeWithdrawal",
     "FinanceLoan",
     "FinanceFeePolicy",
     "FinanceApprovalPolicy",

@@ -85,6 +85,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_loan_application",
             "uvse_finance_loan_guarantee_offer",
             "uvse_finance_loan_guarantee_decision",
+            "uvse_finance_loan_guarantee_withdrawal",
             "uvse_finance_loan",
             "uvse_finance_eligibility_policy",
             "uvse_finance_eligibility_member_snapshot",

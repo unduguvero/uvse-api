@@ -361,6 +361,28 @@ def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
     )
     assert setup.client.get(decision_route, headers=member).status_code == 404
 
+    withdrawal_route = f"{received_route}/{invitation['offer_id']}/withdrawal"
+    available = setup.client.get(withdrawal_route, headers=other_member)
+    assert available.json() == {"can_withdraw": True, "withdrawal": None}
+    assert setup.client.get(withdrawal_route, headers=member).status_code == 404
+    denied_withdrawal = setup.client.post(
+        withdrawal_route, headers={**member, "Idempotency-Key": token_urlsafe(24)}
+    )
+    assert denied_withdrawal.status_code == 404
+    withdraw_headers = {**other_member, "Idempotency-Key": token_urlsafe(24)}
+    withdrawn = setup.client.post(withdrawal_route, headers=withdraw_headers)
+    assert withdrawn.status_code == 201, withdrawn.text
+    assert withdrawn.json()["offer_id"] == invitation["offer_id"]
+    assert setup.client.post(withdrawal_route, headers=withdraw_headers).json() == withdrawn.json()
+    assert setup.client.get(withdrawal_route, headers=other_member).json() == {
+        "can_withdraw": False,
+        "withdrawal": withdrawn.json(),
+    }
+    assert (
+        setup.client.get(decision_route, headers=other_member).json()["decision"]
+        == responded.json()
+    )
+
     nonowner = setup.client.post(
         offer_route,
         headers={**other_member, "Idempotency-Key": token_urlsafe(24)},

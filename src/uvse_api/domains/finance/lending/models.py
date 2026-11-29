@@ -506,3 +506,26 @@ class FinanceLoanGuaranteeDecision(Base):
     decision_audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )
+
+
+class FinanceLoanGuaranteeWithdrawal(Base):
+    """Separate immutable cancellation of a previously accepted disclosure."""
+
+    __tablename__ = "uvse_finance_loan_guarantee_withdrawal"
+    __table_args__ = (
+        UniqueConstraint(
+            "withdrawal_audit_record_id", name="uq_finance_guarantee_withdrawal_audit"
+        ),
+    )
+
+    offer_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_loan_guarantee_decision.offer_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    guarantor_identity_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    withdrawn_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    withdrawal_audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
