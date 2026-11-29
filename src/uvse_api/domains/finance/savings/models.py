@@ -16,6 +16,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
 
+PERSONAL_SAVINGS_FUNDING_SOURCE = "finance.savings.personal.funding"
+
 
 class FinanceSavingsAccount(Base):
     """Savings ownership and restrictions; balances remain derived from ledger entries."""

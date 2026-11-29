@@ -1,19 +1,34 @@
 """Owner-scoped savings accounts remain backed by the financial ledger."""
 
+import hmac
 from concurrent.futures import ThreadPoolExecutor
+from secrets import token_urlsafe
 from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
 from conftest import migrate, migration_config
-from sqlalchemy import Engine, inspect, select, text
+from sqlalchemy import Engine, func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
+from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.domains.finance.ledger.models import FinanceAccount
+from uvse_api.api.journeys import application, finance_requests
+from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
+from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.identities.service import create_identity
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
@@ -322,3 +337,125 @@ def test_migration_backfills_legacy_cbo_savings_accounts(pg_engine: Engine) -> N
         assert mapping is not None
         assert mapping.owner_organization_kind == "cbo"
         assert mapping.ledger_account_id == account_id
+
+
+@pytest.mark.postgres
+def test_personal_savings_funding_is_audited_scoped_and_counts_toward_wallet_limits(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    member, member_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="savings-owner@example.test"
+    )
+    other, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="savings-other@example.test"
+    )
+    route = "/api/v1/client/finance/personal-savings"
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = hmac.digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=member_id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=member_id, amount_minor=100_000
+        )
+
+    empty = setup.client.get(route, headers=member)
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {
+        "state": "not_opened",
+        "currency": "KES",
+        "principal_minor": "0",
+        "items": [],
+        "next_before": None,
+    }
+    key = token_urlsafe(24)
+    headers = {**member, "Idempotency-Key": key}
+    body = {"amount_minor": 25_000, "wallet_pin": "123456"}
+    no_proof = setup.client.post(f"{route}/funding", headers=headers, json=body)
+    assert no_proof.status_code == 403
+    assert no_proof.json()["error"]["code"] == "mfa_recent_proof_required"
+    _add_recent_totp_proof(pg_engine, member)
+    bad_pin = setup.client.post(
+        f"{route}/funding", headers=headers, json={**body, "wallet_pin": "111111"}
+    )
+    assert bad_pin.status_code == 422 and bad_pin.json()["error"]["code"] == "wallet_pin_invalid"
+    funded = setup.client.post(f"{route}/funding", headers=headers, json=body)
+    assert funded.status_code == 201, funded.text
+    receipt = funded.json()
+    assert receipt["amount_minor"] == "25000"
+    assert receipt["principal_minor"] == "25000"
+    replay = setup.client.post(f"{route}/funding", headers=headers, json=body)
+    assert replay.status_code == 201 and replay.json() == receipt
+    changed = setup.client.post(
+        f"{route}/funding", headers=headers, json={**body, "amount_minor": 1}
+    )
+    assert (
+        changed.status_code == 409
+        and changed.json()["error"]["code"] == "idempotency_payload_conflict"
+    )
+
+    statement = setup.client.get(route, headers=member)
+    assert statement.status_code == 200, statement.text
+    assert statement.json()["items"][0]["journal_batch_id"] == receipt["journal_batch_id"]
+    assert statement.json()["principal_minor"] == "25000"
+    assert setup.client.get(route, headers=other).json() == empty.json()
+    foreign_cursor = setup.client.get(
+        route, params={"before": receipt["journal_batch_id"]}, headers=other
+    )
+    assert foreign_cursor.status_code == 404
+
+    with Session(pg_engine) as session, session.begin():
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and balance.posted_minor == 75_000 and balance.held_minor == 0
+        journal = session.get(FinanceJournalBatch, UUID(receipt["journal_batch_id"]))
+        assert journal is not None and journal.source_type == "finance.savings.personal.funding"
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 2
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        created = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.debit_policy",
+            resource_type="finance_debit_limit_policy",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=30_000,
+                member_daily_minor=30_000,
+                member_monthly_minor=60_000,
+                organization_transaction_minor=30_000,
+                organization_daily_minor=30_000,
+                organization_monthly_minor=60_000,
+                created_audit_id=created.id,
+                published_audit_id=created.id,
+                created_at=now,
+                published_at=now,
+            )
+        )
+
+    over_daily = setup.client.post(
+        f"{route}/funding",
+        headers={**member, "Idempotency-Key": token_urlsafe(24)},
+        json={**body, "amount_minor": 6_000},
+    )
+    assert over_daily.status_code == 409
+    assert over_daily.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+
+    production = application.get_settings().model_copy(update={"environment": "production"})
+    monkeypatch.setattr(application, "get_settings", lambda: production)
+    fenced = setup.client.get(route, headers=member)
+    assert fenced.status_code == 503
+    assert fenced.json()["error"]["code"] == "finance_personal_savings_sandbox_unavailable"

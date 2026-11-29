@@ -21,6 +21,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.savings.personal import fund_personal_savings
 from uvse_api.domains.finance.share_capital.service import purchase_share_capital
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
@@ -493,6 +494,13 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
             actor_identity_id=borrower_id,
             request_id=uuid4(),
         )
+        fund_personal_savings(
+            session,
+            membership=membership,
+            amount_minor=20_000,
+            environment="test",
+            request_id=uuid4(),
+        )
         journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
 
     preview = setup.client.get(route, headers=borrower)
@@ -506,6 +514,7 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
         "residual_minor": "0",
         "share_factor_basis_points": 5_000,
         "share_collateral_estimate_minor": "50000",
+        "savings_principal_estimate_minor": "20000",
     }
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0

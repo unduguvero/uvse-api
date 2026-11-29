@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 128,
-  "literal_call_site_count": 144,
+  "literal_action_count": 129,
+  "literal_call_site_count": 145,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1567,6 +1567,26 @@
       ],
       "test_references": [
         "tests/test_signup_http.py::test_client_finance_quotes_snapshot_fee_and_source_approval_policy"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.savings.personal_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/personal.py",
+          "function": "fund_personal_savings",
+          "line": 180,
+          "actor_type": "'user'",
+          "actor_id": "owner",
+          "resource_type": "'finance_savings_account'",
+          "resource_id": "account.id",
+          "scope_id": "membership.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_savings.py::test_personal_savings_funding_is_audited_scoped_and_counts_toward_wallet_limits"
       ],
       "recipient_channel_policy": "review_required"
     },

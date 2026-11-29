@@ -8,8 +8,10 @@ from sqlalchemy import case, false, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
+from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.infrastructure.database.transactions import require_transaction
@@ -54,6 +56,7 @@ def authorize_wallet_debit(
     source: FinanceWallet,
     total_debit_minor: int,
     environment: str,
+    admitted_at: datetime | None = None,
 ) -> UUID | None:
     """Requires source serialization through commit. Counts holds and posted debits once."""
     require_transaction(session)
@@ -76,7 +79,7 @@ def authorize_wallet_debit(
     if total_debit_minor > transaction:
         raise ValueError("finance_debit_transaction_limit_exceeded")
 
-    now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    now: datetime = admitted_at or session.execute(select(func.clock_timestamp())).scalar_one()
     today, month = _boundaries(now, ZoneInfo(policy.time_zone))
     request_reserved = FinanceRequest.state.in_(_RESERVED_STATES)
     request_usage = select(
@@ -107,7 +110,19 @@ def authorize_wallet_debit(
     penalty_usage = select(
         penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
-    usage = request_usage.union_all(subscription_usage, penalty_usage).subquery()
+    entry = FinanceJournalEntry
+    batch = FinanceJournalBatch
+    savings_usage = (
+        select(entry.amount_minor, batch.posted_at.label("settled_at"), false().label("reserved"))
+        .join(batch, batch.id == entry.journal_batch_id)
+        .where(
+            entry.account_id == source.ledger_account_id,
+            entry.direction == "debit",
+            batch.source_type == PERSONAL_SAVINGS_FUNDING_SOURCE,
+            batch.posted_at >= month,
+        )
+    )
+    usage = request_usage.union_all(subscription_usage, penalty_usage, savings_usage).subquery()
     daily_used, monthly_used = session.execute(
         select(
             func.coalesce(

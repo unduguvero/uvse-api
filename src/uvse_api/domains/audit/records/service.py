@@ -39,6 +39,8 @@ _DETAIL_KEYS = {
     "ordered_membership_sequence_sha256",
     "participation_id",
     "amount_minor",
+    "source_wallet_id",
+    "debit_limit_policy_id",
     "share_capital_minor",
     "cbo_savings_minor",
     "cycle_pot_minor",
@@ -47,7 +49,13 @@ _DETAIL_KEYS = {
     "to_organization_id",
     "to_role",
 }
-_UUID_DETAIL_KEYS = {"participation_id", "from_organization_id", "to_organization_id"}
+_UUID_DETAIL_KEYS = {
+    "participation_id",
+    "from_organization_id",
+    "to_organization_id",
+    "source_wallet_id",
+    "debit_limit_policy_id",
+}
 _ENUM_DETAIL_VALUES = {
     "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
     "request_type": {"completion", "end"},

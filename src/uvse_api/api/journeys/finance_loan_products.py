@@ -38,6 +38,7 @@ from uvse_api.domains.finance.lending.service import (
     create_loan_product_policy_draft,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.savings.personal import read_personal_savings_position
 from uvse_api.domains.finance.share_capital.models import SHARE_UNIT_PRICE_MINOR
 from uvse_api.domains.finance.share_capital.service import (
     ShareCapitalPosition,
@@ -250,6 +251,7 @@ class LoanCollateralPreview(Contract):
     residual_minor: str
     share_factor_basis_points: int
     share_collateral_estimate_minor: str
+    savings_principal_estimate_minor: str
 
 
 class LoanApplicationHistoryResponse(Contract):
@@ -592,10 +594,15 @@ def read_own_loan_collateral_preview(
                 positions = read_member_share_capital_history(
                     session, member_identity_id=actor.user_id, branch_organization_id=branch_id
                 )
+                savings = read_personal_savings_position(session, owner_identity_id=actor.user_id)
             except ValueError as error:
-                if str(error) != "finance_share_capital_reconciliation_required":
+                code = str(error)
+                if code not in {
+                    "finance_share_capital_reconciliation_required",
+                    "finance_personal_savings_reconciliation_required",
+                }:
                     raise
-                raise JourneyError("finance_share_capital_reconciliation_required", 409) from None
+                raise JourneyError(code, 409) from None
 
             position = positions[0].position if positions else ShareCapitalPosition(0, 0, 0)
             # The sandbox values whole shares at 50%. Residual capital has no preview value.
@@ -611,6 +618,9 @@ def read_own_loan_collateral_preview(
                 residual_minor=str(position.residual_minor),
                 share_factor_basis_points=share_factor_basis_points,
                 share_collateral_estimate_minor=str(share_value),
+                savings_principal_estimate_minor=str(
+                    savings.principal_minor if savings.state == "active" else 0
+                ),
             )
 
         return command(request, session, read)

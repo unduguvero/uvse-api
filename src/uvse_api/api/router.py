@@ -27,6 +27,7 @@ from uvse_api.api.journeys.finance_grow_program_catalogue import (
 )
 from uvse_api.api.journeys.finance_loan_products import router as finance_loan_products_router
 from uvse_api.api.journeys.finance_merry_go_round import router as merry_go_round_router
+from uvse_api.api.journeys.finance_personal_savings import router as finance_personal_savings_router
 from uvse_api.api.journeys.finance_provider_cases import router as finance_provider_cases_router
 from uvse_api.api.journeys.finance_provider_statements import (
     router as finance_provider_statements_router,
@@ -65,6 +66,7 @@ api_router.include_router(finance_cbo_subscription_funding_router)
 api_router.include_router(finance_requests_router)
 api_router.include_router(finance_provider_statements_router)
 api_router.include_router(finance_provider_cases_router)
+api_router.include_router(finance_personal_savings_router)
 api_router.include_router(finance_group_penalty_payments_router)
 api_router.include_router(finance_restrictions_router)
 api_router.include_router(finance_reversals_router)
