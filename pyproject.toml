@@ -31,6 +31,7 @@ uvse-recover-finance-deposits = "uvse_api.api.journeys.finance_deposit_recovery_
 uvse-dispatch-finance-reversals = "uvse_api.api.journeys.finance_reversal_dispatch_cli:main"
 uvse-query-finance-withdrawal-status = "uvse_api.api.journeys.finance_status_query_cli:main"
 uvse-dispatch-contribution-reminders = "uvse_api.api.journeys.finance_contribution_reminders_cli:main"
+uvse-settle-fixed-deposit-maturities = "uvse_api.api.journeys.finance_fixed_deposit_worker:main"
 uvse-dispatch-merry-go-round-payouts = "uvse_api.api.journeys.finance_merry_go_round_payout_cli:main"
 uvse-reconcile-provider-statements = "uvse_api.api.journeys.finance_provider_statement_reconciliation_cli:main"
 uvse-schedule-contribution-cycles = "uvse_api.api.journeys.finance_contribution_recurrence_cli:main"

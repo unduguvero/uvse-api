@@ -19,6 +19,7 @@ _COMMANDS = (
     "uvse-refund-ended-activation-fees",
     "uvse-assess-group-penalties",
     "uvse-dispatch-merry-go-round-payouts",
+    "uvse-settle-fixed-deposit-maturities",
     "uvse-reconcile-provider-statements",
 )
 

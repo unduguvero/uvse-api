@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 128,
-  "literal_call_site_count": 144,
+  "literal_action_count": 130,
+  "literal_call_site_count": 146,
   "dynamic_call_site_count": 39,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1567,6 +1567,46 @@
       ],
       "test_references": [
         "tests/test_signup_http.py::test_client_finance_quotes_snapshot_fee_and_source_approval_policy"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.savings.fixed_deposit_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
+          "function": "fund_fixed_deposit",
+          "line": 83,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'finance_fixed_deposit'",
+          "resource_id": "deposit_id",
+          "scope_id": "membership.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_fixed_deposits.py::test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.savings.fixed_deposit_matured",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
+          "function": "settle_fixed_deposit_maturity",
+          "line": 212,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_fixed_deposit'",
+          "resource_id": "deposit.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_fixed_deposits.py::test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once"
       ],
       "recipient_channel_policy": "review_required"
     },

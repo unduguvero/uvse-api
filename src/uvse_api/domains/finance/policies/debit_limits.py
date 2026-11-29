@@ -11,6 +11,7 @@ from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPay
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
+from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
 from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -118,7 +119,7 @@ def authorize_wallet_debit(
         .where(
             entry.account_id == source.ledger_account_id,
             entry.direction == "debit",
-            batch.source_type == PERSONAL_SAVINGS_FUNDING_SOURCE,
+            batch.source_type.in_((PERSONAL_SAVINGS_FUNDING_SOURCE, FIXED_DEPOSIT_FUNDING_SOURCE)),
             batch.posted_at >= month,
         )
     )

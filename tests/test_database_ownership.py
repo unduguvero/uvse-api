@@ -133,6 +133,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_provider_statement_result",
             "uvse_finance_provider_statement_case",
             "uvse_finance_savings_account",
+            "uvse_finance_fixed_deposit",
             "uvse_finance_goal_withdrawal_quota",
             "uvse_finance_goal_withdrawal",
             "uvse_verified_person",
