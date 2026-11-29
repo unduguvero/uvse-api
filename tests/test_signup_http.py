@@ -14806,15 +14806,23 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
 def test_platform_imports_immutable_statement_and_reads_reconciliation(
     setup: Setup, pg_engine: Engine
 ) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from conftest import migration_config
+
+    from alembic import command
     from uvse_api.api.journeys.finance_provider_statement_worker import (
         dispatch_provider_statement_reconciliation_jobs,
     )
+    from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
     from uvse_api.domains.finance.reconciliation.models import FinanceProviderStatementBatch
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
     from uvse_api.infrastructure.jobs.models import DurableJob
+    from uvse_api.infrastructure.outbox.models import OutboxEvent
 
     route = "/api/v1/admin/finance/provider-statements"
+    cases_route = "/api/v1/admin/finance/provider-statement-cases"
     end = datetime.now(UTC) - timedelta(seconds=5)
     start = end - timedelta(hours=2)
     receipt = "SANDBOX-RECEIPT-9835"
@@ -14844,6 +14852,15 @@ def test_platform_imports_immutable_statement_and_reads_reconciliation(
         pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
     )
     assert setup.client.get(route, headers=assigned).status_code == 403
+    no_proof = setup.client.post(
+        f"{cases_route}/{uuid4()}/actions",
+        headers=headers,
+        json={"action": "claim", "expected_version": 0},
+    )
+    assert no_proof.status_code == 403
+    assert no_proof.json()["error"]["code"] == "mfa_recent_proof_required"
+
+    second_token = token_urlsafe(32)
 
     with Session(pg_engine) as session, session.begin():
         identity_session = session.scalar(
@@ -14854,31 +14871,66 @@ def test_platform_imports_immutable_statement_and_reads_reconciliation(
         )
         assert identity_session is not None
         clock = session.execute(select(func.clock_timestamp())).scalar_one()
-        factor = MfaFactor(
-            user_id=identity_session.user_id,
-            enrollment_session_id=identity_session.id,
-            state="verified",
-            sealed_secret="encrypted-test-secret",
-            created_at=clock - timedelta(days=1),
-            expires_at=clock + timedelta(days=1),
-            verified_at=clock,
-            last_counter=1,
-            revision=1,
+        second = Identity(
+            email="second-platform-operator@example.com",
+            status="active",
+            security_version=1,
+            activated_at=clock,
         )
-        session.add(factor)
+        session.add(second)
         session.flush()
-        session.add(
-            MfaSessionProof(
-                session_id=identity_session.id,
-                user_id=identity_session.user_id,
-                factor_id=factor.id,
-                factor_revision=1,
-                security_version=identity_session.security_version,
-                audience="admin",
-                method="totp",
-                verified_at=clock,
-            )
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            second.id,
+            tuple(
+                AcceptedLegalReference(
+                    doc.id, doc.document_type, doc.version, doc.content_hash, True
+                )
+                for doc in legal.current_documents()
+            ),
+            uuid4(),
         )
+        grant = PlatformGrant(user_id=second.id, status="active", starts_at=clock)
+        session.add(grant)
+        session.flush()
+        second_session = IdentitySession(
+            user_id=second.id,
+            token_digest=hashlib.sha256(second_token.encode()).hexdigest(),
+            audience="admin",
+            purpose="business",
+            security_version=1,
+            platform_grant_id=grant.id,
+            created_at=clock,
+            expires_at=clock + timedelta(hours=1),
+        )
+        session.add(second_session)
+        session.flush()
+        for identity_session in (identity_session, second_session):
+            factor = MfaFactor(
+                user_id=identity_session.user_id,
+                enrollment_session_id=identity_session.id,
+                state="verified",
+                sealed_secret="encrypted-test-secret",
+                created_at=clock - timedelta(days=1),
+                expires_at=clock + timedelta(days=1),
+                verified_at=clock,
+                last_counter=1,
+                revision=1,
+            )
+            session.add(factor)
+            session.flush()
+            session.add(
+                MfaSessionProof(
+                    session_id=identity_session.id,
+                    user_id=identity_session.user_id,
+                    factor_id=factor.id,
+                    factor_revision=1,
+                    security_version=identity_session.security_version,
+                    audience="admin",
+                    method="totp",
+                    verified_at=clock,
+                )
+            )
 
     invalid = setup.client.post(
         route,
@@ -14912,11 +14964,67 @@ def test_platform_imports_immutable_statement_and_reads_reconciliation(
     assert page.json()["items"][0]["outcome"] == "missing_internal_intent"
     assert page.json()["items"][0]["receipt_suffix"] == "9835"
     assert receipt not in page.text
+
+    assert setup.client.get(cases_route, headers=assigned).status_code == 403
+    case_page = setup.client.get(cases_route, headers=setup.admin_headers)
+    assert case_page.status_code == 200, case_page.text
+    case = case_page.json()["items"][0]
+    assert case["finding"]["finding_id"] == page.json()["items"][0]["finding_id"]
+    assert case["finding"]["receipt_suffix"] == "9835" and receipt not in case_page.text
+    assert case["state"] == "open" and case["owner_id"] is None and case["version"] == 0
+    assert case["severity"] == "medium"
+    assert case["recommended_action"] == "trace_internal_intent"
+    actions_route = f"{cases_route}/{case['finding']['finding_id']}/actions"
+
+    def act(action: str, revision: int, key: str, *, reported_headers=None):
+        return setup.client.post(
+            actions_route,
+            headers={**(reported_headers or setup.admin_headers), "Idempotency-Key": key},
+            json={"action": action, "expected_version": revision},
+        )
+
+    assert act("claim", 0, token_urlsafe(24), reported_headers=assigned).status_code == 403
+    claim_keys = (token_urlsafe(24), token_urlsafe(24))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        submitted = tuple(executor.map(lambda value: act("claim", 0, value), claim_keys))
+    claimed = next(result for result in submitted if result.status_code == 200)
+    rejected = next(result for result in submitted if result.status_code != 200)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "finance_provider_case_revision_conflict"
+    assert claimed.json()["state"] == "investigating"
+    assert claimed.json()["is_owned_by_you"] is True and claimed.json()["version"] == 1
+    replay_key = claim_keys[submitted.index(claimed)]
+    assert act("claim", 0, replay_key).json() == claimed.json()
+    second_headers = {"Authorization": f"Bearer {second_token}"}
+    other_case = setup.client.get(cases_route, headers=second_headers)
+    assert other_case.status_code == 200, other_case.text
+    assert other_case.json()["items"][0]["is_owned_by_you"] is False
+    forbidden = act("release", 1, token_urlsafe(24), reported_headers=second_headers)
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "finance_provider_case_owner_required"
+    assert (
+        setup.client.get(cases_route, headers=setup.admin_headers, params={"state": "open"}).json()[
+            "items"
+        ]
+        == []
+    )
+
+    released = act("release", 1, token_urlsafe(24))
+    assert released.status_code == 200 and released.json()["state"] == "open"
+    assert released.json()["version"] == 2 and released.json()["owner_id"] is None
+    reclaimed = act("claim", 2, token_urlsafe(24))
+    assert reclaimed.status_code == 200 and reclaimed.json()["version"] == 3
+    escalated = act("escalate", 3, token_urlsafe(24))
+    assert escalated.status_code == 200 and escalated.json()["state"] == "escalated"
+    assert escalated.json()["version"] == 4
+    assert act("release", 4, token_urlsafe(24)).status_code == 409
+    assert setup.client.get(results_route, headers=setup.admin_headers).json() == page.json()
+
     assert (
         setup.client.get(route, headers=setup.admin_headers).json()["items"][0]["batch_id"]
         == batch["batch_id"]
     )
-    with Session(pg_engine) as session:
+    with Session(pg_engine) as session, session.begin():
         assert session.scalar(select(func.count()).select_from(FinanceProviderStatementBatch)) == 1
         assert session.scalar(select(func.count()).select_from(DurableJob)) == 1
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
@@ -14928,6 +15036,31 @@ def test_platform_imports_immutable_statement_and_reads_reconciliation(
             )
             == 1
         )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.action == "finance.provider_statement_case.changed")
+            )
+            == 4
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(OutboxEvent)
+                .where(OutboxEvent.event_type == "finance.provider_statement_case.changed")
+            )
+            == 4
+        )
+        with pytest.raises(DBAPIError, match="Provider statement case history must be retained"):
+            with session.begin_nested():
+                session.execute(text("DELETE FROM uvse_finance_provider_statement_case"))
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="Provider statement case history must be retained"):
+            command.downgrade(config, "0094_activation_fee_recovery")
 
 
 @pytest.mark.postgres

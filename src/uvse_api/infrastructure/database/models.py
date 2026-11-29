@@ -68,6 +68,7 @@ from uvse_api.domains.finance.programs.models import (
 )
 from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementBatch,
+    FinanceProviderStatementCase,
     FinanceProviderStatementLine,
     FinanceProviderStatementReference,
     FinanceProviderStatementResult,
@@ -211,6 +212,7 @@ __all__ = [
     "FinanceHold",
     "FinanceReconciliationFinding",
     "FinanceProviderStatementBatch",
+    "FinanceProviderStatementCase",
     "FinanceProviderStatementLine",
     "FinanceProviderStatementReference",
     "FinanceProviderStatementRun",

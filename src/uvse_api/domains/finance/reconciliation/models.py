@@ -245,6 +245,12 @@ class FinanceProviderStatementResult(Base):
         UniqueConstraint("run_id", "statement_line_id", name="uq_finance_statement_run_line"),
         Index("ix_finance_statement_result_outcome", "outcome", "evaluated_at"),
         Index(
+            "ix_finance_statement_case_findings",
+            "evaluated_at",
+            "id",
+            postgresql_where="outcome <> 'matched'",
+        ),
+        Index(
             "uq_finance_statement_run_missing_deposit",
             "run_id",
             "deposit_intent_id",
@@ -306,4 +312,30 @@ class FinanceProviderStatementResult(Base):
     observed_direction: Mapped[str | None] = mapped_column(String(8))
     evaluated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class FinanceProviderStatementCase(Base):
+    """Current operator workflow over one immutable provider finding."""
+
+    __tablename__ = "uvse_finance_provider_statement_case"
+    __table_args__ = (
+        CheckConstraint("state IN ('open','investigating','escalated')", name="state"),
+        CheckConstraint("(state = 'open') = (owner_id IS NULL)", name="scoped_owner"),
+        CheckConstraint("version > 0", name="version"),
+        UniqueConstraint("audit_record_id", name="uq_finance_provider_case_audit"),
+    )
+
+    finding_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_provider_statement_result.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    owner_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    state: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )

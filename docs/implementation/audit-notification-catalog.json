@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 124,
-  "literal_call_site_count": 140,
+  "literal_action_count": 125,
+  "literal_call_site_count": 141,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1396,7 +1396,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 255,
+          "line": 279,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -1429,6 +1429,26 @@
         "tests/test_finance_provider_reconciliation.py::test_durable_reconciliation_worker_records_result_without_settling_intent"
       ],
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
+    },
+    {
+      "action": "finance.provider_statement_case.changed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_cases.py",
+          "function": "mutate",
+          "line": 240,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_provider_statement_case'",
+          "resource_id": "finding_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_signup_http.py::test_platform_imports_immutable_statement_and_reads_reconciliation"
+      ],
+      "recipient_channel_policy": "Internal outbox and immutable audit only. Case ownership has no direct delivery."
     },
     {
       "action": "finance.quote.created",

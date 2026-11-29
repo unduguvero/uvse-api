@@ -174,6 +174,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_provider_statement_reference",
         "uvse_finance_provider_statement_run",
         "uvse_finance_provider_statement_result",
+        "uvse_finance_provider_statement_case",
         "uvse_finance_savings_account",
         "uvse_finance_goal_withdrawal_quota",
         "uvse_finance_goal_withdrawal",

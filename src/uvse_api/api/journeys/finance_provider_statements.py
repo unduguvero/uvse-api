@@ -142,6 +142,30 @@ class ProviderStatementFindingsPage(Contract):
     next_before: UUID | None
 
 
+def provider_finding_view(
+    row: FinanceProviderStatementResult, number: int | None, suffix: str | None
+) -> ProviderStatementFindingView:
+    return ProviderStatementFindingView(
+        finding_id=row.id,
+        outcome=cast(Finding, row.outcome),
+        receipt_suffix=suffix,
+        source_line_number=number,
+        expected_minor=str(row.expected_amount_minor)
+        if row.expected_amount_minor is not None
+        else None,
+        observed_minor=str(row.observed_amount_minor)
+        if row.observed_amount_minor is not None
+        else None,
+        expected_currency=row.expected_currency,
+        observed_currency=row.observed_currency,
+        expected_direction=cast(Direction | None, row.expected_direction),
+        observed_direction=cast(Direction | None, row.observed_direction),
+        intent_id=row.deposit_intent_id or row.payout_intent_id or row.payout_reversal_intent_id,
+        journal_batch_id=row.journal_batch_id,
+        evaluated_at=row.evaluated_at,
+    )
+
+
 def _require_operator(
     workflow: CompletionWorkflow, actor: AuthenticatedActor, *, write: bool = False
 ) -> None:
@@ -395,28 +419,7 @@ def read_provider_statement_findings(
                 statement = statement.where(finding.id < before)
             rows = session.execute(statement.order_by(finding.id.desc()).limit(limit + 1)).all()
             items = [
-                ProviderStatementFindingView(
-                    finding_id=row.id,
-                    outcome=cast(Finding, row.outcome),
-                    receipt_suffix=suffix,
-                    source_line_number=number,
-                    expected_minor=str(row.expected_amount_minor)
-                    if row.expected_amount_minor is not None
-                    else None,
-                    observed_minor=str(row.observed_amount_minor)
-                    if row.observed_amount_minor is not None
-                    else None,
-                    expected_currency=row.expected_currency,
-                    observed_currency=row.observed_currency,
-                    expected_direction=cast(Direction | None, row.expected_direction),
-                    observed_direction=cast(Direction | None, row.observed_direction),
-                    intent_id=row.deposit_intent_id
-                    or row.payout_intent_id
-                    or row.payout_reversal_intent_id,
-                    journal_batch_id=row.journal_batch_id,
-                    evaluated_at=row.evaluated_at,
-                )
-                for row, number, suffix in rows[:limit]
+                provider_finding_view(row, number, suffix) for row, number, suffix in rows[:limit]
             ]
             return ProviderStatementFindingsPage(
                 batch=view,
