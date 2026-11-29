@@ -499,3 +499,50 @@ class FinanceQuoteAllocation(Base):
     )
     leg_number: Mapped[int] = mapped_column(Integer)
     amount_minor: Mapped[int] = mapped_column(BigInteger)
+
+
+class FinanceDebitLimitPolicy(Base):
+    """Audited sandbox-wide spending ceilings for wallet debits."""
+
+    __tablename__ = "uvse_finance_debit_limit_policy"
+    __table_args__ = (
+        UniqueConstraint("version", name="uq_finance_debit_limit_policy_version"),
+        CheckConstraint("version > 0", name="version"),
+        CheckConstraint(
+            "0 < member_transaction_minor AND member_transaction_minor <= member_daily_minor "
+            "AND member_daily_minor <= member_monthly_minor",
+            name="member_ceiling_order",
+        ),
+        CheckConstraint(
+            "0 < organization_transaction_minor "
+            "AND organization_transaction_minor <= organization_daily_minor "
+            "AND organization_daily_minor <= organization_monthly_minor",
+            name="organization_ceiling_order",
+        ),
+        CheckConstraint(
+            "(published_at IS NULL AND published_audit_id IS NULL) OR "
+            "(published_at IS NOT NULL AND published_audit_id IS NOT NULL "
+            "AND published_at >= created_at)",
+            name="publication",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    version: Mapped[int]
+    time_zone: Mapped[str] = mapped_column(String(64))
+    member_transaction_minor: Mapped[int] = mapped_column(BigInteger)
+    member_daily_minor: Mapped[int] = mapped_column(BigInteger)
+    member_monthly_minor: Mapped[int] = mapped_column(BigInteger)
+    organization_transaction_minor: Mapped[int] = mapped_column(BigInteger)
+    organization_daily_minor: Mapped[int] = mapped_column(BigInteger)
+    organization_monthly_minor: Mapped[int] = mapped_column(BigInteger)
+    created_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    published_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.clock_timestamp()
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

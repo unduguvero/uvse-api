@@ -3300,6 +3300,8 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.ledger.models import FinanceAccount
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
     from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import (
@@ -5385,6 +5387,52 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         )
 
     with Session(pg_engine) as session, session.begin():
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        from zoneinfo import ZoneInfo
+
+        local_clock = clock.astimezone(ZoneInfo("Africa/Nairobi"))
+        since = local_clock.replace(hour=0, minute=0, second=0, microsecond=0)
+        already_posted = (
+            session.scalar(
+                select(func.coalesce(func.sum(FinanceRequest.total_debit_minor), 0)).where(
+                    FinanceRequest.source_wallet_id == group_wallet_id,
+                    FinanceRequest.state == "posted",
+                    FinanceRequest.settled_at >= since,
+                )
+            )
+            or 0
+        )
+        assert already_posted >= 1_000
+        policy = FinanceDebitLimitPolicy(
+            version=1,
+            time_zone="Africa/Nairobi",
+            member_transaction_minor=500,
+            member_daily_minor=12_000,
+            member_monthly_minor=15_000,
+            organization_transaction_minor=2_000,
+            organization_daily_minor=already_posted + 11_000,
+            organization_monthly_minor=already_posted + 15_000,
+            created_audit_id=high_value_request_row.created_audit_id,
+        )
+        session.add(policy)
+        session.flush()
+        policy.published_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        policy.published_audit_id = high_value_request_row.created_audit_id
+        source = session.get(FinanceWallet, group_wallet_id, with_for_update=True)
+        personal = session.get(FinanceWallet, personal_wallet_id, with_for_update=True)
+        assert source is not None and personal is not None
+        with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
+            authorize_wallet_debit(
+                session, source=source, total_debit_minor=1_001, environment="test"
+            )
+        with pytest.raises(ValueError, match="finance_debit_transaction_limit_exceeded"):
+            authorize_wallet_debit(
+                session, source=personal, total_debit_minor=501, environment="test"
+            )
+        with pytest.raises(ValueError, match="finance_debit_limit_policy_unavailable"):
+            authorize_wallet_debit(
+                session, source=source, total_debit_minor=1, environment="production"
+            )
         revoke_withdrawal_destination(session, high_value_destination_id)
     assert (
         dispatch_next_payout(sessions, AcceptedSandboxProvider(), withdrawal_crypto)
@@ -5402,6 +5450,16 @@ def test_group_transfer_request_holds_funds_and_group_leader_posts_once(
         assert cancelled_payout.failure_code == "destination_unverified"
         assert failed_request.state == "failed" and failed_request.journal_batch_id is None
         assert (balance.posted_minor, balance.held_minor) == (19_000, 0)
+
+    with Session(pg_engine) as session, session.begin():
+        source = session.get(FinanceWallet, group_wallet_id, with_for_update=True)
+        assert source is not None
+        assert (
+            authorize_wallet_debit(
+                session, source=source, total_debit_minor=1_001, environment="staging"
+            )
+            is not None
+        )
 
 
 def test_client_stk_deposit_credits_only_after_matching_callback(
@@ -5568,6 +5626,27 @@ def test_finance_policy_changes_require_platform_grant_and_recent_totp(
 ) -> None:
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 
+    limits_path = "/api/v1/admin/finance/debit-limit-policies"
+    limit_terms = {
+        "expected_version": 0,
+        "time_zone": "Africa/Nairobi",
+        "member": {
+            "transaction_minor": "500000",
+            "daily_minor": "1000000",
+            "monthly_minor": "3000000",
+        },
+        "organization": {
+            "transaction_minor": "2500000",
+            "daily_minor": "5000000",
+            "monthly_minor": "10000000",
+        },
+    }
+    limit_draft_key = token_urlsafe(24)
+    limit_headers = {**setup.admin_headers, "Idempotency-Key": limit_draft_key}
+    step_up = setup.client.post(f"{limits_path}/drafts", headers=limit_headers, json=limit_terms)
+    assert step_up.status_code == 403, step_up.text
+    assert step_up.json()["error"]["code"] == "mfa_recent_proof_required"
+
     draft_key = token_urlsafe(24)
     response = setup.client.post(
         "/api/v1/admin/finance/policies/fee/drafts",
@@ -5590,6 +5669,8 @@ def test_finance_policy_changes_require_platform_grant_and_recent_totp(
     )
     assert assigned_admin.status_code == 403
     assert assigned_admin.json()["error"]["code"] == "finance_policy_access_denied"
+    limited_access = setup.client.get(limits_path, headers=branch_headers)
+    assert limited_access.status_code == 403, limited_access.text
 
     with Session(pg_engine) as session, session.begin():
         identity_session = session.scalar(
@@ -5626,6 +5707,36 @@ def test_finance_policy_changes_require_platform_grant_and_recent_totp(
                 verified_at=clock,
             )
         )
+    empty_limits = setup.client.get(limits_path, headers=setup.admin_headers)
+    assert empty_limits.json() == {"active_policy": None, "items": []}
+    limit_draft = setup.client.post(
+        f"{limits_path}/drafts", headers=limit_headers, json=limit_terms
+    )
+    assert limit_draft.status_code == 201, limit_draft.text
+    limit_version = limit_draft.json()
+    assert limit_version["version"] == 1 and limit_version["state"] == "draft"
+    assert limit_version["member"] == limit_terms["member"]
+    assert (
+        setup.client.get(limits_path, headers=setup.admin_headers).json()["active_policy"] is None
+    )
+    replayed_limits = setup.client.post(
+        f"{limits_path}/drafts", headers=limit_headers, json=limit_terms
+    )
+    assert replayed_limits.status_code == 201 and replayed_limits.json() == limit_version
+    limit_publish_path = f"{limits_path}/{limit_version['policy_id']}/publish"
+    limits_published = setup.client.post(
+        limit_publish_path, headers=setup.admin_headers, json={"expected_version": 1}
+    )
+    assert limits_published.status_code == 200, limits_published.text
+    assert limits_published.json()["state"] == "published"
+    history = setup.client.get(limits_path, headers=setup.admin_headers)
+    assert history.json()["active_policy"] == limits_published.json()
+    stale_limits = setup.client.post(
+        f"{limits_path}/drafts", headers=setup.admin_headers, json=limit_terms
+    )
+    assert stale_limits.status_code == 409, stale_limits.text
+    assert stale_limits.json()["error"]["code"] == "finance_policy_revision_conflict"
+
     draft = setup.client.post(
         "/api/v1/admin/finance/policies/fee/drafts",
         headers={**setup.admin_headers, "Idempotency-Key": draft_key},
@@ -6508,9 +6619,12 @@ def test_admin_contribution_obligation_is_idempotent_and_reports_exact_remaining
 
 
 def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engine: Engine) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
     from uvse_api.domains.finance.requests.models import FinanceApprovalDecision, FinanceRequest
     from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import (
@@ -6633,13 +6747,28 @@ def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engi
                 JournalLine(branch_wallet.ledger_account_id, "credit", 5_000),
             ),
         )
+        policy = FinanceDebitLimitPolicy(
+            version=1,
+            time_zone="Africa/Nairobi",
+            member_transaction_minor=600,
+            member_daily_minor=1_000,
+            member_monthly_minor=2_000,
+            organization_transaction_minor=1_000,
+            organization_daily_minor=1_000,
+            organization_monthly_minor=2_000,
+            created_audit_id=audit.id,
+        )
+        session.add(policy)
+        session.flush()
+        policy.published_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        policy.published_audit_id = audit.id
+        limit_policy_id = policy.id
         branch_wallet_id, cbo_wallet_id, recipient_wallet_id = (
             branch_wallet.id,
             cbo_wallet.id,
             recipient_wallet.id,
         )
 
-    headers = {**admin_headers, "Idempotency-Key": token_urlsafe(24)}
     destinations = setup.client.get(
         "/api/v1/admin/finance/branch-transfer-destinations", headers=admin_headers
     )
@@ -6662,10 +6791,28 @@ def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engi
         ],
         "justification": "Branch support allocation",
     }
-    created = setup.client.post(
-        "/api/v1/admin/finance/branch-transfers", headers=headers, json=payload
+    href = "/api/v1/admin/finance/branch-transfers"
+    over_ceiling = setup.client.post(
+        href,
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={**payload, "amount_minor": "1001"},
     )
-    assert created.status_code == 201, created.text
+    assert over_ceiling.status_code == 409, over_ceiling.text
+    assert over_ceiling.json()["error"]["code"] == "finance_debit_transaction_limit_exceeded"
+
+    def attempt(key: str):
+        return setup.client.post(
+            href, headers={**admin_headers, "Idempotency-Key": key}, json=payload
+        )
+
+    keys = (token_urlsafe(24), token_urlsafe(24))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(attempt, keys))
+    assert sorted(item.status_code for item in responses) == [201, 409]
+    created = next(item for item in responses if item.status_code == 201)
+    denied = next(item for item in responses if item.status_code == 409)
+    assert denied.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+    headers = {**admin_headers, "Idempotency-Key": keys[responses.index(created)]}
     assert created.json()["state"] == "posted"
     assert created.json()["required_approvals"] == 0
     assert [leg["amount_minor"] for leg in created.json()["allocations"]] == ["500", "500"]
@@ -6678,6 +6825,7 @@ def test_branch_admin_transfer_posts_once_without_approval(setup: Setup, pg_engi
 
         row = session.get(FinanceRequest, UUID(created.json()["request_id"]))
         assert row is not None and row.requester_audience == "admin"
+        assert row.debit_limit_policy_id == limit_policy_id
         assert row.requester_assignment_id == assignment_id
         assert row.requester_appointment_id is None and row.required_approvals == 0
         assert (

@@ -25,6 +25,7 @@ from uvse_api.api.journeys.finance_requests import router as finance_requests_ro
 from uvse_api.api.journeys.finance_restrictions import router as finance_restrictions_router
 from uvse_api.api.journeys.finance_reversals import router as finance_reversals_router
 from uvse_api.api.journeys.finance_share_capital import router as finance_share_capital_router
+from uvse_api.api.journeys.finance_wallet_limits import router as finance_wallet_limits_router
 from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
@@ -47,6 +48,7 @@ api_router.include_router(kyc_router)
 api_router.include_router(completion_router)
 api_router.include_router(factor_recovery_router)
 api_router.include_router(finance_router)
+api_router.include_router(finance_wallet_limits_router)
 api_router.include_router(finance_activation_router)
 api_router.include_router(finance_cbo_subscription_policies_router)
 api_router.include_router(finance_requests_router)

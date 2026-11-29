@@ -38,6 +38,10 @@ from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import consume_hold, create_hold, release_hold
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceQuote,
@@ -521,6 +525,29 @@ def _expire_pending_requests(
     return expired
 
 
+def _debit_policy_id(
+    workflow: RequestWorkflow, source: FinanceWallet, total_minor: int
+) -> UUID | None:
+    try:
+        return authorize_wallet_debit(
+            workflow.session,
+            source=source,
+            total_debit_minor=total_minor,
+            environment=workflow.settings.environment,
+        )
+    except ValueError as error:
+        code = str(error)
+        if code == "finance_debit_limit_policy_unavailable":
+            raise JourneyError(code, 503) from None
+        if code in {
+            "finance_debit_transaction_limit_exceeded",
+            "finance_debit_daily_limit_exceeded",
+            "finance_debit_monthly_limit_exceeded",
+        }:
+            raise JourneyError(code, 409) from None
+        raise
+
+
 def _revalidate_quote(
     workflow: RequestWorkflow, actor: AuthenticatedActor, quote: FinanceQuote, now: datetime
 ) -> tuple[
@@ -885,6 +912,8 @@ def create_finance_request(
             )
             if quote is None or quote.operation not in {"internal_transfer", "withdrawal"}:
                 raise JourneyError("finance_quote_unavailable", 404)
+            lock_wallet_debit_admission(session, quote.source_wallet_id)
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
             source, destination, scope, appointment = _revalidate_quote(workflow, actor, quote, now)
             approval_policy = session.get(FinanceApprovalPolicy, quote.approval_policy_id)
             if approval_policy is None or approval_policy.version != quote.approval_policy_version:
@@ -1054,6 +1083,7 @@ def create_finance_request(
                     raise JourneyError("finance_approval_unavailable", 409)
                 if requester_person_key in eligible_keys:
                     raise JourneyError("finance_approval_unavailable", 409)
+            limit_policy_id = _debit_policy_id(workflow, source, quote.total_debit_minor)
             request_id = uuid4()
             source_id = scope.organization_id if scope else None
             is_withdrawal = quote.operation == "withdrawal"
@@ -1095,6 +1125,7 @@ def create_finance_request(
                 total_debit_minor=quote.total_debit_minor,
                 approval_policy_id=quote.approval_policy_id,
                 approval_policy_version=quote.approval_policy_version,
+                debit_limit_policy_id=limit_policy_id,
                 required_approvals=quote.required_source_approvals,
                 snapshot_digest=quote.snapshot_digest,
                 justification=body.justification.strip()
@@ -1280,14 +1311,11 @@ def create_finance_request(
         replay_quote = session.scalar(
             select(FinanceQuote)
             .where(FinanceQuote.id == body.quote_id, FinanceQuote.actor_id == actor.user_id)
-            .with_for_update(read=True)
             .execution_options(populate_existing=True)
         )
         if replay_quote is None:
             raise JourneyError("finance_quote_unavailable", 404)
-        if replay_quote.state == "issued":
-            _revalidate_quote(workflow, actor, replay_quote, now)
-        else:
+        if replay_quote.state != "issued":
             prior_request = session.scalar(
                 select(FinanceRequest).where(
                     FinanceRequest.quote_id == replay_quote.id,
@@ -1791,6 +1819,7 @@ def create_branch_finance_transfer(
             if len({wallet.id for wallet, _ in destinations}) != len(destinations):
                 raise JourneyError("finance_transfer_allocation_key_invalid", 422)
 
+            limit_policy_id = _debit_policy_id(workflow, source, amount)
             fee_policy, approval_policy = _active_policies(session, now=now)
             if fee_policy is None or approval_policy is None:
                 raise JourneyError("finance_policy_unavailable", 503)
@@ -1892,6 +1921,7 @@ def create_branch_finance_transfer(
                 total_debit_minor=amount,
                 approval_policy_id=approval_policy.id,
                 approval_policy_version=approval_policy.version,
+                debit_limit_policy_id=limit_policy_id,
                 required_approvals=0,
                 snapshot_digest=digest,
                 justification=body.justification.strip()

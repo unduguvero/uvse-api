@@ -66,6 +66,7 @@
     "uvse_finance_provider_statement_result",
     "uvse_finance_savings_account",
     "uvse_finance_fee_policy",
+    "uvse_finance_debit_limit_policy",
     "uvse_finance_eligibility_policy",
     "uvse_finance_cbo_subscription_policy",
     "uvse_finance_cbo_subscription",
