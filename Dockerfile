@@ -20,7 +20,7 @@ FROM build AS finance-fixture-tools
 
 RUN uv sync --locked --group dev --no-editable
 
-COPY scripts/e2e/seed_database.py ./scripts/e2e/seed_database.py
+COPY --chmod=0444 scripts/e2e/seed_database.py ./scripts/e2e/seed_database.py
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 USER 10001:10001
