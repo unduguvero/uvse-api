@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -416,3 +417,67 @@ class FinanceLoan(Base):
     created_audit_record_id: Mapped[UUID]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceLoanGuaranteeOffer(Base):
+    """Immutable sandbox invitation to review a future, capped guarantee."""
+
+    __tablename__ = "uvse_finance_loan_guarantee_offer"
+    __table_args__ = (
+        CheckConstraint("state = 'offered'", name="state"),
+        CheckConstraint("maximum_liability_minor > 0", name="liability"),
+        CheckConstraint("terms_digest ~ '^[a-f0-9]{64}$'", name="terms_digest"),
+        CheckConstraint("disclosure_digest ~ '^[a-f0-9]{64}$'", name="disclosure_digest"),
+        CheckConstraint("expires_at = offered_at + interval '168 hours'", name="expiry"),
+        ForeignKeyConstraint(
+            ["guarantor_membership_id", "guarantor_identity_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_guarantee_offer_membership_identity",
+        ),
+        ForeignKeyConstraint(
+            ["guarantor_membership_id", "guarantor_cbo_id"],
+            ["uvse_membership.id", "uvse_membership.cbo_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_guarantee_offer_membership_cbo",
+        ),
+        ForeignKeyConstraint(
+            ["guarantor_cbo_id", "guarantor_branch_id"],
+            ["uvse_organization.id", "uvse_organization.parent_id"],
+            ondelete="RESTRICT",
+            name="fk_finance_guarantee_offer_cbo_branch",
+        ),
+        UniqueConstraint("offer_audit_record_id", name="uq_finance_guarantee_offer_audit"),
+        Index(
+            "ix_finance_guarantee_offer_target",
+            "application_id",
+            "guarantor_identity_id",
+            "expires_at",
+        ),
+        Index(
+            "ix_finance_guarantee_offer_recipient",
+            "guarantor_identity_id",
+            "guarantor_membership_id",
+            "offered_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    application_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_loan_application.id", ondelete="RESTRICT")
+    )
+    guarantor_identity_id: Mapped[UUID]
+    guarantor_membership_id: Mapped[UUID]
+    guarantor_cbo_id: Mapped[UUID]
+    guarantor_branch_id: Mapped[UUID]
+    maximum_liability_minor: Mapped[int] = mapped_column(BigInteger)
+    terms_digest: Mapped[str] = mapped_column(String(64))
+    disclosure_version: Mapped[int] = mapped_column(Integer)
+    disclosure_digest: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(8), default="offered", server_default="offered")
+    offered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    offer_audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )

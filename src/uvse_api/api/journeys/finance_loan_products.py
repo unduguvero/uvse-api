@@ -4,18 +4,25 @@ from datetime import datetime
 from typing import Annotated, Literal, NoReturn, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool, StrictInt, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.finance.lending.guarantees import (
+    GUARANTEE_DISCLOSURE,
+    GUARANTEE_DISCLOSURE_VERSION,
+    offer_loan_guarantee,
+)
 from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
+    FinanceLoanGuaranteeOffer,
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.lending.policy import (
@@ -100,6 +107,30 @@ class LoanProductPolicyDraftRequest(Contract):
 class LoanApplicationDraftRequest(Contract):
     product_code: ProductCode
     requested_principal_minor: Annotated[StrictInt, Field(ge=1, le=MAX_MINOR_UNITS)]
+
+
+class LoanGuaranteeOfferRequest(Contract):
+    guarantor_identity_id: UUID
+    guarantor_membership_id: UUID
+    maximum_liability_minor: Annotated[StrictInt, Field(ge=1, le=MAX_MINOR_UNITS)]
+
+
+class LoanGuaranteeOfferView(Contract):
+    offer_id: UUID
+    application_id: UUID
+    status: Literal["offered", "expired", "unavailable"]
+    maximum_liability_minor: str
+    currency: Literal["KES"]
+    terms_digest: str
+    disclosure_version: int
+    disclosure_digest: str
+    risk_disclosure: str
+    expires_at: datetime
+
+
+class LoanGuaranteeOfferPage(Contract):
+    items: list[LoanGuaranteeOfferView]
+    next_before: UUID | None
 
 
 class LoanProductPolicyView(Contract):
@@ -315,6 +346,10 @@ def _require_cbo_product_scope(
 
 def _raise_policy_error(error: ValueError) -> NoReturn:
     status_by_code = {
+        "finance_loan_application_unavailable": 404,
+        "finance_loan_guarantee_offer_exists": 409,
+        "finance_loan_guarantee_amount_invalid": 422,
+        "finance_loan_guarantor_unavailable": 404,
         "finance_loan_policy_scope_changed": 409,
         "finance_loan_policy_revision_conflict": 409,
         "finance_loan_membership_changed": 409,
@@ -327,6 +362,11 @@ def _raise_policy_error(error: ValueError) -> NoReturn:
         "finance_loan_product_unavailable": 404,
     }
     code = str(error)
+    if code in {
+        "finance_loan_guarantor_scope_denied",
+        "finance_loan_guarantor_membership_inactive",
+    }:
+        code = "finance_loan_guarantor_unavailable"
     raise JourneyError(
         code if code in status_by_code else "finance_loan_product_unavailable",
         status_by_code.get(code, 503),
@@ -568,5 +608,174 @@ def create_cbo_loan_product_policy_draft(
             return LoanProductPolicyMutationResponse.model_validate(stored.body)
 
         return command(request, session, create)
+
+    return execute(request, run)
+
+
+def _check_guarantee_sandbox(workflow: CompletionWorkflow) -> None:
+    if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+        raise JourneyError("finance_loan_guarantee_sandbox_unavailable", 503)
+
+
+def _guarantee_offer_view(
+    row: FinanceLoanGuaranteeOffer, *, now: datetime, available: bool
+) -> LoanGuaranteeOfferView:
+    if row.disclosure_version != GUARANTEE_DISCLOSURE_VERSION:
+        raise JourneyError("finance_loan_guarantee_disclosure_unavailable", 503)
+    status: Literal["offered", "expired", "unavailable"]
+    if now >= row.expires_at:
+        status = "expired"
+    else:
+        status = "offered" if available else "unavailable"
+    return LoanGuaranteeOfferView(
+        offer_id=row.id,
+        application_id=row.application_id,
+        status=status,
+        maximum_liability_minor=str(row.maximum_liability_minor),
+        currency="KES",
+        terms_digest=row.terms_digest,
+        disclosure_version=row.disclosure_version,
+        disclosure_digest=row.disclosure_digest,
+        risk_disclosure=GUARANTEE_DISCLOSURE,
+        expires_at=row.expires_at,
+    )
+
+
+@router.post(
+    "/client/finance/loan-applications/{application_id}/guarantee-offers",
+    response_model=LoanGuaranteeOfferView,
+    status_code=201,
+)
+def create_loan_guarantee_offer(
+    application_id: UUID,
+    body: LoanGuaranteeOfferRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: IdempotencyKey,
+) -> LoanGuaranteeOfferView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> LoanGuaranteeOfferView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _check_guarantee_sandbox(workflow)
+        workflow.budget("finance_loan_guarantee_offer", str(actor.user_id), limit=10)
+
+        def create() -> LoanGuaranteeOfferView:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_loan_member_scope(workflow, actor, now=now, lock=True)
+            if not workflow.mfa.require_recent(actor):
+                raise JourneyError("mfa_recent_proof_required", 403)
+            eligibility = member_eligibility_for_membership(
+                workflow, membership, now=now, lock=True
+            )
+            if eligibility.status.restricted:
+                raise JourneyError(
+                    "finance_loan_member_restricted",
+                    403,
+                    blockers=list(eligibility.status.pending_requirements),
+                )
+
+            def mutate(current: Session) -> StoredResult:
+                row = offer_loan_guarantee(
+                    current,
+                    authority=workflow.organizations,
+                    application_id=application_id,
+                    borrower=membership,
+                    guarantor_id=body.guarantor_identity_id,
+                    guarantor_membership_id=body.guarantor_membership_id,
+                    maximum_liability_minor=body.maximum_liability_minor,
+                    now=now,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(
+                    201, _guarantee_offer_view(row, now=now, available=True).model_dump(mode="json")
+                )
+
+            try:
+                stored = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.loan.guarantee.offer:{application_id}",
+                    key=idempotency_key,
+                    payload={
+                        **body.model_dump(mode="json"),
+                        "borrower_membership_id": str(membership.id),
+                    },
+                    command=mutate,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            except ValueError as error:
+                _raise_policy_error(error)
+            return LoanGuaranteeOfferView.model_validate(stored.body)
+
+        return command(request, session, create)
+
+    return execute(request, run)
+
+
+@router.get("/client/finance/loan-guarantee-offers", response_model=LoanGuaranteeOfferPage)
+def read_received_loan_guarantee_offers(
+    request: Request,
+    response: Response,
+    before: UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> LoanGuaranteeOfferPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> LoanGuaranteeOfferPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _check_guarantee_sandbox(workflow)
+
+        def read() -> LoanGuaranteeOfferPage:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            membership = _selected_loan_member_scope(workflow, actor, now=now)
+            offer = FinanceLoanGuaranteeOffer
+            application = FinanceLoanApplication
+            policy = FinanceLoanProductPolicy
+            owned = (
+                offer.guarantor_identity_id == actor.user_id,
+                offer.guarantor_membership_id == membership.id,
+            )
+            statement = (
+                select(offer, application.state, policy.state, policy.is_enabled)
+                .join(application, application.id == offer.application_id)
+                .join(policy, policy.id == application.loan_product_policy_id)
+                .where(*owned)
+            )
+            if before is not None:
+                cursor = session.scalar(select(offer).where(*owned, offer.id == before))
+                if cursor is None:
+                    raise JourneyError("finance_loan_guarantee_cursor_invalid", 422)
+                statement = statement.where(
+                    tuple_(offer.offered_at, offer.id) < tuple_(cursor.offered_at, cursor.id)
+                )
+            result = session.execute(
+                statement.order_by(offer.offered_at.desc(), offer.id.desc()).limit(limit + 1)
+            ).all()
+            items = [
+                _guarantee_offer_view(
+                    row,
+                    now=now,
+                    available=(
+                        application_state in {"draft", "security_pending"}
+                        and policy_state == "published"
+                        and enabled
+                    ),
+                )
+                for row, application_state, policy_state, enabled in result[:limit]
+            ]
+            return LoanGuaranteeOfferPage(
+                items=items,
+                next_before=items[-1].offer_id if len(result) > limit else None,
+            )
+
+        return command(request, session, read)
 
     return execute(request, run)

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import application as application_workflow
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.lending.models import (
@@ -229,6 +230,7 @@ def test_cbo_admin_creates_only_disabled_loan_policy_drafts(
 def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
     setup: Setup,
     pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     member, _ = kyc_reviewer(
         pg_engine,
@@ -301,6 +303,38 @@ def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
     assert other_history.status_code == 200, other_history.text
     assert other_history.json()["items"] == []
 
+    context = setup.client.get("/api/v1/auth/session?audience=client", headers=other_member)
+    assert context.status_code == 200, context.text
+    recipient = context.json()
+    offer_route = (
+        f"/api/v1/client/finance/loan-applications/{draft['application_id']}/guarantee-offers"
+    )
+    received_route = "/api/v1/client/finance/loan-guarantee-offers"
+    offer_body = {
+        "guarantor_identity_id": recipient["user_id"],
+        "guarantor_membership_id": recipient["membership_id"],
+        "maximum_liability_minor": 20_000,
+    }
+    offer_headers = {**member, "Idempotency-Key": token_urlsafe(24)}
+    offered = setup.client.post(offer_route, headers=offer_headers, json=offer_body)
+    assert offered.status_code == 201, offered.text
+    invitation = offered.json()
+    assert invitation["maximum_liability_minor"] == "20000"
+    assert invitation["status"] == "offered" and invitation["terms_digest"] == "d" * 64
+    assert "reserves no assets" in invitation["risk_disclosure"]
+    offer_replay = setup.client.post(offer_route, headers=offer_headers, json=offer_body)
+    assert offer_replay.status_code == 201 and offer_replay.json() == invitation
+    received = setup.client.get(received_route, headers=other_member)
+    assert received.status_code == 200 and received.json()["items"] == [invitation]
+    assert setup.client.get(received_route, headers=member).json()["items"] == []
+    _add_recent_totp_proof(pg_engine, other_member)
+    nonowner = setup.client.post(
+        offer_route,
+        headers={**other_member, "Idempotency-Key": token_urlsafe(24)},
+        json=offer_body,
+    )
+    assert nonowner.status_code == 404
+
     with Session(pg_engine) as session, session.begin():
         application = session.scalar(
             select(FinanceLoanApplication).where(
@@ -335,6 +369,18 @@ def test_member_loan_application_draft_is_scoped_idempotent_and_nonbinding(
     )
     assert active_loan_denied.status_code == 409
     assert active_loan_denied.json()["error"]["code"] == "finance_loan_active_loan_exists"
+
+    invalidated_offer = setup.client.get(received_route, headers=other_member)
+    assert invalidated_offer.json()["items"][0]["status"] == "unavailable"
+
+    with monkeypatch.context() as override:
+        production = application_workflow.get_settings().model_copy(
+            update={"environment": "production"}
+        )
+        override.setattr(application_workflow, "get_settings", lambda: production)
+        fenced = setup.client.get(received_route, headers=other_member)
+        assert fenced.status_code == 503
+        assert fenced.json()["error"]["code"] == "finance_loan_guarantee_sandbox_unavailable"
 
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(FinanceLoanApplication)) == 1

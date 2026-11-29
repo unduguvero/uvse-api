@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 125,
-  "literal_call_site_count": 141,
+  "literal_action_count": 126,
+  "literal_call_site_count": 142,
   "dynamic_call_site_count": 38,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1300,6 +1300,26 @@
           "outcome": "'success'"
         }
       ]
+    },
+    {
+      "action": "finance.loan.guarantee.offered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/lending/guarantees.py",
+          "function": "offer_loan_guarantee",
+          "line": 137,
+          "actor_type": "'user'",
+          "actor_id": "borrower.user_id",
+          "resource_type": "'finance_loan_guarantee_offer'",
+          "resource_id": "offer_id",
+          "scope_id": "borrower.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_lending_schema.py::test_guarantee_offer_binds_exact_application_amount_scope_and_seven_day_disclosure"
+      ],
+      "recipient_channel_policy": "The invited member reads the offer from their selected workspace. The same transaction writes audit and an internal event."
     },
     {
       "action": "finance.loan.product_policy.draft.created",

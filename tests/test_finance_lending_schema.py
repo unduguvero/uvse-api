@@ -1,7 +1,7 @@
 """Versioned lending policy persistence stays fail-closed without approved terms."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from alembic import command
 from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.lending.guarantees import offer_loan_guarantee
 from uvse_api.domains.finance.lending.models import (
     FinanceLoan,
     FinanceLoanApplication,
@@ -20,6 +21,7 @@ from uvse_api.domains.finance.lending.models import (
 )
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.models import Membership, Organization
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
 def _loan_scope(session: Session) -> tuple[Organization, Organization, Organization]:
@@ -568,3 +570,58 @@ def test_empty_loan_application_migration_downgrades_and_reupgrades(pg_engine: E
             connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
             == migration_head()
         )
+
+
+@pytest.mark.postgres
+def test_guarantee_offer_binds_exact_application_amount_scope_and_seven_day_disclosure(
+    pg_engine: Engine,
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        foundation, branch, cbo = _loan_scope(session)
+        policy, audit_id = _enabled_synthetic_policy(
+            session, foundation=foundation, branch=branch, cbo=cbo
+        )
+        borrower, membership = _loan_member(session, cbo_id=cbo.id)
+        guarantor, guarantor_membership = _loan_member(session, cbo_id=cbo.id)
+        _, _, other_cbo = _loan_scope(session)
+        other, other_membership = _loan_member(session, cbo_id=other_cbo.id)
+        draft = _loan_application(
+            policy=policy, audit_id=audit_id, identity=borrower, membership=membership
+        )
+        session.add(draft)
+        session.flush()
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        authority = SqlOrganizationAuthority(session)
+        owner = authority.membership(membership.id, borrower.id, now=now)
+        assert owner is not None
+
+        def offer(target: Identity, selected: Membership, amount: int):
+            return offer_loan_guarantee(
+                session,
+                authority=authority,
+                application_id=draft.id,
+                borrower=owner,
+                guarantor_id=target.id,
+                guarantor_membership_id=selected.id,
+                maximum_liability_minor=amount,
+                now=now,
+                request_id=uuid4(),
+            )
+
+        with pytest.raises(ValueError, match="finance_loan_guarantor_scope_denied"):
+            offer(other, other_membership, 20_000)
+        with pytest.raises(ValueError, match="finance_loan_guarantee_amount_invalid"):
+            offer(guarantor, guarantor_membership, 50_001)
+        with pytest.raises(ValueError, match="finance_loan_guarantor_scope_denied"):
+            offer(borrower, membership, 20_000)
+
+        row = offer(guarantor, guarantor_membership, 20_000)
+        assert row.state == "offered"
+        assert row.application_id == draft.id and row.terms_digest == draft.terms_digest
+        assert row.maximum_liability_minor == 20_000 and row.guarantor_identity_id == guarantor.id
+        assert row.expires_at - row.offered_at == timedelta(days=7)
+        assert len(row.disclosure_digest) == 64 and row.offer_audit_record_id is not None
+        with pytest.raises(ValueError, match="finance_loan_guarantee_offer_exists"):
+            offer(guarantor, guarantor_membership, 20_000)
+        assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0

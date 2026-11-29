@@ -83,6 +83,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_share_capital_purchase",
             "uvse_finance_loan_product_policy",
             "uvse_finance_loan_application",
+            "uvse_finance_loan_guarantee_offer",
             "uvse_finance_loan",
             "uvse_finance_eligibility_policy",
             "uvse_finance_eligibility_member_snapshot",
