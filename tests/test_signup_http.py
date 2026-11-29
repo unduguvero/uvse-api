@@ -13237,6 +13237,20 @@ def test_activation_fee_installments_hold_and_allocate_exactly_300_300(
     assert new_obligation_payment.json()["error"]["code"] == "finance_member_restricted"
     assert new_obligation_payment.json()["error"]["blockers"] == ["kyc", "activation_fee"]
 
+    recoveries_route = "/api/v1/client/finance/activation-fee/recoveries"
+    history = setup.client.get(recoveries_route, headers=headers)
+    assert history.status_code == 200, history.text
+    assert history.json() == {"items": [], "next_before": None}
+    assert history.headers["cache-control"] == "no-store"
+    assert setup.client.get(recoveries_route, headers=setup.admin_headers).status_code == 401
+    invalid_history = setup.client.get(
+        recoveries_route, headers=headers, params={"before": str(uuid4())}
+    )
+    assert invalid_history.status_code == 422
+    assert (
+        invalid_history.json()["error"]["code"] == "finance_activation_fee_recovery_cursor_invalid"
+    )
+
     first_key = token_urlsafe(24)
     first_headers = {**headers, "Idempotency-Key": first_key}
     first_body = {

@@ -181,6 +181,12 @@ class FinanceActivationFeeRecovery(Base):
         ),
         UniqueConstraint("journal_batch_id", name="uq_finance_activation_recovery_journal"),
         UniqueConstraint("audit_record_id", name="uq_finance_activation_recovery_audit"),
+        Index(
+            "ix_finance_activation_recovery_history",
+            "member_user_id",
+            "created_at",
+            "activation_fee_id",
+        ),
     )
 
     activation_fee_id: Mapped[UUID] = mapped_column(primary_key=True)

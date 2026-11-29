@@ -1,13 +1,13 @@
 """Member-facing activation-fee status and wallet-funded installment API."""
 
 from datetime import datetime
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, SecretStr, StrictInt, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -22,6 +22,7 @@ from uvse_api.api.journeys.transport import (
 from uvse_api.domains.finance.activation.models import (
     ACTIVATION_FEE_MINOR,
     FinanceActivationFee,
+    FinanceActivationFeeRecovery,
 )
 from uvse_api.domains.finance.activation.service import (
     activation_fee_for_membership,
@@ -78,6 +79,53 @@ class ActivationFeeStatusResponse(Contract):
 
 class ActivationFeePaymentResponse(ActivationFeeStatusResponse):
     payment_id: UUID
+
+
+class ActivationFeeRecoveryView(Contract):
+    recovery_id: UUID
+    state: Literal["refunded", "under_review"]
+    amount_minor: str
+    journal_batch_id: UUID | None
+    recorded_at: datetime
+
+
+class ActivationFeeRecoveryPage(Contract):
+    items: list[ActivationFeeRecoveryView]
+    next_before: UUID | None
+
+
+def list_member_activation_fee_recoveries(
+    session: Session, *, member_id: UUID, limit: int, before: UUID | None
+) -> ActivationFeeRecoveryPage:
+    recovery = FinanceActivationFeeRecovery
+    statement = select(recovery).where(recovery.member_user_id == member_id)
+    if before is not None:
+        cursor = session.scalar(statement.where(recovery.activation_fee_id == before))
+        if cursor is None:
+            raise JourneyError("finance_activation_fee_recovery_cursor_invalid", 422)
+        statement = statement.where(
+            tuple_(recovery.created_at, recovery.activation_fee_id)
+            < tuple_(cursor.created_at, cursor.activation_fee_id)
+        )
+    rows = session.scalars(
+        statement.order_by(recovery.created_at.desc(), recovery.activation_fee_id.desc()).limit(
+            limit + 1
+        )
+    ).all()
+    items = [
+        ActivationFeeRecoveryView(
+            recovery_id=row.activation_fee_id,
+            state="refunded" if row.journal_batch_id is not None else "under_review",
+            amount_minor=str(row.amount_minor),
+            journal_batch_id=row.journal_batch_id,
+            recorded_at=row.created_at,
+        )
+        for row in rows[:limit]
+    ]
+    return ActivationFeeRecoveryPage(
+        items=items,
+        next_before=items[-1].recovery_id if len(rows) > limit else None,
+    )
 
 
 def _branch_for_membership(workflow: RequestWorkflow, member_scope: MembershipSnapshot) -> UUID:
@@ -147,6 +195,30 @@ def _raise_payment_error(error: ValueError) -> NoReturn:
         code if code in status_by_code else "finance_activation_fee_unavailable",
         status_by_code.get(code, 503),
     ) from None
+
+
+@router.get("/client/finance/activation-fee/recoveries", response_model=ActivationFeeRecoveryPage)
+def read_own_activation_fee_recoveries(
+    request: Request,
+    response: Response,
+    before: UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> ActivationFeeRecoveryPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> ActivationFeeRecoveryPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        return command(
+            request,
+            session,
+            lambda: list_member_activation_fee_recoveries(
+                session, member_id=actor.user_id, limit=limit, before=before
+            ),
+        )
+
+    return execute(request, run)
 
 
 @router.get("/client/finance/activation-fee", response_model=ActivationFeeStatusResponse)

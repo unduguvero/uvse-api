@@ -248,3 +248,46 @@ def test_inconsistent_installment_evidence_creates_an_exception_without_a_credit
         assert recovery is not None and recovery.reason == "installment_evidence_invalid"
         assert recovery.original_wallet_id is None and recovery.journal_batch_id is None
         assert balance is not None and balance.posted_minor == 80_000
+
+
+@pytest.mark.postgres
+def test_recovery_history_is_identity_scoped_and_masks_exception_reasons(
+    pg_engine: Engine,
+) -> None:
+    from uvse_api.api.journeys.finance_activation import list_member_activation_fee_recoveries
+    from uvse_api.api.journeys.finance_activation_refunds import run_activation_fee_refunds
+    from uvse_api.api.journeys.transport import JourneyError
+
+    returned_fee, _, _ = _fund_fee(pg_engine, installments=(18_500,), state="revoked")
+    case_fee, case_wallet, _ = _fund_fee(pg_engine, installments=(10_000,), state="revoked")
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get(FinanceWallet, case_wallet)
+        assert wallet is not None
+        wallet.state = "frozen"
+    assert run_activation_fee_refunds(pg_engine, limit=10) == (1, 1)
+
+    with Session(pg_engine) as session:
+        returned = session.get(FinanceActivationFee, returned_fee)
+        unresolved = session.get(FinanceActivationFee, case_fee)
+        assert returned is not None and unresolved is not None
+
+        posted = list_member_activation_fee_recoveries(
+            session, member_id=returned.member_user_id, limit=20, before=None
+        )
+        assert len(posted.items) == 1 and posted.next_before is None
+        receipt = posted.items[0]
+        assert receipt.recovery_id == returned_fee
+        assert receipt.state == "refunded" and receipt.amount_minor == "18500"
+        assert receipt.journal_batch_id is not None
+        with pytest.raises(JourneyError, match="finance_activation_fee_recovery_cursor_invalid"):
+            list_member_activation_fee_recoveries(
+                session, member_id=returned.member_user_id, limit=20, before=case_fee
+            )
+
+        cases = list_member_activation_fee_recoveries(
+            session, member_id=unresolved.member_user_id, limit=20, before=None
+        )
+        assert len(cases.items) == 1 and cases.items[0].recovery_id == case_fee
+        assert cases.items[0].state == "under_review"
+        assert cases.items[0].journal_batch_id is None
+        assert "original_wallet_unavailable" not in cases.model_dump_json()
