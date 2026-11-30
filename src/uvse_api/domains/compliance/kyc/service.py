@@ -36,17 +36,32 @@ _ID_DOCUMENT_TYPES = {
     KycDocumentType.NATIONAL_ID_BACK,
     KycDocumentType.NATIONAL_ID_COMBINED,
 }
+_ID_PDF_PAGE_COUNTS = {
+    KycDocumentType.NATIONAL_ID_FRONT: (1,),
+    KycDocumentType.NATIONAL_ID_BACK: (1,),
+    KycDocumentType.NATIONAL_ID_COMBINED: (1, 2),
+}
 _KRA_PIN_DOCUMENT_TYPES = {KycDocumentType.KRA_PIN_CERTIFICATE}
 
 _REVIEW_STATES = {KycStatus.VERIFIED, KycStatus.NEEDS_CHANGES, KycStatus.REJECTED}
 _MAX_HISTORY = 50
 
 
+def _allows_pdf_pages(document_type: KycDocumentType, page_count: int | None) -> bool:
+    allowed = _ID_PDF_PAGE_COUNTS.get(document_type)
+    return allowed is None or page_count in allowed
+
+
 def _complete_set_type(
-    documents: tuple[tuple[KycDocumentType, str], ...],
+    documents: tuple[tuple[KycDocumentType, str, int | None], ...],
 ) -> KycDocumentSetType | None:
-    types = tuple(document_type for document_type, _ in documents)
-    media_types = tuple(media_type for _, media_type in documents)
+    if any(
+        media_type == "application/pdf" and not _allows_pdf_pages(document_type, page_count)
+        for document_type, media_type, page_count in documents
+    ):
+        return None
+    types = tuple(document_type for document_type, _, _ in documents)
+    media_types = tuple(media_type for _, media_type, _ in documents)
     if types == (KycDocumentType.PASSPORT,):
         return KycDocumentSetType.PASSPORT
     if types == (KycDocumentType.NATIONAL_ID_COMBINED,) and media_types == ("application/pdf",):
@@ -123,7 +138,7 @@ def read_kyc_snapshot(session: Session, user_id: UUID, *, lock: bool = False) ->
     )
     active_document_types = tuple(
         session.execute(
-            select(KycAsset.document_type, KycAsset.media_type).where(
+            select(KycAsset.document_type, KycAsset.media_type, KycAsset.page_count).where(
                 KycAsset.user_id == user_id,
                 KycAsset.active,
                 KycAsset.document_type != KycDocumentType.KRA_PIN_CERTIFICATE.value,
@@ -159,7 +174,7 @@ def read_kyc_snapshot(session: Session, user_id: UUID, *, lock: bool = False) ->
         KycDocumentSetType(case.document_set_type) if case.document_set_type else None,
         _complete_set_type(
             tuple(
-                (KycDocumentType(row.document_type), row.media_type)
+                (KycDocumentType(row.document_type), row.media_type, row.page_count)
                 for row in active_document_types
             )
         )
@@ -355,10 +370,7 @@ class KycService:
                     raise ValueError("kyc_scanner_unavailable")
                 self.scanner.scan(content)
                 pdf = canonical_pdf(content, content_type=content_type)
-                if (kind == KycDocumentType.NATIONAL_ID_COMBINED and pdf.page_count != 2) or (
-                    kind in {KycDocumentType.NATIONAL_ID_FRONT, KycDocumentType.NATIONAL_ID_BACK}
-                    and pdf.page_count != 1
-                ):
+                if not _allows_pdf_pages(kind, pdf.page_count):
                     raise ValueError("kyc_document_invalid")
                 canonical_content = pdf.content
                 media_type = pdf.media_type
@@ -531,7 +543,7 @@ class KycService:
             )
             actual_set = _complete_set_type(
                 tuple(
-                    (KycDocumentType(asset.document_type), asset.media_type)
+                    (KycDocumentType(asset.document_type), asset.media_type, asset.page_count)
                     for asset in identity_assets
                 )
             )
@@ -994,7 +1006,7 @@ class KycService:
             )
             actual_set = _complete_set_type(
                 tuple(
-                    (KycDocumentType(asset.document_type), asset.media_type)
+                    (KycDocumentType(asset.document_type), asset.media_type, asset.page_count)
                     for asset in identity_assets
                 )
             )
