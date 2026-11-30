@@ -3052,7 +3052,7 @@
     {
       "source": "src/uvse_api/domains/iam/invitations/service.py",
       "function": "_effects",
-      "line": 468,
+      "line": 493,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'invitation'",
