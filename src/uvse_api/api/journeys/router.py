@@ -55,7 +55,9 @@ def current_legal(request: Request) -> CurrentLegalResponse | JSONResponse:
     )
 
 
-@router.post("/invitations/resolve", response_model=InvitationView)
+@router.post(
+    "/invitations/resolve", response_model=InvitationView, response_model_exclude_none=True
+)
 def resolve_invitation(
     body: ResolveInvitationRequest, request: Request
 ) -> InvitationView | JSONResponse:

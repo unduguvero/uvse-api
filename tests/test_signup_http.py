@@ -35,6 +35,7 @@ from uvse_api.domains.finance.wallets.destinations import (
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.invitations.models import Invitation
+from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.registration.models import RegistrationReceipt
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.verification.models import EmailVerificationChallenge
@@ -205,6 +206,7 @@ def invite(
     )
     assert resolved.status_code == 200, resolved.text
     assert "new@example.com" not in resolved.text and proof not in created.text
+    assert "assigned_email" not in resolved.json()
     return invitation_id, proof
 
 
@@ -217,6 +219,70 @@ def test_invitation_resolution_hides_recipient_mismatch(setup: Setup, pg_engine:
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "invitation_unavailable"
     assert "new@example.com" not in response.text
+
+
+def test_business_avatar_revision_requires_the_matching_owner_session(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalars(
+            select(Identity).where(Identity.email == "admin@example.com")
+        ).one()
+        identity.email_verified_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.add(
+            Profile(
+                user_id=identity.id,
+                first_name="Test",
+                last_name="Admin",
+                phone="+254712345678",
+                revision=1,
+            )
+        )
+    admin_route = "/api/v1/admin/profile/avatar"
+    authorized = setup.client.get(admin_route, headers=setup.admin_headers)
+    assert authorized.status_code == 200, authorized.text
+    assert authorized.json() == {"version": 0}
+    assert authorized.headers["cache-control"] == "no-store"
+    assert setup.client.get(admin_route).status_code == 401
+    assert (
+        setup.client.get("/api/v1/client/profile/avatar", headers=setup.admin_headers).status_code
+        == 401
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "audience"), [("member", "client"), ("foundation_admin", "admin")]
+)
+def test_invitation_can_prefill_only_from_valid_audience_bound_proof(
+    setup: Setup, pg_engine: Engine, role: str, audience: str
+) -> None:
+    _, proof = invite(setup, pg_engine, role=role, audience=audience)
+    payload = {"proof": proof, "audience": audience}
+
+    resolved = setup.client.post("/api/v1/invitations/resolve", json=payload)
+    assert resolved.status_code == 200
+    assert resolved.json()["assigned_email"] == "new@example.com"
+    assert resolved.json()["masked_email"] == "n***@example.com"
+    assert resolved.headers["cache-control"] == "no-store"
+    assert proof not in resolved.text
+
+    for invalid_payload in (
+        {**payload, "audience": "admin" if audience == "client" else "client"},
+        {**payload, "proof": token_urlsafe(32)},
+    ):
+        unavailable = setup.client.post("/api/v1/invitations/resolve", json=invalid_payload)
+        assert unavailable.status_code == 404
+        assert "new@example.com" not in unavailable.text
+
+    registered = setup.client.post(
+        "/api/v1/auth/register",
+        json=registration_body(setup, proof, audience),
+        headers={"Idempotency-Key": token_urlsafe(24)},
+    )
+    assert registered.status_code == 201, registered.text
+    consumed = setup.client.post("/api/v1/invitations/resolve", json=payload)
+    assert consumed.status_code == 404
+    assert "new@example.com" not in consumed.text
 
 
 @pytest.mark.parametrize(

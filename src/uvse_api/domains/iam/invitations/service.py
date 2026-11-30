@@ -2,13 +2,13 @@
 
 All commands participate in the caller's transaction. Proofs are random,
 case-sensitive base64url and are only sent through the encrypted mail queue.
-Public lookup never discloses a recipient address or the stored proof digest.
+Only a valid pending, audience-bound proof can disclose its assigned address.
 """
 
 import hashlib
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from typing import Literal
@@ -95,6 +95,7 @@ class InvitationPublic:
     scope_name: str
     expires_at: datetime
     revision: int
+    assigned_email: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,6 +732,7 @@ class InvitationService:
             scope.name,
             row.expires_at,
             row.revision,
+            assigned_email=row.recipient_email if email is None else None,
         )
 
     def authorize_placement(

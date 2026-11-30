@@ -75,6 +75,7 @@ class InvitationView(Contract):
     scope_name: str
     expires_at: datetime
     revision: int
+    assigned_email: str | None = Field(default=None, repr=False)
 
 
 class RegisterRequest(ConsentRequest):

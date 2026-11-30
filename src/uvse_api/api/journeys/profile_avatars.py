@@ -17,6 +17,7 @@ from uvse_api.domains.iam.profiles.avatar_service import (
     ProfileAvatarContent,
     delete_profile_avatar,
     read_profile_avatar,
+    read_profile_avatar_revision,
     read_profile_avatar_source,
     save_profile_avatar,
 )
@@ -74,6 +75,24 @@ def _business_actor(workflow: CompletionWorkflow, audience: Audience) -> Authent
     workflow.session_view(actor)
     workflow.budget("profile_avatar", str(actor.user_id), limit=20)
     return actor
+
+
+def _business_avatar_revision(
+    request: Request, audience: Audience
+) -> ProfileAvatarDeleteView | JSONResponse:
+    def run(session: Session) -> ProfileAvatarDeleteView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(audience, business=True)
+        workflow.budget("profile_avatar", str(actor.user_id), limit=20)
+
+        def read_revision() -> ProfileAvatarDeleteView:
+            revision = read_profile_avatar_revision(session, actor=actor)
+            workflow.session_view(actor)
+            return ProfileAvatarDeleteView(version=revision)
+
+        return command(request, session, read_revision)
+
+    return execute(request, run)
 
 
 def _get_avatar(
@@ -220,6 +239,11 @@ def get_onboarding_avatar_source(
     return _get_avatar(request, audience, avatar_id, source=True, business=False)
 
 
+@router.get("/client/profile/avatar", response_model=ProfileAvatarDeleteView)
+def get_client_avatar_revision(request: Request) -> ProfileAvatarDeleteView | JSONResponse:
+    return _business_avatar_revision(request, Audience.CLIENT)
+
+
 @router.put("/client/profile/avatar", response_model=ProfileAvatarView)
 async def put_client_avatar(
     request: Request,
@@ -247,6 +271,11 @@ def get_client_avatar(avatar_id: UUID, request: Request) -> Response | JSONRespo
 )
 def get_client_avatar_source(avatar_id: UUID, request: Request) -> Response | JSONResponse:
     return _get_avatar(request, Audience.CLIENT, avatar_id, source=True, business=True)
+
+
+@router.get("/admin/profile/avatar", response_model=ProfileAvatarDeleteView)
+def get_admin_avatar_revision(request: Request) -> ProfileAvatarDeleteView | JSONResponse:
+    return _business_avatar_revision(request, Audience.ADMIN)
 
 
 @router.put("/admin/profile/avatar", response_model=ProfileAvatarView)

@@ -2968,7 +2968,7 @@
     {
       "source": "src/uvse_api/domains/compliance/kyc/service.py",
       "function": "_record",
-      "line": 308,
+      "line": 323,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",
@@ -3052,7 +3052,7 @@
     {
       "source": "src/uvse_api/domains/iam/invitations/service.py",
       "function": "_effects",
-      "line": 493,
+      "line": 494,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'invitation'",

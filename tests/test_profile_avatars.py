@@ -125,13 +125,16 @@ def test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id(
 ) -> None:
     from uvse_api.domains.iam.profiles.avatar_service import (
         delete_profile_avatar,
+        profile_avatar_descriptor,
         read_profile_avatar,
+        read_profile_avatar_revision,
         save_profile_avatar,
     )
 
     with Session(pg_engine) as session, session.begin():
         actor = _actor(session)
         cipher = _cipher()
+        assert read_profile_avatar_revision(session, actor=actor) == 0
         first = save_profile_avatar(
             session,
             actor=actor,
@@ -151,6 +154,7 @@ def test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id(
             cipher=cipher,
         )
         assert second.version == 2 and second.id != first.id
+        assert read_profile_avatar_revision(session, actor=actor) == 2
         with pytest.raises(ValueError, match="profile_avatar_unavailable"):
             read_profile_avatar(session, actor=actor, avatar_id=first.id, cipher=cipher)
 
@@ -163,6 +167,9 @@ def test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id(
             )
             == 3
         )
+        revision = read_profile_avatar_revision(session, actor=actor)
+        assert profile_avatar_descriptor(session, user_id=actor.user_id) is None
+        assert revision == 3
         row = session.scalar(select(ProfileAvatar).where(ProfileAvatar.user_id == actor.user_id))
         assert row is not None and row.deleted_at is not None and row.ciphertext is None
         with pytest.raises(ValueError, match="profile_avatar_unavailable"):
@@ -176,6 +183,16 @@ def test_profile_avatar_replace_and_delete_advance_revision_and_revoke_old_id(
             )
             == 3
         )
+        restored = save_profile_avatar(
+            session,
+            actor=actor,
+            content=_image(),
+            content_type="image/png",
+            expected_revision=revision,
+            request_id=uuid4(),
+            cipher=cipher,
+        )
+        assert restored.version == 4
 
 
 def test_profile_avatar_cipher_cannot_open_kyc_ciphertext() -> None:
