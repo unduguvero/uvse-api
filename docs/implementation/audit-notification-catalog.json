@@ -55,7 +55,7 @@
         {
           "source": "src/uvse_api/api/journeys/kyc.py",
           "function": "download",
-          "line": 596,
+          "line": 605,
           "actor_type": "'user'",
           "actor_id": "a.user_id",
           "resource_type": "'kyc_asset'",
@@ -2968,7 +2968,7 @@
     {
       "source": "src/uvse_api/domains/compliance/kyc/service.py",
       "function": "_record",
-      "line": 323,
+      "line": 326,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",
