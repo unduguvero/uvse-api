@@ -277,6 +277,7 @@ class KycWorkflow(Workflow):
     def kyc(self, *, private_bytes: bool = False) -> KycService:
         cipher = None
         scanner = None
+        allow_pdf_without_scanner = False
         if private_bytes:
             key = self.settings.private_asset_encryption_key
             if key is None:
@@ -286,12 +287,20 @@ class KycWorkflow(Workflow):
             except ValueError:
                 raise JourneyError("private_storage_configuration_required", 503) from None
             socket_path = self.settings.kyc_clamd_socket_path
-            if socket_path:
+            if socket_path is not None:
                 try:
                     scanner = ClamdInstreamScanner(socket_path=socket_path)
                 except ValueError:
                     raise JourneyError("private_storage_configuration_required", 503) from None
-        return KycService(self.session, cipher, PersistedKycAccess(self), scanner)
+            else:
+                allow_pdf_without_scanner = self.settings.kyc_pdf_manual_review_without_scanner
+        return KycService(
+            self.session,
+            cipher,
+            PersistedKycAccess(self),
+            scanner,
+            allow_pdf_without_scanner=allow_pdf_without_scanner,
+        )
 
     def kyc_actor(self, audience: Audience) -> AuthenticatedActor:
         self.hold_business_legal()

@@ -412,12 +412,19 @@ def test_national_id_requires_both_labeled_images_and_encrypts_number(pg_engine:
 
 
 @pytest.mark.parametrize("page_count", [1, 2])
+@pytest.mark.parametrize("manual_review_only", [False, True])
 def test_combined_id_pdf_requires_user_confirmation_and_manual_review(
-    pg_engine: Engine, page_count: int
+    pg_engine: Engine, page_count: int, manual_review_only: bool
 ) -> None:
     with Session(pg_engine) as session, session.begin():
         owner, reviewer, access = actors(session)
-        service = KycService(session, PrivateAssetCipher(encryption_key()), access, CleanScanner())
+        service = KycService(
+            session,
+            PrivateAssetCipher(encryption_key()),
+            access,
+            None if manual_review_only else CleanScanner(),
+            allow_pdf_without_scanner=manual_review_only,
+        )
         draft = upload_document(
             service,
             owner,
@@ -428,6 +435,13 @@ def test_combined_id_pdf_requires_user_confirmation_and_manual_review(
         )
         assert draft.can_submit
         assert draft.documents[0].page_count == page_count
+        upload_audit = session.scalar(
+            select(AuditRecord).where(AuditRecord.action == "compliance.kyc.uploaded")
+        )
+        assert upload_audit is not None
+        assert upload_audit.details.get("reason_code") == (
+            "manual_pdf_structural_validation" if manual_review_only else None
+        )
         with pytest.raises(ValueError, match="kyc_combined_sides_confirmation_required"):
             service.submit(
                 owner,
@@ -831,6 +845,7 @@ def test_kyc_upload_rejects_unavailable_or_malicious_pdf_scanner(pg_engine: Engi
             PrivateAssetCipher(encryption_key()),
             access,
             CleanScanner(),
+            allow_pdf_without_scanner=True,
         )
         with pytest.raises(ValueError, match="kyc_document_infected"):
             upload_document(

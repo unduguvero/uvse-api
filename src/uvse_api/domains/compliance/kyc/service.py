@@ -194,11 +194,14 @@ class KycService:
         cipher: PrivateAssetCipher | None,
         access: KycAccessPolicy,
         scanner: VirusScanner | None = None,
+        *,
+        allow_pdf_without_scanner: bool = False,
     ) -> None:
         self.session = session
         self.cipher = cipher
         self.access = access
         self.scanner = scanner
+        self.allow_pdf_without_scanner = allow_pdf_without_scanner
 
     def snapshot(self, user_id: UUID) -> KycSnapshot:
         return read_kyc_snapshot(self.session, user_id)
@@ -358,6 +361,7 @@ class KycService:
             raise ValueError("kyc_document_invalid") from None
         with self.session.begin_nested():
             scope = self._owner_scope(actor)
+            manual_pdf = False
             if content_type in {"image/jpeg", "image/png"}:
                 image = canonical_image(content, content_type=content_type)
                 canonical_content = image.content
@@ -366,10 +370,15 @@ class KycService:
                 width: int | None = image.width
                 height: int | None = image.height
             elif content_type == "application/pdf":
-                if self.scanner is None:
+                if self.scanner is not None:
+                    self.scanner.scan(content)
+                elif self.allow_pdf_without_scanner:
+                    manual_pdf = True
+                else:
                     raise ValueError("kyc_scanner_unavailable")
-                self.scanner.scan(content)
-                pdf = canonical_pdf(content, content_type=content_type)
+                pdf = canonical_pdf(
+                    content, content_type=content_type, manual_review_only=manual_pdf
+                )
                 if not _allows_pdf_pages(kind, pdf.page_count):
                     raise ValueError("kyc_document_invalid")
                 canonical_content = pdf.content
@@ -497,6 +506,7 @@ class KycService:
                 case=case,
                 request_id=request_id,
                 previous_state=previous,
+                reason_code="manual_pdf_structural_validation" if manual_pdf else None,
                 asset_id=asset_id,
                 document_type=kind,
             )
