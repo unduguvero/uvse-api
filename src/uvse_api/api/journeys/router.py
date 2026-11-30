@@ -8,6 +8,8 @@ from fastapi.responses import JSONResponse
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import (
+    AdditionalAdminAssignmentRequest,
+    AdditionalAdminAssignmentResponse,
     AdminInvitationView,
     ChallengeResponse,
     ClientInvitationListResponse,
@@ -201,6 +203,25 @@ def create_invitation(
         workflow.budget("invite", str(actor.user_id), limit=30)
         return command(
             request, workflow.session, lambda: workflow.create_invitation(body, idempotency_key)
+        )
+
+    return execute(request, lambda session: run(Workflow(session, request)))
+
+
+@router.post(
+    "/admin/invitations/additional-assignment/accept",
+    response_model=AdditionalAdminAssignmentResponse,
+)
+def accept_additional_admin_assignment(
+    body: AdditionalAdminAssignmentRequest, request: Request, idempotency_key: IdempotencyKey
+) -> AdditionalAdminAssignmentResponse | JSONResponse:
+    def run(workflow: Workflow) -> AdditionalAdminAssignmentResponse | JSONResponse:
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("invite_additional_admin_assignment", str(actor.user_id), limit=15)
+        return command(
+            request,
+            workflow.session,
+            lambda: workflow.accept_additional_admin_assignment(body, idempotency_key),
         )
 
     return execute(request, lambda session: run(Workflow(session, request)))

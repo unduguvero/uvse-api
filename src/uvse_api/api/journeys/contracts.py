@@ -10,6 +10,7 @@ from uvse_api.domains.compliance.contracts import AcceptedLegalReference, LegalD
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.onboarding.contracts import OnboardingGates
 from uvse_api.domains.iam.profiles.contracts import ProfileValues
+from uvse_api.domains.organizations.contracts import ScopedRole
 
 type NextAction = Literal[
     "accept_legal",
@@ -200,6 +201,20 @@ class AdminInvitationView(Contract):
 
 class InvitationListResponse(Contract):
     invitations: list[AdminInvitationView]
+
+
+class AdditionalAdminAssignmentRequest(Contract):
+    proof: Proof
+    expected_revision: Annotated[int, Field(strict=True, ge=1)]
+
+
+class AdditionalAdminAssignmentResponse(Contract):
+    id: UUID
+    assignment_id: UUID
+    organization_id: UUID
+    role: ScopedRole
+    revision: Annotated[int, Field(ge=2)]
+    state: Literal["accepted"] = "accepted"
 
 
 class ClientInvitationView(Contract):
