@@ -94,11 +94,16 @@ def test_user_requested_mode_can_only_broaden_automatic_selection() -> None:
     assert protected.mode == "full-regression"
 
 
-def test_release_candidate_runs_full_supported_database_versions() -> None:
+def test_release_candidate_runs_full_supported_database_versions(tmp_path: Path) -> None:
     selection = classify_changes(["docs/runbook.md"], release_candidate=True)
 
     assert selection.mode == "release-candidate"
     assert selection.run_compatibility is False
+    output = tmp_path / "github-output.txt"
+    write_github_output(selection, str(output))
+    flags = set(output.read_text(encoding="utf-8").splitlines())
+    assert "run_release_candidate=true" in flags
+    assert "run_full_regression=false" in flags
 
 
 def test_classifier_outputs_keep_compatibility_matrix_explicit(tmp_path: Path) -> None:

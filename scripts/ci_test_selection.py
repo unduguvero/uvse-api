@@ -268,7 +268,8 @@ def _git_changed_paths(
 def _write_github_output(selection: Selection, output_file: str | None) -> None:
     if output_file is None:
         return
-    full = selection.mode in {"full-regression", "release-candidate"}
+    # The release matrix runs the full suite on each supported PostgreSQL version.
+    full = selection.mode == "full-regression"
     candidate = selection.mode == "release-candidate"
     affected = selection.mode == "affected"
     compatibility_versions = ["16", "17"] if selection.mode == "integration" else ["16"]
