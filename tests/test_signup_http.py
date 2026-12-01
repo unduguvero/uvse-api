@@ -14718,14 +14718,20 @@ def test_concurrent_merry_go_round_approvals_cannot_overlap_members(
 def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_once(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from uvse_api.api.journeys import finance_contribution_programs
+    import hmac
+
+    from uvse_api.api.journeys import finance_contribution_programs, finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
         ContributionGoalWithdrawal,
         ContributionGoalWithdrawalQuota,
     )
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     member_headers, member_id, _membership_id = _seed_contribution_client_member(
         setup, pg_engine, email=f"goal-withdrawal-http-{uuid4()}@example.com"
     )
@@ -14755,16 +14761,97 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
 
     withdrawal_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
     withdrawal_url = f"/api/v1/client/grow/contribution-cycles/{cycle_id}/withdrawals"
-    body = {"amount_minor": "2000"}
+    missing_pin = setup.client.post(
+        withdrawal_url, headers=withdrawal_headers, json={"amount_minor": "2000"}
+    )
+    assert missing_pin.status_code == 422, missing_pin.text
+    body = {"amount_minor": "2000", "wallet_pin": "123456"}
+    denied = setup.client.post(withdrawal_url, headers=withdrawal_headers, json=body)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "mfa_recent_proof_required"
+    wrong_audience = setup.client.post(
+        withdrawal_url,
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=body,
+    )
+    assert wrong_audience.status_code in {401, 403}
+
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        identity_session = session.scalar(
+            select(IdentitySession).where(IdentitySession.user_id == member_id)
+        )
+        assert now is not None and identity_session is not None
+        factor = MfaFactor(
+            user_id=member_id,
+            enrollment_session_id=identity_session.id,
+            state="verified",
+            sealed_secret="test-encrypted-secret",
+            created_at=now - timedelta(hours=1),
+            expires_at=now + timedelta(hours=1),
+            verified_at=now,
+            last_counter=1,
+            revision=1,
+        )
+        session.add(factor)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=identity_session.id,
+                user_id=member_id,
+                factor_id=factor.id,
+                factor_revision=1,
+                security_version=identity_session.security_version,
+                audience="client",
+                method="totp",
+                verified_at=now,
+            )
+        )
+        pin_digest = hmac.new(
+            b"p" * 64,
+            b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456",
+            hashlib.sha256,
+        ).hexdigest()
+        session.add(
+            WalletPin(
+                user_id=member_id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+    invalid_pin = setup.client.post(
+        withdrawal_url, headers=withdrawal_headers, json={**body, "wallet_pin": "654321"}
+    )
+    assert invalid_pin.status_code == 422, invalid_pin.text
+    assert invalid_pin.json()["error"]["code"] == "wallet_pin_invalid"
+    with Session(pg_engine) as session:
+        pin = session.get(WalletPin, member_id)
+        assert pin is not None and pin.failed_attempts == 1
+
     unconfigured = setup.client.post(withdrawal_url, headers=withdrawal_headers, json=body)
     assert unconfigured.status_code == 503, unconfigured.text
     assert unconfigured.json()["error"]["code"] == "finance_goal_withdrawal_timezone_unconfigured"
+    unavailable = setup.client.get(withdrawal_url, headers=member_headers)
+    assert unavailable.status_code == 503, unavailable.text
+    assert unavailable.json()["error"]["code"] == "finance_goal_withdrawal_timezone_unconfigured"
 
     monkeypatch.setattr(
         finance_contribution_programs,
         "get_settings",
         lambda: Settings(environment="test", finance_calendar_timezone="Africa/Nairobi"),
     )
+    availability = setup.client.get(withdrawal_url, headers=member_headers)
+    assert availability.status_code == 200, availability.text
+    assert availability.json()["balance_minor"] == "6000"
+    assert availability.json()["remaining_ordinary_withdrawals"] == 3
+    assert setup.client.get(withdrawal_url, headers=admin_headers).status_code in {401, 403}
+    other_headers, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email=f"other-goal-member-{uuid4()}@example.com"
+    )
+    assert setup.client.get(withdrawal_url, headers=other_headers).status_code == 404
+
     posted = setup.client.post(withdrawal_url, headers=withdrawal_headers, json=body)
     assert posted.status_code == 201, posted.text
     assert posted.json()["amount_minor"] == "2000"
@@ -14772,6 +14859,16 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     replay = setup.client.post(withdrawal_url, headers=withdrawal_headers, json=body)
     assert replay.status_code == 201, replay.text
     assert replay.json() == posted.json()
+    conflict = setup.client.post(
+        withdrawal_url, headers=withdrawal_headers, json={**body, "amount_minor": "2001"}
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "idempotency_payload_conflict"
+    updated = setup.client.get(withdrawal_url, headers=member_headers)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["balance_minor"] == "4000"
+    assert updated.json()["remaining_ordinary_withdrawals"] == 2
+    assert updated.json()["calendar_year"] == posted.json()["calendar_year"]
 
     with Session(pg_engine) as session:
         cycle_version = session.scalar(

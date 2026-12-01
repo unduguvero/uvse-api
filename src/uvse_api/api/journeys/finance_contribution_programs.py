@@ -6,16 +6,17 @@ from hashlib import sha256
 from typing import Annotated, Literal, Self, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, Path, Query, Request
+from fastapi import APIRouter, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, JsonValue, field_validator, model_validator
+from pydantic import Field, JsonValue, SecretStr, field_validator, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
-from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
@@ -25,6 +26,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycleParticipation,
     ContributionExtensionRequest,
     ContributionGoalWithdrawal,
+    ContributionGoalWithdrawalQuota,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
@@ -33,14 +35,17 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionRefund,
 )
 from uvse_api.domains.finance.contribution_programs.service import (
+    PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT,
     approve_contribution_payout,
     approve_contribution_refund,
     ensure_branch_escrow,
+    personal_goal_withdrawal_year,
     post_contribution_payment,
     reconcile_contribution_cycle,
     request_contribution_payout,
     request_contribution_refunds,
     request_personal_goal_withdrawal,
+    require_open_personal_goal_withdrawal,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
@@ -150,6 +155,15 @@ class ContributionPaymentRequest(Contract):
 
 class GoalWithdrawalRequest(Contract):
     amount_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
+    wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
+
+    @field_validator("wallet_pin")
+    @classmethod
+    def pin_is_ascii_digits(cls, value: SecretStr) -> SecretStr:
+        pin = value.get_secret_value()
+        if not pin.isascii() or not pin.isdigit():
+            raise ValueError("wallet_pin_invalid")
+        return value
 
 
 class GoalWithdrawalView(Contract):
@@ -159,6 +173,13 @@ class GoalWithdrawalView(Contract):
     calendar_year: int
     balance_minor: str
     state: Literal["posted"] = "posted"
+
+
+class GoalWithdrawalAvailability(Contract):
+    cycle_id: UUID
+    balance_minor: str
+    calendar_year: int
+    remaining_ordinary_withdrawals: int
 
 
 class CycleCommandView(Contract):
@@ -3254,6 +3275,87 @@ def decline_program(
     return execute(request, operation)
 
 
+def _personal_goal_cycle(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    membership: MembershipSnapshot,
+    cycle_id: UUID,
+) -> tuple[ContributionCycle, ContributionProgram]:
+    cycle = workflow.session.get(ContributionCycle, cycle_id, populate_existing=True)
+    program = (
+        workflow.session.get(ContributionProgram, cycle.program_id, populate_existing=True)
+        if cycle is not None
+        else None
+    )
+    if (
+        cycle is None
+        or program is None
+        or program.program_type != "personal_goal"
+        or program.initiator_identity_id != actor.user_id
+        or program.scope_organization_id not in {membership.cbo_id, membership.group_id}
+        or not _member_belongs_to_scope(
+            workflow,
+            actor.user_id,
+            program.scope_organization_id,
+            program_id=program.id,
+            membership_id=membership.id,
+        )
+    ):
+        raise JourneyError("finance_goal_withdrawal_unavailable", 404)
+    return cycle, program
+
+
+def _goal_withdrawal_timezone() -> str:
+    timezone_name = get_settings().finance_calendar_timezone
+    if timezone_name is None or not timezone_name.strip():
+        raise JourneyError("finance_goal_withdrawal_timezone_unconfigured", 503)
+    return timezone_name
+
+
+@router.get(
+    "/client/grow/contribution-cycles/{cycle_id}/withdrawals",
+    response_model=GoalWithdrawalAvailability,
+)
+def read_personal_goal_withdrawal_availability(
+    cycle_id: UUID, request: Request, response: Response
+) -> GoalWithdrawalAvailability | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def operation(session: Session) -> GoalWithdrawalAvailability | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor, membership = _business_member(workflow)
+        workflow.budget("finance_personal_goal_withdrawal_read", str(actor.user_id), limit=30)
+        cycle, program = _personal_goal_cycle(workflow, actor, membership, cycle_id)
+        clock = _now(workflow)
+        eligibility = member_eligibility_for_membership(workflow, membership, now=clock)
+        if eligibility.status.restricted:
+            raise JourneyError(
+                "finance_member_restricted",
+                403,
+                blockers=list(eligibility.status.pending_requirements),
+            )
+        try:
+            year = personal_goal_withdrawal_year(
+                session, now=clock, timezone_name=_goal_withdrawal_timezone()
+            )
+            require_open_personal_goal_withdrawal(
+                session, program=program, cycle=cycle, member_identity_id=actor.user_id
+            )
+        except ValueError as error:
+            raise JourneyError(str(error), 409) from None
+        quota = session.get(ContributionGoalWithdrawalQuota, (actor.user_id, year))
+        remaining = PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT - (quota.withdrawal_count if quota else 0)
+        return GoalWithdrawalAvailability(
+            cycle_id=cycle.id,
+            balance_minor=str(cycle.collected_minor),
+            calendar_year=year,
+            remaining_ordinary_withdrawals=max(remaining, 0),
+        )
+
+    return execute(request, operation)
+
+
 @router.post(
     "/client/grow/contribution-cycles/{cycle_id}/withdrawals",
     response_model=GoalWithdrawalView,
@@ -3266,31 +3368,13 @@ def withdraw_personal_goal(
     idempotency_key: IdempotencyKey,
 ) -> GoalWithdrawalView | JSONResponse:
     def operation(session: Session) -> GoalWithdrawalView | JSONResponse:
-        workflow = CompletionWorkflow(session, request)
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_personal_goal_withdrawal", str(actor.user_id), limit=10)
 
-        def persist() -> GoalWithdrawalView:
-            actor, membership = _business_member(workflow)
-            cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
-            program = (
-                session.get(ContributionProgram, cycle.program_id, populate_existing=True)
-                if cycle is not None
-                else None
-            )
-            if (
-                cycle is None
-                or program is None
-                or program.program_type != "personal_goal"
-                or program.initiator_identity_id != actor.user_id
-                or program.scope_organization_id not in {membership.cbo_id, membership.group_id}
-                or not _member_belongs_to_scope(
-                    workflow,
-                    actor.user_id,
-                    program.scope_organization_id,
-                    program_id=program.id,
-                    membership_id=membership.id,
-                )
-            ):
-                raise JourneyError("finance_goal_withdrawal_unavailable", 404)
+        def persist(
+            cycle: ContributionCycle, program: ContributionProgram, membership: MembershipSnapshot
+        ) -> GoalWithdrawalView:
             clock = _now(workflow)
             eligibility = member_eligibility_for_membership(workflow, membership, now=clock)
             if eligibility.status.restricted:
@@ -3299,9 +3383,7 @@ def withdraw_personal_goal(
                     403,
                     blockers=list(eligibility.status.pending_requirements),
                 )
-            timezone_name = get_settings().finance_calendar_timezone
-            if timezone_name is None or not timezone_name.strip():
-                raise JourneyError("finance_goal_withdrawal_timezone_unconfigured", 503)
+            timezone_name = _goal_withdrawal_timezone()
             try:
                 withdrawal = request_personal_goal_withdrawal(
                     session,
@@ -3342,16 +3424,28 @@ def withdraw_personal_goal(
                 balance_minor=str(current_cycle.collected_minor),
             )
 
-        def save_once() -> GoalWithdrawalView:
-            actor = workflow.actor(Audience.CLIENT, business=True)
+        def save_once() -> GoalWithdrawalView | JSONResponse:
+            _, membership = _business_member(workflow)
+            if not workflow.mfa.require_recent(actor):
+                raise JourneyError("mfa_recent_proof_required", 403)
+            if not workflow.pin.verify(
+                actor, pin=body.wallet_pin.get_secret_value(), request_id=workflow.request_id
+            ):
+                return error_response(request, JourneyError("wallet_pin_invalid", 422))
+            cycle, program = _personal_goal_cycle(workflow, actor, membership, cycle_id)
             try:
                 result = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation="finance.contribution.goal_withdrawal",
                     key=idempotency_key,
-                    payload={"cycle_id": str(cycle_id), **body.model_dump(mode="json")},
-                    command=lambda _current: StoredResult(201, persist().model_dump(mode="json")),
+                    payload={
+                        "cycle_id": str(cycle_id),
+                        "amount_minor": body.amount_minor,
+                    },
+                    command=lambda _current: StoredResult(
+                        201, persist(cycle, program, membership).model_dump(mode="json")
+                    ),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None

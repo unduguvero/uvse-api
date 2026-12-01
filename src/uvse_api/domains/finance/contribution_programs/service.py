@@ -62,6 +62,7 @@ from uvse_api.infrastructure.outbox.service import enqueue
 
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
+PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
 
 
 def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
@@ -467,6 +468,50 @@ def post_contribution_payment(
     return allocation
 
 
+def personal_goal_withdrawal_year(
+    session: Session, *, now: datetime, timezone_name: str, lock_empty_history: bool = False
+) -> int:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("finance_goal_withdrawal_clock_unavailable")
+    if not timezone_name.strip():
+        raise ValueError("finance_goal_withdrawal_timezone_required")
+    _require_goal_calendar_timezone(
+        session, timezone_name=timezone_name, lock_empty_history=lock_empty_history
+    )
+    try:
+        return now.astimezone(ZoneInfo(timezone_name)).year
+    except ZoneInfoNotFoundError:
+        raise ValueError("finance_goal_withdrawal_timezone_invalid") from None
+
+
+def require_open_personal_goal_withdrawal(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    member_identity_id: UUID,
+) -> None:
+    if (
+        program.program_type != "personal_goal"
+        or program.owner_type != "member"
+        or program.owner_identity_id != member_identity_id
+        or program.beneficiary_type != "member"
+        or program.beneficiary_identity_id != member_identity_id
+        or program.state != "active"
+        or cycle.state != "active"
+        or cycle.escrow_account_id is None
+        or cycle.collected_minor <= 0
+        or cycle.collected_minor >= cycle.target_minor
+        or cycle.program_version != program.version
+    ):
+        raise ValueError("finance_goal_withdrawal_unavailable")
+    payout_id = session.scalar(
+        select(ContributionPayout.id).where(ContributionPayout.cycle_id == cycle.id).limit(1)
+    )
+    if payout_id is not None:
+        raise ValueError("finance_goal_withdrawal_settlement_pending")
+
+
 def request_personal_goal_withdrawal(
     session: Session,
     *,
@@ -483,15 +528,9 @@ def request_personal_goal_withdrawal(
     require_transaction(session)
     if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
         raise ValueError("finance_goal_withdrawal_amount_invalid")
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("finance_goal_withdrawal_clock_unavailable")
-    if not timezone_name.strip():
-        raise ValueError("finance_goal_withdrawal_timezone_required")
-    _require_goal_calendar_timezone(session, timezone_name=timezone_name)
-    try:
-        calendar_year = now.astimezone(ZoneInfo(timezone_name)).year
-    except ZoneInfoNotFoundError:
-        raise ValueError("finance_goal_withdrawal_timezone_invalid") from None
+    calendar_year = personal_goal_withdrawal_year(
+        session, now=now, timezone_name=timezone_name, lock_empty_history=True
+    )
 
     lock_material = (
         b"uvse.contribution.goal.withdrawal.v1\0" + member_identity_id.bytes + idempotency_key.bytes
@@ -527,28 +566,11 @@ def request_personal_goal_withdrawal(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if (
-        program is None
-        or program.program_type != "personal_goal"
-        or program.owner_type != "member"
-        or program.owner_identity_id != member_identity_id
-        or program.beneficiary_type != "member"
-        or program.beneficiary_identity_id != member_identity_id
-        or program.state != "active"
-        or cycle is None
-        or cycle.state != "active"
-        or cycle.escrow_account_id is None
-        or cycle.collected_minor <= 0
-        or cycle.collected_minor >= cycle.target_minor
-        or cycle.program_version != program.version
-    ):
+    if program is None or cycle is None or cycle.escrow_account_id is None:
         raise ValueError("finance_goal_withdrawal_unavailable")
-
-    payout_id = session.scalar(
-        select(ContributionPayout.id).where(ContributionPayout.cycle_id == cycle.id).limit(1)
+    require_open_personal_goal_withdrawal(
+        session, program=program, cycle=cycle, member_identity_id=member_identity_id
     )
-    if payout_id is not None:
-        raise ValueError("finance_goal_withdrawal_settlement_pending")
 
     session.execute(
         pg_insert(ContributionGoalWithdrawalQuota)
@@ -585,7 +607,7 @@ def request_personal_goal_withdrawal(
     )
     if int(successful_withdrawals or 0) != quota.withdrawal_count:
         raise ValueError("finance_goal_withdrawal_quota_mismatch")
-    if quota.withdrawal_count >= 3:
+    if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
         raise ValueError("finance_goal_withdrawal_limit_reached")
 
     escrow = session.scalar(
@@ -672,11 +694,13 @@ def request_personal_goal_withdrawal(
     return withdrawal
 
 
-def _require_goal_calendar_timezone(session: Session, *, timezone_name: str) -> None:
+def _require_goal_calendar_timezone(
+    session: Session, *, timezone_name: str, lock_empty_history: bool
+) -> None:
     """Bind quota history to one approved timezone and reject later config drift."""
     statement = select(ContributionGoalWithdrawal.timezone_name).distinct().limit(2)
     configured_timezones = set(session.scalars(statement))
-    if not configured_timezones:
+    if not configured_timezones and lock_empty_history:
         lock_key = int.from_bytes(
             hashlib.sha256(b"uvse.contribution.goal.calendar_timezone.v1").digest()[:8],
             "big",
