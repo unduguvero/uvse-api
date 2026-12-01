@@ -15,6 +15,16 @@ COPY alembic.ini ./
 
 RUN uv sync --locked --no-dev --no-editable
 
+# This target is built only by the opt-in local Finance fixture service.
+FROM build AS finance-fixture-tools
+
+RUN uv sync --locked --group dev --no-editable
+
+COPY --chmod=0444 scripts/e2e/seed_database.py /app/seed_database.py
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+USER 10001:10001
+
 FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS runtime
 
 ENV PATH="/opt/venv/bin:${PATH}" \
@@ -35,4 +45,4 @@ USER 10001:10001
 
 EXPOSE 8000
 
-CMD ["uvicorn", "uvse_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "uvse_api.server"]

@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -105,10 +106,13 @@ def post_journal(
     source_id: UUID,
     audit_record_id: UUID,
     lines: tuple[JournalLine, ...],
+    posted_at: datetime | None = None,
 ) -> UUID:
     """Post one balanced KES batch atomically; duplicate source is idempotent."""
     require_transaction(session)
     source = identifier(source_type, limit=80)
+    if posted_at is not None and (posted_at.tzinfo is None or posted_at.utcoffset() is None):
+        raise ValueError("finance_journal_posted_at_invalid")
     canonical_lines = _canonical_lines(lines)
     fingerprint = _fingerprint(canonical_lines)
     if get_audit_reference(session, audit_record_id) is None:
@@ -183,6 +187,7 @@ def post_journal(
                 fingerprint=fingerprint,
                 audit_record_id=audit_record_id,
                 state="posted",
+                **({"posted_at": posted_at} if posted_at is not None else {}),
             )
             .on_conflict_do_nothing(
                 index_elements=[FinanceJournalBatch.source_type, FinanceJournalBatch.source_id]

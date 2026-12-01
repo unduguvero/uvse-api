@@ -1,5 +1,6 @@
 """Append a bounded evidence record without committing the caller's transaction."""
 
+import re
 from typing import Literal
 from uuid import UUID
 
@@ -16,6 +17,8 @@ _DETAIL_KEYS = {
     "reason_code",
     "version",
     "count",
+    "units",
+    "unit_price_minor",
     "audience",
     "purpose",
     "source_system",
@@ -30,14 +33,42 @@ _DETAIL_KEYS = {
     "document_type",
     "request_type",
     "cycle_version",
+    "ordering_algorithm",
+    "rotation_number",
+    "input_membership_set_sha256",
+    "ordered_membership_sequence_sha256",
+    "participation_id",
+    "amount_minor",
+    "source_wallet_id",
+    "debit_limit_policy_id",
+    "share_capital_minor",
+    "cbo_savings_minor",
+    "cycle_pot_minor",
     "from_organization_id",
     "from_role",
     "to_organization_id",
     "to_role",
 }
-_UUID_DETAIL_KEYS = {"from_organization_id", "to_organization_id"}
-_ENUM_DETAIL_VALUES = {"request_type": {"completion", "end"}}
-_POSITIVE_INT_DETAIL_KEYS = {"cycle_version"}
+_UUID_DETAIL_KEYS = {
+    "participation_id",
+    "from_organization_id",
+    "to_organization_id",
+    "source_wallet_id",
+    "debit_limit_policy_id",
+}
+_ENUM_DETAIL_VALUES = {
+    "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
+    "request_type": {"completion", "end"},
+}
+_POSITIVE_INT_DETAIL_KEYS = {"cycle_version", "rotation_number", "units"}
+_POSITIVE_MINOR_DETAIL_KEYS = {
+    "amount_minor",
+    "unit_price_minor",
+    "share_capital_minor",
+    "cbo_savings_minor",
+    "cycle_pot_minor",
+}
+_SHA256_DETAIL_KEYS = {"input_membership_set_sha256", "ordered_membership_sequence_sha256"}
 
 
 def append_audit(
@@ -64,8 +95,13 @@ def append_audit(
             raise ValueError("Audit metadata enum value is invalid")
         if key in _POSITIVE_INT_DETAIL_KEYS and (type(value) is not int or value <= 0):
             raise ValueError("Audit version metadata must be a positive integer")
+        if key in _POSITIVE_MINOR_DETAIL_KEYS and (type(value) is not int or value <= 0):
+            raise ValueError("Audit amount metadata must be a positive minor-unit integer")
         if isinstance(value, str):
-            if key in _UUID_DETAIL_KEYS:
+            if key in _SHA256_DETAIL_KEYS:
+                if not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
+                    raise ValueError("Audit digest metadata must be a SHA-256 digest")
+            elif key in _UUID_DETAIL_KEYS:
                 try:
                     if str(UUID(value)) != value:
                         raise ValueError

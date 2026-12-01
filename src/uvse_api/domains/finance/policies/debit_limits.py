@@ -1,0 +1,146 @@
+"""Wallet debit admission using server-side limits and open reservations."""
+
+from datetime import UTC, datetime, time
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import case, false, func, or_, select, text
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+from uvse_api.domains.finance.requests.models import FinanceRequest
+from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
+from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
+from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
+from uvse_api.domains.finance.wallets.models import FinanceWallet
+from uvse_api.infrastructure.database.transactions import require_transaction
+
+_LIMIT_POLICY_LOCK = 438_170_113
+_RESERVED_STATES = ("pending_approval", "approved", "processing", "needs_reconciliation")
+
+
+def lock_debit_limit_policy_publication(session: Session) -> None:
+    require_transaction(session)
+    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LIMIT_POLICY_LOCK})
+
+
+def lock_wallet_debit_admission(session: Session, wallet_id: UUID) -> None:
+    """Serializes Client admissions before any shared wallet lock is acquired."""
+    require_transaction(session)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:wallet, 0))"),
+        {"wallet": f"finance:wallet-debit:{wallet_id}"},
+    )
+
+
+def active_debit_limit_policy(session: Session) -> FinanceDebitLimitPolicy | None:
+    return session.scalar(
+        select(FinanceDebitLimitPolicy)
+        .where(FinanceDebitLimitPolicy.published_at.is_not(None))
+        .order_by(FinanceDebitLimitPolicy.version.desc())
+        .limit(1)
+    )
+
+
+def _boundaries(now: datetime, timezone: ZoneInfo) -> tuple[datetime, datetime]:
+    local_day = now.astimezone(timezone).date()
+    today = datetime.combine(local_day, time.min, tzinfo=timezone).astimezone(UTC)
+    month = datetime.combine(local_day.replace(day=1), time.min, tzinfo=timezone).astimezone(UTC)
+    return today, month
+
+
+def authorize_wallet_debit(
+    session: Session,
+    *,
+    source: FinanceWallet,
+    total_debit_minor: int,
+    environment: str,
+    admitted_at: datetime | None = None,
+) -> UUID | None:
+    """Requires source serialization through commit. Counts holds and posted debits once."""
+    require_transaction(session)
+    if environment == "production":
+        raise ValueError("finance_debit_limit_policy_unavailable")
+    session.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK})
+    policy = active_debit_limit_policy(session)
+    if policy is None:
+        if environment == "staging":
+            raise ValueError("finance_debit_limit_policy_unavailable")
+        return None
+    if source.identity_id is not None:
+        transaction = policy.member_transaction_minor
+        daily = policy.member_daily_minor
+        monthly = policy.member_monthly_minor
+    else:
+        transaction = policy.organization_transaction_minor
+        daily = policy.organization_daily_minor
+        monthly = policy.organization_monthly_minor
+    if total_debit_minor > transaction:
+        raise ValueError("finance_debit_transaction_limit_exceeded")
+
+    now: datetime = admitted_at or session.execute(select(func.clock_timestamp())).scalar_one()
+    today, month = _boundaries(now, ZoneInfo(policy.time_zone))
+    request_reserved = FinanceRequest.state.in_(_RESERVED_STATES)
+    request_usage = select(
+        FinanceRequest.total_debit_minor.label("amount_minor"),
+        FinanceRequest.settled_at,
+        request_reserved.label("reserved"),
+    ).where(
+        FinanceRequest.source_wallet_id == source.id,
+        or_(
+            request_reserved,
+            (FinanceRequest.state == "posted") & (FinanceRequest.settled_at >= month),
+        ),
+    )
+    subscription = FinanceCboSubscriptionPayment
+    subscription_reserved = subscription.state == "held"
+    subscription_usage = select(
+        subscription.amount_minor,
+        subscription.settled_at,
+        subscription_reserved.label("reserved"),
+    ).where(
+        subscription.source_wallet_id == source.id,
+        or_(
+            subscription_reserved,
+            (subscription.state == "settled") & (subscription.settled_at >= month),
+        ),
+    )
+    penalty = FinanceGroupPenaltyPayment
+    penalty_usage = select(
+        penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
+    ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
+    entry = FinanceJournalEntry
+    batch = FinanceJournalBatch
+    savings_usage = (
+        select(entry.amount_minor, batch.posted_at.label("settled_at"), false().label("reserved"))
+        .join(batch, batch.id == entry.journal_batch_id)
+        .where(
+            entry.account_id == source.ledger_account_id,
+            entry.direction == "debit",
+            batch.source_type.in_((PERSONAL_SAVINGS_FUNDING_SOURCE, FIXED_DEPOSIT_FUNDING_SOURCE)),
+            batch.posted_at >= month,
+        )
+    )
+    usage = request_usage.union_all(subscription_usage, penalty_usage, savings_usage).subquery()
+    daily_used, monthly_used = session.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (or_(usage.c.reserved, usage.c.settled_at >= today), usage.c.amount_minor),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(func.sum(usage.c.amount_minor), 0),
+        )
+    ).one()
+
+    if daily_used + total_debit_minor > daily:
+        raise ValueError("finance_debit_daily_limit_exceeded")
+    if monthly_used + total_debit_minor > monthly:
+        raise ValueError("finance_debit_monthly_limit_exceeded")
+    return policy.id

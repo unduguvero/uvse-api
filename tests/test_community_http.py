@@ -1776,7 +1776,7 @@ def test_group_transfer_is_blocked_while_member_has_active_mgr_commitment(
             title="Active group rotation",
             beneficiary_type="organization",
             beneficiary_organization_id=setup.group_id,
-            state="active",
+            state="proposed",
             version=1,
         )
         session.add(program)
@@ -1791,6 +1791,8 @@ def test_group_transfer_is_blocked_while_member_has_active_mgr_commitment(
                 approved_at=now,
             )
         )
+        session.flush()
+        program.state = "active"
         session.flush()
         membership_id = membership.id
         destination_group_id = destination.id

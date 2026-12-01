@@ -8,6 +8,7 @@ from secrets import token_hex
 
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
@@ -69,6 +70,14 @@ def migration_config() -> Config:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "alembic"))
     return config
+
+
+def migration_head() -> str:
+    """Return the current single migration head for history-retention assertions."""
+    head = ScriptDirectory.from_config(migration_config()).get_current_head()
+    if head is None:
+        raise RuntimeError("Finance API migrations have no current head")
+    return head
 
 
 def _worker_id(config: pytest.Config) -> str:

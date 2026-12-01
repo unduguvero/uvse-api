@@ -236,6 +236,7 @@ class ResendEmailProvider:
                 "Authorization": f"Bearer {self._api_key.get_secret_value()}",
                 "Content-Type": "application/json",
                 "Idempotency-Key": str(message.delivery_id),
+                "User-Agent": "UnduguVero-Mail/1.0",
             },
             method="POST",
         )

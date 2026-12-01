@@ -6,16 +6,23 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import CheckConstraint, Engine, UniqueConstraint, func, select
+from conftest import migration_config, migration_head
+from sqlalchemy import CheckConstraint, Engine, UniqueConstraint, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from alembic import command
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.contribution_programs import service as contribution_program_service
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
     ContributionCycleReminder,
     ContributionEscrowAccount,
+    ContributionGoalWithdrawal,
+    ContributionGoalWithdrawalQuota,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
@@ -31,6 +38,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     reconcile_contribution_cycle,
     request_contribution_payout,
     request_contribution_refunds,
+    request_personal_goal_withdrawal,
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
@@ -480,6 +488,135 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
         owner_approver = create_identity(
             session, email="owner.approver@example.com", request_id=uuid4()
         )
+        with pytest.raises(ValueError, match="personal_goal_completion_approval_required"):
+            request_contribution_payout(
+                session,
+                cycle_id=cycle.id,
+                actor_id=owner_approver.id,
+                request_id=uuid4(),
+            )
+        end_closeout_id = uuid4()
+        end_created_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=identity.id,
+            action="finance.contribution.closeout_requested",
+            resource_type="contribution_closeout_request",
+            resource_id=end_closeout_id,
+            scope_id=cbo.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"request_type": "end", "state": "pending"},
+        )
+        end_decision_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=branch_approver.id,
+            action="finance.contribution.closeout_approved",
+            resource_type="contribution_closeout_request",
+            resource_id=end_closeout_id,
+            scope_id=cbo.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"request_type": "end", "state": "approved"},
+        )
+        session.add(
+            ContributionCloseoutRequest(
+                id=end_closeout_id,
+                cycle_id=cycle.id,
+                requester_identity_id=identity.id,
+                requester_person_key=identity.id,
+                request_type="end",
+                reason="Member requests an approved end for this test goal.",
+                state="approved",
+                reviewed_by=branch_approver.id,
+                reviewed_at=datetime.now(UTC),
+                created_audit_id=end_created_audit.id,
+                decision_audit_id=end_decision_audit.id,
+                version=2,
+            )
+        )
+        session.flush()
+        with pytest.raises(ValueError, match="personal_goal_completion_approval_required"):
+            request_contribution_payout(
+                session,
+                cycle_id=cycle.id,
+                actor_id=owner_approver.id,
+                request_id=uuid4(),
+            )
+        preexisting_payout = ContributionPayout(
+            cycle_id=cycle.id,
+            beneficiary_identity_id=identity.id,
+            beneficiary_organization_id=None,
+            destination_wallet_id=wallet.id,
+            amount_minor=600,
+            state="pending_approval",
+        )
+        session.add(preexisting_payout)
+        cycle.state = "release_pending"
+        session.flush()
+        with pytest.raises(ValueError, match="personal_goal_completion_approval_required"):
+            with session.begin_nested():
+                approve_contribution_payout(
+                    session,
+                    payout_id=preexisting_payout.id,
+                    approver_id=branch_approver.id,
+                    approval_side="branch_custodian",
+                    authority=SqlOrganizationAuthority(session),
+                    authorize=lambda *_args: True,
+                    request_id=uuid4(),
+                )
+                approve_contribution_payout(
+                    session,
+                    payout_id=preexisting_payout.id,
+                    approver_id=owner_approver.id,
+                    approval_side="owner_admin",
+                    authority=SqlOrganizationAuthority(session),
+                    authorize=lambda *_args: True,
+                    request_id=uuid4(),
+                )
+        closeout_id = uuid4()
+        closeout_request_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=identity.id,
+            action="finance.contribution.closeout_requested",
+            resource_type="contribution_closeout_request",
+            resource_id=closeout_id,
+            scope_id=cbo.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"request_type": "completion", "state": "pending"},
+        )
+        closeout_decision_audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=branch_approver.id,
+            action="finance.contribution.closeout_approved",
+            resource_type="contribution_closeout_request",
+            resource_id=closeout_id,
+            scope_id=cbo.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"request_type": "completion", "state": "approved"},
+        )
+        session.add(
+            ContributionCloseoutRequest(
+                id=closeout_id,
+                cycle_id=cycle.id,
+                requester_identity_id=identity.id,
+                requester_person_key=identity.id,
+                request_type="completion",
+                reason="Goal reached and owner requests final settlement.",
+                state="approved",
+                reviewed_by=branch_approver.id,
+                reviewed_at=datetime.now(UTC),
+                created_audit_id=closeout_request_audit.id,
+                decision_audit_id=closeout_decision_audit.id,
+                version=2,
+            )
+        )
+        session.flush()
         payout = request_contribution_payout(
             session, cycle_id=cycle.id, actor_id=owner_approver.id, request_id=uuid4()
         )
@@ -527,6 +664,14 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
         assert posted.state == "posted"
         assert cycle.state == "completed"
         assert reconcile_contribution_cycle(session, cycle_id=cycle.id) == 0
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContributionGoalWithdrawal)
+                .where(ContributionGoalWithdrawal.member_identity_id == identity.id)
+            )
+            == 0
+        )
         with pytest.raises(PermissionError, match="access_denied"):
             approve_contribution_payout(
                 session,
@@ -649,3 +794,399 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             )
         balance_two = session.get(FinanceWalletBalance, wallet_two.id)
         assert balance_two is not None and balance_two.posted_minor == 500
+
+
+@pytest.mark.postgres
+def test_personal_goal_partial_withdrawal_is_journaled_and_idempotent(pg_engine: Engine) -> None:
+    with Session(pg_engine) as session, session.begin():
+        foundation = Organization(kind="foundation", name="Goal withdrawal Foundation")
+        session.add(foundation)
+        session.flush()
+        branch = Organization(
+            kind="branch",
+            name="Goal withdrawal Branch",
+            parent_id=foundation.id,
+            parent_kind="foundation",
+        )
+        session.add(branch)
+        session.flush()
+        cbo = Organization(
+            kind="cbo", name="Goal withdrawal CBO", parent_id=branch.id, parent_kind="branch"
+        )
+        session.add(cbo)
+        session.flush()
+        identity = create_identity(
+            session, email=f"goal-withdrawal-{uuid4()}@example.com", request_id=uuid4()
+        )
+        wallet = ensure_personal_wallet(session, identity_id=identity.id)
+        escrow = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=branch.id,
+        )
+        program = ContributionProgram(
+            owner_type="member",
+            owner_identity_id=identity.id,
+            scope_organization_id=cbo.id,
+            initiator_identity_id=identity.id,
+            program_type="personal_goal",
+            funding_mode="fixed_total",
+            title="Emergency goal",
+            beneficiary_type="member",
+            beneficiary_identity_id=identity.id,
+            state="active",
+            version=1,
+        )
+        session.add(program)
+        session.flush()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=1,
+            target_minor=1_000,
+            state="active",
+            escrow_account_id=escrow.id,
+            due_at=datetime.now(UTC) + timedelta(days=7),
+        )
+        participation = ContributionParticipation(
+            program_id=program.id,
+            target_type="member",
+            identity_id=identity.id,
+            state="approved",
+            assigned_minor=1_000,
+        )
+        session.add_all((cycle, participation))
+        session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participation.id,
+                assigned_minor=1_000,
+            )
+        )
+        cash_account = ensure_account(
+            session,
+            code=f"finance:test:goal-withdrawal:{uuid4()}",
+            name="Goal withdrawal test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.fund_wallet",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.goal_withdrawal.fund",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash_account, "debit", 1_000),
+                JournalLine(wallet.ledger_account_id, "credit", 1_000),
+            ),
+        )
+        post_contribution_payment(
+            session,
+            payer_identity_id=identity.id,
+            source_wallet_id=wallet.id,
+            participation_id=participation.id,
+            cycle_id=cycle.id,
+            amount_minor=600,
+            idempotency_key=uuid4(),
+            request_id=uuid4(),
+            authority=SqlOrganizationAuthority(session),
+        )
+        ids = identity.id, wallet.id, cycle.id, cbo.id, escrow.id
+
+    member_id, wallet_id, cycle_id, cbo_id, escrow_id = ids
+    withdraw = request_personal_goal_withdrawal
+    idempotency_key = uuid4()
+    posted_at = datetime(2026, 12, 31, 22, 30, tzinfo=UTC)
+    with Session(pg_engine) as session, session.begin():
+        withdrawal = withdraw(
+            session,
+            member_identity_id=member_id,
+            cycle_id=cycle_id,
+            amount_minor=200,
+            idempotency_key=idempotency_key,
+            request_id=uuid4(),
+            now=posted_at,
+            timezone_name="Africa/Nairobi",
+        )
+        replay = withdraw(
+            session,
+            member_identity_id=member_id,
+            cycle_id=cycle_id,
+            amount_minor=200,
+            idempotency_key=idempotency_key,
+            request_id=uuid4(),
+            now=posted_at,
+            timezone_name="Africa/Nairobi",
+        )
+        assert replay.id == withdrawal.id
+        with pytest.raises(ValueError, match="finance_goal_withdrawal_timezone_changed"):
+            withdraw(
+                session,
+                member_identity_id=member_id,
+                cycle_id=cycle_id,
+                amount_minor=100,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+                now=posted_at,
+                timezone_name="UTC",
+            )
+        assert (
+            session.scalar(
+                select(ContributionCycle.collected_minor).where(ContributionCycle.id == cycle_id)
+            )
+            == 400
+        )
+        assert reconcile_contribution_cycle(session, cycle_id=cycle_id) == 400
+        assert (
+            session.scalar(
+                text(
+                    "SELECT withdrawal_count FROM uvse_finance_goal_withdrawal_quota "
+                    "WHERE member_identity_id = :member_id AND calendar_year = 2027"
+                ),
+                {"member_id": member_id},
+            )
+            == 1
+        )
+        assert withdrawal.timezone_name == "Africa/Nairobi"
+        for statement in (
+            "UPDATE uvse_finance_goal_withdrawal SET amount_minor=amount_minor+1 WHERE id=:id",
+            "DELETE FROM uvse_finance_goal_withdrawal WHERE id=:id",
+        ):
+            with pytest.raises(DBAPIError, match="append-only"):
+                with session.begin_nested():
+                    session.execute(text(statement), {"id": withdrawal.id})
+        with pytest.raises(DBAPIError, match="append-only"), session.begin_nested():
+            session.execute(text("TRUNCATE TABLE uvse_finance_goal_withdrawal"))
+
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and balance.posted_minor == 600
+
+    with Session(pg_engine) as session, session.begin():
+        collective_program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=cbo_id,
+            scope_organization_id=cbo_id,
+            initiator_identity_id=member_id,
+            program_type="organization_goal",
+            funding_mode="fixed_total",
+            title="Collective goal",
+            beneficiary_type="organization",
+            beneficiary_organization_id=cbo_id,
+            state="active",
+            version=1,
+        )
+        session.add(collective_program)
+        session.flush()
+        collective_cycle = ContributionCycle(
+            program_id=collective_program.id,
+            cycle_number=1,
+            program_version=1,
+            target_minor=1_000,
+            state="active",
+            escrow_account_id=escrow_id,
+            due_at=datetime.now(UTC) + timedelta(days=7),
+        )
+        session.add(collective_cycle)
+        session.flush()
+        with pytest.raises(ValueError, match="finance_goal_withdrawal_unavailable"):
+            contribution_program_service.request_personal_goal_withdrawal(
+                session,
+                member_identity_id=member_id,
+                cycle_id=collective_cycle.id,
+                amount_minor=100,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+                now=posted_at,
+                timezone_name="Africa/Nairobi",
+            )
+
+    with pytest.raises(RuntimeError, match="Goal withdrawal history must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0072_finance_savings_account")
+    with pg_engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == migration_head()
+        )
+
+
+@pytest.mark.postgres
+def test_personal_goal_withdrawal_quota_is_shared_and_concurrency_safe(pg_engine: Engine) -> None:
+    with Session(pg_engine) as session, session.begin():
+        foundation = Organization(kind="foundation", name="Goal quota Foundation")
+        session.add(foundation)
+        session.flush()
+        branch = Organization(
+            kind="branch",
+            name="Goal quota Branch",
+            parent_id=foundation.id,
+            parent_kind="foundation",
+        )
+        session.add(branch)
+        session.flush()
+        cbo = Organization(
+            kind="cbo", name="Goal quota CBO", parent_id=branch.id, parent_kind="branch"
+        )
+        session.add(cbo)
+        session.flush()
+        identity = create_identity(
+            session, email=f"goal-quota-{uuid4()}@example.com", request_id=uuid4()
+        )
+        wallet = ensure_personal_wallet(session, identity_id=identity.id)
+        escrow = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=branch.id,
+        )
+        cash_account = ensure_account(
+            session,
+            code=f"finance:test:goal-quota:{uuid4()}",
+            name="Goal quota test cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        funding_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.fund_wallet",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.goal_quota.fund",
+            source_id=uuid4(),
+            audit_record_id=funding_audit.id,
+            lines=(
+                JournalLine(cash_account, "debit", 2_000),
+                JournalLine(wallet.ledger_account_id, "credit", 2_000),
+            ),
+        )
+        cycle_ids: list[UUID] = []
+        for index in range(2):
+            program = ContributionProgram(
+                owner_type="member",
+                owner_identity_id=identity.id,
+                scope_organization_id=cbo.id,
+                initiator_identity_id=identity.id,
+                program_type="personal_goal",
+                funding_mode="fixed_total",
+                title=f"Goal quota {index}",
+                beneficiary_type="member",
+                beneficiary_identity_id=identity.id,
+                state="active",
+                version=1,
+            )
+            session.add(program)
+            session.flush()
+            cycle = ContributionCycle(
+                program_id=program.id,
+                cycle_number=1,
+                program_version=1,
+                target_minor=1_000,
+                state="active",
+                escrow_account_id=escrow.id,
+                due_at=datetime.now(UTC) + timedelta(days=7),
+            )
+            participation = ContributionParticipation(
+                program_id=program.id,
+                target_type="member",
+                identity_id=identity.id,
+                state="approved",
+                assigned_minor=1_000,
+            )
+            session.add_all((cycle, participation))
+            session.flush()
+            session.add(
+                ContributionCycleParticipation(
+                    cycle_id=cycle.id,
+                    participation_id=participation.id,
+                    assigned_minor=1_000,
+                )
+            )
+            post_contribution_payment(
+                session,
+                payer_identity_id=identity.id,
+                source_wallet_id=wallet.id,
+                participation_id=participation.id,
+                cycle_id=cycle.id,
+                amount_minor=600,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+                authority=SqlOrganizationAuthority(session),
+            )
+            cycle_ids.append(cycle.id)
+        member_id = identity.id
+
+    now = datetime(2026, 11, 28, 9, tzinfo=UTC)
+    for cycle_id in cycle_ids:
+        with Session(pg_engine) as session, session.begin():
+            contribution_program_service.request_personal_goal_withdrawal(
+                session,
+                member_identity_id=member_id,
+                cycle_id=cycle_id,
+                amount_minor=100,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+                now=now,
+                timezone_name="Africa/Nairobi",
+            )
+
+    barrier = Barrier(2)
+
+    def withdraw_once(cycle_id: UUID) -> str:
+        barrier.wait(timeout=5)
+        try:
+            with Session(pg_engine) as session, session.begin():
+                contribution_program_service.request_personal_goal_withdrawal(
+                    session,
+                    member_identity_id=member_id,
+                    cycle_id=cycle_id,
+                    amount_minor=100,
+                    idempotency_key=uuid4(),
+                    request_id=uuid4(),
+                    now=now,
+                    timezone_name="Africa/Nairobi",
+                )
+            return "posted"
+        except ValueError as error:
+            if str(error) != "finance_goal_withdrawal_limit_reached":
+                raise
+            return "limit"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(withdraw_once, cycle_ids))
+    assert sorted(results) == ["limit", "posted"]
+
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(ContributionGoalWithdrawalQuota.withdrawal_count).where(
+                    ContributionGoalWithdrawalQuota.member_identity_id == member_id,
+                    ContributionGoalWithdrawalQuota.calendar_year == 2026,
+                )
+            )
+            == 3
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContributionGoalWithdrawal)
+                .where(ContributionGoalWithdrawal.member_identity_id == member_id)
+            )
+            == 3
+        )

@@ -14,12 +14,14 @@ from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import consume_hold, release_hold
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.policies.models import FinanceQuote
 from uvse_api.domains.finance.requests.models import (
     FinancePayoutIntent,
     FinanceProviderEvent,
     FinanceRequest,
     FinanceStatusQuery,
 )
+from uvse_api.domains.finance.wallets.destinations import active_withdrawal_destination
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
@@ -127,7 +129,10 @@ def _failure_transition(
             "reason_code": outcome,
         },
     )
-    intent.state = "needs_reconciliation" if ambiguous else "failed"
+    if ambiguous:
+        intent.state = "needs_reconciliation"
+    else:
+        intent.state = "failed" if intent.dispatch_attempts else "cancelled"
     intent.failure_code = outcome
     intent.settled_audit_id = audit.id if not ambiguous else None
     intent.revision += 1
@@ -206,6 +211,32 @@ def dispatch_next_payout(
             or row.amount_minor % 100 != 0
         ):
             raise RuntimeError("finance_withdrawal_snapshot_invalid")
+        quote = session.get(FinanceQuote, row.quote_id)
+        if (
+            quote is None
+            or quote.operation != "withdrawal"
+            or quote.source_wallet_id != row.source_wallet_id
+            or quote.snapshot_digest != row.snapshot_digest
+            or quote.withdrawal_destination_id is None
+            or active_withdrawal_destination(
+                session,
+                protector,
+                wallet_id=row.source_wallet_id,
+                phone=phone,
+                destination_id=quote.withdrawal_destination_id,
+            )
+            is None
+        ):
+            _failure_transition(
+                session,
+                protector,
+                intent=intent,
+                row=row,
+                now=now,
+                outcome="destination_unverified",
+                ambiguous=False,
+            )
+            return intent.id
         intent.state = "dispatching"
         intent.dispatch_attempts = 1
         intent.dispatch_started_at = now

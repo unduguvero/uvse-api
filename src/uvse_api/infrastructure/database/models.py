@@ -3,6 +3,11 @@
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.compliance.kyc.models import KycAsset, KycCase, KycReview, KycTaxPinReview
 from uvse_api.domains.compliance.models import ConsentEvidence, CurrentLegal, LegalDocument
+from uvse_api.domains.finance.activation.models import (
+    FinanceActivationFee,
+    FinanceActivationFeePayment,
+    FinanceActivationFeeRecovery,
+)
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -10,24 +15,37 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycleReminder,
     ContributionEscrowAccount,
     ContributionExtensionRequest,
+    ContributionGoalWithdrawal,
+    ContributionGoalWithdrawalQuota,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
     ContributionRefund,
+    MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionPayment,
     ContributionReminder,
     ContributionSubscription,
+    FinanceGroupPenaltyAssessment,
+    FinanceGroupPenaltyPayment,
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
     FinanceJournalBatch,
     FinanceJournalEntry,
+)
+from uvse_api.domains.finance.lending.models import (
+    FinanceLoan,
+    FinanceLoanApplication,
+    FinanceLoanGuaranteeDecision,
+    FinanceLoanGuaranteeOffer,
+    FinanceLoanGuaranteeWithdrawal,
+    FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
@@ -36,11 +54,30 @@ from uvse_api.domains.finance.merry_go_round.models import (
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
+    FinanceCboSubscriptionPolicy,
+    FinanceDebitLimitPolicy,
+    FinanceEligibilityMemberSnapshot,
+    FinanceEligibilityPolicy,
     FinanceFeePolicy,
     FinanceQuote,
     FinanceQuoteAllocation,
 )
-from uvse_api.domains.finance.reconciliation.models import FinanceReconciliationFinding
+from uvse_api.domains.finance.programs.models import (
+    FinanceGrowProgram,
+    FinanceGrowProgramEnrollment,
+    FinanceGrowProgramProposal,
+    FinanceGrowProgramTermsAcceptance,
+    FinanceGrowProgramVersion,
+)
+from uvse_api.domains.finance.reconciliation.models import (
+    FinanceProviderStatementBatch,
+    FinanceProviderStatementCase,
+    FinanceProviderStatementLine,
+    FinanceProviderStatementReference,
+    FinanceProviderStatementResult,
+    FinanceProviderStatementRun,
+    FinanceReconciliationFinding,
+)
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinanceDepositCallbackReceipt,
@@ -53,7 +90,21 @@ from uvse_api.domains.finance.requests.models import (
     FinanceRequestAllocation,
     FinanceStatusQuery,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.savings.fixed_deposit_models import FinanceFixedDeposit
+from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
+from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
+from uvse_api.domains.finance.subscriptions.models import (
+    FinanceCboSubscription,
+    FinanceCboSubscriptionNotice,
+    FinanceCboSubscriptionObligation,
+    FinanceCboSubscriptionPayment,
+    FinanceCboSubscriptionReceipt,
+)
+from uvse_api.domains.finance.wallets.models import (
+    FinanceWallet,
+    FinanceWalletBalance,
+    FinanceWithdrawalDestination,
+)
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
@@ -96,6 +147,7 @@ from uvse_api.domains.organizations.models import (
     Organization,
 )
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
+from uvse_api.infrastructure.jobs.models import DurableJob, DurableSchedule
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.infrastructure.security.rate_limits import RateLimitBucket
 
@@ -146,6 +198,8 @@ __all__ = [
     "Identity",
     "IdentitySession",
     "IdempotencyRecord",
+    "DurableJob",
+    "DurableSchedule",
     "Membership",
     "GroupPlacementRequest",
     "Organization",
@@ -158,11 +212,44 @@ __all__ = [
     "FinanceJournalEntry",
     "FinanceWallet",
     "FinanceWalletBalance",
+    "FinanceWithdrawalDestination",
     "FinanceHold",
     "FinanceReconciliationFinding",
+    "FinanceProviderStatementBatch",
+    "FinanceProviderStatementCase",
+    "FinanceProviderStatementLine",
+    "FinanceProviderStatementReference",
+    "FinanceProviderStatementRun",
+    "FinanceProviderStatementResult",
+    "FinanceFixedDeposit",
+    "FinanceSavingsAccount",
+    "FinanceShareCapitalPurchase",
+    "FinanceLoanProductPolicy",
+    "FinanceLoanApplication",
+    "FinanceLoanGuaranteeDecision",
+    "FinanceLoanGuaranteeOffer",
+    "FinanceLoanGuaranteeWithdrawal",
+    "FinanceLoan",
     "FinanceFeePolicy",
     "FinanceApprovalPolicy",
     "FinanceApprovalTier",
+    "FinanceCboSubscriptionPolicy",
+    "FinanceDebitLimitPolicy",
+    "FinanceCboSubscription",
+    "FinanceCboSubscriptionNotice",
+    "FinanceCboSubscriptionObligation",
+    "FinanceCboSubscriptionPayment",
+    "FinanceCboSubscriptionReceipt",
+    "FinanceGrowProgram",
+    "FinanceGrowProgramEnrollment",
+    "FinanceGrowProgramProposal",
+    "FinanceGrowProgramTermsAcceptance",
+    "FinanceGrowProgramVersion",
+    "FinanceEligibilityPolicy",
+    "FinanceEligibilityMemberSnapshot",
+    "FinanceActivationFee",
+    "FinanceActivationFeePayment",
+    "FinanceActivationFeeRecovery",
     "FinanceQuote",
     "FinanceQuoteAllocation",
     "FinanceRequest",
@@ -176,6 +263,8 @@ __all__ = [
     "FinanceProviderEvent",
     "FinanceStatusQuery",
     "ContributionObligation",
+    "FinanceGroupPenaltyAssessment",
+    "FinanceGroupPenaltyPayment",
     "ContributionPayment",
     "ContributionSubscription",
     "ContributionReminder",
@@ -183,12 +272,15 @@ __all__ = [
     "ContributionCycle",
     "ContributionCycleParticipation",
     "ContributionCycleReminder",
+    "ContributionGoalWithdrawal",
+    "ContributionGoalWithdrawalQuota",
     "ContributionParticipation",
     "ContributionEscrowAccount",
     "ContributionPaymentAllocation",
     "ContributionPaymentCommand",
     "ContributionPayout",
     "ContributionRefund",
+    "MerryGoRoundObligationAllocation",
     "MerryGoRoundRecipient",
     "MerryGoRoundRound",
 ]
