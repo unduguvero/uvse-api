@@ -3,7 +3,7 @@
 import base64
 import os
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, select
@@ -61,7 +61,10 @@ def test_monthly_recurrence_clamps_month_end() -> None:
 
 
 @pytest.mark.postgres
-def test_recurring_cycle_is_created_once_with_approved_member_snapshot(pg_engine: Engine) -> None:
+@pytest.mark.parametrize("blocked_cycle", ["enrolling", "no_participants", "paused"])
+def test_recurring_cycle_is_created_once_with_approved_member_snapshot(
+    pg_engine: Engine, blocked_cycle: str
+) -> None:
     now = datetime.now(UTC)
     with Session(pg_engine) as session, session.begin():
         foundation = Organization(kind="foundation", name="Recurrence Foundation")
@@ -93,6 +96,7 @@ def test_recurring_cycle_is_created_once_with_approved_member_snapshot(pg_engine
             identity.status = "active"
             identity.activated_at = now - timedelta(days=30)
         program = ContributionProgram(
+            id=UUID(int=2),
             owner_type="member",
             owner_identity_id=identities[0].id,
             scope_organization_id=cbo.id,
@@ -146,11 +150,44 @@ def test_recurring_cycle_is_created_once_with_approved_member_snapshot(pg_engine
                     starts_at=now - timedelta(days=30),
                 )
             )
+        earlier_program = ContributionProgram(
+            id=UUID(int=1),
+            owner_type="member",
+            owner_identity_id=identities[0].id,
+            scope_organization_id=cbo.id,
+            initiator_identity_id=identities[0].id,
+            program_type="personal_goal",
+            funding_mode="fixed_total",
+            title="Earlier program that cannot advance",
+            beneficiary_type="member",
+            beneficiary_identity_id=identities[0].id,
+            recurrence="weekly",
+            state="paused" if blocked_cycle == "paused" else "active",
+            version=2,
+        )
+        session.add(earlier_program)
+        session.flush()
+        earlier_cycle = ContributionCycle(
+            program_id=earlier_program.id,
+            cycle_number=1,
+            program_version=2,
+            target_minor=300,
+            collected_minor=300 if blocked_cycle == "no_participants" else 0,
+            state={
+                "enrolling": "enrolling",
+                "no_participants": "completed",
+                "paused": "scheduled",
+            }[blocked_cycle],
+            escrow_account_id=escrow.id,
+            starts_at=now - timedelta(days=2),
+            due_at=now + timedelta(days=5),
+        )
+        session.add(earlier_cycle)
         session.flush()
 
         protector = ProofProtector(base64.urlsafe_b64encode(os.urandom(32)).decode(), "r" * 64)
-        assert prepare_recurring_cycles(session, protector=protector, now=now, limit=10) == 1
-        assert prepare_recurring_cycles(session, protector=protector, now=now, limit=10) == 0
+        assert prepare_recurring_cycles(session, protector=protector, now=now, limit=1) == 1
+        assert prepare_recurring_cycles(session, protector=protector, now=now, limit=1) == 0
         next_cycle = session.scalar(
             select(ContributionCycle).where(
                 ContributionCycle.program_id == program.id,
@@ -188,7 +225,11 @@ def test_recurring_cycle_is_created_once_with_approved_member_snapshot(pg_engine
         next_cycle.state = "scheduled"
         next_cycle.starts_at = now - timedelta(minutes=1)
         next_cycle.due_at = now + timedelta(days=6)
-        assert activate_scheduled_cycles(session, protector=protector, now=now, limit=10) == 1
+        assert activate_scheduled_cycles(session, protector=protector, now=now, limit=1) == 1
+        assert activate_scheduled_cycles(session, protector=protector, now=now, limit=1) == 0
+        if blocked_cycle == "paused":
+            assert earlier_program.state == "paused"
+            assert earlier_cycle.state == "scheduled"
         assert next_cycle.state == "active"
         assert next_cycle.target_minor == 200
         snapshots_by_participation = {row.participation_id: row for row in snapshots}
