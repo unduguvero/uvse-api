@@ -19,6 +19,8 @@ from test_signup_http import (
 )
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
+from uvse_api.core.config import Settings
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
@@ -775,12 +777,18 @@ def test_grow_release_requires_historically_distinct_admins(
     setup: Setup,
     pg_engine: Engine,
     release_type: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionPayout,
         ContributionRefund,
     )
 
+    monkeypatch.setattr(
+        contribution_routes,
+        "get_settings",
+        lambda: Settings(environment="test", finance_calendar_timezone="Africa/Nairobi"),
+    )
     (
         release_id,
         branch_headers,
