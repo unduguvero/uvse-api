@@ -7031,8 +7031,9 @@ def test_branch_transfer_fails_closed_without_recent_mfa_or_exact_branch_source(
 
 @pytest.mark.postgres
 def test_member_grow_proposal_requires_client_membership_and_admin_approval(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
@@ -8003,6 +8004,11 @@ def test_member_grow_proposal_requires_client_membership_and_admin_approval(
             )
         )
     assert cycle_version is not None
+    monkeypatch.setattr(
+        contribution_routes,
+        "get_settings",
+        lambda: Settings(environment="test", finance_calendar_timezone="Africa/Nairobi"),
+    )
     closeout_url = f"/api/v1/client/grow/contribution-cycles/{approved.json()['cycle_id']}/closeout"
     closeout_key = token_urlsafe(24)
     closeout_payload = {
