@@ -512,6 +512,75 @@ def require_open_personal_goal_withdrawal(
         raise ValueError("finance_goal_withdrawal_settlement_pending")
 
 
+def _lock_personal_goal_withdrawal_quota(
+    session: Session, *, member_identity_id: UUID, calendar_year: int
+) -> ContributionGoalWithdrawalQuota:
+    """Lock the same member-year row for withdrawals and incomplete goal closures."""
+    session.execute(
+        pg_insert(ContributionGoalWithdrawalQuota)
+        .values(
+            member_identity_id=member_identity_id,
+            calendar_year=calendar_year,
+            withdrawal_count=0,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[
+                ContributionGoalWithdrawalQuota.member_identity_id,
+                ContributionGoalWithdrawalQuota.calendar_year,
+            ]
+        )
+    )
+    quota = session.scalar(
+        select(ContributionGoalWithdrawalQuota)
+        .where(
+            ContributionGoalWithdrawalQuota.member_identity_id == member_identity_id,
+            ContributionGoalWithdrawalQuota.calendar_year == calendar_year,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if quota is None:
+        raise ValueError("finance_goal_withdrawal_quota_unavailable")
+    successful_withdrawals = session.scalar(
+        select(func.count())
+        .select_from(ContributionGoalWithdrawal)
+        .where(
+            ContributionGoalWithdrawal.member_identity_id == member_identity_id,
+            ContributionGoalWithdrawal.calendar_year == calendar_year,
+        )
+    )
+    if int(successful_withdrawals or 0) != quota.withdrawal_count:
+        raise ValueError("finance_goal_withdrawal_quota_mismatch")
+    return quota
+
+
+def require_ordinary_incomplete_goal_closeout(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    timezone_name: str | None,
+) -> None:
+    """Keep under-target personal goals on the shared withdrawal allowance."""
+    if program.program_type != "personal_goal" or cycle.collected_minor >= cycle.target_minor:
+        return
+    require_transaction(session)
+    if program.owner_type != "member" or program.owner_identity_id is None:
+        raise ValueError("finance_goal_closeout_owner_unavailable")
+    if timezone_name is None or not timezone_name.strip():
+        raise ValueError("finance_goal_withdrawal_timezone_unconfigured")
+    # Both paths lock the program and cycle before taking the quota row.
+    # Only a withdrawal creates calendar history, so closure does not take
+    # the advisory lock for the first withdrawal while holding program locks.
+    now = session.execute(select(func.clock_timestamp())).scalar_one()
+    year = personal_goal_withdrawal_year(session, now=now, timezone_name=timezone_name)
+    quota = _lock_personal_goal_withdrawal_quota(
+        session, member_identity_id=program.owner_identity_id, calendar_year=year
+    )
+    if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
+        raise ValueError("finance_goal_closeout_exception_required")
+
+
 def request_personal_goal_withdrawal(
     session: Session,
     *,
@@ -572,41 +641,9 @@ def request_personal_goal_withdrawal(
         session, program=program, cycle=cycle, member_identity_id=member_identity_id
     )
 
-    session.execute(
-        pg_insert(ContributionGoalWithdrawalQuota)
-        .values(
-            member_identity_id=member_identity_id,
-            calendar_year=calendar_year,
-            withdrawal_count=0,
-        )
-        .on_conflict_do_nothing(
-            index_elements=[
-                ContributionGoalWithdrawalQuota.member_identity_id,
-                ContributionGoalWithdrawalQuota.calendar_year,
-            ]
-        )
+    quota = _lock_personal_goal_withdrawal_quota(
+        session, member_identity_id=member_identity_id, calendar_year=calendar_year
     )
-    quota = session.scalar(
-        select(ContributionGoalWithdrawalQuota)
-        .where(
-            ContributionGoalWithdrawalQuota.member_identity_id == member_identity_id,
-            ContributionGoalWithdrawalQuota.calendar_year == calendar_year,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if quota is None:
-        raise ValueError("finance_goal_withdrawal_quota_unavailable")
-    successful_withdrawals = session.scalar(
-        select(func.count())
-        .select_from(ContributionGoalWithdrawal)
-        .where(
-            ContributionGoalWithdrawal.member_identity_id == member_identity_id,
-            ContributionGoalWithdrawal.calendar_year == calendar_year,
-        )
-    )
-    if int(successful_withdrawals or 0) != quota.withdrawal_count:
-        raise ValueError("finance_goal_withdrawal_quota_mismatch")
     if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
         raise ValueError("finance_goal_withdrawal_limit_reached")
 
@@ -2002,6 +2039,7 @@ def request_contribution_refunds(
     actor_id: UUID,
     request_id: UUID,
     authority: OrganizationAuthority | None = None,
+    timezone_name: str | None = None,
 ) -> list[ContributionRefund]:
     """Create one full payer-source refund for every paid allocation in an under-target cycle."""
     require_transaction(session)
@@ -2060,6 +2098,9 @@ def request_contribution_refunds(
         )
         if allocated_obligation_id is not None:
             raise ValueError("merry_go_round_allocated_obligation_settlement_required")
+    require_ordinary_incomplete_goal_closeout(
+        session, program=program, cycle=cycle, timezone_name=timezone_name
+    )
     reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
     payments = list(
         session.scalars(
@@ -2146,6 +2187,7 @@ def approve_contribution_refund(
     authorize: ReleasePermissionCheck,
     same_human: SameHumanCheck | None = None,
     request_id: UUID,
+    timezone_name: str | None = None,
 ) -> ContributionRefund:
     """Return a payer's exact source funds after distinct Branch and owner approvals."""
     require_transaction(session)
@@ -2252,6 +2294,9 @@ def approve_contribution_refund(
         other_approver is not None and same_human is not None and same_human(other_approver)
     ):
         raise PermissionError("contribution_refund_distinct_approver_required")
+    require_ordinary_incomplete_goal_closeout(
+        session, program=program, cycle=cycle, timezone_name=timezone_name
+    )
     setattr(refund, target_field, approver_id)
     complete = refund.branch_approved_by is not None and refund.owner_approved_by is not None
     audit = append_audit(

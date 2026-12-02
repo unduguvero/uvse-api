@@ -46,6 +46,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     request_contribution_refunds,
     request_personal_goal_withdrawal,
     require_open_personal_goal_withdrawal,
+    require_ordinary_incomplete_goal_closeout,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
@@ -3815,6 +3816,7 @@ def request_refunds(
                     actor_id=actor.user_id,
                     request_id=workflow.request_id,
                     authority=workflow.organizations,
+                    timezone_name=get_settings().finance_calendar_timezone,
                 )
             except ValueError as error:
                 code = str(error)
@@ -3858,6 +3860,7 @@ def approve_refund(
                     workflow, actor.user_id, other_id
                 ),
                 request_id=workflow.request_id,
+                timezone_name=get_settings().finance_calendar_timezone,
             )
             return ApprovalView(record_id=refund.id, state=refund.state)
 
@@ -4646,6 +4649,12 @@ def request_client_contribution_closeout(
                 )
                 if withdrawal_id is not None:
                     raise JourneyError("personal_goal_withdrawn_closeout_settlement_required", 409)
+                require_ordinary_incomplete_goal_closeout(
+                    session,
+                    program=program,
+                    cycle=cycle,
+                    timezone_name=get_settings().finance_calendar_timezone,
+                )
             scope = workflow.organizations.scope(program.scope_organization_id, lock=True)
             if scope is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
@@ -4860,6 +4869,7 @@ def decide_admin_contribution_closeout(
                             actor_id=actor.user_id,
                             request_id=workflow.request_id,
                             authority=workflow.organizations,
+                            timezone_name=get_settings().finance_calendar_timezone,
                         )
                     except ValueError as error:
                         code = str(error)
