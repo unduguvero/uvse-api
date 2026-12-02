@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,7 +40,7 @@ class FinanceWallet(Base):
         ),
         CheckConstraint(
             "(identity_id IS NOT NULL AND organization_id IS NULL AND organization_kind IS NULL AND purpose = 'personal') OR "
-            "(identity_id IS NULL AND organization_id IS NOT NULL AND organization_kind IN ('branch','cbo','group') AND purpose = 'general')",
+            "(identity_id IS NULL AND organization_id IS NOT NULL AND organization_kind IN ('foundation','branch','cbo','group') AND purpose = 'general')",
             name="owner",
         ),
         ForeignKeyConstraint(
@@ -55,6 +56,7 @@ class FinanceWallet(Base):
             name="fk_finance_wallet_ledger_account",
         ),
         UniqueConstraint("ledger_account_id", name="uq_uvse_finance_wallet_account"),
+        UniqueConstraint("id", "identity_id", name="uq_finance_wallet_id_identity"),
         Index("uq_finance_wallet_account_number", "account_number", unique=True),
         Index(
             "uq_finance_wallet_personal_owner",
@@ -102,4 +104,42 @@ class FinanceWalletBalance(Base):
     version: Mapped[int] = mapped_column(default=1, server_default="1")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class FinanceWithdrawalDestination(Base):
+    """A wallet-scoped verification record with append-only revocation evidence."""
+
+    __tablename__ = "uvse_finance_withdrawal_destination"
+    __table_args__ = (
+        UniqueConstraint("id", "wallet_id", name="uq_finance_withdrawal_destination_wallet"),
+        CheckConstraint("phone_digest ~ '^[a-f0-9]{64}$'", name="digest"),
+        CheckConstraint(
+            "(revoked_at IS NULL AND revocation_audit_id IS NULL) OR "
+            "(revoked_at IS NOT NULL AND revoked_at >= verified_at AND revocation_audit_id IS NOT NULL)",
+            name="revocation",
+        ),
+        Index(
+            "uq_finance_active_withdrawal_destination",
+            "wallet_id",
+            "phone_digest",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    phone_digest: Mapped[str] = mapped_column(String(64))
+    verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.clock_timestamp()
+    )
+    verification_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revocation_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )

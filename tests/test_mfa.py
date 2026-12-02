@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 import pyotp
@@ -17,15 +18,35 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof, RecoveryBundle, RecoveryCode
-from uvse_api.domains.iam.mfa.service import MfaService, read_mfa_snapshot
+from uvse_api.domains.iam.mfa.service import (
+    MfaService,
+    new_totp_provisioning_uri,
+    read_mfa_snapshot,
+    totp_counter,
+)
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.service import issue_onboarding_session, resolve_token
 from uvse_api.infrastructure.security.proofs import ProofProtector
 
 
-def test_rfc6238_sha1_vector_uses_supported_totp_library() -> None:
-    from uvse_api.domains.iam.mfa.service import totp_counter
+def test_new_totp_issuer_preserves_existing_secret_verification() -> None:
+    secret = "JBSWY3DPEHPK3PXP"
+    account_name = "member+test@example.test"
+    uri = new_totp_provisioning_uri(secret, account_name)
+    parsed_uri = urlsplit(uri.get_secret_value())
 
+    assert parsed_uri.scheme == "otpauth"
+    assert unquote(parsed_uri.path.removeprefix("/")) == f"UVSE:{account_name}"
+    assert parse_qs(parsed_uri.query)["issuer"] == ["UVSE"]
+    assert "otpauth" not in repr(uri)
+
+    legacy_uri = pyotp.TOTP(secret).provisioning_uri(name=account_name, issuer_name="Undugu Vero")
+    assert parse_qs(urlsplit(legacy_uri).query)["issuer"] == ["Undugu Vero"]
+    code = pyotp.TOTP(secret).at(30)
+    assert totp_counter(secret, code, 30) == 1
+
+
+def test_rfc6238_sha1_vector_uses_supported_totp_library() -> None:
     # RFC 6238 Appendix B SHA-1 seed, 8-digit vectors; app configuration uses six.
     assert totp_counter("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "94287082", 59, digits=8) == 1
     assert (

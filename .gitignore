@@ -1,3 +1,4 @@
+/.worktrees/
 .venv/
 .env
 .env.*
@@ -15,7 +16,3 @@ build/
 # Added by code-review-graph
 .code-review-graph/
 .playwright-mcp/
-
-# Local Git worktrees
-
-/.worktrees/

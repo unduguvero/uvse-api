@@ -14,6 +14,8 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import (
+    AdditionalAdminAssignmentRequest,
+    AdditionalAdminAssignmentResponse,
     AdminInvitationView,
     ChallengeResponse,
     ClientInvitationListResponse,
@@ -597,6 +599,42 @@ class Workflow:
                 )
             ]
         )
+
+    def accept_additional_admin_assignment(
+        self, body: AdditionalAdminAssignmentRequest, key: str
+    ) -> AdditionalAdminAssignmentResponse:
+        from uvse_api.domains.iam.invitations.service import InvitationMfaRequired
+
+        actor = self.actor(Audience.ADMIN, business=True)
+
+        def accept(_session: Session) -> StoredResult:
+            mfa = MfaService(self.session, self.protector)
+            try:
+                result = self.invitations.accept_existing_admin(
+                    actor=actor,
+                    proof=body.proof,
+                    expected_revision=body.expected_revision,
+                    activation=get_organization_activation(self.session),
+                    require_recent_mfa=lambda: mfa.require_recent(actor),
+                    request_id=self.request_id,
+                )
+            except InvitationMfaRequired:
+                raise JourneyError("mfa_recent_proof_required", 403) from None
+            response = AdditionalAdminAssignmentResponse.model_validate(result)
+            return StoredResult(200, response.model_dump(mode="json"))
+
+        stored = execute_once(
+            self.session,
+            principal_id=actor.user_id,
+            operation="invitations.admin.accept_additional_assignment",
+            key=key,
+            payload={
+                "invitation_proof_digest": hashlib.sha256(body.proof.encode("ascii")).hexdigest(),
+                "expected_revision": body.expected_revision,
+            },
+            command=accept,
+        )
+        return AdditionalAdminAssignmentResponse.model_validate(stored.body)
 
     def list_client_invitations(
         self, cursor: UUID | None, limit: int

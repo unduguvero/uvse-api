@@ -134,6 +134,8 @@ class PersistedAuthorizationBackend:
                     and resource.resource_type == "organization"
                     or action == "finance.policy.manage"
                     and resource.resource_type == "finance_policy"
+                    or action == "finance.provider_statement.manage"
+                    and resource.resource_type == "finance_provider_statement"
                 )
                 and resource.organization_id is None
                 and resource.resource_id is None

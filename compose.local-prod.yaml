@@ -1,0 +1,126 @@
+name: ${UVSE_COMPOSE_PROJECT_NAME:-uvse-localprod}
+
+x-api-environment: &api-environment
+  ENVIRONMENT: production
+  DATABASE_URL: "postgresql+psycopg://uvse_localprod:${UVSE_LOCAL_PROD_DB_PASSWORD:?Set a synthetic local-only password}@postgres:5432/uvse_localprod"
+  REDIS_URL: redis://redis:6379/0
+  DARAJA_SANDBOX_ENABLED: "false"
+  DARAJA_STK_ENABLED: "false"
+
+x-api-image: &api-image "uvse-api-localprod:${UVSE_LOCAL_PROD_API_TAG:-local}"
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_DB: uvse_localprod
+      POSTGRES_USER: uvse_localprod
+      POSTGRES_PASSWORD: ${UVSE_LOCAL_PROD_DB_PASSWORD:?Set a synthetic local-only password}
+    ports:
+      - "127.0.0.1:${UVSE_LOCAL_PROD_POSTGRES_PORT:-5746}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uvse_localprod -d uvse_localprod"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - localprod
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  redis:
+    image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - localprod
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  migrate:
+    image: *api-image
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment: *api-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - localprod
+    profiles:
+      - migration
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    user: "10001:10001"
+
+  api:
+    image: *api-image
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment: *api-environment
+    ports:
+      - "127.0.0.1:${UVSE_LOCAL_PROD_API_PORT:-8500}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).read()",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    networks:
+      - localprod
+    profiles:
+      - application
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    user: "10001:10001"
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+volumes:
+  postgres_data:
+
+networks:
+  localprod:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

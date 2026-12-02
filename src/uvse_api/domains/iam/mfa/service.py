@@ -39,6 +39,8 @@ from uvse_api.infrastructure.security.proofs import ProofProtector
 if TYPE_CHECKING:
     from uvse_api.domains.iam.onboarding.activation_models import OnboardingCompletion
 
+TOTP_ISSUER = "UVSE"
+
 
 @dataclass(frozen=True, slots=True)
 class EnrollmentIssued:
@@ -62,6 +64,11 @@ class MfaSnapshot:
     factor_id: UUID | None
     recovery_bundle_id: UUID | None
     recovery_remaining: int
+
+
+def new_totp_provisioning_uri(secret: str, account_name: str) -> SecretStr:
+    uri = pyotp.TOTP(secret).provisioning_uri(name=account_name, issuer_name=TOTP_ISSUER)
+    return SecretStr(uri)
 
 
 def totp_counter(secret: str, code: str, timestamp: float, *, digits: int = 6) -> int | None:
@@ -288,9 +295,7 @@ class MfaService:
             factor.enrollment_id,
             factor.expires_at,
             SecretStr(secret),
-            SecretStr(
-                pyotp.TOTP(secret).provisioning_uri(name=identity.email, issuer_name="Undugu Vero")
-            ),
+            new_totp_provisioning_uri(secret, identity.email),
         )
 
     def cancel(self, actor: AuthenticatedActor, *, enrollment_id: UUID, request_id: UUID) -> bool:

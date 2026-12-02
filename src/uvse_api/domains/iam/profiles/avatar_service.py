@@ -356,3 +356,12 @@ def delete_profile_avatar(
             resource_id=resource_id,
         )
     return row.version
+
+
+def read_profile_avatar_revision(session: Session, *, actor: AuthenticatedActor) -> int:
+    require_transaction(session)
+    _authorize_owner(session, actor)
+    revision = session.scalar(
+        select(ProfileAvatar.version).where(ProfileAvatar.user_id == actor.user_id)
+    )
+    return revision if revision is not None else 0

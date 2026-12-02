@@ -2,12 +2,13 @@
 
 All commands participate in the caller's transaction. Proofs are random,
 case-sensitive base64url and are only sent through the encrypted mail queue.
-Public lookup never discloses a recipient address or the stored proof digest.
+Only a valid pending, audience-bound proof can disclose its assigned address.
 """
 
 import hashlib
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
 from typing import Literal
@@ -15,6 +16,7 @@ from uuid import UUID
 
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, SessionTransaction
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -35,6 +37,7 @@ from uvse_api.domains.notifications.contracts import EmailQueue
 from uvse_api.domains.organizations.contracts import (
     PLATFORM_PERMISSIONS,
     ROLE_PERMISSIONS,
+    OrganizationActivation,
     OrganizationAuthority,
     OrganizationEnrollment,
     OrganizationKind,
@@ -62,6 +65,27 @@ class InvitationDenied(PermissionError):
     """The selected current Admin authority cannot manage this invitation."""
 
 
+class InvitationMfaRequired(PermissionError):
+    """New Admin authority requires recent authenticator proof."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdminAssignmentAcceptance:
+    id: UUID
+    assignment_id: UUID
+    organization_id: UUID
+    role: str
+    revision: int
+
+
+@dataclass(slots=True)
+class _ExistingAdminPlacement:
+    invitation_id: UUID
+    actor: AuthenticatedActor
+    require_recent_mfa: Callable[[], bool]
+    assignment_id: UUID | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class InvitationPublic:
     id: UUID
@@ -71,6 +95,7 @@ class InvitationPublic:
     scope_name: str
     expires_at: datetime
     revision: int
+    assigned_email: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +154,7 @@ class InvitationService:
         self.authorizer = authorizer
         # Only proof-validated, transaction-locked rows can grant a placement.
         self._authorized_proofs: dict[UUID, tuple[str, SessionTransaction | None]] = {}
+        self._authorized_admin_placement: _ExistingAdminPlacement | None = None
         self._authorized_client_placements: dict[
             UUID, tuple[AuthenticatedActor, UUID, SessionTransaction | None]
         ] = {}
@@ -706,6 +732,7 @@ class InvitationService:
             scope.name,
             row.expires_at,
             row.revision,
+            assigned_email=row.recipient_email if email is None else None,
         )
 
     def authorize_placement(
@@ -733,12 +760,161 @@ class InvitationService:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return (
-            identity is not None
-            and identity.status == "pending"
-            and identity.email == row.recipient_email
-            and row.expires_at > _clock(self.session)
+        if (
+            identity is None
+            or identity.email != row.recipient_email
+            or row.expires_at <= _clock(self.session)
+        ):
+            return False
+        capability = self._authorized_admin_placement
+        if capability is None or capability.invitation_id != row.id:
+            return identity.status == "pending"
+        if (
+            row.audience != Audience.ADMIN
+            or row.issuer_user_id == user_id
+            or capability.actor.user_id != user_id
+            or identity.email_verified_at is None
+        ):
+            return False
+        if not capability.require_recent_mfa():
+            raise InvitationMfaRequired()
+        try:
+            record = self._selected_actor(capability.actor)
+        except InvitationDenied:
+            return False
+        if record.assignment_id is not None:
+            return (
+                self.organizations.assignment(
+                    record.assignment_id, user_id, now=_clock(self.session), lock=True
+                )
+                is not None
+            )
+        return self.authorizer.authorize(
+            capability.actor,
+            "organizations.read",
+            ResourceScope("organization", organization_id, organization_id),
         )
+
+    def authorize_activation(
+        self,
+        *,
+        placement_id: UUID,
+        placement_type: str,
+        user_id: UUID,
+        organization_id: UUID,
+        target_role: str,
+    ) -> bool:
+        capability = self._authorized_admin_placement
+        return (
+            capability is not None
+            and placement_type == "admin_assignment"
+            and placement_id == capability.assignment_id
+            and self.authorize_placement(
+                invitation_id=capability.invitation_id,
+                user_id=user_id,
+                organization_id=organization_id,
+                target_role=target_role,
+            )
+        )
+
+    def accept_existing_admin(
+        self,
+        *,
+        actor: AuthenticatedActor,
+        proof: str,
+        expected_revision: int,
+        activation: OrganizationActivation,
+        require_recent_mfa: Callable[[], bool],
+        request_id: UUID,
+    ) -> AdminAssignmentAcceptance:
+        """Redeem an exact invitation without replacing the existing Admin identity or scopes."""
+        require_transaction(self.session)
+        row = self.session.scalar(
+            select(Invitation)
+            .where(Invitation.proof_digest == _digest(proof), Invitation.audience == Audience.ADMIN)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None or row.state != "pending":
+            raise InvitationUnavailable("invitation_unavailable")
+        # Lock both identities by UUID, including for reciprocal invitations.
+        identities = {
+            identity.id: identity
+            for identity in self.session.scalars(
+                select(Identity)
+                .where(Identity.id.in_((row.issuer_user_id, actor.user_id)))
+                .order_by(Identity.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        }
+        recipient = identities.get(actor.user_id)
+        if recipient is None or recipient.email != row.recipient_email:
+            raise InvitationUnavailable("invitation_unavailable")
+        if not require_recent_mfa():
+            raise InvitationMfaRequired()
+        if row.issuer_user_id == actor.user_id:
+            raise InvitationDenied("invitation_denied")
+        if row.expires_at <= _clock(self.session) or not self._issuer_allowed(row):
+            raise InvitationUnavailable("invitation_unavailable")
+        if type(expected_revision) is not int or expected_revision != row.revision:
+            raise ValueError("invitation_revision_conflict")
+
+        capability = _ExistingAdminPlacement(row.id, actor, require_recent_mfa)
+        self._authorized_admin_placement = capability
+        self._authorized_proofs[row.id] = (row.proof_digest, self.session.get_transaction())
+        try:
+            with self.session.begin_nested():
+                try:
+                    placement = self.enrollment.enroll(
+                        invitation_id=row.id,
+                        user_id=actor.user_id,
+                        organization_id=row.organization_id,
+                        target_role=row.target_role,
+                        authority=self,
+                        request_id=request_id,
+                    )
+                except IntegrityError as error:
+                    constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+                    if constraint != "uq_admin_assignment_current":
+                        raise
+                    raise ValueError("invitation_assignment_conflict") from error
+                capability.assignment_id = placement.id
+                activated = activation.activate(
+                    placement_id=placement.id,
+                    placement_type=placement.placement_type,
+                    user_id=actor.user_id,
+                    organization_id=row.organization_id,
+                    target_role=row.target_role,
+                    authority=self,
+                    expected_version=1,
+                    request_id=request_id,
+                )
+                self.email_queue.cancel_email(
+                    resource_type="invitation", resource_id=row.id, request_id=request_id
+                )
+                if not self.authorize_activation(
+                    placement_id=activated.id,
+                    placement_type=activated.placement_type,
+                    user_id=actor.user_id,
+                    organization_id=row.organization_id,
+                    target_role=row.target_role,
+                ):
+                    raise InvitationUnavailable("invitation_unavailable")
+                clock = _clock(self.session)
+                row.state = "accepted"
+                row.accepted_by = actor.user_id
+                row.accepted_at = clock
+                row.revision += 1
+                self._effects(
+                    row, actor_id=actor.user_id, action="invitation.accepted", request_id=request_id
+                )
+                return AdminAssignmentAcceptance(
+                    row.id, activated.id, row.organization_id, row.target_role, row.revision
+                )
+        finally:
+            self._authorized_proofs.pop(row.id, None)
+            self._authorized_admin_placement = None
 
     def authorize_client_placement(
         self,

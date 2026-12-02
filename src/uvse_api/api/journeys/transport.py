@@ -11,6 +11,16 @@ from starlette.exceptions import HTTPException
 
 from uvse_api.infrastructure.database.session import get_engine
 
+_GOAL_CLOSEOUT_MESSAGES = {
+    "finance_goal_closeout_exception_required": (
+        "The goal owner has used the annual personal-goal withdrawal allowance. "
+        "This closeout requires exceptional approval."
+    ),
+    "finance_goal_withdrawal_timezone_unconfigured": (
+        "The personal-goal financial calendar is unavailable. Please try again later."
+    ),
+}
+
 
 class JourneyError(Exception):
     def __init__(
@@ -42,7 +52,7 @@ def error_response(request: Request, error: JourneyError) -> JSONResponse:
         headers["Retry-After"] = str(error.retry_after)
     detail: dict[str, object] = {
         "code": error.code,
-        "message": error.code.replace("_", " "),
+        "message": _GOAL_CLOSEOUT_MESSAGES.get(error.code, error.code.replace("_", " ")),
         "request_id": str(request_id(request)),
     }
     if error.blockers is not None:
@@ -108,6 +118,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "invitation_cursor_invalid": 422,
             "invitation_revision_conflict": 409,
             "invitation_membership_conflict": 409,
+            "invitation_assignment_conflict": 409,
             "membership_revision_conflict": 409,
             "kyc_document_invalid": 422,
             "kyc_document_infected": 422,
@@ -140,6 +151,17 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "finance_transfer_basis_points_invalid": 422,
             "finance_transfer_basis_points_sum_invalid": 422,
             "contribution_cycle_deadline_elapsed": 409,
+            "personal_goal_completion_approval_required": 409,
+            "personal_goal_withdrawn_closeout_settlement_required": 409,
+            "finance_goal_closeout_exception_required": 409,
+            "finance_goal_closeout_owner_unavailable": 409,
+            "finance_goal_withdrawal_clock_unavailable": 503,
+            "finance_goal_withdrawal_timezone_unconfigured": 503,
+            "finance_goal_withdrawal_timezone_invalid": 409,
+            "finance_goal_withdrawal_timezone_history_conflict": 409,
+            "finance_goal_withdrawal_timezone_changed": 409,
+            "finance_goal_withdrawal_quota_unavailable": 409,
+            "finance_goal_withdrawal_quota_mismatch": 409,
             "verification_cooldown": 429,
         }
         code = str(error)

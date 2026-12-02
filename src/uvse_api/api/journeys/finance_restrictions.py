@@ -1,0 +1,149 @@
+"""Member-facing financial eligibility status and shared request enforcement context."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.api.journeys.completion import CompletionWorkflow
+from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.compliance.kyc.contracts import KycStatus
+from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+from uvse_api.domains.finance.policies.eligibility import (
+    MemberEligibilityStatus,
+    evaluate_member_eligibility,
+)
+from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
+from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
+
+BlockerCode = Literal["kyc", "activation_fee"]
+NextStepCode = Literal["complete_kyc", "pay_activation_fee"]
+
+router = APIRouter(
+    tags=["Finance eligibility"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 429, 503)},
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedMemberEligibility:
+    """Current member scope and its effective eligibility evaluation."""
+
+    branch_organization_id: UUID
+    membership: MembershipSnapshot
+    status: MemberEligibilityStatus
+
+
+class MemberFinanceEligibilityResponse(Contract):
+    branch_organization_id: UUID
+    policy_id: UUID | None
+    effective_at: datetime | None
+    restricted: bool
+    kyc_required: bool
+    kyc_satisfied: bool
+    activation_fee_required: bool
+    activation_fee_satisfied: bool
+    blockers: list[BlockerCode]
+    next_steps: list[NextStepCode]
+
+
+def selected_member_eligibility(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    *,
+    now: datetime,
+    lock: bool = False,
+) -> SelectedMemberEligibility:
+    """Resolve current Branch policy and member satisfaction using the authenticated scope."""
+    membership = _selected_member_scope(workflow, actor, now, lock=lock)
+    return member_eligibility_for_membership(workflow, membership, now=now, lock=lock)
+
+
+def member_eligibility_for_membership(
+    workflow: CompletionWorkflow,
+    membership: MembershipSnapshot,
+    *,
+    now: datetime,
+    lock: bool = False,
+) -> SelectedMemberEligibility:
+    """Evaluate one already-authorized membership without changing actor capacity."""
+    cbo_scope = workflow.organizations.scope(membership.cbo_id, lock=lock)
+    if cbo_scope is None or cbo_scope.kind != OrganizationKind.CBO or len(cbo_scope.ancestry) < 2:
+        raise JourneyError("finance_eligibility_scope_unavailable", 503)
+    branch_id = cbo_scope.ancestry[1]
+    branch_scope = workflow.organizations.scope(branch_id, lock=lock)
+    if (
+        branch_scope is None
+        or branch_scope.kind != OrganizationKind.BRANCH
+        or branch_scope.foundation_id != cbo_scope.foundation_id
+    ):
+        raise JourneyError("finance_eligibility_scope_unavailable", 503)
+    try:
+        kyc = read_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
+        status = evaluate_member_eligibility(
+            workflow.session,
+            membership=membership,
+            branch_organization_id=branch_id,
+            kyc_verified_for_scope=(
+                kyc.status is KycStatus.VERIFIED
+                and kyc.organization_id == (membership.group_id or membership.cbo_id)
+            ),
+            now=now,
+        )
+    except ValueError:
+        raise JourneyError("finance_eligibility_state_unavailable", 503) from None
+    return SelectedMemberEligibility(branch_id, membership, status)
+
+
+def eligibility_response(
+    selected: SelectedMemberEligibility,
+) -> MemberFinanceEligibilityResponse:
+    status = selected.status
+    next_step_by_blocker: dict[BlockerCode, NextStepCode] = {
+        "kyc": "complete_kyc",
+        "activation_fee": "pay_activation_fee",
+    }
+    blockers = list(status.pending_requirements)
+    return MemberFinanceEligibilityResponse(
+        branch_organization_id=selected.branch_organization_id,
+        policy_id=status.policy_id,
+        effective_at=status.effective_at,
+        restricted=status.restricted,
+        kyc_required=status.kyc_required,
+        kyc_satisfied=status.kyc_satisfied,
+        activation_fee_required=status.activation_fee_required,
+        activation_fee_satisfied=status.activation_fee_satisfied,
+        blockers=blockers,
+        next_steps=[next_step_by_blocker[blocker] for blocker in blockers],
+    )
+
+
+@router.get("/client/finance/eligibility", response_model=MemberFinanceEligibilityResponse)
+def read_client_finance_eligibility(
+    request: Request, response: Response
+) -> MemberFinanceEligibilityResponse | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> MemberFinanceEligibilityResponse | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_eligibility_read", str(actor.user_id), limit=30)
+
+        def read() -> MemberFinanceEligibilityResponse:
+            now = session.scalar(select(func.clock_timestamp()))
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
+            selected = selected_member_eligibility(workflow, actor, now=now)
+            return eligibility_response(selected)
+
+        return command(request, session, read)
+
+    return execute(request, run)

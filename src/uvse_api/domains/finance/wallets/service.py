@@ -26,9 +26,10 @@ def ensure_personal_wallet(session: Session, *, identity_id: UUID) -> FinanceWal
 
 
 def ensure_organization_wallet(session: Session, *, scope: OrganizationScope) -> FinanceWallet:
-    """Create or return a Branch/CBO/Group wallet for an already-authorized scope."""
+    """Create or return a Foundation/Branch/CBO/Group wallet for an authorized scope."""
     require_transaction(session)
     if scope.kind not in {
+        OrganizationKind.FOUNDATION,
         OrganizationKind.BRANCH,
         OrganizationKind.CBO,
         OrganizationKind.GROUP,

@@ -13,10 +13,12 @@ class Settings(BaseSettings):
     environment: Literal["local", "test", "staging", "production"] = "local"
     database_url: str | None = None
     redis_url: str = "redis://127.0.0.1:6379/0"
+    finance_calendar_timezone: str | None = None
     proof_encryption_key: SecretStr | None = None
     proof_integrity_key: SecretStr | None = None
     private_asset_encryption_key: SecretStr | None = None
     kyc_clamd_socket_path: str | None = None
+    kyc_pdf_manual_review_without_scanner: bool = False
     profile_avatar_encryption_key: SecretStr | None = None
     resend_webhook_signing_secret: SecretStr | None = None
     daraja_sandbox_enabled: bool = False
