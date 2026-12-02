@@ -4,8 +4,8 @@ import calendar
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import Engine, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, Engine, and_, func, or_, select
+from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -32,6 +32,13 @@ from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.security.proofs import ProofProtector
+
+_MGR_PRIOR_ROUND_STATES = {
+    "active": ("collecting", "release_pending"),
+    "release_pending": ("release_pending",),
+    "completed": ("completed",),
+    "cancelled": ("cancelled",),
+}
 
 
 def _advance(value: datetime, recurrence: str) -> datetime:
@@ -118,6 +125,87 @@ def _active_membership(
     )
 
 
+def _eligible_participant(
+    scope_id: UUID | InstrumentedAttribute[UUID], now: datetime
+) -> ColumnElement[bool]:
+    return and_(
+        ContributionParticipation.target_type == "member",
+        ContributionParticipation.state == "approved",
+        ContributionParticipation.assigned_minor.is_not(None),
+        Identity.status == "active",
+        Membership.state == "active",
+        Membership.starts_at <= now,
+        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+        or_(Membership.cbo_id == scope_id, Membership.group_id == scope_id),
+    )
+
+
+def _preparation_candidates(
+    session: Session, *, now: datetime, limit: int
+) -> list[ContributionProgram]:
+    latest = aliased(ContributionCycle)
+    latest_cycle_id = (
+        select(ContributionCycle.id)
+        .where(ContributionCycle.program_id == ContributionProgram.id)
+        .order_by(ContributionCycle.cycle_number.desc())
+        .limit(1)
+        .correlate(ContributionProgram)
+        .scalar_subquery()
+    )
+    eligible_participant = (
+        select(ContributionParticipation.id)
+        .join(Identity, Identity.id == ContributionParticipation.identity_id)
+        .join(Membership, Membership.user_id == Identity.id)
+        .where(
+            ContributionParticipation.program_id == ContributionProgram.id,
+            _eligible_participant(ContributionProgram.scope_organization_id, now),
+        )
+        .correlate(ContributionProgram)
+        .exists()
+    )
+    mgr_can_advance = (
+        select(MerryGoRoundRound.id)
+        .where(
+            MerryGoRoundRound.program_id == ContributionProgram.id,
+            MerryGoRoundRound.cycle_id == latest.id,
+            or_(
+                *(
+                    and_(latest.state == cycle_state, MerryGoRoundRound.state.in_(round_states))
+                    for cycle_state, round_states in _MGR_PRIOR_ROUND_STATES.items()
+                )
+            ),
+        )
+        .correlate(ContributionProgram, latest)
+        .exists()
+    )
+    return list(
+        session.scalars(
+            select(ContributionProgram)
+            .join(latest, latest.id == latest_cycle_id)
+            .where(
+                ContributionProgram.state == "active",
+                ContributionProgram.recurrence.in_(("weekly", "monthly")),
+                latest.starts_at.is_not(None),
+                eligible_participant,
+                or_(
+                    and_(
+                        ContributionProgram.program_type == "merry_go_round",
+                        mgr_can_advance,
+                    ),
+                    and_(
+                        ContributionProgram.program_type != "merry_go_round",
+                        latest.state.in_(("completed", "cancelled")),
+                    ),
+                ),
+            )
+            .order_by(ContributionProgram.id)
+            .limit(limit)
+            .with_for_update(of=ContributionProgram, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+    )
+
+
 def prepare_recurring_cycles(
     session: Session, *, protector: ProofProtector, now: datetime, limit: int = 50
 ) -> int:
@@ -128,26 +216,9 @@ def prepare_recurring_cycles(
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("contribution_recurrence_timezone_required")
 
-    program_ids = list(
-        session.scalars(
-            select(ContributionProgram.id)
-            .where(
-                ContributionProgram.state == "active",
-                ContributionProgram.recurrence.in_(("weekly", "monthly")),
-            )
-            .order_by(ContributionProgram.id)
-            .limit(limit)
-        )
-    )
     prepared = 0
-    for program_id in program_ids:
-        program = session.scalar(
-            select(ContributionProgram)
-            .where(ContributionProgram.id == program_id)
-            .with_for_update(skip_locked=True)
-            .execution_options(populate_existing=True)
-        )
-        if program is None or program.recurrence not in {"weekly", "monthly"}:
+    for program in _preparation_candidates(session, now=now, limit=limit):
+        if program.state != "active" or program.recurrence not in {"weekly", "monthly"}:
             continue
         previous = session.scalar(
             select(ContributionCycle)
@@ -169,14 +240,8 @@ def prepare_recurring_cycles(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            allowed_round_states = {
-                "active": {"collecting", "release_pending"},
-                "release_pending": {"release_pending"},
-                "completed": {"completed"},
-                "cancelled": {"cancelled"},
-            }
-            if previous_round is None or previous_round.state not in allowed_round_states.get(
-                previous.state, set()
+            if previous_round is None or previous_round.state not in _MGR_PRIOR_ROUND_STATES.get(
+                previous.state, ()
             ):
                 continue
         elif previous.state not in {"completed", "cancelled"}:
@@ -198,22 +263,12 @@ def prepare_recurring_cycles(
                 .join(Membership, Membership.user_id == Identity.id)
                 .where(
                     ContributionParticipation.program_id == program.id,
-                    ContributionParticipation.target_type == "member",
-                    ContributionParticipation.state == "approved",
-                    ContributionParticipation.assigned_minor.is_not(None),
-                    Identity.status == "active",
-                    Membership.state == "active",
-                    Membership.starts_at <= now,
-                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
-                    or_(
-                        Membership.cbo_id == program.scope_organization_id,
-                        Membership.group_id == program.scope_organization_id,
-                    ),
+                    _eligible_participant(program.scope_organization_id, now),
                 )
                 .order_by(ContributionParticipation.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
-            )
+            ).unique()
         )
         if not participation_rows:
             continue
@@ -461,12 +516,15 @@ def activate_scheduled_cycles(
     cycle_refs = list(
         session.execute(
             select(ContributionCycle.id, ContributionCycle.program_id)
+            .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
             .where(
                 ContributionCycle.state == "scheduled",
                 ContributionCycle.starts_at <= now,
+                ContributionProgram.state == "active",
             )
             .order_by(ContributionCycle.starts_at, ContributionCycle.id)
             .limit(limit)
+            .with_for_update(of=ContributionProgram, skip_locked=True)
         )
     )
     activated = 0
