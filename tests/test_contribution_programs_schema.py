@@ -757,7 +757,11 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             request_id=uuid4(),
         )
         refunds = request_contribution_refunds(
-            session, cycle_id=cycle_two.id, actor_id=owner_approver.id, request_id=uuid4()
+            session,
+            cycle_id=cycle_two.id,
+            actor_id=owner_approver.id,
+            request_id=uuid4(),
+            timezone_name="Africa/Nairobi",
         )
         assert len(refunds) == 1
         refund_first = approve_contribution_refund(
@@ -768,6 +772,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             authority=SqlOrganizationAuthority(session),
             authorize=authorize,
             request_id=uuid4(),
+            timezone_name="Africa/Nairobi",
         )
         assert refund_first.state == "approved"
         refund_posted = approve_contribution_refund(
@@ -778,6 +783,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             authority=SqlOrganizationAuthority(session),
             authorize=authorize,
             request_id=uuid4(),
+            timezone_name="Africa/Nairobi",
         )
         assert refund_posted.state == "posted"
         assert cycle_two.state == "cancelled"

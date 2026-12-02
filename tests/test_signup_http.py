@@ -12362,11 +12362,59 @@ def test_organization_goal_proposals_require_current_exact_executive_appointment
         )
 
 
+def _withdraw_three_times_from_separate_goal(
+    setup: Setup,
+    pg_engine: Engine,
+    *,
+    member_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    member_id: UUID,
+) -> int:
+    from uvse_api.domains.finance.contribution_programs.service import (
+        request_personal_goal_withdrawal,
+    )
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    _, other_cycle_id, other_participation_id = _create_active_personal_goal(
+        setup,
+        member_headers=member_headers,
+        admin_headers=admin_headers,
+        title="Separate goal for annual allowance",
+        target_minor=20_000,
+    )
+    other_payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{other_cycle_id}/payments",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+        json={"participation_id": str(other_participation_id), "amount_minor": "1000"},
+    )
+    assert other_payment.status_code == 201, other_payment.text
+    with Session(pg_engine) as session, session.begin():
+        for _ in range(3):
+            request_personal_goal_withdrawal(
+                session,
+                member_identity_id=member_id,
+                cycle_id=other_cycle_id,
+                amount_minor=100,
+                idempotency_key=uuid4(),
+                request_id=uuid4(),
+                now=datetime.now(UTC),
+                timezone_name="Africa/Nairobi",
+                authority=SqlOrganizationAuthority(session),
+            )
+    return 1_000 - 3 * 100
+
+
 @pytest.mark.postgres
+@pytest.mark.parametrize(
+    "limit_reached_at",
+    ["never", "request", "direct_refund", "decision", "posting", "calendar_unconfigured"],
+)
 def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, limit_reached_at: str
 ) -> None:
+    from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
     from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionCloseoutRequest,
         ContributionCycle,
         ContributionPaymentAllocation,
         ContributionProgram,
@@ -12374,6 +12422,17 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
     )
     from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+
+    monkeypatch.setattr(
+        contribution_routes,
+        "get_settings",
+        lambda: Settings(
+            environment="test",
+            finance_calendar_timezone=None
+            if limit_reached_at == "calendar_unconfigured"
+            else "Africa/Nairobi",
+        ),
+    )
 
     member_headers, member_id, _membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="under-target-closeout-member@example.com"
@@ -12427,6 +12486,39 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
         assert allocation.amount_minor == 6_000
     assert cycle_version is not None
 
+    def assert_funds_retained(expected_cycle_state: str, balance_minor: int) -> None:
+        with Session(pg_engine) as session:
+            cycle = session.get(ContributionCycle, cycle_id)
+            wallet_balance = session.get(FinanceWalletBalance, source_wallet_id)
+            assert cycle is not None and cycle.state == expected_cycle_state
+            assert cycle.collected_minor == 6_000
+            assert wallet_balance is not None and wallet_balance.posted_minor == balance_minor
+
+    blocked_balance = funded_minor - 6_000
+    if limit_reached_at in {"request", "direct_refund"}:
+        blocked_balance = (
+            funded_minor
+            - 6_000
+            - _withdraw_three_times_from_separate_goal(
+                setup,
+                pg_engine,
+                member_headers=member_headers,
+                admin_headers=admin_headers,
+                member_id=member_id,
+            )
+        )
+        if limit_reached_at == "direct_refund":
+            direct_refund = setup.client.post(
+                f"/api/v1/admin/grow/contribution-cycles/{cycle_id}/refunds",
+                headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+            )
+            assert direct_refund.status_code == 409, direct_refund.text
+            assert (
+                direct_refund.json()["error"]["code"] == "finance_goal_closeout_exception_required"
+            )
+            assert_funds_retained("active", blocked_balance)
+            return
+
     closeout = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/closeout",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
@@ -12436,13 +12528,54 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
             "reason": "The member is ending this underfunded goal.",
         },
     )
+    if limit_reached_at == "calendar_unconfigured":
+        assert closeout.status_code == 503, closeout.text
+        assert closeout.json()["error"]["code"] == "finance_goal_withdrawal_timezone_unconfigured"
+        assert_funds_retained("active", blocked_balance)
+        return
+    if limit_reached_at == "request":
+        assert closeout.status_code == 409, closeout.text
+        assert closeout.json()["error"]["code"] == "finance_goal_closeout_exception_required"
+        assert "This closeout requires exceptional approval." in closeout.json()["error"]["message"]
+        assert_funds_retained("active", blocked_balance)
+        return
     assert closeout.status_code == 201, closeout.text
     assert closeout.json()["cycle_state"] == "end_requested"
+    if limit_reached_at == "decision":
+        blocked_balance = (
+            funded_minor
+            - 6_000
+            - _withdraw_three_times_from_separate_goal(
+                setup,
+                pg_engine,
+                member_headers=member_headers,
+                admin_headers=admin_headers,
+                member_id=member_id,
+            )
+        )
     decision = setup.client.post(
         f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision",
         headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
         json={"decision": "approve", "expected_cycle_version": closeout.json()["cycle_version"]},
     )
+    if limit_reached_at == "decision":
+        assert decision.status_code == 409, decision.text
+        assert decision.json()["error"]["code"] == "finance_goal_closeout_exception_required"
+        assert_funds_retained("end_requested", blocked_balance)
+        with Session(pg_engine) as session:
+            stored = session.get(ContributionCloseoutRequest, UUID(closeout.json()["closeout_id"]))
+            assert stored is not None and stored.state == "pending"
+        declined = setup.client.post(
+            f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision",
+            headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+            json={
+                "decision": "decline",
+                "expected_cycle_version": closeout.json()["cycle_version"],
+            },
+        )
+        assert declined.status_code == 200, declined.text
+        assert declined.json()["state"] == "declined"
+        return
     assert decision.status_code == 200, decision.text
     assert decision.json()["resolution_type"] == "refund"
     assert decision.json()["cycle_state"] == "refund_pending"
@@ -12472,10 +12605,31 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
         assert pending_cycle is not None and pending_cycle.state == "refund_pending"
         assert pending_refund is not None and pending_refund.journal_batch_id is None
 
+    if limit_reached_at == "posting":
+        blocked_balance = (
+            funded_minor
+            - 6_000
+            - _withdraw_three_times_from_separate_goal(
+                setup,
+                pg_engine,
+                member_headers=member_headers,
+                admin_headers=admin_headers,
+                member_id=member_id,
+            )
+        )
     owner_approval = setup.client.post(
         f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/owner_admin",
         headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
     )
+    if limit_reached_at == "posting":
+        assert owner_approval.status_code == 409, owner_approval.text
+        assert owner_approval.json()["error"]["code"] == "finance_goal_closeout_exception_required"
+        assert_funds_retained("refund_pending", blocked_balance)
+        with Session(pg_engine) as session:
+            stored_refund = session.get(ContributionRefund, refund_id)
+            assert stored_refund is not None and stored_refund.owner_approved_by is None
+            assert stored_refund.journal_batch_id is None
+        return
     assert owner_approval.status_code == 200, owner_approval.text
     assert owner_approval.json()["state"] == "posted"
     client_programs = setup.client.get(
@@ -12559,8 +12713,16 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
     )
     with Session(pg_engine) as session, session.begin():
         source_wallet_id = _fund_synthetic_personal_wallet(
-            session, identity_id=member_id, amount_minor=target_minor
+            session, identity_id=member_id, amount_minor=target_minor + 1_000
         )
+
+    retained_minor = 1_000 - _withdraw_three_times_from_separate_goal(
+        setup,
+        pg_engine,
+        member_headers=member_headers,
+        admin_headers=admin_headers,
+        member_id=member_id,
+    )
 
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
@@ -12642,22 +12804,25 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
         assert final_program is not None and final_program.state == "completed"
         assert final_cycle is not None and final_cycle.state == "completed"
         assert wallet is not None and wallet.identity_id == member_id
-        assert wallet_balance is not None and wallet_balance.posted_minor == target_minor
+        assert (
+            wallet_balance is not None
+            and wallet_balance.posted_minor == target_minor + retained_minor
+        )
         assert (
             session.scalar(
                 select(func.count())
                 .select_from(ContributionGoalWithdrawal)
                 .where(ContributionGoalWithdrawal.member_identity_id == member_id)
             )
-            == 0
+            == 3
         )
         assert (
             session.scalar(
-                select(func.count())
-                .select_from(ContributionGoalWithdrawalQuota)
-                .where(ContributionGoalWithdrawalQuota.member_identity_id == member_id)
+                select(ContributionGoalWithdrawalQuota.withdrawal_count).where(
+                    ContributionGoalWithdrawalQuota.member_identity_id == member_id
+                )
             )
-            == 0
+            == 3
         )
         journal = session.get(FinanceJournalBatch, final_payout.journal_batch_id)
         assert journal is not None
