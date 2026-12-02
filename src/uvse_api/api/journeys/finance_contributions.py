@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contributions.models import (
@@ -1223,7 +1224,42 @@ def decide_contribution_subscription(
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise JourneyError("finance_clock_unavailable", 503)
-            _authorize_contribution_admin(workflow, actor, obligation.organization_id, now=now)
+            scope = _authorize_contribution_admin(
+                workflow, actor, obligation.organization_id, now=now
+            )
+            if body.action == "approve":
+                membership_scope = (
+                    Membership.group_id == scope.organization_id
+                    if scope.kind == OrganizationKind.GROUP
+                    else Membership.cbo_id == scope.organization_id
+                )
+                membership_id = session.scalar(
+                    select(Membership.id)
+                    .where(
+                        Membership.user_id == row.member_id,
+                        membership_scope,
+                        Membership.state == "active",
+                        Membership.starts_at <= now,
+                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        Membership.revoked_at.is_(None),
+                    )
+                    .order_by(Membership.id)
+                    .limit(1)
+                )
+                membership = (
+                    workflow.organizations.membership(membership_id, row.member_id, now=now)
+                    if membership_id is not None
+                    else None
+                )
+                if membership is None:
+                    raise JourneyError("finance_contribution_member_unavailable", 404)
+                eligibility = member_eligibility_for_membership(workflow, membership, now=now)
+                if eligibility.status.restricted:
+                    raise JourneyError(
+                        "finance_member_restricted",
+                        403,
+                        blockers=list(eligibility.status.pending_requirements),
+                    )
             member_paid = int(
                 session.scalar(
                     select(func.coalesce(func.sum(ContributionPayment.amount_minor), 0)).where(

@@ -489,6 +489,93 @@ class ContributionPaymentAllocation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class MerryGoRoundObligationAllocation(Base):
+    """Immutable ledger split posted only after one MGR obligation is fully funded."""
+
+    __tablename__ = "uvse_finance_merry_go_round_obligation_allocation"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0 AND amount_minor % 4 = 0", name="amount_exact_split"),
+        CheckConstraint(
+            "share_capital_minor > 0 AND cbo_savings_minor > 0 AND cycle_pot_minor > 0",
+            name="split_positive",
+        ),
+        CheckConstraint("share_capital_minor * 2 = amount_minor", name="share_capital_split"),
+        CheckConstraint("cbo_savings_minor * 4 = amount_minor", name="cbo_savings_split"),
+        CheckConstraint("cycle_pot_minor * 4 = amount_minor", name="cycle_pot_split"),
+        CheckConstraint(
+            "amount_minor = share_capital_minor + cbo_savings_minor + cycle_pot_minor",
+            name="split_conservation",
+        ),
+        CheckConstraint(
+            "share_capital_account_id <> cbo_savings_account_id AND "
+            "share_capital_account_id <> cycle_pot_account_id AND "
+            "cbo_savings_account_id <> cycle_pot_account_id",
+            name="distinct_accounts",
+        ),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        ForeignKeyConstraint(
+            ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["participation_id"],
+            ["uvse_finance_contribution_participation.id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(["member_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["branch_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cbo_organization_id"], ["uvse_organization.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["escrow_account_id"], ["uvse_finance_contribution_escrow.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["share_capital_account_id"], ["uvse_finance_account.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cbo_savings_account_id"], ["uvse_finance_account.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cycle_pot_account_id"], ["uvse_finance_account.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["audit_record_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        UniqueConstraint(
+            "cycle_id",
+            "participation_id",
+            name="uq_uvse_mgr_obligation_allocation_cycle_participation",
+        ),
+        Index("ix_uvse_mgr_obligation_allocation_cycle", "cycle_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    cycle_id: Mapped[UUID]
+    participation_id: Mapped[UUID]
+    member_identity_id: Mapped[UUID]
+    branch_organization_id: Mapped[UUID]
+    cbo_organization_id: Mapped[UUID]
+    escrow_account_id: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    share_capital_minor: Mapped[int] = mapped_column(BigInteger)
+    cbo_savings_minor: Mapped[int] = mapped_column(BigInteger)
+    cycle_pot_minor: Mapped[int] = mapped_column(BigInteger)
+    share_capital_account_id: Mapped[UUID]
+    cbo_savings_account_id: Mapped[UUID]
+    cycle_pot_account_id: Mapped[UUID]
+    journal_batch_id: Mapped[UUID]
+    audit_record_id: Mapped[UUID]
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ContributionPayout(Base):
     __tablename__ = "uvse_finance_contribution_payout"
     __table_args__ = (
@@ -599,3 +686,75 @@ class ContributionRefund(Base):
     journal_batch_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ContributionGoalWithdrawalQuota(Base):
+    """Locked member/year counter for successful personal-goal withdrawals."""
+
+    __tablename__ = "uvse_finance_goal_withdrawal_quota"
+    __table_args__ = (
+        CheckConstraint("calendar_year BETWEEN 1900 AND 9999", name="calendar_year"),
+        CheckConstraint("withdrawal_count >= 0", name="withdrawal_count"),
+        ForeignKeyConstraint(["member_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+    )
+
+    member_identity_id: Mapped[UUID] = mapped_column(primary_key=True)
+    calendar_year: Mapped[int] = mapped_column(Integer, primary_key=True)
+    withdrawal_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ContributionGoalWithdrawal(Base):
+    """Immutable ledger record for one successfully posted personal-goal withdrawal."""
+
+    __tablename__ = "uvse_finance_goal_withdrawal"
+    __table_args__ = (
+        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("calendar_year BETWEEN 1900 AND 9999", name="calendar_year"),
+        CheckConstraint("length(trim(timezone_name)) BETWEEN 1 AND 64", name="timezone"),
+        CheckConstraint("currency = 'KES'", name="currency"),
+        ForeignKeyConstraint(
+            ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["member_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["destination_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["member_identity_id", "calendar_year"],
+            [
+                "uvse_finance_goal_withdrawal_quota.member_identity_id",
+                "uvse_finance_goal_withdrawal_quota.calendar_year",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(["audit_record_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
+        UniqueConstraint(
+            "member_identity_id",
+            "idempotency_key",
+            name="uq_uvse_goal_withdrawal_member_idempotency",
+        ),
+        Index("ix_uvse_goal_withdrawal_cycle_created", "cycle_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    cycle_id: Mapped[UUID]
+    member_identity_id: Mapped[UUID]
+    destination_wallet_id: Mapped[UUID]
+    calendar_year: Mapped[int] = mapped_column(Integer)
+    timezone_name: Mapped[str] = mapped_column(String(64))
+    idempotency_key: Mapped[UUID]
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    journal_batch_id: Mapped[UUID]
+    audit_record_id: Mapped[UUID]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

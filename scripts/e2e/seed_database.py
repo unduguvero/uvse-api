@@ -1,8 +1,6 @@
-"""Seed reusable Greek-themed accounts through the real FastAPI journeys.
+"""Seed synthetic Greek-themed accounts through the real FastAPI journeys."""
 
-Run only against the local ``uvse_e2e`` database with scripts/e2e/.env loaded.
-"""
-
+import argparse
 import json
 import os
 from io import BytesIO
@@ -35,7 +33,6 @@ from uvse_api.infrastructure.security.proofs import ProofProtector
 from uvse_api.main import create_app
 
 STATE_DIR = Path(__file__).with_name(".state")
-ACCOUNTS_PATH = STATE_DIR / "accounts.json"
 OPERATOR_ID = UUID("c0643cc1-9914-4f7f-8b62-2df4555a0ad1")
 
 
@@ -78,16 +75,46 @@ ACCOUNTS = (
 )
 
 
-def _require_local_database() -> None:
-    database_url = os.environ.get("DATABASE_URL", "")
-    parsed = urlparse(database_url)
-    if (
-        os.environ.get("ENVIRONMENT") != "local"
-        or parsed.hostname not in {"127.0.0.1", "localhost"}
-        or parsed.port != 5546
-        or parsed.path != "/uvse_e2e"
-        or parsed.scheme != "postgresql+psycopg"
+SANDBOX_EXECUTIVE_ACCOUNTS = (
+    ("demeter.chair@example.com", "Demeter", "Chairperson", "chairperson"),
+    ("hestia.secretary@example.com", "Hestia", "Secretary", "secretary"),
+    ("hephaestus.treasurer@example.com", "Hephaestus", "Treasurer", "treasurer"),
+)
+
+
+def validate_seed_target(
+    environment: str,
+    database_url: str,
+    *,
+    finance_sandbox: bool,
+    allow_sandbox_seed: bool,
+) -> None:
+    if any(
+        os.environ.get(name)
+        for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR")
     ):
+        raise SystemExit("Refusing to seed with PostgreSQL routing overrides.")
+    try:
+        parsed = urlparse(database_url)
+        target = parsed.hostname, parsed.port, parsed.path
+    except ValueError:
+        raise SystemExit("Refusing to seed with an invalid database URL.") from None
+    if parsed.scheme != "postgresql+psycopg" or parsed.query or parsed.params or parsed.fragment:
+        raise SystemExit("Refusing to seed with an invalid database URL.")
+    if finance_sandbox:
+        if (
+            not allow_sandbox_seed
+            or environment != "staging"
+            or target != ("postgres", 5432, "/uvse_finance_sandbox")
+        ):
+            raise SystemExit(
+                "Refusing to seed outside the explicitly enabled Finance sandbox Compose database."
+            )
+        return
+    if environment != "local" or target not in {
+        ("127.0.0.1", 5546, "/uvse_e2e"),
+        ("localhost", 5546, "/uvse_e2e"),
+    }:
         raise SystemExit(
             "Refusing to seed: DATABASE_URL must target local 127.0.0.1:5546/uvse_e2e."
         )
@@ -176,23 +203,23 @@ def _complete_onboarding(
         )
         headers = {"Authorization": f"Bearer {_text(registered, 'access_token')}"}
 
-    if first_admin_resumed:
-        verification = _checked(client.post(base + "/email-verification", headers=headers), 200)
-    else:
-        state = _checked(client.get(base + "/state", headers=headers), 200)
-        verification = _object(state["verification"])
-    challenge_id = UUID(_text(verification, "challenge_id"))
-    _checked(
-        client.post(
-            base + "/email-verification/confirm",
-            headers=headers,
-            json={
-                "challenge_id": str(challenge_id),
-                "code": _mail_secret(engine, protector, challenge_id),
-            },
-        ),
-        200,
-    )
+    state = _checked(client.get(base + "/state", headers=headers), 200)
+    if state["email_verified"] is not True:
+        verification = state["verification"]
+        if verification is None:
+            verification = _checked(client.post(base + "/email-verification", headers=headers), 200)
+        challenge_id = UUID(_text(_object(verification), "challenge_id"))
+        _checked(
+            client.post(
+                base + "/email-verification/confirm",
+                headers=headers,
+                json={
+                    "challenge_id": str(challenge_id),
+                    "code": _mail_secret(engine, protector, challenge_id),
+                },
+            ),
+            200,
+        )
     _checked(
         client.put(
             base + "/profile",
@@ -325,6 +352,35 @@ def _invite(
         201,
     )
     return _mail_secret(engine, protector, UUID(_text(invitation, "id")))
+
+
+def _appoint_sandbox_executives(
+    client: TestClient, engine, *, group_id: str, group_leader_access: str
+) -> None:
+    for email, _, _, office in SANDBOX_EXECUTIVE_ACCOUNTS:
+        with Session(engine) as session:
+            membership_id = session.scalar(
+                select(Membership.id)
+                .join(Identity, Identity.id == Membership.user_id)
+                .where(
+                    Identity.email == email,
+                    Membership.group_id == UUID(group_id),
+                    Membership.state == "active",
+                )
+            )
+        if membership_id is None:
+            raise RuntimeError("e2e_executive_membership_missing")
+        _checked(
+            client.put(
+                f"/api/v1/admin/community/organizations/{group_id}/executives/{membership_id}",
+                headers={
+                    "Authorization": f"Bearer {group_leader_access}",
+                    "Idempotency-Key": token_urlsafe(24),
+                },
+                json={"office": office},
+            ),
+            200,
+        )
 
 
 def _ensure_pending_hermes_group_placement(engine) -> None:
@@ -552,16 +608,43 @@ def _ensure_pending_persephone_kyc(
 
 
 def main() -> None:
-    _require_local_database()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--finance-sandbox-state",
+        type=Path,
+        help="seed the dedicated Finance sandbox using a private, separate state directory",
+    )
+    arguments = parser.parse_args()
+    state_dir = arguments.finance_sandbox_state or STATE_DIR
+    finance_sandbox = arguments.finance_sandbox_state is not None
+    validate_seed_target(
+        os.environ.get("ENVIRONMENT", ""),
+        os.environ.get("DATABASE_URL", ""),
+        finance_sandbox=finance_sandbox,
+        allow_sandbox_seed=os.environ.get("UVSE_FINANCE_SANDBOX_SEED") == "1",
+    )
     if not os.environ.get("PROOF_ENCRYPTION_KEY") or not os.environ.get("PROOF_INTEGRITY_KEY"):
-        raise SystemExit("Load scripts/e2e/.env before seeding the E2E database.")
+        raise SystemExit("Load the selected environment's proof keys before seeding.")
+    if finance_sandbox and state_dir.resolve() == STATE_DIR.resolve():
+        raise SystemExit("Refusing to seed the Finance sandbox using reusable E2E state.")
 
-    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
-    if ACCOUNTS_PATH.exists():
-        with ACCOUNTS_PATH.open() as file:
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    if finance_sandbox and state_dir.stat().st_mode & 0o077:
+        raise SystemExit("Finance sandbox state directory must be private (mode 0700).")
+    accounts_path = state_dir / "accounts.json"
+    fixture_accounts = ACCOUNTS
+    if finance_sandbox:
+        fixture_accounts += tuple(
+            (email, first_name, last_name, "client", "member", "group")
+            for email, first_name, last_name, _office in SANDBOX_EXECUTIVE_ACCOUNTS
+        )
+    if accounts_path.exists():
+        with accounts_path.open() as file:
             saved = json.load(file)
         saved_accounts = _objects(saved.get("accounts"))
-        required_emails = {"zeus.platform@example.com"} | {account[0] for account in ACCOUNTS}
+        required_emails = {"zeus.platform@example.com"} | {
+            account[0] for account in fixture_accounts
+        }
         saved_emails = {_text(account, "email") for account in saved_accounts}
         with Session(transport.get_engine()) as session:
             active_count = session.scalar(
@@ -582,7 +665,9 @@ def main() -> None:
                 f"Funded {funded_count} new wallets with KES 1,000.00."
             )
             return
-        raise SystemExit("E2E seed state is partial; inspect the local DB and scripts/e2e/.state/.")
+        raise SystemExit(
+            "E2E seed state is partial; inspect the selected local DB and state directory."
+        )
 
     engine = transport.get_engine()
     password = token_urlsafe(24) + "-Greek-E2E"
@@ -617,7 +702,8 @@ def main() -> None:
                 "totp_secret": zeus_secret,
             }
         ]
-        for email, first_name, last_name, audience, role, scope_kind in ACCOUNTS:
+        group_leader_access = None
+        for email, first_name, last_name, audience, role, scope_kind in fixture_accounts:
             organization_id = organization_ids[scope_kind]
             proof = _invite(
                 client,
@@ -628,7 +714,7 @@ def main() -> None:
                 role=role,
                 organization_id=organization_id,
             )
-            secret, _access = _complete_onboarding(
+            secret, access = _complete_onboarding(
                 client,
                 engine,
                 protector,
@@ -639,6 +725,18 @@ def main() -> None:
                 last_name=last_name,
                 invitation_proof=proof,
             )
+            if role == "group_leader":
+                group_leader_access = access
+            if finance_sandbox and (
+                audience == "client" or scope_kind in {"foundation", "branch", "cbo", "group"}
+            ):
+                _checked(
+                    client.get(
+                        f"/api/v1/{audience}/finance",
+                        headers={"Authorization": f"Bearer {access}"},
+                    ),
+                    200,
+                )
             result.append(
                 {
                     "email": email,
@@ -650,19 +748,23 @@ def main() -> None:
                     "totp_secret": secret,
                 }
             )
+        if finance_sandbox:
+            if group_leader_access is None:
+                raise RuntimeError("e2e_group_leader_session_missing")
+            _appoint_sandbox_executives(
+                client, engine, group_id=group_id, group_leader_access=group_leader_access
+            )
         _ensure_pending_hermes_group_placement(engine)
         credentials = {"password": password, "accounts": result}
-        ACCOUNTS_PATH.write_text(json.dumps(credentials, indent=2) + "\n")
-        ACCOUNTS_PATH.chmod(0o600)
+        accounts_path.write_text(json.dumps(credentials, indent=2) + "\n")
+        accounts_path.chmod(0o600)
         _ensure_pending_persephone_kyc(client, engine, password=password, accounts=result)
     funded_count = _ensure_wallet_test_funding(engine)
     print(
         f"Created {len(result)} active E2E accounts and the Olympus hierarchy in "
         f"{settings.environment} mode. Funded {funded_count} wallets with KES 1,000.00."
     )
-    print(
-        "Local TOTP seeds and sign-in credentials are stored in ignored scripts/e2e/.state/accounts.json."
-    )
+    print(f"Local TOTP seeds and sign-in credentials are stored in {accounts_path}.")
 
 
 if __name__ == "__main__":

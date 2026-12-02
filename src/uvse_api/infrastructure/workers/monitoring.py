@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 from datetime import datetime
+from typing import TypedDict
 
 from sqlalchemy import func, select
 
@@ -16,6 +18,21 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.models import ContributionReminder
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.infrastructure.database.session import get_engine
+from uvse_api.infrastructure.jobs.monitoring import JobTypeMetrics, read_durable_job_metrics
+
+
+class WorkerBacklog(TypedDict):
+    reminders_due: int
+    cycle_reminders_due: int
+    cycle_starts_due: int
+    active_cycles_past_deadline: int
+    queued_email_count: int
+    oldest_queued_email_seconds: int
+    durable_jobs_by_type: dict[str, JobTypeMetrics]
+    durable_jobs_oldest_due_age_seconds: int
+    durable_jobs_oldest_active_heartbeat_age_seconds: int
+    durable_jobs_oldest_expired_lease_age_seconds: int
+    durable_jobs_oldest_schedule_lag_seconds: int
 
 
 def _unit_state(unit: str) -> str:
@@ -32,7 +49,7 @@ def _unit_state(unit: str) -> str:
     return "active" if result.returncode == 0 else result.stdout.strip() or "inactive"
 
 
-def _database_backlog() -> dict[str, int]:
+def _database_backlog() -> WorkerBacklog:
     with get_engine().connect() as connection:
         with connection.begin():
             connection.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -81,6 +98,7 @@ def _database_backlog() -> dict[str, int]:
                 select(func.min(EmailDelivery.created_at)).where(EmailDelivery.state == "queued")
             )
             age = int((now - oldest_email).total_seconds()) if oldest_email is not None else 0
+            durable_jobs = read_durable_job_metrics(connection, now=now)
     return {
         "reminders_due": int(reminders_due or 0),
         "cycle_reminders_due": int(cycle_reminders_due or 0),
@@ -88,6 +106,15 @@ def _database_backlog() -> dict[str, int]:
         "active_cycles_past_deadline": int(active_cycles_past_deadline or 0),
         "queued_email_count": int(queued_email_count or 0),
         "oldest_queued_email_seconds": max(age, 0),
+        "durable_jobs_by_type": durable_jobs["by_type"],
+        "durable_jobs_oldest_due_age_seconds": durable_jobs["oldest_due_age_seconds"],
+        "durable_jobs_oldest_active_heartbeat_age_seconds": durable_jobs[
+            "oldest_active_heartbeat_age_seconds"
+        ],
+        "durable_jobs_oldest_expired_lease_age_seconds": durable_jobs[
+            "oldest_expired_lease_age_seconds"
+        ],
+        "durable_jobs_oldest_schedule_lag_seconds": durable_jobs["oldest_schedule_lag_seconds"],
     }
 
 
@@ -122,7 +149,12 @@ def main() -> None:
 
     print("database=available")
     for name, value in backlog.items():
-        print(f"{name}={value}")
+        rendered = (
+            json.dumps(value, sort_keys=True, separators=(",", ":"))
+            if isinstance(value, dict)
+            else value
+        )
+        print(f"{name}={rendered}")
 
     unhealthy = (
         backlog["reminders_due"] > args.max_reminders_due
@@ -140,6 +172,8 @@ def main() -> None:
         for name, state in states.items():
             print(f"{name}={state}")
         unhealthy = unhealthy or any(state != "active" for state in states.values())
+    print("durable_jobs_runtime=reference_only")
+    print("status_scope=legacy_contribution_and_email_workers")
     print(f"status={'unhealthy' if unhealthy else 'healthy'}")
     if unhealthy:
         raise SystemExit(1)

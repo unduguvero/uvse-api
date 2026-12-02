@@ -55,6 +55,7 @@ class FinanceRequest(Base):
         UniqueConstraint("quote_id", name="uq_uvse_finance_request_quote"),
         Index("ix_finance_request_requester_created", "requester_id", "created_at"),
         Index("ix_finance_request_source_state", "source_organization_id", "state", "created_at"),
+        Index("ix_finance_request_wallet_limit_usage", "source_wallet_id", "state", "settled_at"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -89,6 +90,13 @@ class FinanceRequest(Base):
         ForeignKey("uvse_finance_approval_policy.id", ondelete="RESTRICT")
     )
     approval_policy_version: Mapped[int] = mapped_column(Integer)
+    debit_limit_policy_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_debit_limit_policy.id",
+            name="fk_finance_request_debit_limit_policy",
+            ondelete="RESTRICT",
+        )
+    )
     required_approvals: Mapped[int] = mapped_column(Integer)
     snapshot_digest: Mapped[str] = mapped_column(String(64))
     justification: Mapped[str | None] = mapped_column(String(240))

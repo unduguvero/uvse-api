@@ -3,7 +3,9 @@
 import hashlib
 from collections.abc import Callable
 from datetime import datetime
-from uuid import UUID
+from typing import Literal
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -15,24 +17,34 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
     ContributionEscrowAccount,
+    ContributionGoalWithdrawal,
+    ContributionGoalWithdrawalQuota,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
     ContributionRefund,
+    MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionSubscription,
 )
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.ledger.service import (
     JournalLine,
     ensure_account,
     post_journal,
 )
-from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient
+from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundRecipient,
+    MerryGoRoundRound,
+)
 from uvse_api.domains.finance.merry_go_round.service import (
     cancel_round_after_refunds,
     collecting_round_destination,
@@ -40,13 +52,17 @@ from uvse_api.domains.finance.merry_go_round.service import (
     lock_payout_round,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
+from uvse_api.domains.finance.savings.service import ensure_cbo_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.organizations.contracts import OrganizationAuthority, OrganizationKind
 from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.jobs.service import enqueue_job
 from uvse_api.infrastructure.outbox.service import enqueue
 
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
+PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
 
 
 def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
@@ -63,17 +79,33 @@ def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
     )
 
 
+def _has_approved_goal_completion(session: Session, cycle_id: UUID) -> bool:
+    return (
+        session.scalar(
+            select(ContributionCloseoutRequest.id)
+            .where(
+                ContributionCloseoutRequest.cycle_id == cycle_id,
+                ContributionCloseoutRequest.request_type == "completion",
+                ContributionCloseoutRequest.state == "approved",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _record_merry_go_round_payout_hold(
     session: Session,
     *,
-    actor_id: UUID,
+    actor_id: UUID | None,
+    actor_type: Literal["user", "system"] = "user",
     cycle_id: UUID,
     scope_id: UUID,
     request_id: UUID,
 ) -> None:
     audit = append_audit(
         session,
-        actor_type="user",
+        actor_type=actor_type,
         actor_id=actor_id,
         action="finance.contribution.payout_held_for_review",
         resource_type="contribution_cycle",
@@ -196,6 +228,7 @@ def post_contribution_payment(
     amount_minor: int,
     idempotency_key: UUID,
     request_id: UUID,
+    authority: OrganizationAuthority | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one member installment from their personal wallet to the cycle escrow."""
     require_transaction(session)
@@ -329,7 +362,18 @@ def post_contribution_payment(
             ContributionPaymentAllocation.participation_id == participation.id,
         )
     )
-    next_participant_total = int(paid_minor or 0) + amount_minor
+    withdrawn_minor = 0
+    if program.program_type == "personal_goal":
+        withdrawn_minor = int(
+            session.scalar(
+                select(func.coalesce(func.sum(ContributionGoalWithdrawal.amount_minor), 0)).where(
+                    ContributionGoalWithdrawal.cycle_id == cycle.id,
+                    ContributionGoalWithdrawal.member_identity_id == payer_identity_id,
+                )
+            )
+            or 0
+        )
+    next_participant_total = max(0, int(paid_minor or 0) - withdrawn_minor) + amount_minor
     if next_participant_total > cycle_participation.assigned_minor:
         raise ValueError("contribution_payment_assignment_exceeded")
     if cycle.collected_minor + amount_minor > cycle.target_minor:
@@ -386,6 +430,30 @@ def post_contribution_payment(
         currency="KES",
     )
     session.add(allocation)
+    if (
+        program.program_type == "merry_go_round"
+        and next_participant_total == cycle_participation.assigned_minor
+    ):
+        _allocate_merry_go_round_obligation(
+            session,
+            program=program,
+            cycle=cycle,
+            participation=participation,
+            escrow=escrow,
+            amount_minor=cycle_participation.assigned_minor,
+            request_id=request_id,
+            authority=authority,
+        )
+    if program.program_type == "merry_go_round" and cycle.collected_minor >= cycle.target_minor:
+        enqueue_job(
+            session,
+            job_type="finance.merry_go_round.payout",
+            dedupe_key=f"mgr-payout:{cycle.id}",
+            subject_type="contribution_cycle",
+            subject_id=cycle.id,
+            scope_id=program.scope_organization_id,
+            correlation_id=request_id,
+        )
     enqueue(
         session,
         audit=audit,
@@ -400,7 +468,748 @@ def post_contribution_payment(
     return allocation
 
 
-def reconcile_contribution_cycle(session: Session, *, cycle_id: UUID) -> int:
+def personal_goal_withdrawal_year(
+    session: Session, *, now: datetime, timezone_name: str, lock_empty_history: bool = False
+) -> int:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("finance_goal_withdrawal_clock_unavailable")
+    if not timezone_name.strip():
+        raise ValueError("finance_goal_withdrawal_timezone_required")
+    _require_goal_calendar_timezone(
+        session, timezone_name=timezone_name, lock_empty_history=lock_empty_history
+    )
+    try:
+        return now.astimezone(ZoneInfo(timezone_name)).year
+    except ZoneInfoNotFoundError:
+        raise ValueError("finance_goal_withdrawal_timezone_invalid") from None
+
+
+def require_open_personal_goal_withdrawal(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    member_identity_id: UUID,
+) -> None:
+    if (
+        program.program_type != "personal_goal"
+        or program.owner_type != "member"
+        or program.owner_identity_id != member_identity_id
+        or program.beneficiary_type != "member"
+        or program.beneficiary_identity_id != member_identity_id
+        or program.state != "active"
+        or cycle.state != "active"
+        or cycle.escrow_account_id is None
+        or cycle.collected_minor <= 0
+        or cycle.collected_minor >= cycle.target_minor
+        or cycle.program_version != program.version
+    ):
+        raise ValueError("finance_goal_withdrawal_unavailable")
+    payout_id = session.scalar(
+        select(ContributionPayout.id).where(ContributionPayout.cycle_id == cycle.id).limit(1)
+    )
+    if payout_id is not None:
+        raise ValueError("finance_goal_withdrawal_settlement_pending")
+
+
+def _lock_personal_goal_withdrawal_quota(
+    session: Session, *, member_identity_id: UUID, calendar_year: int
+) -> ContributionGoalWithdrawalQuota:
+    """Lock the same member-year row for withdrawals and incomplete goal closures."""
+    session.execute(
+        pg_insert(ContributionGoalWithdrawalQuota)
+        .values(
+            member_identity_id=member_identity_id,
+            calendar_year=calendar_year,
+            withdrawal_count=0,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[
+                ContributionGoalWithdrawalQuota.member_identity_id,
+                ContributionGoalWithdrawalQuota.calendar_year,
+            ]
+        )
+    )
+    quota = session.scalar(
+        select(ContributionGoalWithdrawalQuota)
+        .where(
+            ContributionGoalWithdrawalQuota.member_identity_id == member_identity_id,
+            ContributionGoalWithdrawalQuota.calendar_year == calendar_year,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if quota is None:
+        raise ValueError("finance_goal_withdrawal_quota_unavailable")
+    successful_withdrawals = session.scalar(
+        select(func.count())
+        .select_from(ContributionGoalWithdrawal)
+        .where(
+            ContributionGoalWithdrawal.member_identity_id == member_identity_id,
+            ContributionGoalWithdrawal.calendar_year == calendar_year,
+        )
+    )
+    if int(successful_withdrawals or 0) != quota.withdrawal_count:
+        raise ValueError("finance_goal_withdrawal_quota_mismatch")
+    return quota
+
+
+def require_ordinary_incomplete_goal_closeout(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    timezone_name: str | None,
+) -> None:
+    """Keep under-target personal goals on the shared withdrawal allowance."""
+    if program.program_type != "personal_goal" or cycle.collected_minor >= cycle.target_minor:
+        return
+    require_transaction(session)
+    if program.owner_type != "member" or program.owner_identity_id is None:
+        raise ValueError("finance_goal_closeout_owner_unavailable")
+    if timezone_name is None or not timezone_name.strip():
+        raise ValueError("finance_goal_withdrawal_timezone_unconfigured")
+    # Both paths lock the program and cycle before taking the quota row.
+    # Only a withdrawal creates calendar history, so closure does not take
+    # the advisory lock for the first withdrawal while holding program locks.
+    now = session.execute(select(func.clock_timestamp())).scalar_one()
+    year = personal_goal_withdrawal_year(session, now=now, timezone_name=timezone_name)
+    quota = _lock_personal_goal_withdrawal_quota(
+        session, member_identity_id=program.owner_identity_id, calendar_year=year
+    )
+    if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
+        raise ValueError("finance_goal_closeout_exception_required")
+
+
+def request_personal_goal_withdrawal(
+    session: Session,
+    *,
+    member_identity_id: UUID,
+    cycle_id: UUID,
+    amount_minor: int,
+    idempotency_key: UUID,
+    request_id: UUID,
+    now: datetime,
+    timezone_name: str,
+    authority: OrganizationAuthority | None = None,
+) -> ContributionGoalWithdrawal:
+    """Immediately post one quota-limited personal-goal withdrawal to its owner's wallet."""
+    require_transaction(session)
+    if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
+        raise ValueError("finance_goal_withdrawal_amount_invalid")
+    calendar_year = personal_goal_withdrawal_year(
+        session, now=now, timezone_name=timezone_name, lock_empty_history=True
+    )
+
+    lock_material = (
+        b"uvse.contribution.goal.withdrawal.v1\0" + member_identity_id.bytes + idempotency_key.bytes
+    )
+    lock_key = int.from_bytes(hashlib.sha256(lock_material).digest()[:8], "big", signed=True)
+    session.execute(select(func.pg_advisory_xact_lock(lock_key)))
+    existing = session.scalar(
+        select(ContributionGoalWithdrawal).where(
+            ContributionGoalWithdrawal.member_identity_id == member_identity_id,
+            ContributionGoalWithdrawal.idempotency_key == idempotency_key,
+        )
+    )
+    if existing is not None:
+        if existing.cycle_id != cycle_id or existing.amount_minor != amount_minor:
+            raise ValueError("finance_goal_withdrawal_idempotency_conflict")
+        return existing
+
+    cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+    if cycle_ref is None:
+        raise ValueError("finance_goal_withdrawal_unavailable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(
+            ContributionCycle.id == cycle_id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if program is None or cycle is None or cycle.escrow_account_id is None:
+        raise ValueError("finance_goal_withdrawal_unavailable")
+    require_open_personal_goal_withdrawal(
+        session, program=program, cycle=cycle, member_identity_id=member_identity_id
+    )
+
+    quota = _lock_personal_goal_withdrawal_quota(
+        session, member_identity_id=member_identity_id, calendar_year=calendar_year
+    )
+    if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
+        raise ValueError("finance_goal_withdrawal_limit_reached")
+
+    escrow = session.scalar(
+        select(ContributionEscrowAccount)
+        .where(
+            ContributionEscrowAccount.id == cycle.escrow_account_id,
+            ContributionEscrowAccount.state == "active",
+            ContributionEscrowAccount.currency == "KES",
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    wallet = session.scalar(
+        select(FinanceWallet)
+        .where(
+            FinanceWallet.identity_id == member_identity_id,
+            FinanceWallet.purpose == "personal",
+            FinanceWallet.state == "active",
+            FinanceWallet.currency == "KES",
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if escrow is None or wallet is None:
+        raise ValueError("finance_goal_withdrawal_account_unavailable")
+
+    available_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+    if available_minor != cycle.collected_minor:
+        raise ValueError("finance_goal_withdrawal_balance_mismatch")
+    if amount_minor > available_minor:
+        raise ValueError("finance_goal_withdrawal_insufficient_balance")
+
+    withdrawal_id = uuid4()
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=member_identity_id,
+        action="finance.contribution.goal_withdrawal_posted",
+        resource_type="contribution_goal_withdrawal",
+        resource_id=withdrawal_id,
+        scope_id=program.scope_organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "purpose": "personal_goal_partial_withdrawal",
+            "amount_minor": amount_minor,
+        },
+    )
+    journal_id = post_journal(
+        session,
+        source_type="finance.contribution.goal_withdrawal",
+        source_id=withdrawal_id,
+        audit_record_id=audit.id,
+        lines=(
+            JournalLine(escrow.ledger_account_id, "debit", amount_minor),
+            JournalLine(wallet.ledger_account_id, "credit", amount_minor),
+        ),
+    )
+    withdrawal = ContributionGoalWithdrawal(
+        id=withdrawal_id,
+        program_id=program.id,
+        cycle_id=cycle.id,
+        member_identity_id=member_identity_id,
+        destination_wallet_id=wallet.id,
+        calendar_year=calendar_year,
+        timezone_name=timezone_name,
+        idempotency_key=idempotency_key,
+        amount_minor=amount_minor,
+        journal_batch_id=journal_id,
+        audit_record_id=audit.id,
+    )
+    session.add(withdrawal)
+    quota.withdrawal_count += 1
+    cycle.collected_minor -= amount_minor
+    cycle.version += 1
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="contribution_goal_withdrawal",
+        resource_id=withdrawal.id,
+    )
+    session.flush()
+    return withdrawal
+
+
+def _require_goal_calendar_timezone(
+    session: Session, *, timezone_name: str, lock_empty_history: bool
+) -> None:
+    """Bind quota history to one approved timezone and reject later config drift."""
+    statement = select(ContributionGoalWithdrawal.timezone_name).distinct().limit(2)
+    configured_timezones = set(session.scalars(statement))
+    if not configured_timezones and lock_empty_history:
+        lock_key = int.from_bytes(
+            hashlib.sha256(b"uvse.contribution.goal.calendar_timezone.v1").digest()[:8],
+            "big",
+            signed=True,
+        )
+        session.execute(select(func.pg_advisory_xact_lock(lock_key)))
+        configured_timezones = set(session.scalars(statement))
+    if len(configured_timezones) > 1:
+        raise ValueError("finance_goal_withdrawal_timezone_history_conflict")
+    if configured_timezones and configured_timezones != {timezone_name}:
+        raise ValueError("finance_goal_withdrawal_timezone_changed")
+
+
+def _allocate_merry_go_round_obligation(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    participation: ContributionParticipation,
+    escrow: ContributionEscrowAccount,
+    amount_minor: int,
+    request_id: UUID,
+    authority: OrganizationAuthority | None,
+) -> MerryGoRoundObligationAllocation:
+    """Move one fully funded MGR obligation to its three immutable destinations."""
+    if program.program_type != "merry_go_round" or amount_minor <= 0 or amount_minor % 4:
+        raise ValueError("merry_go_round_allocation_rounding_policy_unavailable")
+    if participation.identity_id is None:
+        raise ValueError("merry_go_round_allocation_member_unavailable")
+    existing = session.scalar(
+        select(MerryGoRoundObligationAllocation)
+        .where(
+            MerryGoRoundObligationAllocation.cycle_id == cycle.id,
+            MerryGoRoundObligationAllocation.participation_id == participation.id,
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        if (
+            existing.amount_minor != amount_minor
+            or existing.member_identity_id != participation.identity_id
+        ):
+            raise ValueError("merry_go_round_allocation_conflict")
+        return existing
+
+    if authority is None:
+        raise ValueError("merry_go_round_allocation_scope_unavailable")
+    group_scope = authority.scope(program.scope_organization_id, lock=True)
+    if group_scope is None or group_scope.kind is not OrganizationKind.GROUP:
+        raise ValueError("merry_go_round_allocation_scope_unavailable")
+    ancestor_scopes = [
+        authority.scope(organization_id, lock=True) for organization_id in group_scope.ancestry[1:]
+    ]
+    cbo_scope = next(
+        (
+            scope
+            for scope in ancestor_scopes
+            if scope is not None and scope.kind is OrganizationKind.CBO
+        ),
+        None,
+    )
+    branch_scope = next(
+        (
+            scope
+            for scope in ancestor_scopes
+            if scope is not None and scope.kind is OrganizationKind.BRANCH
+        ),
+        None,
+    )
+    round_row = session.scalar(
+        select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle.id)
+    )
+    scheduled_recipient = (
+        session.get(MerryGoRoundRecipient, round_row.recipient_id)
+        if round_row is not None
+        else None
+    )
+    member_recipient = (
+        session.scalar(
+            select(MerryGoRoundRecipient).where(
+                MerryGoRoundRecipient.program_id == program.id,
+                MerryGoRoundRecipient.rotation_number == scheduled_recipient.rotation_number,
+                MerryGoRoundRecipient.identity_id == participation.identity_id,
+            )
+        )
+        if scheduled_recipient is not None
+        else None
+    )
+    now = session.scalar(select(func.clock_timestamp()))
+    membership = (
+        authority.membership(
+            member_recipient.membership_id,
+            participation.identity_id,
+            now=now,
+            lock=True,
+        )
+        if member_recipient is not None and now is not None
+        else None
+    )
+    if (
+        cbo_scope is None
+        or branch_scope is None
+        or membership is None
+        or membership.group_id != group_scope.organization_id
+        or membership.cbo_id != cbo_scope.organization_id
+        or cbo_scope.ancestry[1] != branch_scope.organization_id
+    ):
+        raise ValueError("merry_go_round_allocation_membership_unavailable")
+
+    branch_organization_id = branch_scope.organization_id
+    cbo_organization_id = cbo_scope.organization_id
+
+    share_capital_minor = amount_minor // 2
+    cbo_savings_minor = amount_minor // 4
+    cycle_pot_minor = amount_minor // 4
+    share_capital_account_id = ensure_account(
+        session,
+        code=f"finance:mgr:share:{branch_organization_id}:{participation.identity_id}",
+        name="MGR member attributed Branch share capital",
+        account_type="liability",
+        normal_side="credit",
+    )
+    cbo_savings_account = ensure_cbo_savings_account(
+        session,
+        authority=authority,
+        cbo_organization_id=cbo_organization_id,
+    )
+    cbo_savings_account_id = cbo_savings_account.ledger_account_id
+    cycle_pot_account_id = ensure_account(
+        session,
+        code=f"finance:mgr:pot:{cycle.id}",
+        name="MGR cycle pot",
+        account_type="liability",
+        normal_side="credit",
+    )
+    allocation_id = uuid4()
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=participation.identity_id,
+        action="finance.contribution.merry_go_round_obligation_allocated",
+        resource_type="contribution_cycle",
+        resource_id=cycle.id,
+        scope_id=program.scope_organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={
+            "purpose": "merry_go_round_obligation_allocation",
+            "participation_id": str(participation.id),
+            "amount_minor": amount_minor,
+            "share_capital_minor": share_capital_minor,
+            "cbo_savings_minor": cbo_savings_minor,
+            "cycle_pot_minor": cycle_pot_minor,
+        },
+    )
+    journal_id = post_journal(
+        session,
+        source_type="finance.contribution.merry_go_round_allocation",
+        source_id=allocation_id,
+        audit_record_id=audit.id,
+        lines=(
+            JournalLine(escrow.ledger_account_id, "debit", amount_minor),
+            JournalLine(share_capital_account_id, "credit", share_capital_minor),
+            JournalLine(cbo_savings_account_id, "credit", cbo_savings_minor),
+            JournalLine(cycle_pot_account_id, "credit", cycle_pot_minor),
+        ),
+    )
+    allocation = MerryGoRoundObligationAllocation(
+        id=allocation_id,
+        program_id=program.id,
+        cycle_id=cycle.id,
+        participation_id=participation.id,
+        member_identity_id=participation.identity_id,
+        branch_organization_id=branch_organization_id,
+        cbo_organization_id=cbo_organization_id,
+        escrow_account_id=escrow.id,
+        amount_minor=amount_minor,
+        share_capital_minor=share_capital_minor,
+        cbo_savings_minor=cbo_savings_minor,
+        cycle_pot_minor=cycle_pot_minor,
+        share_capital_account_id=share_capital_account_id,
+        cbo_savings_account_id=cbo_savings_account_id,
+        cycle_pot_account_id=cycle_pot_account_id,
+        journal_batch_id=journal_id,
+        audit_record_id=audit.id,
+    )
+    session.add(allocation)
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="contribution_cycle",
+        resource_id=cycle.id,
+    )
+    session.flush()
+    return allocation
+
+
+def _reconcile_merry_go_round_allocations(
+    session: Session,
+    *,
+    cycle: ContributionCycle,
+    program: ContributionProgram,
+    payments: list[ContributionPaymentAllocation],
+    refunds: list[ContributionRefund],
+    allocations: list[MerryGoRoundObligationAllocation],
+    payout: ContributionPayout | None,
+    authority: OrganizationAuthority | None,
+) -> tuple[int, int]:
+    """Validate each funded obligation split and the isolated cycle-pot ledger."""
+    participants = list(
+        session.execute(
+            select(ContributionCycleParticipation, ContributionParticipation)
+            .join(
+                ContributionParticipation,
+                ContributionParticipation.id == ContributionCycleParticipation.participation_id,
+            )
+            .where(ContributionCycleParticipation.cycle_id == cycle.id)
+        )
+    )
+    participation_by_id = {
+        participation.id: (cycle_participation, participation)
+        for cycle_participation, participation in participants
+    }
+    if not participation_by_id and cycle.collected_minor:
+        raise ValueError("merry_go_round_allocation_participation_mismatch")
+
+    paid_by_participation: dict[UUID, int] = {}
+    refund_total_by_payment_id: dict[UUID, int] = {}
+    refund_by_payment_id: dict[UUID, int] = {}
+    for refund in refunds:
+        refund_total_by_payment_id[refund.payment_allocation_id] = (
+            refund_total_by_payment_id.get(refund.payment_allocation_id, 0) + refund.amount_minor
+        )
+        if refund.state == "posted":
+            refund_by_payment_id[refund.payment_allocation_id] = (
+                refund_by_payment_id.get(refund.payment_allocation_id, 0) + refund.amount_minor
+            )
+    refunded_by_participation: dict[UUID, int] = {}
+    refund_records_by_participation: dict[UUID, int] = {}
+    for payment in payments:
+        participant_pair = participation_by_id.get(payment.participation_id)
+        if participant_pair is None:
+            raise ValueError("merry_go_round_allocation_participation_mismatch")
+        _, participation = participant_pair
+        wallet = session.get(FinanceWallet, payment.source_wallet_id)
+        if (
+            participation.identity_id is None
+            or payment.payer_identity_id != participation.identity_id
+            or wallet is None
+            or wallet.identity_id != participation.identity_id
+            or wallet.purpose != "personal"
+            or wallet.currency != "KES"
+        ):
+            raise ValueError("merry_go_round_allocation_payer_mismatch")
+        paid_by_participation[payment.participation_id] = (
+            paid_by_participation.get(payment.participation_id, 0) + payment.amount_minor
+        )
+        if payment.refunded_minor != refund_by_payment_id.get(payment.id, 0):
+            raise ValueError("merry_go_round_allocation_refund_mismatch")
+        refunded = refund_by_payment_id.get(payment.id, 0)
+        refunded_by_participation[payment.participation_id] = (
+            refunded_by_participation.get(payment.participation_id, 0) + refunded
+        )
+        if refund_total_by_payment_id.get(payment.id, 0) > 0:
+            refund_records_by_participation[payment.participation_id] = (
+                refund_records_by_participation.get(payment.participation_id, 0) + 1
+            )
+
+    allocation_by_participation = {row.participation_id: row for row in allocations}
+    if len(allocation_by_participation) != len(allocations):
+        raise ValueError("merry_go_round_allocation_duplicate")
+    for cycle_participation, participation in participants:
+        assigned = cycle_participation.assigned_minor
+        if assigned <= 0:
+            raise ValueError("merry_go_round_allocation_assignment_mismatch")
+        paid = paid_by_participation.get(participation.id, 0)
+        refunded = refunded_by_participation.get(participation.id, 0)
+        net_paid = paid - refunded
+        allocation = allocation_by_participation.get(participation.id)
+        if net_paid < 0 or net_paid > assigned:
+            raise ValueError("merry_go_round_allocation_payment_mismatch")
+        if allocation is None:
+            if paid == assigned and refunded == 0:
+                raise ValueError("merry_go_round_allocation_missing")
+            continue
+        if (
+            cycle_participation.state != "enrolled"
+            or participation.identity_id is None
+            or allocation.program_id != program.id
+            or allocation.cycle_id != cycle.id
+            or allocation.member_identity_id != participation.identity_id
+            or allocation.amount_minor != assigned
+            or paid != assigned
+            or refunded != 0
+            or refund_records_by_participation.get(participation.id, 0) > 0
+        ):
+            raise ValueError("merry_go_round_allocation_obligation_mismatch")
+
+        group_scope = (
+            authority.scope(program.scope_organization_id, lock=True) if authority else None
+        )
+        cbo_scope = (
+            authority.scope(allocation.cbo_organization_id, lock=True) if authority else None
+        )
+        branch_scope = (
+            authority.scope(allocation.branch_organization_id, lock=True) if authority else None
+        )
+        escrow = session.get(ContributionEscrowAccount, allocation.escrow_account_id)
+        share = session.get(FinanceAccount, allocation.share_capital_account_id)
+        savings = session.get(FinanceAccount, allocation.cbo_savings_account_id)
+        savings_ownership = session.scalar(
+            select(FinanceSavingsAccount).where(
+                FinanceSavingsAccount.owner_type == "organization",
+                FinanceSavingsAccount.owner_organization_id == allocation.cbo_organization_id,
+                FinanceSavingsAccount.owner_organization_kind == "cbo",
+                FinanceSavingsAccount.purpose == "cbo_savings",
+                FinanceSavingsAccount.ledger_account_id == allocation.cbo_savings_account_id,
+            )
+        )
+        pot = session.get(FinanceAccount, allocation.cycle_pot_account_id)
+        batch = session.get(FinanceJournalBatch, allocation.journal_batch_id)
+        if (
+            group_scope is None
+            or group_scope.kind is not OrganizationKind.GROUP
+            or cbo_scope is None
+            or cbo_scope.kind is not OrganizationKind.CBO
+            or branch_scope is None
+            or branch_scope.kind is not OrganizationKind.BRANCH
+            or group_scope.ancestry[1:2] != (cbo_scope.organization_id,)
+            or cbo_scope.ancestry[1:2] != (branch_scope.organization_id,)
+            or escrow is None
+            or escrow.id != cycle.escrow_account_id
+            or escrow.branch_organization_id != branch_scope.organization_id
+            or share is None
+            or share.code
+            != f"finance:mgr:share:{branch_scope.organization_id}:{participation.identity_id}"
+            or share.account_type != "liability"
+            or share.normal_side != "credit"
+            or savings is None
+            or savings.code != f"finance:mgr:savings:{cbo_scope.organization_id}"
+            or savings.account_type != "liability"
+            or savings.normal_side != "credit"
+            or savings_ownership is None
+            or pot is None
+            or pot.code != f"finance:mgr:pot:{cycle.id}"
+            or pot.account_type != "liability"
+            or pot.normal_side != "credit"
+            or batch is None
+            or batch.source_type != "finance.contribution.merry_go_round_allocation"
+            or batch.source_id != allocation.id
+            or batch.audit_record_id != allocation.audit_record_id
+        ):
+            raise ValueError("merry_go_round_allocation_journal_mismatch")
+        entries = list(
+            session.scalars(
+                select(FinanceJournalEntry).where(
+                    FinanceJournalEntry.journal_batch_id == allocation.journal_batch_id
+                )
+            )
+        )
+        expected_lines = {
+            (escrow.ledger_account_id, "debit", allocation.amount_minor),
+            (share.id, "credit", allocation.share_capital_minor),
+            (savings.id, "credit", allocation.cbo_savings_minor),
+            (pot.id, "credit", allocation.cycle_pot_minor),
+        }
+        actual_lines = {(row.account_id, row.direction, row.amount_minor) for row in entries}
+        if len(entries) != 4 or actual_lines != expected_lines:
+            raise ValueError("merry_go_round_allocation_journal_mismatch")
+
+    for participation_id in allocation_by_participation:
+        if participation_id not in participation_by_id:
+            raise ValueError("merry_go_round_allocation_participation_mismatch")
+
+    allocated_minor = sum(row.amount_minor for row in allocations)
+    net_collected_minor = cycle.collected_minor - sum(
+        row.amount_minor for row in refunds if row.state == "posted"
+    )
+    if allocated_minor > net_collected_minor or net_collected_minor < 0:
+        raise ValueError("merry_go_round_allocation_collection_mismatch")
+    if cycle.collected_minor >= cycle.target_minor:
+        enrolled_participation_ids = {
+            cycle_participation.participation_id
+            for cycle_participation, _participation in participants
+            if cycle_participation.state == "enrolled"
+        }
+        if (
+            allocated_minor != net_collected_minor
+            or len(allocation_by_participation) != len(enrolled_participation_ids)
+            or set(allocation_by_participation) != enrolled_participation_ids
+        ):
+            raise ValueError("merry_go_round_allocation_missing")
+
+    pot_account_ids = {row.cycle_pot_account_id for row in allocations}
+    if len(pot_account_ids) > 1:
+        raise ValueError("merry_go_round_cycle_pot_mismatch")
+    if not pot_account_ids:
+        if payout is not None or (
+            cycle.collected_minor >= cycle.target_minor and cycle.collected_minor > 0
+        ):
+            raise ValueError("merry_go_round_cycle_pot_mismatch")
+        return allocated_minor, 0
+
+    pot_account_id = next(iter(pot_account_ids))
+    expected_pot_minor = sum(row.cycle_pot_minor for row in allocations)
+    if payout is not None and payout.state == "posted":
+        if payout.amount_minor != expected_pot_minor or payout.journal_batch_id is None:
+            raise ValueError("merry_go_round_payout_journal_mismatch")
+        payout_batch = session.get(FinanceJournalBatch, payout.journal_batch_id)
+        destination = (
+            session.get(FinanceWallet, payout.destination_wallet_id)
+            if payout.destination_wallet_id is not None
+            else None
+        )
+        if (
+            payout_batch is None
+            or destination is None
+            or destination.identity_id != payout.beneficiary_identity_id
+            or destination.purpose != "personal"
+            or destination.currency != "KES"
+        ):
+            raise ValueError("merry_go_round_payout_journal_mismatch")
+        payout_entries = list(
+            session.scalars(
+                select(FinanceJournalEntry).where(
+                    FinanceJournalEntry.journal_batch_id == payout.journal_batch_id
+                )
+            )
+        )
+        expected_payout_lines = {
+            (pot_account_id, "debit", payout.amount_minor),
+            (destination.ledger_account_id, "credit", payout.amount_minor),
+        }
+        actual_payout_lines = {
+            (row.account_id, row.direction, row.amount_minor) for row in payout_entries
+        }
+        if (
+            payout_batch.source_type != "finance.contribution.payout"
+            or payout_batch.source_id != payout.id
+            or len(payout_entries) != 2
+            or actual_payout_lines != expected_payout_lines
+        ):
+            raise ValueError("merry_go_round_payout_journal_mismatch")
+        expected_pot_minor -= payout.amount_minor
+    pot_balance = session.scalar(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            FinanceJournalEntry.direction == "credit",
+                            FinanceJournalEntry.amount_minor,
+                        ),
+                        else_=-FinanceJournalEntry.amount_minor,
+                    )
+                ),
+                0,
+            )
+        ).where(FinanceJournalEntry.account_id == pot_account_id)
+    )
+    if int(pot_balance or 0) != expected_pot_minor:
+        raise ValueError("merry_go_round_cycle_pot_mismatch")
+    return allocated_minor, int(pot_balance or 0)
+
+
+def reconcile_contribution_cycle(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    authority: OrganizationAuthority | None = None,
+) -> int:
     """Compare cycle sub-ledger liability with its exact immutable journal entries."""
     require_transaction(session)
     cycle = session.scalar(
@@ -411,6 +1220,9 @@ def reconcile_contribution_cycle(session: Session, *, cycle_id: UUID) -> int:
     )
     if cycle is None or cycle.escrow_account_id is None:
         raise ValueError("contribution_cycle_unavailable")
+    program = session.get(ContributionProgram, cycle.program_id)
+    if program is None:
+        raise ValueError("contribution_program_unavailable")
     escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
     if escrow is None or escrow.state != "active":
         raise ValueError("contribution_escrow_unavailable")
@@ -437,13 +1249,48 @@ def reconcile_contribution_cycle(session: Session, *, cycle_id: UUID) -> int:
         if payment_ids
         else []
     )
+    goal_withdrawals = list(
+        session.scalars(
+            select(ContributionGoalWithdrawal)
+            .where(ContributionGoalWithdrawal.cycle_id == cycle_id)
+            .with_for_update(read=True)
+        )
+    )
     payout = session.scalar(
         select(ContributionPayout)
         .where(ContributionPayout.cycle_id == cycle_id)
         .with_for_update(read=True)
     )
-    if sum(row.amount_minor for row in payments) != cycle.collected_minor:
+    obligation_allocations = list(
+        session.scalars(
+            select(MerryGoRoundObligationAllocation)
+            .where(MerryGoRoundObligationAllocation.cycle_id == cycle_id)
+            .with_for_update(read=True)
+        )
+    )
+    if program.program_type == "personal_goal":
+        goal_net_collected = sum(row.amount_minor for row in payments)
+        goal_net_collected -= sum(row.amount_minor for row in refunds if row.state == "posted")
+        goal_net_collected -= sum(row.amount_minor for row in goal_withdrawals)
+        if goal_net_collected != cycle.collected_minor:
+            raise ValueError("contribution_cycle_collection_mismatch")
+    elif sum(row.amount_minor for row in payments) != cycle.collected_minor:
         raise ValueError("contribution_cycle_collection_mismatch")
+
+    allocated_minor = 0
+    if program.program_type == "merry_go_round":
+        allocated_minor, _ = _reconcile_merry_go_round_allocations(
+            session,
+            cycle=cycle,
+            program=program,
+            payments=payments,
+            refunds=refunds,
+            allocations=obligation_allocations,
+            payout=payout,
+            authority=authority,
+        )
+    elif obligation_allocations:
+        raise ValueError("contribution_cycle_journal_mismatch")
 
     batches = {row.journal_batch_id for row in payments}
     batches.update(
@@ -451,7 +1298,14 @@ def reconcile_contribution_cycle(session: Session, *, cycle_id: UUID) -> int:
         for row in refunds
         if row.state == "posted" and row.journal_batch_id is not None
     )
-    if payout is not None and payout.state == "posted" and payout.journal_batch_id is not None:
+    batches.update(row.journal_batch_id for row in goal_withdrawals)
+    batches.update(row.journal_batch_id for row in obligation_allocations)
+    if (
+        program.program_type != "merry_go_round"
+        and payout is not None
+        and payout.state == "posted"
+        and payout.journal_batch_id is not None
+    ):
         batches.add(payout.journal_batch_id)
     if not batches:
         if cycle.collected_minor != 0:
@@ -477,12 +1331,287 @@ def reconcile_contribution_cycle(session: Session, *, cycle_id: UUID) -> int:
         )
     )
     expected_minor = cycle.collected_minor
-    expected_minor -= sum(row.amount_minor for row in refunds if row.state == "posted")
-    if payout is not None and payout.state == "posted":
+    if program.program_type != "personal_goal":
+        expected_minor -= sum(row.amount_minor for row in refunds if row.state == "posted")
+    if program.program_type == "merry_go_round":
+        expected_minor -= allocated_minor
+    elif payout is not None and payout.state == "posted":
         expected_minor -= payout.amount_minor
     if int(actual_minor or 0) != expected_minor or expected_minor < 0:
         raise ValueError("contribution_cycle_journal_mismatch")
     return expected_minor
+
+
+def _require_merry_go_round_recipient_obligation(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    recipient_identity_id: UUID,
+) -> int:
+    """Require the scheduled recipient's own personal-wallet obligation to be settled."""
+    row = session.execute(
+        select(ContributionCycleParticipation, ContributionParticipation)
+        .join(
+            ContributionParticipation,
+            ContributionParticipation.id == ContributionCycleParticipation.participation_id,
+        )
+        .where(
+            ContributionCycleParticipation.cycle_id == cycle_id,
+            ContributionParticipation.identity_id == recipient_identity_id,
+            ContributionCycleParticipation.state == "enrolled",
+        )
+        .with_for_update(read=True)
+    ).one_or_none()
+    if row is None:
+        raise ValueError("merry_go_round_recipient_obligation_unsettled")
+    cycle_participation, participation = row
+    assigned_minor = cycle_participation.assigned_minor
+    allocation = session.scalar(
+        select(MerryGoRoundObligationAllocation)
+        .where(
+            MerryGoRoundObligationAllocation.cycle_id == cycle_id,
+            MerryGoRoundObligationAllocation.participation_id == participation.id,
+            MerryGoRoundObligationAllocation.member_identity_id == recipient_identity_id,
+        )
+        .with_for_update(read=True)
+    )
+    payments = list(
+        session.scalars(
+            select(ContributionPaymentAllocation)
+            .where(
+                ContributionPaymentAllocation.cycle_id == cycle_id,
+                ContributionPaymentAllocation.participation_id == participation.id,
+            )
+            .with_for_update(read=True)
+        )
+    )
+    if (
+        assigned_minor <= 0
+        or allocation is None
+        or allocation.amount_minor != assigned_minor
+        or sum(payment.amount_minor for payment in payments) != assigned_minor
+        or any(
+            payment.payer_identity_id != recipient_identity_id
+            or (wallet := session.get(FinanceWallet, payment.source_wallet_id)) is None
+            or wallet.identity_id != recipient_identity_id
+            or wallet.purpose != "personal"
+            or payment.refunded_minor != 0
+            for payment in payments
+        )
+    ):
+        raise ValueError("merry_go_round_recipient_obligation_unsettled")
+    return assigned_minor
+
+
+def auto_post_merry_go_round_payout(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    request_id: UUID,
+    authority: OrganizationAuthority,
+    recipient_is_active: Callable[[UUID, UUID, UUID, datetime], bool],
+) -> ContributionPayout:
+    """Post a fully reconciled MGR pot to its scheduled recipient without manual approval."""
+    require_transaction(session)
+    cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
+    if cycle_ref is None:
+        raise ValueError("contribution_cycle_not_releasable")
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == cycle_ref.program_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(
+            ContributionCycle.id == cycle_id,
+            ContributionCycle.program_id == cycle_ref.program_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    payout = session.scalar(
+        select(ContributionPayout)
+        .where(ContributionPayout.cycle_id == cycle_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        program is None
+        or cycle is None
+        or program.program_type != "merry_go_round"
+        or program.state != "active"
+        or cycle.state not in {"active", "release_pending"}
+        or cycle.collected_minor < cycle.target_minor
+    ):
+        if payout is not None and payout.state == "posted":
+            return payout
+        raise ValueError("contribution_cycle_not_releasable")
+    if payout is not None and payout.state == "posted":
+        return payout
+    if payout is not None and payout.state == "held_for_review":
+        return payout
+
+    round_row = session.scalar(
+        select(MerryGoRoundRound)
+        .where(MerryGoRoundRound.cycle_id == cycle.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if round_row is None or round_row.state not in {"collecting", "release_pending"}:
+        raise ValueError("merry_go_round_recipient_unavailable")
+    recipient = session.scalar(
+        select(MerryGoRoundRecipient)
+        .where(
+            MerryGoRoundRecipient.program_id == program.id,
+            MerryGoRoundRecipient.id == round_row.recipient_id,
+        )
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    now = session.scalar(select(func.clock_timestamp()))
+    if (
+        recipient is None
+        or now is None
+        or not recipient_is_active(
+            recipient.identity_id,
+            recipient.membership_id,
+            program.scope_organization_id,
+            now,
+        )
+    ):
+        raise ValueError("merry_go_round_recipient_unavailable")
+    if payout is not None and (
+        payout.beneficiary_identity_id != recipient.identity_id
+        or payout.beneficiary_organization_id is not None
+    ):
+        raise ValueError("merry_go_round_payout_recipient_conflict")
+    _require_merry_go_round_recipient_obligation(
+        session,
+        cycle_id=cycle.id,
+        recipient_identity_id=recipient.identity_id,
+    )
+    reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+    allocations = list(
+        session.scalars(
+            select(MerryGoRoundObligationAllocation)
+            .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)
+            .with_for_update(read=True)
+        )
+    )
+    pot_account_ids = {row.cycle_pot_account_id for row in allocations}
+    payout_amount_minor = sum(row.cycle_pot_minor for row in allocations)
+    if (
+        reconciled_minor != 0
+        or not allocations
+        or sum(row.amount_minor for row in allocations) != cycle.target_minor
+        or len(pot_account_ids) != 1
+        or payout_amount_minor <= 0
+        or (payout is not None and payout.amount_minor != payout_amount_minor)
+    ):
+        raise ValueError("contribution_payout_reconciliation_mismatch")
+    pot_account_id = next(iter(pot_account_ids))
+    pot_account = session.get(FinanceAccount, pot_account_id)
+    escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
+    if (
+        pot_account is None
+        or pot_account.account_type != "liability"
+        or pot_account.normal_side != "credit"
+        or escrow is None
+    ):
+        raise ValueError("contribution_payout_account_unavailable")
+
+    wallet = session.scalar(
+        select(FinanceWallet)
+        .where(
+            FinanceWallet.identity_id == recipient.identity_id,
+            FinanceWallet.purpose == "personal",
+            FinanceWallet.currency == "KES",
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if wallet is None or wallet.state != "active":
+        if payout is None:
+            payout = ContributionPayout(
+                cycle_id=cycle.id,
+                beneficiary_identity_id=recipient.identity_id,
+                beneficiary_organization_id=None,
+                destination_wallet_id=None,
+                amount_minor=payout_amount_minor,
+                state="held_for_review",
+            )
+            session.add(payout)
+            session.flush()
+        else:
+            payout.destination_wallet_id = None
+            payout.state = "held_for_review"
+        cycle.state = "release_pending"
+        round_row.state = "release_pending"
+        _record_merry_go_round_payout_hold(
+            session,
+            actor_id=None,
+            actor_type="system",
+            cycle_id=cycle.id,
+            scope_id=program.scope_organization_id,
+            request_id=request_id,
+        )
+        session.flush()
+        return payout
+
+    if payout is None:
+        payout = ContributionPayout(
+            cycle_id=cycle.id,
+            beneficiary_identity_id=recipient.identity_id,
+            beneficiary_organization_id=None,
+            destination_wallet_id=wallet.id,
+            amount_minor=payout_amount_minor,
+            state="approved",
+        )
+        session.add(payout)
+        session.flush()
+    else:
+        payout.destination_wallet_id = wallet.id
+        payout.state = "approved"
+    cycle.state = "release_pending"
+    round_row.state = "release_pending"
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.contribution.payout_posted",
+        resource_type="contribution_cycle",
+        resource_id=cycle.id,
+        scope_id=program.scope_organization_id,
+        request_id=request_id,
+        outcome="success",
+        details={"purpose": "merry_go_round_payout", "state": "posted"},
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="contribution_cycle",
+        resource_id=cycle.id,
+    )
+    journal_id = post_journal(
+        session,
+        source_type="finance.contribution.payout",
+        source_id=payout.id,
+        audit_record_id=audit.id,
+        lines=(
+            JournalLine(pot_account_id, "debit", payout_amount_minor),
+            JournalLine(wallet.ledger_account_id, "credit", payout_amount_minor),
+        ),
+    )
+    payout.state = "posted"
+    payout.journal_batch_id = journal_id
+    payout.posted_at = session.scalar(select(func.clock_timestamp()))
+    cycle.state = "completed"
+    cycle.ended_at = payout.posted_at
+    complete_payout_round(session, program=program, round_row=round_row)
+    session.flush()
+    return payout
 
 
 def request_contribution_payout(
@@ -492,6 +1621,7 @@ def request_contribution_payout(
     actor_id: UUID,
     request_id: UUID,
     recipient_is_active: Callable[[UUID, UUID, UUID, datetime], bool] | None = None,
+    authority: OrganizationAuthority | None = None,
 ) -> ContributionPayout:
     """Create a beneficiary-locked payout request for a fully funded cycle."""
     require_transaction(session)
@@ -524,7 +1654,26 @@ def request_contribution_payout(
         raise ValueError("contribution_cycle_not_releasable")
     if program.state != "active":
         raise ValueError("contribution_program_unavailable")
-    if reconcile_contribution_cycle(session, cycle_id=cycle.id) != cycle.collected_minor:
+    if program.program_type == "personal_goal" and not _has_approved_goal_completion(
+        session, cycle.id
+    ):
+        raise ValueError("personal_goal_completion_approval_required")
+    reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+    payout_amount_minor = cycle.collected_minor
+    if program.program_type == "merry_go_round":
+        if reconciled_minor != 0:
+            raise ValueError("contribution_cycle_not_reconciled")
+        payout_amount_minor = int(
+            session.scalar(
+                select(
+                    func.coalesce(func.sum(MerryGoRoundObligationAllocation.cycle_pot_minor), 0)
+                ).where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)
+            )
+            or 0
+        )
+        if payout_amount_minor <= 0:
+            raise ValueError("contribution_cycle_not_releasable")
+    elif reconciled_minor != cycle.collected_minor:
         raise ValueError("contribution_cycle_not_reconciled")
     round_row = None
     wallet: FinanceWallet | None = None
@@ -542,6 +1691,11 @@ def request_contribution_payout(
             cycle=cycle,
             now=now,
             recipient_is_active=recipient_is_active,
+        )
+        _require_merry_go_round_recipient_obligation(
+            session,
+            cycle_id=cycle.id,
+            recipient_identity_id=recipient.identity_id,
         )
         beneficiary_identity_id = recipient.identity_id
         beneficiary_organization_id = None
@@ -597,8 +1751,10 @@ def request_contribution_payout(
         cycle_id=cycle.id,
         beneficiary_identity_id=beneficiary_identity_id,
         beneficiary_organization_id=beneficiary_organization_id,
-        destination_wallet_id=wallet.id if wallet is not None else None,
-        amount_minor=cycle.collected_minor,
+        destination_wallet_id=(
+            wallet.id if wallet is not None and wallet.state == "active" else None
+        ),
+        amount_minor=payout_amount_minor,
         state=initial_state,
     )
     session.add(payout)
@@ -684,6 +1840,7 @@ def approve_contribution_payout(
         else None
     )
     scope_id = program.scope_organization_id
+    payout_source_account_id: UUID | None = None
     if approval_side == "branch_custodian":
         owner_scope = authority.scope(program.scope_organization_id, lock=True)
         if owner_scope is None:
@@ -724,14 +1881,46 @@ def approve_contribution_payout(
         other_approver is not None and same_human is not None and same_human(other_approver)
     ):
         raise PermissionError("contribution_payout_distinct_approver_required")
+    completes_approval = (
+        approval_side == "branch_custodian" or payout.branch_approved_by is not None
+    ) and (approval_side == "owner_admin" or payout.owner_approved_by is not None)
+    if (
+        completes_approval
+        and program.program_type == "personal_goal"
+        and not _has_approved_goal_completion(session, cycle.id)
+    ):
+        raise ValueError("personal_goal_completion_approval_required")
     setattr(payout, target_field, approver_id)
     complete = payout.branch_approved_by is not None and payout.owner_approved_by is not None
     if complete:
-        reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id)
-        if reconciled_minor != payout.amount_minor:
-            raise ValueError("contribution_payout_reconciliation_mismatch")
+        reconciled_minor = reconcile_contribution_cycle(
+            session, cycle_id=cycle.id, authority=authority
+        )
         escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
         if program.program_type == "merry_go_round":
+            allocations = list(
+                session.scalars(
+                    select(MerryGoRoundObligationAllocation).where(
+                        MerryGoRoundObligationAllocation.cycle_id == cycle.id
+                    )
+                )
+            )
+            pot_account_ids = {row.cycle_pot_account_id for row in allocations}
+            expected_pot_minor = sum(row.cycle_pot_minor for row in allocations)
+            if (
+                reconciled_minor != 0
+                or len(pot_account_ids) != 1
+                or expected_pot_minor != payout.amount_minor
+            ):
+                raise ValueError("contribution_payout_reconciliation_mismatch")
+            payout_source_account_id = next(iter(pot_account_ids))
+            pot_account = session.get(FinanceAccount, payout_source_account_id)
+            if (
+                pot_account is None
+                or pot_account.account_type != "liability"
+                or pot_account.normal_side != "credit"
+            ):
+                raise ValueError("contribution_payout_account_unavailable")
             destination = session.scalar(
                 select(FinanceWallet)
                 .where(
@@ -742,15 +1931,23 @@ def approve_contribution_payout(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            payout.destination_wallet_id = destination.id if destination is not None else None
-        elif payout.destination_wallet_id is not None:
+            payout.destination_wallet_id = (
+                destination.id
+                if destination is not None and destination.state == "active"
+                else None
+            )
+        else:
+            if reconciled_minor != payout.amount_minor:
+                raise ValueError("contribution_payout_reconciliation_mismatch")
+            payout_source_account_id = escrow.ledger_account_id if escrow is not None else None
+        if program.program_type != "merry_go_round" and payout.destination_wallet_id is not None:
             destination = session.scalar(
                 select(FinanceWallet)
                 .where(FinanceWallet.id == payout.destination_wallet_id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-        if escrow is None:
+        if escrow is None or payout_source_account_id is None:
             raise ValueError("contribution_payout_account_unavailable")
         if destination is None or destination.state != "active":
             if program.program_type != "merry_go_round":
@@ -805,13 +2002,15 @@ def approve_contribution_payout(
     if complete and destination is not None and destination.state == "active":
         if escrow is None:
             raise ValueError("contribution_payout_account_unavailable")
+        if payout_source_account_id is None:
+            raise ValueError("contribution_payout_account_unavailable")
         journal_id = post_journal(
             session,
             source_type="finance.contribution.payout",
             source_id=payout.id,
             audit_record_id=audit.id,
             lines=(
-                JournalLine(escrow.ledger_account_id, "debit", payout.amount_minor),
+                JournalLine(payout_source_account_id, "debit", payout.amount_minor),
                 JournalLine(destination.ledger_account_id, "credit", payout.amount_minor),
             ),
         )
@@ -834,7 +2033,13 @@ def approve_contribution_payout(
 
 
 def request_contribution_refunds(
-    session: Session, *, cycle_id: UUID, actor_id: UUID, request_id: UUID
+    session: Session,
+    *,
+    cycle_id: UUID,
+    actor_id: UUID,
+    request_id: UUID,
+    authority: OrganizationAuthority | None = None,
+    timezone_name: str | None = None,
 ) -> list[ContributionRefund]:
     """Create one full payer-source refund for every paid allocation in an under-target cycle."""
     require_transaction(session)
@@ -858,6 +2063,14 @@ def request_contribution_refunds(
     )
     if cycle is None or program is None:
         raise ValueError("contribution_cycle_unavailable")
+    if program.program_type == "personal_goal":
+        withdrawal_id = session.scalar(
+            select(ContributionGoalWithdrawal.id)
+            .where(ContributionGoalWithdrawal.cycle_id == cycle.id)
+            .limit(1)
+        )
+        if withdrawal_id is not None:
+            raise ValueError("personal_goal_withdrawn_closeout_settlement_required")
     existing = list(
         session.scalars(
             select(ContributionRefund)
@@ -877,7 +2090,18 @@ def request_contribution_refunds(
         raise ValueError("contribution_cycle_target_met")
     if program.state not in {"active", "paused"}:
         raise ValueError("contribution_program_unavailable")
-    reconcile_contribution_cycle(session, cycle_id=cycle.id)
+    if program.program_type == "merry_go_round":
+        allocated_obligation_id = session.scalar(
+            select(MerryGoRoundObligationAllocation.id)
+            .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)
+            .limit(1)
+        )
+        if allocated_obligation_id is not None:
+            raise ValueError("merry_go_round_allocated_obligation_settlement_required")
+    require_ordinary_incomplete_goal_closeout(
+        session, program=program, cycle=cycle, timezone_name=timezone_name
+    )
+    reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
     payments = list(
         session.scalars(
             select(ContributionPaymentAllocation)
@@ -963,6 +2187,7 @@ def approve_contribution_refund(
     authorize: ReleasePermissionCheck,
     same_human: SameHumanCheck | None = None,
     request_id: UUID,
+    timezone_name: str | None = None,
 ) -> ContributionRefund:
     """Return a payer's exact source funds after distinct Branch and owner approvals."""
     require_transaction(session)
@@ -1069,6 +2294,9 @@ def approve_contribution_refund(
         other_approver is not None and same_human is not None and same_human(other_approver)
     ):
         raise PermissionError("contribution_refund_distinct_approver_required")
+    require_ordinary_incomplete_goal_closeout(
+        session, program=program, cycle=cycle, timezone_name=timezone_name
+    )
     setattr(refund, target_field, approver_id)
     complete = refund.branch_approved_by is not None and refund.owner_approved_by is not None
     audit = append_audit(
@@ -1108,7 +2336,7 @@ def approve_contribution_refund(
                 ContributionRefund.state.in_(("pending_approval", "approved")),
             )
         )
-        if reconcile_contribution_cycle(session, cycle_id=cycle.id) != int(
+        if reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority) != int(
             outstanding_refunds or 0
         ):
             raise ValueError("contribution_refund_reconciliation_mismatch")
@@ -1130,6 +2358,11 @@ def approve_contribution_refund(
         refund.journal_batch_id = journal_id
         refund.posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
         payment.refunded_minor += refund.amount_minor
+        if program.program_type == "personal_goal":
+            if cycle.collected_minor < refund.amount_minor:
+                raise ValueError("contribution_refund_collection_mismatch")
+            cycle.collected_minor -= refund.amount_minor
+            cycle.version += 1
         remaining = session.scalar(
             select(func.count())
             .select_from(ContributionRefund)

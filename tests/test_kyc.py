@@ -411,20 +411,37 @@ def test_national_id_requires_both_labeled_images_and_encrypts_number(pg_engine:
         assert "12345678" not in audit
 
 
-def test_combined_id_pdf_requires_explicit_user_confirmation(pg_engine: Engine) -> None:
+@pytest.mark.parametrize("page_count", [1, 2])
+@pytest.mark.parametrize("manual_review_only", [False, True])
+def test_combined_id_pdf_requires_user_confirmation_and_manual_review(
+    pg_engine: Engine, page_count: int, manual_review_only: bool
+) -> None:
     with Session(pg_engine) as session, session.begin():
-        owner, _, access = actors(session)
-        service = KycService(session, PrivateAssetCipher(encryption_key()), access, CleanScanner())
+        owner, reviewer, access = actors(session)
+        service = KycService(
+            session,
+            PrivateAssetCipher(encryption_key()),
+            access,
+            None if manual_review_only else CleanScanner(),
+            allow_pdf_without_scanner=manual_review_only,
+        )
         draft = upload_document(
             service,
             owner,
             document_type="national_id_combined",
-            content=pdf_fixture(pages=2),
+            content=pdf_fixture(pages=page_count),
             content_type="application/pdf",
             revision=0,
         )
         assert draft.can_submit
-        assert draft.documents[0].page_count == 2
+        assert draft.documents[0].page_count == page_count
+        upload_audit = session.scalar(
+            select(AuditRecord).where(AuditRecord.action == "compliance.kyc.uploaded")
+        )
+        assert upload_audit is not None
+        assert upload_audit.details.get("reason_code") == (
+            "manual_pdf_structural_validation" if manual_review_only else None
+        )
         with pytest.raises(ValueError, match="kyc_combined_sides_confirmation_required"):
             service.submit(
                 owner,
@@ -447,11 +464,35 @@ def test_combined_id_pdf_requires_explicit_user_confirmation(pg_engine: Engine) 
         case = session.get(KycCase, owner.user_id)
         assert case is not None and case.combined_sides_confirmed
         assert submitted.status == KycStatus.PENDING_VERIFICATION
+        with pytest.raises(PermissionError, match="kyc_access_denied"):
+            service.review(
+                owner,
+                subject_id=owner.user_id,
+                decision="verified",
+                expected_revision=submitted.revision,
+                reason_code="both_sides_reviewed",
+                request_id=uuid4(),
+            )
+        verified = service.review(
+            reviewer,
+            subject_id=owner.user_id,
+            decision="verified",
+            expected_revision=submitted.revision,
+            reason_code="both_sides_reviewed",
+            request_id=uuid4(),
+        )
+        assert verified.status == KycStatus.VERIFIED
+        assert verified.documents[0].page_count == page_count
 
 
 @pytest.mark.parametrize(
     ("document_type", "page_count"),
-    [("national_id_combined", 1), ("national_id_combined", 3), ("national_id_front", 2)],
+    [
+        ("national_id_combined", 0),
+        ("national_id_combined", 3),
+        ("national_id_front", 2),
+        ("national_id_back", 2),
+    ],
 )
 def test_national_id_pdf_page_count_matches_labeled_sides(
     pg_engine: Engine, document_type: str, page_count: int
@@ -469,6 +510,62 @@ def test_national_id_pdf_page_count_matches_labeled_sides(
                 revision=0,
             )
         assert service.snapshot(owner.user_id).revision == 0
+
+
+def test_saved_combined_pdf_page_count_is_checked_at_submission_and_review(
+    pg_engine: Engine,
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        owner, reviewer, access = actors(session)
+        service = KycService(session, PrivateAssetCipher(encryption_key()), access, CleanScanner())
+        draft = upload_document(
+            service,
+            owner,
+            document_type="national_id_combined",
+            content=pdf_fixture(pages=2),
+            content_type="application/pdf",
+            revision=0,
+        )
+        asset = session.get(KycAsset, draft.documents[0].id)
+        assert asset is not None
+        # A historical/imported row can have valid generic PDF metadata but an
+        # invalid page count for the combined National ID document type.
+        asset.page_count = 3
+        session.flush()
+        assert not service.snapshot(owner.user_id).can_submit
+        with pytest.raises(ValueError, match="kyc_document_set_incomplete"):
+            service.submit(
+                owner,
+                document_set_type="national_id",
+                national_id_number="87654321",
+                kra_pin=None,
+                confirm_combined_sides=True,
+                expected_revision=draft.revision,
+                request_id=uuid4(),
+            )
+        asset.page_count = 2
+        session.flush()
+        submitted = service.submit(
+            owner,
+            document_set_type="national_id",
+            national_id_number="87654321",
+            kra_pin=None,
+            confirm_combined_sides=True,
+            expected_revision=draft.revision,
+            request_id=uuid4(),
+        )
+        asset.page_count = 3
+        session.flush()
+        with pytest.raises(ValueError, match="kyc_document_set_incomplete"):
+            service.review(
+                reviewer,
+                subject_id=owner.user_id,
+                decision="verified",
+                expected_revision=submitted.revision,
+                reason_code="both_sides_reviewed",
+                request_id=uuid4(),
+            )
+        assert service.snapshot(owner.user_id).status == KycStatus.PENDING_VERIFICATION
 
 
 def test_two_labeled_side_pdfs_form_a_valid_national_id_set(pg_engine: Engine) -> None:
@@ -748,6 +845,7 @@ def test_kyc_upload_rejects_unavailable_or_malicious_pdf_scanner(pg_engine: Engi
             PrivateAssetCipher(encryption_key()),
             access,
             CleanScanner(),
+            allow_pdf_without_scanner=True,
         )
         with pytest.raises(ValueError, match="kyc_document_infected"):
             upload_document(

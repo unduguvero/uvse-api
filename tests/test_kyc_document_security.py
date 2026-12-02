@@ -9,9 +9,17 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from fastapi import Request
+from pydantic import SecretStr
 from pypdf import PdfWriter
 from pypdf.actions import JavaScript
+from pypdf.generic import DictionaryObject, NameObject
+from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys import application
+from uvse_api.api.journeys.kyc import KycWorkflow
+from uvse_api.api.journeys.transport import JourneyError
+from uvse_api.core.config import Settings
 from uvse_api.integrations.private_storage.pdfs import canonical_pdf
 from uvse_api.integrations.private_storage.virus_scan import ClamdInstreamScanner
 
@@ -41,6 +49,60 @@ def test_canonical_pdf_accepts_bounded_synthetic_document() -> None:
     assert result.content.startswith(b"%PDF-")
 
 
+def test_manual_pdf_refuses_document_actions_in_bookmark_metadata() -> None:
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    bookmark = writer.add_outline_item(title="Synthetic bookmark", page_number=0).get_object()
+    assert isinstance(bookmark, DictionaryObject)
+    bookmark[NameObject("/A")] = DictionaryObject({NameObject("/S"): NameObject("/Launch")})
+    output = BytesIO()
+    writer.write(output)
+    with pytest.raises(ValueError, match="kyc_document_invalid"):
+        canonical_pdf(output.getvalue(), content_type="application/pdf", manual_review_only=True)
+
+
+@pytest.mark.parametrize(
+    ("manual", "socket", "allowed"),
+    [(False, None, False), (True, None, True), (True, "missing", False), (True, "", False)],
+)
+def test_route_requires_explicit_opt_in_and_never_falls_back_from_a_socket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    manual: bool,
+    socket: str | None,
+    allowed: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if manual:
+        monkeypatch.setenv("KYC_PDF_MANUAL_REVIEW_WITHOUT_SCANNER", "true")
+    else:
+        monkeypatch.delenv("KYC_PDF_MANUAL_REVIEW_WITHOUT_SCANNER", raising=False)
+    if socket is None:
+        monkeypatch.delenv("KYC_CLAMD_SOCKET_PATH", raising=False)
+    else:
+        monkeypatch.setenv("KYC_CLAMD_SOCKET_PATH", str(tmp_path / socket) if socket else "")
+    settings = Settings(
+        environment="production",
+        private_asset_encryption_key=SecretStr("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    )
+    monkeypatch.setattr(application, "get_settings", lambda: settings)
+    with Session() as session:
+        workflow = KycWorkflow(session, Request({"type": "http"}))
+        if socket == "":
+            with pytest.raises(JourneyError, match="private_storage_configuration_required"):
+                workflow.kyc(private_bytes=True)
+            return
+        service = workflow.kyc(private_bytes=True)
+        assert service.allow_pdf_without_scanner is allowed
+        if socket == "missing":
+            assert service.scanner is not None
+            with pytest.raises(ValueError, match="kyc_scanner_unavailable"):
+                service.scanner.scan(pdf_bytes())
+        else:
+            assert service.scanner is None
+
+
+@pytest.mark.parametrize("manual_review_only", [False, True])
 @pytest.mark.parametrize(
     ("content", "content_type"),
     [
@@ -54,10 +116,10 @@ def test_canonical_pdf_accepts_bounded_synthetic_document() -> None:
     ],
 )
 def test_canonical_pdf_rejects_unsupported_or_unsafe_documents(
-    content: bytes, content_type: str
+    content: bytes, content_type: str, manual_review_only: bool
 ) -> None:
     with pytest.raises(ValueError, match="kyc_document_invalid"):
-        canonical_pdf(content, content_type=content_type)
+        canonical_pdf(content, content_type=content_type, manual_review_only=manual_review_only)
 
 
 @pytest.mark.parametrize(

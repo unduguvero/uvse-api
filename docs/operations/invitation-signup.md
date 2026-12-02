@@ -51,3 +51,11 @@ Schedule `uv run uvse-prune-rate-limits --limit 1000` periodically. Repeat bound
 Use the full AGENTS.md check set and guarded disposable PostgreSQL before release. Fixtures create random owned schemas and reject non-local/application database targets. Do not run tests against operator/customer/history data.
 
 There is no force activation, unrestricted registration, password reset, TOTP recovery, Wallet PIN recovery, account deletion, business login/refresh or bootstrap reset in Phase 3. Existing-account additional-scope acceptance requires the later authenticated flow. Diagnose missing legal/key configuration and queued delivery through operator evidence; never publish placeholder legal terms or fabricate verification to unblock the UI.
+
+## Add a scope to an existing Admin
+
+An authorized issuer creates an ordinary Admin invitation for the existing Admin's verified email and exact role and organization. Check existing staff assignments and outstanding invitations first. Use a separate authorized issuer. Sending a second invite to the same address does not enroll another identity.
+
+The recipient signs in to Admin, reviews the invitation using `POST /api/v1/invitations/resolve`, and uses a recent authenticator proof to accept it via `POST /api/v1/admin/invitations/additional-assignment/accept`. Submit the delivered proof and returned `expected_revision` in the body and an `Idempotency-Key` header. Use the same key and input to retry a lost response. Never include an invitation proof in an operations receipt.
+
+A successful acceptance activates only the invited assignment on the same identity. The original workspace remains selected. Use `GET /api/v1/auth/workspaces?audience=admin` and the normal workspace switch flow to verify both scopes. Acceptance records the pending placement, exact activation and consumed invitation in one transaction. An existing assignment returns HTTP 409. A stale revision also returns HTTP 409. Reconcile current state before trying again. Expired or mismatched invitations return HTTP 404. Existing Admins use this authenticated route. New Admins complete the standard registration and onboarding flow.

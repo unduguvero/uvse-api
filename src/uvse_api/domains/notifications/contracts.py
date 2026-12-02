@@ -214,6 +214,24 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Your contribution closeout request was declined. Review the program in Grow.",
         "action_required",
     ),
+    "finance.cbo_subscription.obligation_due": NotificationCopy(
+        "finance",
+        "CBO subscription obligation due",
+        "A subscription period is due. Open Finance to review its approved amount and due date.",
+        "action_required",
+    ),
+    "finance.cbo_subscription.overdue_reminder": NotificationCopy(
+        "finance",
+        "CBO subscription payment overdue",
+        "Open Finance to review the outstanding amount for this subscription period.",
+        "action_required",
+    ),
+    "finance.cbo_subscription.overdue_escalation": NotificationCopy(
+        "finance",
+        "CBO subscription requires Branch follow-up",
+        "A CBO subscription is overdue. Contact the CBO to review its payment status.",
+        "action_required",
+    ),
     "sessions.refresh_reused": NotificationCopy(
         "security",
         "Account security update",
@@ -302,6 +320,11 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "finance",
         "Contribution received",
         "Your contribution payment was posted and applied to its obligation.",
+    ),
+    "finance.contribution.goal_withdrawal_posted": NotificationCopy(
+        "finance",
+        "Goal withdrawal posted",
+        "Your goal withdrawal was posted to your personal wallet.",
     ),
     "finance.contribution.invited": NotificationCopy(
         "finance",

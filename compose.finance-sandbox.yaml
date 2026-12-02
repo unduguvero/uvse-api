@@ -1,0 +1,103 @@
+name: uvse-finance-sandbox
+
+x-sandbox-database-url: &sandbox-database-url "postgresql+psycopg://uvse_localprod:${UVSE_LOCAL_PROD_DB_PASSWORD:?Set a synthetic local-only password}@postgres:5432/uvse_finance_sandbox"
+
+x-sandbox-fixture-environment: &sandbox-fixture-environment
+  ENVIRONMENT: staging
+  DATABASE_URL: *sandbox-database-url
+  FINANCE_CALENDAR_TIMEZONE: ${UVSE_FINANCE_SANDBOX_CALENDAR_TIMEZONE:-Africa/Nairobi}
+  PROOF_ENCRYPTION_KEY: ${UVSE_FINANCE_SANDBOX_PROOF_ENCRYPTION_KEY:?Generate a sandbox-only proof key}
+  PROOF_INTEGRITY_KEY: ${UVSE_FINANCE_SANDBOX_PROOF_INTEGRITY_KEY:?Generate a sandbox-only integrity key}
+  PRIVATE_ASSET_ENCRYPTION_KEY: ${UVSE_FINANCE_SANDBOX_PRIVATE_ASSET_ENCRYPTION_KEY:-}
+  WALLET_PIN_PEPPERS: ${UVSE_FINANCE_SANDBOX_WALLET_PIN_PEPPERS:?Generate sandbox-only Wallet PIN peppers}
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: uvse_finance_sandbox
+    ports: !override
+      - "127.0.0.1:${UVSE_FINANCE_SANDBOX_POSTGRES_PORT:-5747}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uvse_localprod -d uvse_finance_sandbox"]
+
+  migrate:
+    environment:
+      DATABASE_URL: *sandbox-database-url
+
+  api:
+    command: ["python", "-m", "uvse_api.server"]
+    environment:
+      <<: *sandbox-fixture-environment
+      DARAJA_SANDBOX_ENABLED: "true"
+      DARAJA_STK_ENABLED: "true"
+      DARAJA_CONSUMER_KEY: ${UVSE_FINANCE_SANDBOX_CONSUMER_KEY:?Set the Daraja sandbox key}
+      DARAJA_CONSUMER_SECRET: ${UVSE_FINANCE_SANDBOX_CONSUMER_SECRET:?Set the Daraja sandbox secret}
+      DARAJA_STK_SHORTCODE: ${UVSE_FINANCE_SANDBOX_STK_SHORTCODE:?Set the Daraja sandbox STK shortcode}
+      DARAJA_STK_PASSKEY: ${UVSE_FINANCE_SANDBOX_STK_PASSKEY:?Set the Daraja sandbox STK passkey}
+      DARAJA_CALLBACK_BASE_URL: ${UVSE_FINANCE_SANDBOX_CALLBACK_BASE_URL:?Set the HTTPS sandbox callback ingress}
+      DARAJA_MAXIMUM_AMOUNT_MINOR: ${UVSE_FINANCE_SANDBOX_MAXIMUM_AMOUNT_MINOR:-500000}
+      DARAJA_INITIATOR_NAME: ${UVSE_FINANCE_SANDBOX_B2C_INITIATOR:-}
+      DARAJA_SECURITY_CREDENTIAL: ${UVSE_FINANCE_SANDBOX_B2C_SECURITY_CREDENTIAL:-}
+      DARAJA_BUSINESS_SHORTCODE: ${UVSE_FINANCE_SANDBOX_B2C_SHORTCODE:-}
+    ports: !override
+      - "127.0.0.1:${UVSE_FINANCE_SANDBOX_API_PORT:-8501}:8000"
+    networks:
+      localprod: {}
+      daraja_egress:
+        gw_priority: 1
+
+  worker:
+    profiles: [workers]
+    image: "uvse-api-localprod:${UVSE_LOCAL_PROD_API_TAG:-local}"
+    command: ["python", "-m", "uvse_api.api.journeys.finance_sandbox_worker"]
+    environment:
+      <<: *sandbox-fixture-environment
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - localprod
+    restart: unless-stopped
+    stop_grace_period: 70s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+
+  seed:
+    profiles: [fixtures]
+    image: "uvse-api-fixture-tools:${UVSE_LOCAL_PROD_API_TAG:-local}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: finance-fixture-tools
+    command: ["/opt/venv/bin/python", "/app/seed_database.py", "--finance-sandbox-state", "/seed-state"]
+    environment:
+      <<: *sandbox-fixture-environment
+      REDIS_URL: redis://redis:6379/0
+      UVSE_FINANCE_SANDBOX_SEED: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${UVSE_FINANCE_SANDBOX_STATE_DIR:-.finance-sandbox-state}
+        target: /seed-state
+        bind:
+          create_host_path: false
+    networks:
+      - localprod
+    restart: "no"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+
+networks:
+  daraja_egress:
+    driver: bridge

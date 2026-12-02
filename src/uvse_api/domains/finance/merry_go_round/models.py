@@ -18,11 +18,12 @@ from uvse_api.infrastructure.database.base import Base
 
 
 class MerryGoRoundRecipient(Base):
-    """A participant's approved, immutable position in a Group rotation."""
+    """A participant's approved, immutable position in one Group rotation."""
 
     __tablename__ = "uvse_finance_merry_go_round_recipient"
     __table_args__ = (
         CheckConstraint("position > 0", name="position"),
+        CheckConstraint("rotation_number > 0", name="rotation_number"),
         ForeignKeyConstraint(
             ["membership_id", "identity_id"],
             ["uvse_membership.id", "uvse_membership.user_id"],
@@ -32,14 +33,22 @@ class MerryGoRoundRecipient(Base):
             ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
         ),
         ForeignKeyConstraint(["approved_by"], ["uvse_identity.id"], ondelete="RESTRICT"),
-        UniqueConstraint("program_id", "position", name="uq_mgr_program_position"),
-        UniqueConstraint("program_id", "membership_id", name="uq_mgr_program_membership"),
+        UniqueConstraint(
+            "program_id", "rotation_number", "position", name="uq_mgr_program_rotation_position"
+        ),
+        UniqueConstraint(
+            "program_id",
+            "rotation_number",
+            "membership_id",
+            name="uq_mgr_program_rotation_membership",
+        ),
         UniqueConstraint("program_id", "id", name="uq_mgr_program_recipient"),
         Index("ix_uvse_merry_go_round_recipient_identity", "identity_id", "program_id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     program_id: Mapped[UUID]
+    rotation_number: Mapped[int] = mapped_column(default=1, server_default="1")
     position: Mapped[int]
     membership_id: Mapped[UUID]
     identity_id: Mapped[UUID]

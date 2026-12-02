@@ -130,7 +130,10 @@ def complete_payout_round(
     roster_size = session.scalar(
         select(func.count())
         .select_from(MerryGoRoundRecipient)
-        .where(MerryGoRoundRecipient.program_id == program.id)
+        .where(
+            MerryGoRoundRecipient.program_id == program.id,
+            MerryGoRoundRecipient.rotation_number == 1,
+        )
     )
     completed_rounds = session.scalar(
         select(func.count())

@@ -578,7 +578,10 @@ def test_worker_monitor_reports_due_cycle_reminder_rows(
         reminder.scheduled_at = now - timedelta(seconds=1)
 
     monkeypatch.setattr(monitoring, "get_engine", lambda: pg_engine)
-    assert monitoring._database_backlog()["cycle_reminders_due"] == 1
+    backlog = monitoring._database_backlog()
+    assert backlog["cycle_reminders_due"] == 1
+    assert backlog["durable_jobs_by_type"] == {}
+    assert backlog["durable_jobs_oldest_due_age_seconds"] == 0
 
 
 @pytest.mark.postgres

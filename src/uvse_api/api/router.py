@@ -8,12 +8,36 @@ from uvse_api.api.journeys.community import router as community_router
 from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
 from uvse_api.api.journeys.finance import router as finance_router
+from uvse_api.api.journeys.finance_activation import router as finance_activation_router
+from uvse_api.api.journeys.finance_cbo_subscription_funding import (
+    router as finance_cbo_subscription_funding_router,
+)
+from uvse_api.api.journeys.finance_cbo_subscription_policies import (
+    router as finance_cbo_subscription_policies_router,
+)
 from uvse_api.api.journeys.finance_contribution_programs import router as finance_programs_router
 from uvse_api.api.journeys.finance_contributions import router as finance_contributions_router
 from uvse_api.api.journeys.finance_deposits import router as finance_deposits_router
+from uvse_api.api.journeys.finance_eligibility import router as finance_eligibility_router
+from uvse_api.api.journeys.finance_fixed_deposits import router as finance_fixed_deposits_router
+from uvse_api.api.journeys.finance_group_penalty_payments import (
+    router as finance_group_penalty_payments_router,
+)
+from uvse_api.api.journeys.finance_grow_program_catalogue import (
+    router as finance_grow_program_catalogue_router,
+)
+from uvse_api.api.journeys.finance_loan_products import router as finance_loan_products_router
 from uvse_api.api.journeys.finance_merry_go_round import router as merry_go_round_router
+from uvse_api.api.journeys.finance_personal_savings import router as finance_personal_savings_router
+from uvse_api.api.journeys.finance_provider_cases import router as finance_provider_cases_router
+from uvse_api.api.journeys.finance_provider_statements import (
+    router as finance_provider_statements_router,
+)
 from uvse_api.api.journeys.finance_requests import router as finance_requests_router
+from uvse_api.api.journeys.finance_restrictions import router as finance_restrictions_router
 from uvse_api.api.journeys.finance_reversals import router as finance_reversals_router
+from uvse_api.api.journeys.finance_share_capital import router as finance_share_capital_router
+from uvse_api.api.journeys.finance_wallet_limits import router as finance_wallet_limits_router
 from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
@@ -36,9 +60,23 @@ api_router.include_router(kyc_router)
 api_router.include_router(completion_router)
 api_router.include_router(factor_recovery_router)
 api_router.include_router(finance_router)
+api_router.include_router(finance_wallet_limits_router)
+api_router.include_router(finance_activation_router)
+api_router.include_router(finance_cbo_subscription_policies_router)
+api_router.include_router(finance_cbo_subscription_funding_router)
 api_router.include_router(finance_requests_router)
+api_router.include_router(finance_provider_statements_router)
+api_router.include_router(finance_provider_cases_router)
+api_router.include_router(finance_personal_savings_router)
+api_router.include_router(finance_fixed_deposits_router)
+api_router.include_router(finance_group_penalty_payments_router)
+api_router.include_router(finance_restrictions_router)
 api_router.include_router(finance_reversals_router)
+api_router.include_router(finance_share_capital_router)
 api_router.include_router(finance_deposits_router)
+api_router.include_router(finance_eligibility_router)
+api_router.include_router(finance_grow_program_catalogue_router)
+api_router.include_router(finance_loan_products_router)
 api_router.include_router(finance_contributions_router)
 api_router.include_router(finance_programs_router)
 api_router.include_router(merry_go_round_router)
