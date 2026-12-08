@@ -1,0 +1,40 @@
+name: Solo governance metadata
+
+on:
+  pull_request:
+    branches: [develop, staging, main]
+    types: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: solo-governance-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  route-metadata:
+    name: Route metadata only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check event metadata without checkout or credentials
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          head, base = pr["head"]["ref"], pr["base"]["ref"]
+          same = pr["head"].get("repo") is not None and pr["head"]["repo"]["full_name"].lower() == pr["base"]["repo"]["full_name"].lower()
+          labels = {x["name"] for x in pr.get("labels", [])}
+          prefixes = ("feature/", "feat/", "fix/", "chore/", "docs/", "refactor/", "test/", "ci/", "build/", "perf/", "hotfix/", "integration/", "reconcile/", "copilot/", "codex/", "audit/", "dependabot/")
+          normal = (head, base) in {("develop", "staging"), ("staging", "main")}
+          working = base == "develop" and any(head.startswith(p) and len(head) > len(p) for p in prefixes)
+          backmerge = (head, base) in {("main", "develop"), ("staging", "develop")} and "lifecycle:backmerge" in labels
+          valid = same and (normal or working or backmerge)
+          print(json.dumps({"route_metadata": "passed" if valid else "failed", "head": head, "base": base, "head_sha": pr["head"]["sha"], "base_sha": pr["base"]["sha"], "product_tests": "not_run_by_this_job", "server_branch_protection": False}))
+          if not valid:
+              print("Use a same-repository working branch -> develop -> staging -> main route; owner-reviewed main/staging -> develop backmerges need lifecycle:backmerge.")
+              sys.exit(1)
+          PY
