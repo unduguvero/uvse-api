@@ -2,7 +2,7 @@ name: API Foundation CI
 
 on:
   push:
-    branches: [develop, staging, main, "release/**", "rc/**", "hotfix/**"]
+    branches: [develop, staging, main]
   pull_request:
     branches: [develop, staging, main]
   workflow_dispatch:
