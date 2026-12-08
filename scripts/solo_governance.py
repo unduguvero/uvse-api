@@ -72,7 +72,8 @@ def route(head, base, same_repository, labels=()):
     if not same_repository:
         return (
             False,
-            "This solo kit requires a same-repository PR; fork routes need a separately reviewed policy.",
+            "This solo kit requires a same-repository PR; "
+            "fork routes need a separately reviewed policy.",
         )
     if (head, base) in {("develop", "staging"), ("staging", "main")}:
         return True, "normal lifecycle promotion"
@@ -133,12 +134,14 @@ def clean_state(cwd=None):
     flagged = git("ls-files", "-v", "-z", cwd=cwd).split("\0")
     if any(item and (item[0].islower() or item[0] == "S") for item in flagged):
         raise GovernanceError(
-            "Assume-unchanged/skip-worktree index flags can hide source changes. Preserve the work and verify in a normal full checkout with those flags resolved."
+            "Assume-unchanged/skip-worktree index flags can hide source changes. "
+            "Preserve the work and verify in a normal full checkout with those flags resolved."
         )
     staged = git("ls-files", "--stage", "-z", cwd=cwd).split("\0")
     if any(item.startswith("160000 ") for item in staged):
         raise GovernanceError(
-            "Submodule source verification is not implemented by this kit. Declare and verify submodules through a reviewed extension before issuing a receipt."
+            "Submodule source verification is not implemented by this kit. "
+            "Declare and verify submodules through a reviewed extension before issuing a receipt."
         )
     dirty = git(
         "-c",
@@ -151,7 +154,8 @@ def clean_state(cwd=None):
     )
     if dirty:
         raise GovernanceError(
-            "Current worktree/index has tracked or untracked changes. Preserve them; verify in a clean isolated worktree."
+            "Current worktree/index has tracked or untracked changes. "
+            "Preserve them; verify in a clean isolated worktree."
         )
 
 
@@ -195,7 +199,10 @@ def verify_local(cwd=None):
         "commands": commands,
         "started_at": started.isoformat(),
         "completed_at": now().isoformat(),
-        "claim_scope": "Owner-controlled local command result; not signed independent proof or production acceptance.",
+        "claim_scope": (
+            "Owner-controlled local command result; not signed independent proof "
+            "or production acceptance."
+        ),
     }
     receipt.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -220,7 +227,8 @@ def validate_receipt(sha, cwd=None, current_time=None):
         record = json.loads(receipt_path(sha, cwd).read_text())
     except (OSError, ValueError) as e:
         raise GovernanceError(
-            f"No readable successful local receipt for pushed SHA {sha}. Run verify at that exact commit."
+            f"No readable successful local receipt for pushed SHA {sha}. "
+            "Run verify at that exact commit."
         ) from e
     expected = {
         "schema_version": 1,
@@ -275,7 +283,10 @@ def pre_push(lines, cwd=None):
             updates.append(
                 {
                     "ref": remote_ref,
-                    "result": "explicit feature deletion; preserve-work review remains the owner's responsibility",
+                    "result": (
+                        "explicit feature deletion; preserve-work review remains "
+                        "the owner's responsibility"
+                    ),
                 }
             )
             continue
@@ -288,7 +299,8 @@ def pre_push(lines, cwd=None):
             )
             if ancestor.returncode != 0:
                 raise GovernanceError(
-                    "Non-fast-forward or unverifiable feature update rejected. Fetch/inspect; preserve shared history."
+                    "Non-fast-forward or unverifiable feature update rejected. "
+                    "Fetch/inspect; preserve shared history."
                 )
         validate_receipt(local_sha, cwd)
         updates.append(
@@ -359,7 +371,8 @@ def required_specs(policy, base):
             raise GovernanceError("Use an exact .github/workflows/*.yml or *.yaml path.")
         if spec["event"] not in {"pull_request", "push"} or spec["ref"] not in {"head", "merge"}:
             raise GovernanceError(
-                "This kit supports explicit push/pull_request check evidence on head/merge refs only."
+                "This kit supports explicit push/pull_request check evidence "
+                "on head/merge refs only."
             )
         identity = tuple(spec[k] for k in keys)
         if identity in seen:
@@ -381,7 +394,10 @@ def check_latest_product_evidence(api, repo, pr, specs):
         run_key = (spec["workflow_path"], spec["event"], run_head)
         if run_key not in runs_cache:
             filename = quote(spec["workflow_path"].split("/")[-1], safe="")
-            endpoint = f"repos/{repo}/actions/workflows/{filename}/runs?head_sha={run_head}&event={spec['event']}"
+            endpoint = (
+                f"repos/{repo}/actions/workflows/{filename}/runs?"
+                f"head_sha={run_head}&event={spec['event']}"
+            )
             runs_cache[run_key] = api.pages(endpoint, "workflow_runs")
         candidates = [
             r
@@ -418,7 +434,9 @@ def check_latest_product_evidence(api, repo, pr, specs):
                 {
                     **evidence,
                     "status": "PENDING" if latest.get("status") != "completed" else "FAILED",
-                    "reason": f"Latest matching run: {latest.get('status')}/{latest.get('conclusion')}.",
+                    "reason": (
+                        f"Latest matching run: {latest.get('status')}/{latest.get('conclusion')}."
+                    ),
                 }
             )
             continue
@@ -450,7 +468,10 @@ def check_latest_product_evidence(api, repo, pr, specs):
                 {
                     **evidence,
                     "status": "MISSING",
-                    "reason": "Required job absent from the current attempt; no implicit borrowing of earlier attempts.",
+                    "reason": (
+                        "Required job absent from the current attempt; no implicit "
+                        "borrowing of earlier attempts."
+                    ),
                 }
             )
             continue
@@ -487,7 +508,9 @@ def check_latest_product_evidence(api, repo, pr, specs):
                 {
                     **evidence,
                     "status": "MISSING",
-                    "reason": "Required named check absent on the declared SHA and latest workflow run.",
+                    "reason": (
+                        "Required named check absent on the declared SHA and latest workflow run."
+                    ),
                 }
             )
             continue
@@ -526,7 +549,8 @@ def owner_preflight(api, repo, number, owner_reviewed=None):
     policy_file = api.get(f"repos/{repo}/contents/{POLICY_PATH}?ref={base}")
     if policy_file.get("type") != "file" or policy_file.get("encoding") != "base64":
         raise GovernanceError(
-            "No readable policy file on the exact base commit; bootstrap remains an explicit owner review."
+            "No readable policy file on the exact base commit; "
+            "bootstrap remains an explicit owner review."
         )
     try:
         policy_bytes = base64.b64decode(policy_file["content"], validate=False)
@@ -538,7 +562,9 @@ def owner_preflight(api, repo, number, owner_reviewed=None):
         comparison = api.get(f"repos/{repo}/compare/{base}...{head}")
         if comparison.get("status") not in {"ahead", "identical"}:
             raise GovernanceError(
-                "Head-only checks do not cover the current base. Integrate base through the approved route or require checks on the current PR merge SHA."
+                "Head-only checks do not cover the current base. "
+                "Integrate base through the approved route or require checks "
+                "on the current PR merge SHA."
             )
     checks = check_latest_product_evidence(api, repo, pr, specs)
     again = api.get(f"repos/{repo}/pulls/{number}")
@@ -594,7 +620,11 @@ def owner_preflight(api, repo, number, owner_reviewed=None):
         "server_enforcement": False,
         "external_reviewer_required_by_this_kit": False,
         "production_acceptance": "not_granted",
-        "race_limit": "Read-only snapshot, not an atomic merge transaction. The printed CLI pins head only; recheck base and verify the resulting merge. No --admin or deletion is used.",
+        "race_limit": (
+            "Read-only snapshot, not an atomic merge transaction. The printed CLI "
+            "pins head only; recheck base and verify the resulting merge. "
+            "No --admin or deletion is used."
+        ),
     }
     if status == "READY_FOR_OWNER_MERGE":
         report["suggested_command_not_executed"] = shlex.join(
@@ -618,7 +648,10 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser(
         "verify",
-        help="Run declared real checks on a clean committed source; write local receipt only on success.",
+        help=(
+            "Run declared real checks on a clean committed source; "
+            "write local receipt only on success."
+        ),
     )
     push = sub.add_parser(
         "pre-push", help="Git hook entry point; reads all ref updates from stdin."

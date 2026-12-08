@@ -14,7 +14,8 @@ set -eu
 root=$(git rev-parse --show-toplevel)
 tool=\"$root/scripts/solo_governance.py\"
 if [ ! -f \"$tool\" ]; then
-  echo 'Solo governance tool is absent in this worktree; preserve the checkout and reconcile the kit before pushing.' >&2
+  echo 'Solo governance tool is absent in this worktree; preserve the checkout and' \
+    'reconcile the kit before pushing.' >&2
   exit 1
 fi
 exec python3 \"$tool\" pre-push \"$@\"
@@ -42,8 +43,8 @@ def main():
         existing = git("config", "--show-origin", "--get", "core.hooksPath", check=False)
         if existing.returncode == 0:
             raise RuntimeError(
-                "Existing core.hooksPath is preserved. Review and manually compose with that hook manager:\n"
-                + existing.stdout.strip()
+                "Existing core.hooksPath is preserved. "
+                "Review and manually compose with that hook manager:\n" + existing.stdout.strip()
             )
         if existing.returncode != 1:
             raise RuntimeError("Unable to determine existing hooksPath; no changes made.")
@@ -67,7 +68,8 @@ def main():
                 )
             target.unlink()
             print(
-                "Removed only this kit's exact managed dispatcher. Other hooks/configuration unchanged."
+                "Removed only this kit's exact managed dispatcher. "
+                "Other hooks/configuration unchanged."
             )
             return 0
         if target.exists():
@@ -75,7 +77,9 @@ def main():
                 if not os.access(target, os.X_OK):
                     if not args.install:
                         raise RuntimeError(
-                            "The exact managed dispatcher exists but is not executable, so Git ignores it. Use --install to repair only its owner-execute mode."
+                            "The exact managed dispatcher exists but is not executable, "
+                            "so Git ignores it. Use --install to repair only its "
+                            "owner-execute mode."
                         )
                     target.chmod(stat.S_IMODE(target.stat().st_mode) | stat.S_IXUSR)
                     if not os.access(target, os.X_OK):
@@ -83,18 +87,21 @@ def main():
                             "Managed hook mode could not be made executable for this user."
                         )
                     print(
-                        "Repaired owner-execute permission on the exact managed dispatcher; content and other hooks unchanged."
+                        "Repaired owner-execute permission on the exact managed dispatcher; "
+                        "content and other hooks unchanged."
                     )
                     return 0
                 print("Exact v5 dispatcher already installed; no changes.")
                 return 0
             raise RuntimeError(
-                "Existing pre-push hook preserved. Review/compose it manually; no automatic overwrite or rename."
+                "Existing pre-push hook preserved. Review/compose it manually; "
+                "no automatic overwrite or rename."
             )
         print(f"Plan: create {target}")
         print("This common Git hooks directory affects every linked worktree of this repository.")
         print(
-            "Other hooks and core.hooksPath remain unchanged; no prepare-commit-msg hook is installed."
+            "Other hooks and core.hooksPath remain unchanged; "
+            "no prepare-commit-msg hook is installed."
         )
         if not args.install:
             print("Dry run only. Configure/commit the kit and policy; use --install to opt in.")
@@ -125,7 +132,8 @@ def main():
         with os.fdopen(descriptor, "wb") as f:
             f.write(content)
         print(
-            "Installed local advisory pre-push guard. It does not create server-side branch protection."
+            "Installed local advisory pre-push guard. "
+            "It does not create server-side branch protection."
         )
         return 0
     except (OSError, RuntimeError) as e:
