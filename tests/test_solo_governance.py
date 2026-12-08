@@ -20,6 +20,8 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 KIT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("solo", KIT / "scripts/solo_governance.py")
+if spec is None or spec.loader is None:
+    raise RuntimeError("Unable to load the local governance module fixture.")
 solo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(solo)
 H, B, M, Z = "a" * 40, "b" * 40, "c" * 40, "0" * 40
@@ -118,7 +120,7 @@ class FakeAPI:
 
 
 class PreflightTests(unittest.TestCase):
-    def result(self, api=None, reviewed=H):
+    def result(self, api=None, reviewed: str | None = H):
         return solo.owner_preflight(api or FakeAPI(), "owner/repo", 7, reviewed)
 
     def test_complete_evidence_requires_explicit_owner_head_ack(self):
