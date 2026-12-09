@@ -287,7 +287,8 @@ jobs:
       - full-regression
       - release-regression
     steps:
-      - name: Require every selected check to finish successfully
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require classifier-selected checks to finish successfully
         env:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           SCOPE_MODE: ${{ needs.classify.outputs.mode }}
@@ -300,25 +301,4 @@ jobs:
           FULL_RESULT: ${{ needs.full-regression.result }}
           RELEASE_EXPECTED: ${{ needs.classify.outputs.run_release_candidate }}
           RELEASE_RESULT: ${{ needs.release-regression.result }}
-        run: |
-          failed=0
-          [[ "$CLASSIFY_RESULT" == "success" ]] || { echo "Scope classification result: $CLASSIFY_RESULT"; failed=1; }
-          case "$SCOPE_MODE" in
-            fast|affected|integration|full-regression|release-candidate) ;;
-            *) echo "Invalid or missing verification mode: $SCOPE_MODE"; failed=1 ;;
-          esac
-          [[ "$FAST_RESULT" == "success" ]] || { echo "Fast checks result: $FAST_RESULT"; failed=1; }
-          for expected in "$AFFECTED_EXPECTED" "$COMPATIBILITY_EXPECTED" "$FULL_EXPECTED" "$RELEASE_EXPECTED"; do
-            if [[ "$expected" != "true" && "$expected" != "false" ]]; then
-              echo "Missing or invalid required-check selection: $expected"
-              failed=1
-            fi
-          done
-          for check in "affected:$AFFECTED_EXPECTED:$AFFECTED_RESULT" "PostgreSQL compatibility:$COMPATIBILITY_EXPECTED:$COMPATIBILITY_RESULT" "full regression:$FULL_EXPECTED:$FULL_RESULT" "release regression:$RELEASE_EXPECTED:$RELEASE_RESULT"; do
-            IFS=: read -r label expected result <<< "$check"
-            if [[ "$expected" == "true" && "$result" != "success" ]]; then
-              echo "$label was required but finished as $result"
-              failed=1
-            fi
-          done
-          exit "$failed"
+        run: python scripts/ci_test_selection.py verify

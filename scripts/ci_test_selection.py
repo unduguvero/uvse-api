@@ -36,6 +36,12 @@ _MODE_RANK: dict[VerificationMode, int] = {
     "full-regression": 3,
     "release-candidate": 4,
 }
+_CI_CHECKS = {
+    "affected": ("AFFECTED_EXPECTED", "AFFECTED_RESULT"),
+    "compatibility": ("COMPATIBILITY_EXPECTED", "COMPATIBILITY_RESULT"),
+    "full regression": ("FULL_EXPECTED", "FULL_RESULT"),
+    "release regression": ("RELEASE_EXPECTED", "RELEASE_RESULT"),
+}
 _HEALTH_PATHS = {"src/uvse_api/api/health.py", "tests/test_health.py"}
 _HEALTH_TEST = "tests/test_health.py"
 _COMPATIBILITY_PREFIXES = (
@@ -68,6 +74,51 @@ class Selection:
     test_paths: list[str]
     run_compatibility: bool
     reason: str
+
+
+def validate_ci_results(
+    classify_result: str,
+    scope_mode: str,
+    fast_result: str,
+    expected: dict[str, str],
+    results: dict[str, str],
+) -> list[str]:
+    """Validate the classifier-selected jobs and reject unexpected executed failures."""
+    failures: list[str] = []
+    if classify_result != "success":
+        failures.append(f"Scope classification result: {classify_result}")
+    if scope_mode not in MODES:
+        failures.append(f"Invalid or missing verification mode: {scope_mode}")
+    if fast_result != "success":
+        failures.append(f"Fast checks result: {fast_result}")
+
+    for label, (expected_key, result_key) in _CI_CHECKS.items():
+        selected = expected.get(expected_key)
+        result = results.get(result_key)
+        if selected not in {"true", "false"}:
+            failures.append(f"Missing or invalid required-check selection: {selected}")
+        elif selected == "true" and result != "success":
+            failures.append(f"{label} was required but finished as {result}")
+        elif selected == "false" and result not in {"success", "skipped"}:
+            failures.append(f"Unselected {label} finished unexpectedly as {result}")
+    return failures
+
+
+def _verify_command() -> int:
+    expected = {key: os.environ.get(key, "") for key, _ in _CI_CHECKS.values()}
+    results = {key: os.environ.get(key, "") for _, key in _CI_CHECKS.values()}
+    failures = validate_ci_results(
+        os.environ.get("CLASSIFY_RESULT", ""),
+        os.environ.get("SCOPE_MODE", ""),
+        os.environ.get("FAST_RESULT", ""),
+        expected,
+        results,
+    )
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        return 1
+    print("Classifier-selected verification jobs completed successfully.")
+    return 0
 
 
 def _normalize_paths(paths: Sequence[str]) -> list[str]:
@@ -462,6 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     local.add_argument("--base")
     local.add_argument("--head")
     local.add_argument("--workers", type=int)
+    subparsers.add_parser("verify", help="validate classifier-selected GitHub Actions jobs")
     return parser
 
 
@@ -475,6 +527,8 @@ def main() -> int:
             return _run_mode(mode, arguments.workers, arguments.dist)
         if arguments.command == "local":
             return _run_command(arguments)
+        if arguments.command == "verify":
+            return _verify_command()
         raise ValueError(f"unsupported command: {arguments.command}")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"CI selection error: {error}", file=sys.stderr)
