@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "local_verification": {
+    "max_age_hours": 24,
+    "commands": [
+      [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_solo_governance.py"
+      ],
+      [
+        "uv",
+        "lock",
+        "--check"
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "ruff",
+        "check",
+        "."
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "ruff",
+        "format",
+        "--check",
+        "."
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "mypy",
+        "src"
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "pyright"
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "python",
+        "scripts/check_architecture.py"
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "python",
+        "scripts/check_local_prod_compose.py"
+      ],
+      [
+        "uv",
+        "run",
+        "--frozen",
+        "python",
+        "scripts/ci_test_selection.py",
+        "local",
+        "test-unit"
+      ]
+    ]
+  },
+  "required_checks": {
+    "develop": [
+      {
+        "name": "fast policy, static and unit checks",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 16 compatibility",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 17 full regression",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "verify",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      }
+    ],
+    "staging": [
+      {
+        "name": "fast policy, static and unit checks",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 16 compatibility",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 17 full regression",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "verify",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      }
+    ],
+    "main": [
+      {
+        "name": "fast policy, static and unit checks",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 16 compatibility",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "PostgreSQL 17 full regression",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      },
+      {
+        "name": "verify",
+        "workflow_path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "ref": "merge"
+      }
+    ]
+  }
+}
