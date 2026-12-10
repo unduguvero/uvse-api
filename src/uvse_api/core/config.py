@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,7 +11,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     environment: Literal["local", "test", "staging", "production"] = "local"
-    database_url: str | None = None
+    database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("DATABASE_URL", "UVSE_RUNTIME_DATABASE_URL"),
+    )
     redis_url: str = "redis://127.0.0.1:6379/0"
     finance_calendar_timezone: str | None = None
     proof_encryption_key: SecretStr | None = None
