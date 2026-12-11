@@ -49,6 +49,23 @@ def test_obsolete_settings_are_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert obsolete.keys().isdisjoint(settings.model_dump())
 
 
+def test_hcode_runtime_database_url_is_accepted_without_dropping_default_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)  # No .env file.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("UVSE_RUNTIME_DATABASE_URL", "postgresql+psycopg://db.example/app")
+    assert Settings().database_url == "postgresql+psycopg://db.example/app"
+
+    monkeypatch.delenv("UVSE_RUNTIME_DATABASE_URL")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://default.example/app")
+    assert Settings().database_url == "postgresql+psycopg://default.example/app"
+
+    assert Settings(database_url="postgresql+psycopg://constructor.example/app").database_url == (
+        "postgresql+psycopg://constructor.example/app"
+    )
+
+
 def test_app_serves_foundation_without_historical_imports(tmp_path: Path) -> None:
     script = dedent(
         """
