@@ -368,6 +368,7 @@ def test_restricted_member_can_settle_an_existing_penalty_only_in_the_sandbox(
     from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
     from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
     from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.sessions.models import IdentitySession
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
     monkeypatch.setattr(finance_requests, "get_settings", lambda: application.get_settings())
@@ -475,6 +476,37 @@ def test_restricted_member_can_settle_an_existing_penalty_only_in_the_sandbox(
     assert paid.status_code == 201, paid.text
     assert paid.json()["amount_minor"] == "10000"
     assert setup.client.post(own_payment, headers=headers, json=body).json() == paid.json()
+    with Session(pg_engine) as session, session.begin():
+        parent = None
+        for kind in ("foundation", "branch", "cbo"):
+            organization = Organization(
+                kind=kind,
+                name=f"Other penalty {kind}",
+                parent_id=parent.id if parent is not None else None,
+                parent_kind=parent.kind if parent is not None else None,
+            )
+            session.add(organization)
+            session.flush()
+            parent = organization
+        assert parent is not None
+        other_membership = Membership(
+            user_id=member_id,
+            cbo_id=parent.id,
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+            state="active",
+        )
+        session.add(other_membership)
+        session.flush()
+        client_session = session.scalars(
+            select(IdentitySession).where(
+                IdentitySession.user_id == member_id, IdentitySession.audience == "client"
+            )
+        ).one()
+        client_session.membership_id = other_membership.id
+
+    denied_replay = setup.client.post(own_payment, headers=headers, json=body)
+    assert denied_replay.status_code == 403, denied_replay.text
+    assert denied_replay.json()["error"]["code"] == "finance_group_penalty_scope_denied"
     with Session(pg_engine) as session:
         balance = session.get(FinanceWalletBalance, wallet_id)
         assert balance is not None and balance.posted_minor == 15_000

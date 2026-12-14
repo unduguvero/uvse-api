@@ -14,6 +14,7 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_group_penalties import group_penalty_cycle_has_opened
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
+from uvse_api.api.journeys.finance_restrictions import revalidate_member_movement_scope
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
@@ -363,7 +364,18 @@ def pay_member_group_penalty(
                 if code in known:
                     raise JourneyError(code, 409) from None
                 raise JourneyError("finance_group_penalty_payment_unavailable", 503) from None
-            return GroupPenaltyView.model_validate(result.body)
+            receipt = GroupPenaltyView.model_validate(result.body)
+            selected = revalidate_member_movement_scope(workflow, actor, membership)
+            receipt_scope = workflow.organizations.scope(receipt.group_id, lock=True)
+            if (
+                receipt.assessment_id != assessment_id
+                or receipt.member_id != actor.user_id
+                or receipt_scope is None
+                or receipt_scope.kind is not OrganizationKind.GROUP
+                or receipt_scope.foundation_id != selected.scope.foundation_id
+            ):
+                raise JourneyError("finance_group_penalty_scope_denied", 403)
+            return receipt
 
         return command(request, session, charge)
 

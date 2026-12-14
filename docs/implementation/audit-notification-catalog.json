@@ -795,7 +795,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
           "function": "pay_group_penalty",
-          "line": 171,
+          "line": 172,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_contribution_cycle_participation'",
