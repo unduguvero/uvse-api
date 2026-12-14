@@ -34,6 +34,10 @@ from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyPayment,
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.investments.models import (
+    FinanceInvestmentOpportunity,
+    FinanceInvestmentVersion,
+)
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
     FinanceJournalBatch,
@@ -214,6 +218,8 @@ __all__ = [
     "FinanceWalletBalance",
     "FinanceWithdrawalDestination",
     "FinanceHold",
+    "FinanceInvestmentOpportunity",
+    "FinanceInvestmentVersion",
     "FinanceReconciliationFinding",
     "FinanceProviderStatementBatch",
     "FinanceProviderStatementCase",
