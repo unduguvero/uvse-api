@@ -1,4 +1,4 @@
-"""Explicit module registry. Only implemented and verified modules register routes."""
+"""Domain implementation status and registration for complete modules."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -17,8 +17,8 @@ class DomainModule:
 DOMAINS: tuple[DomainModule, ...] = (
     DomainModule("iam", "Identity and access management", status="partial"),
     DomainModule("compliance", "Legal consent and optional KYC", status="partial"),
-    DomainModule("organizations", "Organizations and membership"),
-    DomainModule("finance", "Finance and ledger"),
+    DomainModule("organizations", "Organizations and membership", status="partial"),
+    DomainModule("finance", "Finance and ledger", status="partial"),
     DomainModule("notifications", "Notifications and delivery", status="partial"),
     DomainModule("communications", "Announcements, meetings and messages"),
     DomainModule("support", "Support and case management"),

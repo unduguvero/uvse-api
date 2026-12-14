@@ -76,7 +76,7 @@ def test_readiness_requires_both_database_and_redis(caplog: pytest.LogCaptureFix
         assert client.get("/health/live").status_code == 200
 
 
-def test_domain_catalog_distinguishes_partial_signup_from_deferred_domains() -> None:
+def test_domain_catalog_distinguishes_partial_implementation_from_planned_domains() -> None:
     response = client.get("/api/v1/platform/domains")
     assert response.status_code == 200
     modules = response.json()["domains"]
@@ -85,9 +85,15 @@ def test_domain_catalog_distinguishes_partial_signup_from_deferred_domains() -> 
     assert {slug for slug, status in statuses.items() if status == "partial"} == {
         "iam",
         "compliance",
+        "organizations",
+        "finance",
         "notifications",
     }
-    assert statuses["finance"] == "planned"
+    assert {slug for slug, status in statuses.items() if status == "planned"} == {
+        "communications",
+        "support",
+        "analytics",
+    }
     assert "active" not in statuses.values()
 
 
