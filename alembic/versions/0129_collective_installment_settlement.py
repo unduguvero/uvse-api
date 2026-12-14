@@ -13,6 +13,7 @@ depends_on: str | tuple[str, ...] | None = None
 
 _TABLE = "uvse_finance_collective_installment_settlement"
 _BATCH = "uvse_finance_journal_batch"
+_ENTRY = "uvse_finance_journal_entry"
 _REFUND = "uvse_finance_contribution_refund"
 _SOURCE = "finance.collective_installment.posted"
 
@@ -130,6 +131,9 @@ def upgrade() -> None:
             )
             ORDER BY identity.id FOR SHARE NOWAIT;
             PERFORM id FROM uvse_admin_assignment WHERE id = approval.reviewer_assignment_id FOR SHARE NOWAIT;
+            PERFORM id FROM uvse_finance_account
+            WHERE id IN (source_ref, receipt.beneficiary_ledger_account_id)
+            ORDER BY id FOR SHARE NOWAIT;
             PERFORM id FROM uvse_finance_wallet WHERE id = receipt.beneficiary_wallet_id FOR SHARE NOWAIT;
             clock_now := clock_timestamp();
             IF NOT uvse_collective_installment_plan_current(plan.id, clock_now)
@@ -169,6 +173,7 @@ def upgrade() -> None:
                       AND wallet.organization_id IS NULL AND account.id = receipt.beneficiary_ledger_account_id
                       AND account.id <> source_ref AND account.state = 'active' AND account.currency = 'KES'
                       AND account.account_type = 'liability' AND account.normal_side = 'credit'
+                      AND account.code = concat_ws(chr(58), 'wallet', 'identity', plan.beneficiary_identity_id::text, 'personal')
                 ) THEN
                 RAISE EXCEPTION 'Collective installment requires current approval and exact beneficiary'
                     USING ERRCODE = '23514';
@@ -224,6 +229,21 @@ def upgrade() -> None:
         END;
         $$;
 
+        CREATE FUNCTION uvse_is_collective_installment_batch(batch_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM {_BATCH} batch WHERE batch.id = batch_ref AND batch.source_type = '{_SOURCE}'
+            )
+        $$;
+
+        CREATE FUNCTION uvse_collective_installment_entry_guard()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM uvse_require_collective_installment_journal(NEW.journal_batch_id);
+            RETURN NEW;
+        END;
+        $$;
+
         CREATE FUNCTION uvse_collective_installment_refund_fence()
         RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
@@ -266,6 +286,21 @@ def upgrade() -> None:
         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_type = '{_SOURCE}') "
         "EXECUTE FUNCTION uvse_collective_installment_batch_guard()"
     )
+    # Keep the previously installed 0123 function for payment/refund journals.
+    # Every typed line gets the 0129 proof, even when added to an earlier batch.
+    op.execute(f"DROP TRIGGER collective_custody_journal ON {_ENTRY}")
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER collective_custody_journal AFTER INSERT ON {_ENTRY} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "WHEN (NOT uvse_is_collective_installment_batch(NEW.journal_batch_id)) "
+        "EXECUTE FUNCTION uvse_collective_custody_journal_guard()"
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER collective_installment_entry_proof AFTER INSERT ON {_ENTRY} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "WHEN (uvse_is_collective_installment_batch(NEW.journal_batch_id)) "
+        "EXECUTE FUNCTION uvse_collective_installment_entry_guard()"
+    )
     op.execute(
         "CREATE TRIGGER collective_installment_refund_fence "
         f"BEFORE INSERT OR UPDATE OF payment_allocation_id ON {_REFUND} "
@@ -279,8 +314,17 @@ def downgrade() -> None:
         raise RuntimeError("Collective installment settlement history must be retained")
     op.execute(f"DROP TRIGGER collective_installment_refund_fence ON {_REFUND}")
     op.execute(f"DROP TRIGGER collective_installment_batch_proof ON {_BATCH}")
+    op.execute(f"DROP TRIGGER collective_installment_entry_proof ON {_ENTRY}")
+    op.execute(f"DROP TRIGGER collective_custody_journal ON {_ENTRY}")
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER collective_custody_journal AFTER INSERT ON {_ENTRY} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_collective_custody_journal_guard()"
+    )
     op.drop_table(_TABLE)
     op.execute("DROP FUNCTION uvse_collective_installment_refund_fence()")
     op.execute("DROP FUNCTION uvse_collective_installment_batch_guard()")
+    op.execute("DROP FUNCTION uvse_collective_installment_entry_guard()")
+    op.execute("DROP FUNCTION uvse_is_collective_installment_batch(uuid)")
     op.execute("DROP FUNCTION uvse_collective_installment_settlement_guard()")
     op.execute("DROP FUNCTION uvse_require_collective_installment_journal(uuid)")

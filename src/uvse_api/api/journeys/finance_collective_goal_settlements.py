@@ -36,6 +36,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionRefund,
 )
 from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
+from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience
@@ -136,6 +137,54 @@ def _custody(
     return escrow
 
 
+def _beneficiary_wallet(
+    session: Session, beneficiary_id: UUID | None, custody_ledger_id: UUID
+) -> FinanceWallet:
+    unavailable = "finance_collective_installment_beneficiary_wallet_required"
+    if beneficiary_id is None:
+        raise JourneyError(unavailable, 409)
+    hint = session.execute(
+        select(FinanceWallet.id, FinanceWallet.ledger_account_id).where(
+            FinanceWallet.identity_id == beneficiary_id
+        )
+    ).one_or_none()
+    if hint is None or hint.ledger_account_id == custody_ledger_id:
+        raise JourneyError(unavailable, 409)
+
+    # Follow journal posting's chart-before-wallet order. Yield if a competing
+    # wallet operation already holds a row instead of waiting with the goal locked.
+    accounts = {
+        account.id: account
+        for account in session.scalars(
+            select(FinanceAccount)
+            .where(FinanceAccount.id.in_((custody_ledger_id, hint.ledger_account_id)))
+            .order_by(FinanceAccount.id)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+    }
+    destination = accounts.get(hint.ledger_account_id)
+    wallet = session.scalar(
+        select(FinanceWallet)
+        .where(FinanceWallet.id == hint.id)
+        .with_for_update(nowait=True)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        destination is None
+        or destination.code != f"wallet:identity:{beneficiary_id}:personal"
+        or destination.state != "active"
+        or destination.currency != "KES"
+        or destination.account_type != "liability"
+        or destination.normal_side != "credit"
+        or wallet is None
+        or wallet.ledger_account_id != destination.id
+        or not wallet.is_active_personal_for(beneficiary_id)
+    ):
+        raise JourneyError(unavailable, 409)
+    return wallet
+
+
 @router.post(f"{_ADMIN}/{{installment_id}}/settlement", response_model=SettlementReceipt)
 def settle_collective_goal_installment(
     goal_id: UUID,
@@ -190,21 +239,7 @@ def settle_collective_goal_installment(
                     raise JourneyError("finance_collective_installment_budget_exceeded", 409)
                 escrow = _custody(workflow, goal_id, body.cycle_id, amount_minor=row.amount_minor)
                 beneficiary_id = authority.plan.beneficiary_identity_id
-                wallet = (
-                    current.scalar(
-                        select(FinanceWallet).where(FinanceWallet.identity_id == beneficiary_id)
-                    )
-                    if beneficiary_id is not None
-                    else None
-                )
-                if (
-                    beneficiary_id is None
-                    or wallet is None
-                    or not wallet.is_active_personal_for(beneficiary_id)
-                ):
-                    raise JourneyError(
-                        "finance_collective_installment_beneficiary_wallet_required", 409
-                    )
+                wallet = _beneficiary_wallet(current, beneficiary_id, escrow.ledger_account_id)
                 material = ":".join(
                     str(value)
                     for value in (

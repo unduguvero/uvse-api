@@ -30,6 +30,7 @@ from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewe
 from test_signup_http import setup as setup
 
 from alembic import command
+from uvse_api.api.journeys import finance_collective_goal_settlements
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
@@ -44,7 +45,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
-from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -435,18 +436,125 @@ def test_typed_debit_rejected_without_0129_or_exact_settlement(
     assert revision is not None and isinstance(revision.down_revision, str)
     with pg_engine.begin() as connection:
         config.attributes["connection"] = connection
-        command.downgrade(config, revision.down_revision)
+        command.downgrade(config, "0123_collective_goal_custody")
+        original_custody_guard = connection.scalar(
+            text(
+                "SELECT pg_get_functiondef('uvse_collective_custody_journal_guard()'::regprocedure)"
+            )
+        )
+        assert isinstance(original_custody_guard, str)
+        assert COLLECTIVE_INSTALLMENT_JOURNAL not in original_custody_guard
     try:
         with pytest.raises(DBAPIError, match="Unsupported collective custody journal"):
             _forged_installment(pg_engine, funded)
     finally:
         with pg_engine.begin() as connection:
             config.attributes["connection"] = connection
+            command.upgrade(config, revision.down_revision)
+            assert (
+                connection.scalar(
+                    text(
+                        "SELECT to_regprocedure('uvse_require_collective_installment_journal(uuid)')"
+                    )
+                )
+                is None
+            )
             command.upgrade(config, "head")
-    with Session(pg_engine) as session:
+            assert (
+                connection.scalar(
+                    text(
+                        "SELECT pg_get_functiondef('uvse_collective_custody_journal_guard()'::regprocedure)"
+                    )
+                )
+                == original_custody_guard
+            )
+    with pytest.raises(DBAPIError, match="requires an exact approved settlement"):
+        _forged_installment(pg_engine, funded)
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            reconcile_contribution_cycle(
+                session, cycle_id=funded.cycle_id, authority=SqlOrganizationAuthority(session)
+            )
+            == 50_000
+        )
         assert (
             session.get_one(FinanceWalletBalance, funded.beneficiary_wallet_id).posted_minor == 100
         )
+    path, body = _approve(setup, pg_engine, funded)
+    settled = setup.client.post(path, headers=_key(funded.case.reviewer), json=body)
+    assert settled.status_code == 200, settled.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            reconcile_contribution_cycle(
+                session, cycle_id=funded.cycle_id, authority=SqlOrganizationAuthority(session)
+            )
+            == 20_000
+        )
+
+
+@pytest.mark.postgres
+def test_settlement_rejects_an_unrelated_active_kes_beneficiary_liability(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    path, body = _approve(setup, pg_engine, funded)
+    headers = _key(funded.case.reviewer)
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get_one(FinanceWallet, funded.beneficiary_wallet_id)
+        canonical_account = wallet.ledger_account_id
+        unrelated_account = ensure_account(
+            session,
+            code="finance:test:unrelated-installment-liability",
+            name="Unrelated KES liability",
+            account_type="liability",
+            normal_side="credit",
+        )
+        wallet.ledger_account_id = unrelated_account
+    rejected = setup.client.post(path, headers=headers, json=body)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["error"]["code"] == (
+        "finance_collective_installment_beneficiary_wallet_required"
+    )
+
+    # Exercise the independent database proof with an otherwise exact real
+    # approval, journal, and receipt while admitting the bad fixture in the service.
+    def unverified_wallet(
+        session: Session, beneficiary_id: UUID | None, custody_ledger_id: UUID
+    ) -> FinanceWallet:
+        wallet = session.get_one(FinanceWallet, funded.beneficiary_wallet_id)
+        assert (
+            wallet.identity_id == beneficiary_id and wallet.ledger_account_id != custody_ledger_id
+        )
+        return wallet
+
+    with monkeypatch.context() as patch:
+        patch.setattr(finance_collective_goal_settlements, "_beneficiary_wallet", unverified_wallet)
+        blocked = setup.client.post(path, headers=headers, json=body)
+    assert blocked.status_code == 503, blocked.text
+    with Session(pg_engine) as session, session.begin():
+        assert session.scalar(select(CollectiveGoalInstallmentSettlement.installment_id)) is None
+        assert (
+            session.scalar(
+                select(FinanceJournalBatch.id).where(
+                    FinanceJournalBatch.source_type == COLLECTIVE_INSTALLMENT_JOURNAL
+                )
+            )
+            is None
+        )
+        assert (
+            reconcile_contribution_cycle(
+                session, cycle_id=funded.cycle_id, authority=SqlOrganizationAuthority(session)
+            )
+            == 50_000
+        )
+        assert (
+            session.get_one(FinanceWalletBalance, funded.beneficiary_wallet_id).posted_minor == 100
+        )
+        session.get_one(
+            FinanceWallet, funded.beneficiary_wallet_id
+        ).ledger_account_id = canonical_account
+    accepted = setup.client.post(path, headers=headers, json=body)
+    assert accepted.status_code == 200, accepted.text
 
 
 @pytest.mark.postgres
@@ -459,6 +567,24 @@ def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
     path, body = _approve(setup, pg_engine, funded)
     result: Response = setup.client.post(path, headers=_key(funded.case.reviewer), json=body)
     assert result.status_code == 200, result.text
+    with Session(pg_engine) as session, session.begin():
+        receipt = session.scalars(select(CollectiveGoalInstallmentSettlement)).one()
+        with pytest.raises(DBAPIError, match="requires exact immutable journal evidence"):
+            with session.begin_nested():
+                session.add(
+                    FinanceJournalEntry(
+                        journal_batch_id=receipt.journal_batch_id,
+                        line_number=3,
+                        account_id=receipt.beneficiary_ledger_account_id,
+                        direction="credit",
+                        amount_minor=1,
+                        currency="KES",
+                    )
+                )
+                session.flush()
+                session.execute(
+                    text("SET CONSTRAINTS collective_installment_entry_proof IMMEDIATE")
+                )
     with (
         pytest.raises(DBAPIError, match="case-specific settlement"),
         Session(pg_engine) as session,
