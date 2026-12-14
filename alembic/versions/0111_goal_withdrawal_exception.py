@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0111_goal_withdrawal_exception"
-down_revision: str | None = "0109_fixed_maturity_notice"
+down_revision: str | None = "0110_mgr_rotation_terms"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
