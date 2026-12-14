@@ -277,12 +277,17 @@ def prepare_recurring_cycles(
             continue
         next_recipient: MerryGoRoundRecipient | None = None
         if program.program_type == "merry_go_round":
+            latest_rotation = session.scalar(
+                select(func.max(MerryGoRoundRecipient.rotation_number)).where(
+                    MerryGoRoundRecipient.program_id == program.id
+                )
+            )
             roster = list(
                 session.scalars(
                     select(MerryGoRoundRecipient)
                     .where(
                         MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == 1,
+                        MerryGoRoundRecipient.rotation_number == latest_rotation,
                     )
                     .order_by(MerryGoRoundRecipient.position)
                     .with_for_update()
@@ -315,42 +320,24 @@ def prepare_recurring_cycles(
                     resource_id=program.id,
                 )
                 continue
-            scheduled_turn_count = session.scalar(
-                select(func.count())
-                .select_from(MerryGoRoundRound)
-                .where(
-                    MerryGoRoundRound.program_id == program.id,
-                    MerryGoRoundRound.state.in_(
-                        ("scheduled", "collecting", "release_pending", "completed")
-                    ),
-                )
-            )
-            scheduled_turns = int(scheduled_turn_count or 0)
-            rotation_number = scheduled_turns // len(roster) + 1
-            next_position = scheduled_turns % len(roster) + 1
-            rotation_roster = list(
+            scheduled_recipient_ids = set(
                 session.scalars(
-                    select(MerryGoRoundRecipient)
-                    .where(
-                        MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == rotation_number,
+                    select(MerryGoRoundRound.recipient_id).where(
+                        MerryGoRoundRound.program_id == program.id,
+                        MerryGoRoundRound.recipient_id.in_([row.id for row in roster]),
+                        MerryGoRoundRound.state.in_(
+                            ("scheduled", "collecting", "release_pending", "completed")
+                        ),
                     )
-                    .order_by(MerryGoRoundRecipient.position)
-                    .with_for_update()
                 )
             )
-            if not rotation_roster:
-                latest_rotation = session.scalar(
-                    select(func.max(MerryGoRoundRecipient.rotation_number)).where(
-                        MerryGoRoundRecipient.program_id == program.id
-                    )
-                )
-                if (
-                    latest_rotation is None
-                    or rotation_number != latest_rotation + 1
-                    or program.approved_by is None
-                ):
+            next_recipient = next(
+                (row for row in roster if row.id not in scheduled_recipient_ids), None
+            )
+            if next_recipient is None:
+                if latest_rotation is None or program.approved_by is None:
                     raise RuntimeError("merry_go_round_rotation_sequence_unavailable")
+                rotation_number = latest_rotation + 1
                 membership_by_id = {row.membership_id: row for row in roster}
                 input_membership_ids = sorted(membership_by_id, key=str)
                 ordered_membership_ids = generate_merry_go_round_order(input_membership_ids)
@@ -358,7 +345,7 @@ def prepare_recurring_cycles(
                     ordered_membership_ids
                 ) != set(input_membership_ids):
                     raise RuntimeError("merry_go_round_order_generation_failed")
-                session.add_all(
+                rotation_roster = [
                     MerryGoRoundRecipient(
                         program_id=program.id,
                         rotation_number=rotation_number,
@@ -369,7 +356,8 @@ def prepare_recurring_cycles(
                         approved_at=now,
                     )
                     for position, membership_id in enumerate(ordered_membership_ids, start=1)
-                )
+                ]
+                session.add_all(rotation_roster)
                 session.flush()
                 audit = append_audit(
                     session,
@@ -400,22 +388,7 @@ def prepare_recurring_cycles(
                     resource_type="finance_contribution_program",
                     resource_id=program.id,
                 )
-                rotation_roster = list(
-                    session.scalars(
-                        select(MerryGoRoundRecipient)
-                        .where(
-                            MerryGoRoundRecipient.program_id == program.id,
-                            MerryGoRoundRecipient.rotation_number == rotation_number,
-                        )
-                        .order_by(MerryGoRoundRecipient.position)
-                        .with_for_update()
-                    )
-                )
-            if len(rotation_roster) != len(roster) or {
-                row.membership_id for row in rotation_roster
-            } != {row.membership_id for row in roster}:
-                raise RuntimeError("merry_go_round_rotation_sequence_incomplete")
-            next_recipient = rotation_roster[next_position - 1]
+                next_recipient = rotation_roster[0]
         starts_at, due_at = next_cycle_window(
             previous.starts_at,
             previous.due_at,
