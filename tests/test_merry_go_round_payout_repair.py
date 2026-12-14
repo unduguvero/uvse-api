@@ -1,13 +1,14 @@
-"""Regression coverage for the bounded durable MGR payout repair scan."""
+"""Regression coverage for bounded MGR payout repair and overlapping turns."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
-from test_signup_http import Setup
+from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys.finance_merry_go_round_payout_worker import _enqueue_ready_cycles
@@ -20,6 +21,75 @@ from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.jobs.service import claim_jobs, enqueue_job, retry_job
 
 _PAYOUT_JOB_TYPE = "finance.merry_go_round.payout"
+
+
+@pytest.mark.postgres
+def test_superseded_merry_go_round_turn_requires_governed_settlement(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    leader, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="mgr-overlap-leader@example.com",
+    )
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        initiator = session.scalars(
+            select(Identity).where(Identity.email == "admin@example.com")
+        ).one()
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=initiator.id,
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Synthetic overlapping MGR turns",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="active",
+        )
+        session.add(program)
+        session.flush()
+        prior = ContributionCycle(
+            program_id=program.id,
+            program_version=program.version,
+            cycle_number=1,
+            target_minor=100,
+            collected_minor=0,
+            state="active",
+            starts_at=now - timedelta(days=1),
+            due_at=now + timedelta(days=6),
+        )
+        newer = ContributionCycle(
+            program_id=program.id,
+            program_version=program.version,
+            cycle_number=2,
+            target_minor=100,
+            collected_minor=0,
+            state="enrolling",
+            starts_at=now + timedelta(days=6),
+            due_at=now + timedelta(days=13),
+        )
+        session.add_all((prior, newer))
+        session.flush()
+        program_id, prior_id, newer_id = program.id, prior.id, newer.id
+
+    response = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{prior_id}/refunds",
+        headers={**leader, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "merry_go_round_superseded_settlement_required"
+    with Session(pg_engine) as session:
+        program = session.get(ContributionProgram, program_id)
+        prior = session.get(ContributionCycle, prior_id)
+        newer = session.get(ContributionCycle, newer_id)
+        assert program is not None and program.state == "active"
+        assert prior is not None and prior.state == "active"
+        assert newer is not None and newer.state == "enrolling"
 
 
 @pytest.mark.postgres

@@ -10235,6 +10235,7 @@ def test_group_executive_can_propose_a_rotation_scheme(
         refunded_payer_balance = session.get(FinanceWalletBalance, executive_wallet_id)
         refunded_joiner_balance = session.get(FinanceWalletBalance, joiner_wallet_id)
         assert cancelled_round is not None and cancelled_round.state == "cancelled"
+        cancelled_recipient_id = cancelled_round.recipient_id
         assert all(record is not None and record.state == "posted" for record in refund_records)
         assert {
             (record.destination_wallet_id, record.amount_minor)
@@ -10286,6 +10287,8 @@ def test_group_executive_can_propose_a_rotation_scheme(
         retry_recipient = session.get(MerryGoRoundRecipient, scheduled_round.recipient_id)
         assert retry_recipient is not None
         assert retry_recipient.membership_id == executive_membership_id
+        assert retry_recipient.id == cancelled_recipient_id and retry_recipient.rotation_number == 1
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 0
 
     schedule_next = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{next_cycle_id}/schedule",
@@ -14743,6 +14746,23 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         second_round.state = "completed"
 
         now = session.execute(select(func.clock_timestamp())).scalar_one()
+        with pytest.raises(RuntimeError, match="merry_go_round_rotation_sequence_incomplete"):
+            with session.begin_nested():
+                session.add(
+                    MerryGoRoundRecipient(
+                        program_id=program_id,
+                        rotation_number=2,
+                        position=1,
+                        membership_id=second_recipient.membership_id,
+                        identity_id=second_recipient.identity_id,
+                        approved_by=second_recipient.approved_by,
+                        approved_at=now,
+                    )
+                )
+                session.flush()
+                finance_contribution_recurrence.prepare_recurring_cycles(
+                    session, protector=setup.crypto, now=now, limit=10
+                )
         assert (
             finance_contribution_recurrence.prepare_recurring_cycles(
                 session, protector=setup.crypto, now=now, limit=10

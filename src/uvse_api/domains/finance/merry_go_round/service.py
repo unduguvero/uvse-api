@@ -154,6 +154,20 @@ def latest_rotation_is_complete(session: Session, *, program_id: UUID) -> bool:
     return incomplete_recipient is None
 
 
+def require_current_turn_for_refund(session: Session, *, cycle: ContributionCycle) -> None:
+    """Reject a refund that would cancel an already superseded turn."""
+    later_cycle = session.scalar(
+        select(ContributionCycle.id)
+        .where(
+            ContributionCycle.program_id == cycle.program_id,
+            ContributionCycle.cycle_number > cycle.cycle_number,
+        )
+        .limit(1)
+    )
+    if later_cycle is not None:
+        raise ValueError("merry_go_round_superseded_settlement_required")
+
+
 def complete_payout_round(
     session: Session,
     *,

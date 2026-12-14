@@ -50,6 +50,7 @@ from uvse_api.domains.finance.merry_go_round.service import (
     collecting_round_destination,
     complete_payout_round,
     lock_payout_round,
+    require_current_turn_for_refund,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
@@ -2112,6 +2113,7 @@ def request_contribution_refunds(
     if program.state not in {"active", "paused"}:
         raise ValueError("contribution_program_unavailable")
     if program.program_type == "merry_go_round":
+        require_current_turn_for_refund(session, cycle=cycle)
         allocated_obligation_id = session.scalar(
             select(MerryGoRoundObligationAllocation.id)
             .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)
@@ -2315,6 +2317,8 @@ def approve_contribution_refund(
         other_approver is not None and same_human is not None and same_human(other_approver)
     ):
         raise PermissionError("contribution_refund_distinct_approver_required")
+    if program.program_type == "merry_go_round":
+        require_current_turn_for_refund(session, cycle=cycle)
     require_ordinary_incomplete_goal_closeout(
         session, program=program, cycle=cycle, timezone_name=timezone_name
     )

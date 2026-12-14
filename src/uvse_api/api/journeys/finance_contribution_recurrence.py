@@ -293,8 +293,30 @@ def prepare_recurring_cycles(
                     .with_for_update()
                 )
             )
+            if latest_rotation is not None and latest_rotation > 1:
+                baseline_members = {
+                    (membership_id, identity_id)
+                    for membership_id, identity_id in session.execute(
+                        select(
+                            MerryGoRoundRecipient.membership_id, MerryGoRoundRecipient.identity_id
+                        ).where(
+                            MerryGoRoundRecipient.program_id == program.id,
+                            MerryGoRoundRecipient.rotation_number == 1,
+                        )
+                    )
+                }
+                if (
+                    len(roster) != len(baseline_members)
+                    or {(row.membership_id, row.identity_id) for row in roster} != baseline_members
+                ):
+                    raise RuntimeError("merry_go_round_rotation_sequence_incomplete")
             participant_ids = {row.identity_id for row in participation_rows}
-            if not roster or participant_ids != {row.identity_id for row in roster}:
+            roster_identities = {row.identity_id for row in roster}
+            if (
+                len(roster_identities) < 2
+                or len(roster_identities) != len(roster)
+                or participant_ids != roster_identities
+            ):
                 program.state = "paused"
                 program.version += 1
                 audit = append_audit(

@@ -162,6 +162,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "finance_goal_withdrawal_timezone_changed": 409,
             "finance_goal_withdrawal_quota_unavailable": 409,
             "finance_goal_withdrawal_quota_mismatch": 409,
+            "merry_go_round_superseded_settlement_required": 409,
             "verification_cooldown": 429,
         }
         code = str(error)
