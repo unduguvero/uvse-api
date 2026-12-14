@@ -5,6 +5,21 @@ from datetime import datetime
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 
 DEFAULT_LATE_PENALTY_MINOR = 10_000
+MERRY_GO_ROUND_MIN_SPLIT_MINOR = 4
+
+
+def split_merry_go_round_minor(amount_minor: int) -> tuple[int, int, int]:
+    """Allocate full obligations by largest remainder, with tied cents going to the pot."""
+    if (
+        type(amount_minor) is not int
+        or not MERRY_GO_ROUND_MIN_SPLIT_MINOR <= amount_minor <= MAX_MINOR_UNITS
+    ):
+        raise ValueError("merry_go_round_allocation_rounding_policy_unavailable")
+    quarter, remainder = divmod(amount_minor, 4)
+    share_capital = amount_minor // 2 + int(remainder == 1)
+    cbo_savings = quarter + int(remainder == 3)
+    cycle_pot = quarter + int(remainder >= 2)
+    return share_capital, cbo_savings, cycle_pot
 
 
 def remaining_amount_minor(*, target_minor: int, paid_minor: int) -> int:

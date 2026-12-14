@@ -38,6 +38,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
+from uvse_api.domains.finance.contributions.service import MERRY_GO_ROUND_MIN_SPLIT_MINOR
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
@@ -266,6 +267,8 @@ def approve_merry_go_round(
                 if program.proposed_due_at <= now:
                     raise JourneyError("merry_go_round_deadline_invalid", 409)
                 per_member_minor = _amount(body.per_member_minor)
+                if per_member_minor < MERRY_GO_ROUND_MIN_SPLIT_MINOR:
+                    raise JourneyError("merry_go_round_amount_below_minimum", 422)
                 target_minor = per_member_minor * len(body.participant_membership_ids)
                 if target_minor > MGR_MAX_TARGET_MINOR:
                     raise JourneyError("merry_go_round_target_invalid", 422)

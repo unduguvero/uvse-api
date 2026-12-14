@@ -31,6 +31,7 @@ from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionSubscription,
 )
+from uvse_api.domains.finance.contributions.service import split_merry_go_round_minor
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
     FinanceJournalBatch,
@@ -785,8 +786,11 @@ def _allocate_merry_go_round_obligation(
     authority: OrganizationAuthority | None,
 ) -> MerryGoRoundObligationAllocation:
     """Move one fully funded MGR obligation to its three immutable destinations."""
-    if program.program_type != "merry_go_round" or amount_minor <= 0 or amount_minor % 4:
+    if program.program_type != "merry_go_round":
         raise ValueError("merry_go_round_allocation_rounding_policy_unavailable")
+    share_capital_minor, cbo_savings_minor, cycle_pot_minor = split_merry_go_round_minor(
+        amount_minor
+    )
     if participation.identity_id is None:
         raise ValueError("merry_go_round_allocation_member_unavailable")
     existing = session.scalar(
@@ -872,9 +876,6 @@ def _allocate_merry_go_round_obligation(
     branch_organization_id = branch_scope.organization_id
     cbo_organization_id = cbo_scope.organization_id
 
-    share_capital_minor = amount_minor // 2
-    cbo_savings_minor = amount_minor // 4
-    cycle_pot_minor = amount_minor // 4
     share_capital_account_id = ensure_account(
         session,
         code=f"finance:mgr:share:{branch_organization_id}:{participation.identity_id}",
@@ -913,6 +914,7 @@ def _allocate_merry_go_round_obligation(
             "share_capital_minor": share_capital_minor,
             "cbo_savings_minor": cbo_savings_minor,
             "cycle_pot_minor": cycle_pot_minor,
+            "rounding_policy": "largest_remainder_pot_tiebreak",
         },
     )
     journal_id = post_journal(
@@ -1053,6 +1055,12 @@ def _reconcile_merry_go_round_allocations(
             or allocation.cycle_id != cycle.id
             or allocation.member_identity_id != participation.identity_id
             or allocation.amount_minor != assigned
+            or (
+                allocation.share_capital_minor,
+                allocation.cbo_savings_minor,
+                allocation.cycle_pot_minor,
+            )
+            != split_merry_go_round_minor(assigned)
             or paid != assigned
             or refunded != 0
             or refund_records_by_participation.get(participation.id, 0) > 0

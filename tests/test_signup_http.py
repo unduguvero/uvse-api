@@ -10429,9 +10429,20 @@ def test_group_executive_can_propose_a_rotation_scheme(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("recipient_wallet_state", ["closed", "active"])
+@pytest.mark.parametrize(
+    ("recipient_wallet_state", "assigned_minor", "expected_split"),
+    (
+        ("closed", 5_000, (2_500, 1_250, 1_250)),
+        ("active", 5_000, (2_500, 1_250, 1_250)),
+        ("active", 5_002, (2_501, 1_250, 1_251)),
+    ),
+)
 def test_merry_go_round_durable_auto_payout_and_wallet_review(
-    setup: Setup, pg_engine: Engine, recipient_wallet_state: str
+    setup: Setup,
+    pg_engine: Engine,
+    recipient_wallet_state: str,
+    assigned_minor: int,
+    expected_split: tuple[int, int, int],
 ) -> None:
     from sqlalchemy.exc import IntegrityError
 
@@ -10443,6 +10454,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
         ContributionPaymentAllocation,
         ContributionPayout,
         ContributionProgram,
+        MerryGoRoundObligationAllocation,
     )
     from uvse_api.domains.finance.contribution_programs.service import (
         ensure_branch_escrow,
@@ -10458,6 +10470,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
     from uvse_api.domains.organizations.service import SqlOrganizationAuthority
     from uvse_api.infrastructure.outbox.models import OutboxEvent
 
+    expected_payout = 2 * expected_split[2]
     group_owner, group_owner_assignment_id = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -10565,9 +10578,9 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_id=uuid4(),
             audit_record_id=funding_audit.id,
             lines=(
-                JournalLine(cash_account_id, "debit", 10_000),
-                JournalLine(payer_wallet.ledger_account_id, "credit", 5_000),
-                JournalLine(recipient_wallet.ledger_account_id, "credit", 5_000),
+                JournalLine(cash_account_id, "debit", 2 * assigned_minor),
+                JournalLine(payer_wallet.ledger_account_id, "credit", assigned_minor),
+                JournalLine(recipient_wallet.ledger_account_id, "credit", assigned_minor),
             ),
         )
         escrow = ensure_branch_escrow(
@@ -10586,7 +10599,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             beneficiary_type="member",
             beneficiary_identity_id=recipient_id,
             recurrence="monthly",
-            proposed_target_minor=10_000,
+            proposed_target_minor=2 * assigned_minor,
             proposed_due_at=now + timedelta(days=14),
             state="proposed",
             version=1,
@@ -10599,7 +10612,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             program_id=program.id,
             cycle_number=1,
             program_version=program.version,
-            target_minor=10_000,
+            target_minor=2 * assigned_minor,
             collected_minor=0,
             state="active",
             escrow_account_id=escrow.id,
@@ -10611,7 +10624,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             target_type="member",
             identity_id=payer_id,
             state="approved",
-            assigned_minor=5_000,
+            assigned_minor=assigned_minor,
             approved_by=group_owner_id,
             approved_at=now,
         )
@@ -10620,7 +10633,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             target_type="member",
             identity_id=recipient_id,
             state="approved",
-            assigned_minor=5_000,
+            assigned_minor=assigned_minor,
             approved_by=group_owner_id,
             approved_at=now,
         )
@@ -10648,13 +10661,13 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
                 participation_id=participation.id,
-                assigned_minor=5_000,
+                assigned_minor=assigned_minor,
                 state="enrolled",
             ),
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
                 participation_id=recipient_participation.id,
-                assigned_minor=5_000,
+                assigned_minor=assigned_minor,
                 state="enrolled",
             ),
         ]
@@ -10673,7 +10686,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_wallet_id=payer_wallet.id,
             participation_id=participation.id,
             cycle_id=cycle.id,
-            amount_minor=5_000,
+            amount_minor=assigned_minor,
             idempotency_key=uuid4(),
             request_id=uuid4(),
             authority=SqlOrganizationAuthority(session),
@@ -10684,11 +10697,23 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_wallet_id=recipient_wallet.id,
             participation_id=recipient_participation.id,
             cycle_id=cycle.id,
-            amount_minor=5_000,
+            amount_minor=assigned_minor,
             idempotency_key=uuid4(),
             request_id=uuid4(),
             authority=SqlOrganizationAuthority(session),
         )
+        allocations = list(
+            session.scalars(
+                select(MerryGoRoundObligationAllocation).where(
+                    MerryGoRoundObligationAllocation.cycle_id == cycle.id
+                )
+            )
+        )
+        assert len(allocations) == 2
+        assert {
+            (row.share_capital_minor, row.cbo_savings_minor, row.cycle_pot_minor)
+            for row in allocations
+        } == {expected_split}
         recipient_wallet.state = recipient_wallet_state
         cycle_id = cycle.id
         payment_id = payment.id
@@ -10771,14 +10796,16 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
                 )
             )
             assert payout is not None and payout.state == "posted"
-            assert payout.amount_minor == 2_500
+            assert payout.amount_minor == expected_payout
             assert payout.branch_approved_by is None and payout.owner_approved_by is None
             assert payout.journal_batch_id is not None
             assert cycle is not None and cycle.state == "completed"
             assert round_row is not None and round_row.state == "completed"
             assert job is not None and job.status == "completed"
             recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
-            assert recipient_balance is not None and recipient_balance.posted_minor == 2_500
+            assert (
+                recipient_balance is not None and recipient_balance.posted_minor == expected_payout
+            )
         assert (
             dispatch_merry_go_round_payout_jobs(
                 pg_engine, setup.crypto, worker_id="test.merry-go-round-replay"
@@ -10828,7 +10855,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle_id)
         )
         assert payout is not None and payout.state == "held_for_review"
-        assert payout.amount_minor == 2_500
+        assert payout.amount_minor == expected_payout
         assert payout.destination_wallet_id is None
         assert payout.branch_approved_by is None and payout.owner_approved_by is None
         assert payout.journal_batch_id is None
@@ -10837,7 +10864,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
                 payout.state = "pending_approval"
                 session.flush()
         assert cycle is not None and cycle.state == "release_pending"
-        assert cycle.collected_minor == 10_000
+        assert cycle.collected_minor == 2 * assigned_minor
         assert round_row is not None and round_row.state == "release_pending"
         assert session.get(ContributionPaymentAllocation, payment_id) is not None
         assert session.get(ContributionPaymentAllocation, recipient_payment_id) is not None
@@ -10975,7 +11002,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
         assert round_row is not None and round_row.state == "completed"
         assert recipient_wallet_id is not None
         recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
-        assert recipient_balance is not None and recipient_balance.posted_minor == 2_500
+        assert recipient_balance is not None and recipient_balance.posted_minor == expected_payout
 
 
 @pytest.mark.postgres
@@ -14570,11 +14597,18 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
     idempotency_key = token_urlsafe(24)
     approval_body = {
         "expected_program_version": proposal.json()["version"],
-        "per_member_minor": "50000",
+        "per_member_minor": "50002",
         "participant_membership_ids": [str(value) for value in input_membership_ids],
     }
     approval_url = f"/api/v1/admin/grow/merry-go-rounds/{proposal.json()['program_id']}/approve"
     approval_headers = {**group_admin, "Idempotency-Key": idempotency_key}
+    invalid_amount = setup.client.post(
+        approval_url,
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={**approval_body, "per_member_minor": "3"},
+    )
+    assert invalid_amount.status_code == 422, invalid_amount.text
+    assert invalid_amount.json()["error"]["code"] == "merry_go_round_amount_below_minimum"
     approval = setup.client.post(approval_url, headers=approval_headers, json=approval_body)
     assert approval.status_code == 200, approval.text
     assert approval.json()["participant_membership_ids"] == [str(value) for value in expected_order]
@@ -14599,6 +14633,7 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
             )
         )
         assert cycle is not None and round_row is not None and audit is not None
+        assert cycle.target_minor == 100_004
         assert [row.membership_id for row in recipients] == expected_order
         assert recipients[0].id == round_row.recipient_id
         assert audit.details["ordering_algorithm"] == "secrets_system_random_shuffle_v1"

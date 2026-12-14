@@ -2,7 +2,38 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from uvse_api.domains.finance.contributions.service import remaining_amount_minor
+from uvse_api.domains.finance.contributions.service import (
+    remaining_amount_minor,
+    split_merry_go_round_minor,
+)
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+
+
+@pytest.mark.parametrize(
+    ("amount_minor", "split"),
+    (
+        (4, (2, 1, 1)),
+        (50_000, (25_000, 12_500, 12_500)),
+        (50_001, (25_001, 12_500, 12_500)),
+        (50_002, (25_001, 12_500, 12_501)),
+        (50_003, (25_001, 12_501, 12_501)),
+        (
+            MAX_MINOR_UNITS,
+            (4_611_686_018_427_387_903, 2_305_843_009_213_693_952, 2_305_843_009_213_693_952),
+        ),
+    ),
+)
+def test_merry_go_round_split_conserves_cents(
+    amount_minor: int, split: tuple[int, int, int]
+) -> None:
+    assert split_merry_go_round_minor(amount_minor) == split
+    assert sum(split) == amount_minor
+
+
+@pytest.mark.parametrize("amount_minor", (-1, 0, 3, MAX_MINOR_UNITS + 1))
+def test_merry_go_round_split_requires_a_valid_obligation(amount_minor: int) -> None:
+    with pytest.raises(ValueError, match="merry_go_round_allocation_rounding_policy_unavailable"):
+        split_merry_go_round_minor(amount_minor)
 
 
 def test_remaining_amount_keeps_partial_funding_exact() -> None:

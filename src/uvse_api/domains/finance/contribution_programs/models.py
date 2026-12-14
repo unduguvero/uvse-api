@@ -494,14 +494,23 @@ class MerryGoRoundObligationAllocation(Base):
 
     __tablename__ = "uvse_finance_merry_go_round_obligation_allocation"
     __table_args__ = (
-        CheckConstraint("amount_minor > 0 AND amount_minor % 4 = 0", name="amount_exact_split"),
+        CheckConstraint("amount_minor >= 4", name="amount_minimum"),
         CheckConstraint(
             "share_capital_minor > 0 AND cbo_savings_minor > 0 AND cycle_pot_minor > 0",
             name="split_positive",
         ),
-        CheckConstraint("share_capital_minor * 2 = amount_minor", name="share_capital_split"),
-        CheckConstraint("cbo_savings_minor * 4 = amount_minor", name="cbo_savings_split"),
-        CheckConstraint("cycle_pot_minor * 4 = amount_minor", name="cycle_pot_split"),
+        CheckConstraint(
+            "share_capital_minor = amount_minor / 2 + CASE WHEN amount_minor % 4 = 1 THEN 1 ELSE 0 END",
+            name="share_capital_split",
+        ),
+        CheckConstraint(
+            "cbo_savings_minor = amount_minor / 4 + CASE WHEN amount_minor % 4 = 3 THEN 1 ELSE 0 END",
+            name="cbo_savings_split",
+        ),
+        CheckConstraint(
+            "cycle_pot_minor = amount_minor / 4 + CASE WHEN amount_minor % 4 >= 2 THEN 1 ELSE 0 END",
+            name="cycle_pot_split",
+        ),
         CheckConstraint(
             "amount_minor = share_capital_minor + cbo_savings_minor + cycle_pot_minor",
             name="split_conservation",
