@@ -25,6 +25,7 @@ _COMMANDS = (
     "uvse-collect-merry-go-round-wallet",
     "uvse-dispatch-merry-go-round-payouts",
     "uvse-settle-fixed-deposit-maturities",
+    "uvse-close-welfare-funds",
     "uvse-reconcile-provider-statements",
 )
 

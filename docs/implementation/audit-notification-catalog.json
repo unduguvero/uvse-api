@@ -1980,12 +1980,52 @@
       "recipient_channel_policy": "Only the selected Client wallet owner gets an uncached CSV. The scoped audit retains the wallet and count of exported journal entries. No notification is sent."
     },
     {
+      "action": "finance.welfare.fund.closed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/welfare/custody.py",
+          "function": "close_expired_welfare_funds",
+          "line": 68,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_welfare_fund'",
+          "resource_id": "fund.proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_custody.py::test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance"
+      ],
+      "recipient_channel_policy": "The sandbox worker records a deadline closure and leaves the full residual in the restricted liability. The exact authorized Group Leader can retrieve the resulting fund state. No member notification or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.fund.opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "operate",
+          "line": 387,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_custody.py::test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance"
+      ],
+      "recipient_channel_policy": "The authenticated Group Leader receives the custody view after recent TOTP. The immutable audit records the fund identifier and Group without beneficiary evidence. No money moves at opening."
+    },
+    {
       "action": "finance.welfare.fund.proposed",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 228,
+          "line": 243,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",

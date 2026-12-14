@@ -42,6 +42,7 @@ uvse-assess-group-penalties = "uvse_api.api.journeys.finance_group_penalties:mai
 uvse-notify-mgr-overdue-recovery = "uvse_api.api.journeys.finance_mgr_recovery_notice_worker:main"
 uvse-recover-overdue-mgr-wallet = "uvse_api.api.journeys.finance_mgr_wallet_recovery_worker:main"
 uvse-notify-mgr-discipline = "uvse_api.api.journeys.finance_mgr_discipline_worker:main"
+uvse-close-welfare-funds = "uvse_api.api.journeys.finance_welfare_closure_worker:main"
 uvse-schedule-cbo-subscriptions = "uvse_api.api.journeys.finance_cbo_subscription_cli:main"
 uvse-check-contribution-workers = "uvse_api.infrastructure.workers.monitoring:main"
 uvse-publish-legal = "uvse_api.domains.compliance.publish_file:main"

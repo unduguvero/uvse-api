@@ -70,3 +70,32 @@ class WelfareFundProposal(Base):
     audit_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )
+
+
+class WelfareFund(Base):
+    """Restricted welfare liability. Closure does not release any ledger funds."""
+
+    __tablename__ = "uvse_finance_welfare_fund"
+    __table_args__ = (
+        CheckConstraint(
+            "(closed_at IS NULL AND closed_audit_id IS NULL) OR "
+            "(closed_at IS NOT NULL AND closed_at >= opened_at AND closed_audit_id IS NOT NULL)",
+            name="closeout",
+        ),
+    )
+
+    proposal_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_welfare_fund_proposal.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    ledger_account_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_account.id", ondelete="RESTRICT"), unique=True
+    )
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    opened_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )

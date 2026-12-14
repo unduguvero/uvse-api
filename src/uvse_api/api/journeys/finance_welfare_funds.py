@@ -16,8 +16,10 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.ledger.service import ensure_account
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.welfare.models import WelfareFundProposal
+from uvse_api.domains.finance.welfare.custody import welfare_fund_balance, welfare_fund_ledger_code
+from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -68,6 +70,19 @@ class WelfareFundProposalView(WelfareFundProposalRequest):
     terms_sha256: EvidenceDigest
     proposed_at: AwareDatetime
     state: Literal["proposed"] = "proposed"
+    residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+
+
+class WelfareFundView(Contract):
+    proposal_id: UUID
+    group_id: UUID
+    terms_sha256: EvidenceDigest
+    state: Literal["open", "closed"]
+    currency: Literal["KES"] = "KES"
+    target_minor: str
+    restricted_balance_minor: str
+    closes_at: AwareDatetime
+    closed_at: AwareDatetime | None
     residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
 
 
@@ -307,5 +322,96 @@ def read_welfare_fund_proposal(
             return _view(proposal)
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+def _fund_view(
+    session: Session, proposal: WelfareFundProposal, fund: WelfareFund
+) -> WelfareFundView:
+    try:
+        balance = welfare_fund_balance(session, fund)
+    except ValueError:
+        raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
+    return WelfareFundView(
+        proposal_id=proposal.id,
+        group_id=proposal.group_id,
+        terms_sha256=proposal.terms_sha256,
+        state="closed" if fund.closed_at is not None else "open",
+        target_minor=str(proposal.target_minor),
+        restricted_balance_minor=str(balance),
+        closes_at=proposal.closes_at,
+        closed_at=fund.closed_at,
+    )
+
+
+@router.get("/{proposal_id}/fund", response_model=WelfareFundView)
+@router.put("/{proposal_id}/fund", response_model=WelfareFundView)
+def read_or_open_welfare_fund(
+    group_id: UUID, proposal_id: UUID, request: Request, response: Response
+) -> WelfareFundView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareFundView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def operate() -> WelfareFundView:
+            actor = _operator(workflow)
+            leader = _group_leader(workflow, actor, group_id)
+            opening = request.method == "PUT"
+            query = select(WelfareFundProposal).where(
+                WelfareFundProposal.id == proposal_id, WelfareFundProposal.group_id == group_id
+            )
+            if opening:
+                query = query.with_for_update()
+            proposal = session.scalar(query.execution_options(populate_existing=True))
+            if proposal is None:
+                raise JourneyError("finance_welfare_proposal_not_found", 404)
+            fund = session.get(WelfareFund, proposal_id, populate_existing=True)
+            if fund is None:
+                if not opening:
+                    raise JourneyError("finance_welfare_fund_not_found", 404)
+                _beneficiary(workflow, group_id, proposal.cbo_id, _view(proposal))
+                if leader.scope.ancestry[1:3] != (proposal.cbo_id, proposal.branch_id):
+                    raise JourneyError("finance_welfare_scope_denied", 403)
+                now = _now(session)
+                if proposal.closes_at <= now:
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                account_id = ensure_account(
+                    session,
+                    code=welfare_fund_ledger_code(proposal.id),
+                    name="Restricted welfare fund",
+                    account_type="liability",
+                    normal_side="credit",
+                )
+                audit = append_audit(
+                    session,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.welfare.fund.opened",
+                    resource_type="finance_welfare_fund",
+                    resource_id=proposal_id,
+                    scope_id=group_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"state": "open"},
+                )
+                fund = WelfareFund(
+                    proposal_id=proposal_id,
+                    ledger_account_id=account_id,
+                    opened_at=now,
+                    opened_audit_id=audit.id,
+                )
+                session.add(fund)
+                session.flush()
+                _beneficiary(workflow, group_id, proposal.cbo_id, _view(proposal))
+                if proposal.closes_at <= _now(session):
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+            detail = _fund_view(session, proposal, fund)
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            return detail
+
+        return command(request, session, operate)
 
     return execute(request, run)

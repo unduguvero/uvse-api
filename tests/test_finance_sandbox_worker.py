@@ -48,6 +48,7 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
         "uvse-dispatch-merry-go-round-payouts"
     )
     assert "uvse-reconcile-provider-statements" in calls
+    assert "uvse-close-welfare-funds" in calls
     assert "uvse-dispatch-finance-payouts" not in calls
     assert "uvse-dispatch-email" not in calls
 
