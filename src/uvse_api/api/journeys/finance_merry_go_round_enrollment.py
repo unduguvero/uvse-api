@@ -101,13 +101,14 @@ class EnrollmentPage(Contract):
     next_after: UUID | None
 
 
-def _view(row: MerryGoRoundEnrollment) -> EnrollmentView:
+def _view(row: MerryGoRoundEnrollment, *, latest_rotation: int = 0) -> EnrollmentView:
+    missed = row.state == "requested" and row.rotation_number <= latest_rotation
     return EnrollmentView(
         enrollment_id=row.id,
         program_id=row.program_id,
         membership_id=row.membership_id,
         rotation_number=row.rotation_number,
-        state=row.state,
+        state="stale" if missed else row.state,
         revision=row.revision,
         assigned_minor=str(row.assigned_minor),
         recurrence=row.recurrence,
@@ -115,7 +116,7 @@ def _view(row: MerryGoRoundEnrollment) -> EnrollmentView:
         terms_digest=row.terms_digest,
         requested_at=row.requested_at,
         reviewed_at=row.reviewed_at,
-        stale_reason=row.stale_reason,
+        stale_reason="rotation_closed" if missed else row.stale_reason,
     )
 
 
@@ -162,9 +163,11 @@ def _enrollment_once(
     actor: AuthenticatedActor,
     operation: str,
     key: str,
+    program_id: UUID,
     target_id: UUID,
     body: EnrollmentAssent | EnrollmentDecision,
     persist: Callable[[], EnrollmentView],
+    membership_id: UUID | None = None,
 ) -> EnrollmentView:
     try:
         stored = execute_once(
@@ -172,7 +175,12 @@ def _enrollment_once(
             principal_id=actor.user_id,
             operation=operation,
             key=key,
-            payload={"target_id": str(target_id), **body.model_dump(mode="json")},
+            payload={
+                "program_id": str(program_id),
+                "target_id": str(target_id),
+                "membership_id": str(membership_id) if membership_id is not None else None,
+                **body.model_dump(mode="json"),
+            },
             command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
         )
     except IdempotencyConflict:
@@ -234,6 +242,7 @@ def read_next_rotation_enrollment(
                 .where(
                     MerryGoRoundEnrollment.program_id == program.id,
                     MerryGoRoundEnrollment.identity_id == actor.user_id,
+                    MerryGoRoundEnrollment.membership_id == membership.id,
                 )
                 .order_by(MerryGoRoundEnrollment.rotation_number.desc())
                 .limit(1)
@@ -245,7 +254,9 @@ def read_next_rotation_enrollment(
                 recurrence=terms.recurrence,
                 terms_program_version=terms.program_version,
                 terms_digest=terms.digest,
-                enrollment=_view(enrollment) if enrollment is not None else None,
+                enrollment=_view(enrollment, latest_rotation=terms.rotation_number - 1)
+                if enrollment is not None
+                else None,
             )
 
         return command(request, session, read)
@@ -322,9 +333,11 @@ def request_next_rotation_enrollment(
                 actor=actor,
                 operation="finance.mgr.enrollment.request",
                 key=idempotency_key,
+                program_id=program.id,
                 target_id=program.id,
                 body=body,
                 persist=persist,
+                membership_id=membership.id,
             )
 
         return command(request, session, request_join)
@@ -360,8 +373,9 @@ def list_next_rotation_enrollments(
             if after is not None:
                 statement = statement.where(MerryGoRoundEnrollment.id > after)
             rows = session.scalars(statement).all()
+            latest_rotation = current_rotation_number(session, program.id)
             return EnrollmentPage(
-                items=[_view(row) for row in rows[:limit]],
+                items=[_view(row, latest_rotation=latest_rotation) for row in rows[:limit]],
                 next_after=rows[limit - 1].id if len(rows) > limit else None,
             )
 
@@ -393,6 +407,16 @@ def review_next_rotation_enrollment(
             assignment_id = workflow.session_view(actor).assignment_id
             if assignment_id is None:
                 raise JourneyError("contribution_access_denied", 403)
+            if (
+                session.scalar(
+                    select(MerryGoRoundEnrollment.id).where(
+                        MerryGoRoundEnrollment.id == enrollment_id,
+                        MerryGoRoundEnrollment.program_id == program.id,
+                    )
+                )
+                is None
+            ):
+                raise JourneyError("merry_go_round_enrollment_unavailable", 404)
 
             def persist() -> EnrollmentView:
                 enrollment = session.scalar(
@@ -452,6 +476,7 @@ def review_next_rotation_enrollment(
                 actor=actor,
                 operation="finance.mgr.enrollment.review",
                 key=idempotency_key,
+                program_id=program.id,
                 target_id=enrollment_id,
                 body=body,
                 persist=persist,

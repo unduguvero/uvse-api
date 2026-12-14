@@ -283,7 +283,7 @@ def audit_enrollment(
             "version": enrollment.terms_program_version,
             "rotation_number": enrollment.rotation_number,
             "amount_minor": enrollment.assigned_minor,
-            "source_content_hash": f"h{enrollment.terms_digest[:63]}",
+            "terms_sha256": f"sha256:{enrollment.terms_digest}",
             **({"reason_code": reason} if reason else {}),
         },
     )
@@ -336,13 +336,24 @@ def _enrollment_approval_current(
 ) -> bool:
     if enrollment.reviewer_assignment_id is None or enrollment.reviewer_id is None:
         return False
+    reviewer = session.get(Identity, enrollment.reviewer_id, populate_existing=True)
+    if reviewer is None or reviewer.status != "active":
+        return False
     authority = SqlOrganizationAuthority(session)
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    if (
+        authority.assignment(
+            enrollment.reviewer_assignment_id,
+            enrollment.reviewer_id,
+            now=max(clock, now),
+            lock=True,
+        )
+        is None
+    ):
+        return False
+    clock = session.execute(select(func.clock_timestamp())).scalar_one()
     assignment = authority.assignment(
-        enrollment.reviewer_assignment_id,
-        enrollment.reviewer_id,
-        now=max(clock, now),
-        lock=True,
+        enrollment.reviewer_assignment_id, enrollment.reviewer_id, now=max(clock, now)
     )
     people = SqlPersonLinkAuthority(session)
     return (
@@ -351,6 +362,26 @@ def _enrollment_approval_current(
         and assignment.scope.organization_id == group_id
         and people.person_key(enrollment.reviewer_id) != people.person_key(enrollment.identity_id)
     )
+
+
+def _lock_admission_evidence(
+    session: Session,
+    *,
+    candidates: Sequence[MerryGoRoundEnrollment],
+    group_id: UUID,
+    now: datetime,
+) -> None:
+    # A later candidate can wait on KYC or assignment locks. Acquire the evidence
+    # locks for everyone before evaluating any admission at the final clock.
+    for candidate in candidates:
+        member_enrollment_eligibility(
+            session,
+            membership_id=candidate.membership_id,
+            identity_id=candidate.identity_id,
+            group_id=group_id,
+            now=now,
+        )
+        _enrollment_approval_current(session, candidate, group_id, now)
 
 
 def apply_approved_enrollments(
@@ -367,6 +398,9 @@ def apply_approved_enrollments(
     """Apply approved entrants while holding the program and its combined member locks."""
     if not candidates:
         return []
+    _lock_admission_evidence(
+        session, candidates=candidates, group_id=program.scope_organization_id, now=now
+    )
     try:
         terms = enrollment_terms(session, program, rotation_number)
     except ValueError:
@@ -471,7 +505,6 @@ def first_rotation_turn_is_eligible(
     program: ContributionProgram,
     round_row: MerryGoRoundRound,
     now: datetime,
-    enrollment_enabled: bool,
 ) -> bool:
     recipient = session.get(MerryGoRoundRecipient, round_row.recipient_id)
     if recipient is None:
@@ -502,8 +535,6 @@ def first_rotation_turn_is_eligible(
     )
     if started is not None:
         return True
-    if not enrollment_enabled:
-        return False
     try:
         terms = enrollment_terms(session, program, recipient.rotation_number)
     except ValueError:
@@ -511,7 +542,11 @@ def first_rotation_turn_is_eligible(
     lock_enrollment_members(
         session,
         membership_ids=[row.membership_id for row in applied],
-        identity_ids=[row.identity_id for row in applied],
+        identity_ids=[row.identity_id for row in applied]
+        + [row.reviewer_id for row in applied if row.reviewer_id is not None],
+    )
+    _lock_admission_evidence(
+        session, candidates=applied, group_id=program.scope_organization_id, now=now
     )
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     now = max(clock, now)

@@ -194,11 +194,23 @@ def upgrade() -> None:
             END IF;
             IF TG_OP = 'INSERT' THEN
                 IF NEW.state <> 'requested' OR NEW.revision <> 1
+                   OR scheme.approved_by IS NULL OR scheme.approved_at IS NULL
+                   OR scheme.currency IS DISTINCT FROM 'KES'
                    OR NOT EXISTS (
                        SELECT 1 FROM uvse_finance_contribution_cycle cycle
                        WHERE cycle.id = NEW.terms_cycle_id AND cycle.program_id = NEW.program_id
                          AND cycle.cycle_number = 1
                          AND cycle.program_version = NEW.terms_program_version
+                   )
+                   OR NOT EXISTS (
+                       SELECT 1 FROM uvse_finance_contribution_cycle_participation snapshot
+                       WHERE snapshot.cycle_id = NEW.terms_cycle_id
+                         AND snapshot.assigned_minor = NEW.assigned_minor
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM uvse_finance_contribution_cycle_participation snapshot
+                       WHERE snapshot.cycle_id = NEW.terms_cycle_id
+                         AND snapshot.assigned_minor IS DISTINCT FROM NEW.assigned_minor
                    )
                    OR NOT EXISTS (
                        SELECT 1 FROM uvse_membership membership
@@ -207,7 +219,15 @@ def upgrade() -> None:
                          AND membership.group_id = scheme.scope_organization_id
                    )
                    OR NEW.assigned_minor IS DISTINCT FROM scheme.proposed_target_minor
-                   OR NEW.recurrence IS DISTINCT FROM scheme.recurrence THEN
+                   OR NEW.recurrence IS DISTINCT FROM scheme.recurrence
+                   -- Every text value has a restricted representation without spaces.
+                   OR NEW.terms_digest IS DISTINCT FROM encode(
+                       sha256(convert_to(replace(jsonb_build_array(
+                           'uvse-mgr-enrollment-v1', NEW.program_id, scheme.scope_organization_id,
+                           NEW.rotation_number, NEW.terms_cycle_id, NEW.terms_program_version,
+                           'KES', NEW.assigned_minor, NEW.recurrence
+                       )::text, ' ', ''), 'UTF8')), 'hex'
+                   ) THEN
                     RAISE EXCEPTION 'MGR enrollment consent is invalid' USING ERRCODE = '23514';
                 END IF;
                 audit_id = NEW.consent_audit_id;
@@ -264,7 +284,10 @@ def upgrade() -> None:
                   AND audit.resource_type = 'finance_mgr_enrollment'
                   AND audit.resource_id = NEW.id AND audit.scope_id = scheme.scope_organization_id
                   AND audit.outcome = 'success'
-                  AND audit.details ->> 'source_content_hash' = 'h' || left(NEW.terms_digest, 63)
+                  AND audit.details ->> 'terms_sha256' = 'sha256:' || NEW.terms_digest
+                  AND audit.details -> 'version' = to_jsonb(NEW.terms_program_version)
+                  AND audit.details -> 'rotation_number' = to_jsonb(NEW.rotation_number)
+                  AND audit.details -> 'amount_minor' = to_jsonb(NEW.assigned_minor)
             ) THEN
                 RAISE EXCEPTION 'MGR enrollment lacks matching audit evidence' USING ERRCODE = '23514';
             END IF;
@@ -310,7 +333,10 @@ def upgrade() -> None:
         BEGIN
             IF NOT EXISTS (
                 SELECT 1 FROM uvse_finance_merry_go_round_round round_row
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = round_row.cycle_id
+                  AND cycle.program_id = round_row.program_id
                 JOIN {_RECIPIENT} first_recipient ON first_recipient.id = round_row.recipient_id
+                  AND first_recipient.program_id = round_row.program_id
                 JOIN {_RECIPIENT} member ON member.program_id = round_row.program_id
                   AND member.rotation_number = first_recipient.rotation_number
                 JOIN uvse_finance_contribution_cycle_participation snapshot
@@ -344,6 +370,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(f"LOCK TABLE {_TABLE} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT 1 FROM {_TABLE} LIMIT 1")):
         raise RuntimeError("MGR enrollment history must be retained before downgrade.")
     op.execute(f"DROP TRIGGER trg_mgr_recipient_enrollment ON {_RECIPIENT}")

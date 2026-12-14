@@ -4,7 +4,7 @@ import calendar
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, Engine, and_, func, or_, select
+from sqlalchemy import ColumnElement, Engine, and_, func, or_, select, true
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
@@ -22,6 +22,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
 )
@@ -149,8 +150,36 @@ def _eligible_participant(
     )
 
 
+def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
+    if enabled:
+        return true()
+    # Suspend affected programmes before applying the batch limit. A disabled
+    # feature must not change the schedule, close a queue or exhaust worker capacity.
+    sealed = (
+        select(MerryGoRoundRecipient.id)
+        .where(
+            MerryGoRoundRecipient.program_id == MerryGoRoundEnrollment.program_id,
+            MerryGoRoundRecipient.rotation_number >= MerryGoRoundEnrollment.rotation_number,
+        )
+        .correlate(MerryGoRoundEnrollment)
+        .exists()
+    )
+    return ~(
+        select(MerryGoRoundEnrollment.id)
+        .where(
+            MerryGoRoundEnrollment.program_id == ContributionProgram.id,
+            or_(
+                MerryGoRoundEnrollment.state.in_(("approved", "applied")),
+                and_(MerryGoRoundEnrollment.state == "requested", ~sealed),
+            ),
+        )
+        .correlate(ContributionProgram)
+        .exists()
+    )
+
+
 def _preparation_candidates(
-    session: Session, *, now: datetime, limit: int
+    session: Session, *, now: datetime, limit: int, mgr_enrollment_enabled: bool
 ) -> list[ContributionProgram]:
     latest = aliased(ContributionCycle)
     latest_cycle_id = (
@@ -196,6 +225,7 @@ def _preparation_candidates(
                 ContributionProgram.recurrence.in_(("weekly", "monthly")),
                 latest.starts_at.is_not(None),
                 eligible_participant,
+                _mgr_enrollment_admitted(mgr_enrollment_enabled),
                 or_(
                     and_(
                         ContributionProgram.program_type == "merry_go_round",
@@ -232,7 +262,9 @@ def prepare_recurring_cycles(
         raise ValueError("contribution_recurrence_timezone_required")
 
     prepared = 0
-    for program in _preparation_candidates(session, now=now, limit=limit):
+    for program in _preparation_candidates(
+        session, now=now, limit=limit, mgr_enrollment_enabled=mgr_enrollment_enabled
+    ):
         if program.state != "active" or program.recurrence not in {"weekly", "monthly"}:
             continue
         previous = session.scalar(
@@ -295,7 +327,8 @@ def prepare_recurring_cycles(
                 membership_ids=[row.membership_id for row in cursor.roster]
                 + [row.membership_id for row in candidates],
                 identity_ids=[row.identity_id for row in cursor.roster]
-                + [row.identity_id for row in candidates],
+                + [row.identity_id for row in candidates]
+                + [row.reviewer_id for row in candidates if row.reviewer_id is not None],
             )
             clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             eligibility_now = max(now, clock)
@@ -539,6 +572,7 @@ def activate_scheduled_cycles(
                 ContributionCycle.state == "scheduled",
                 ContributionCycle.starts_at <= now,
                 ContributionProgram.state == "active",
+                _mgr_enrollment_admitted(mgr_enrollment_enabled),
             )
             .order_by(ContributionCycle.starts_at, ContributionCycle.id)
             .limit(limit)
@@ -591,13 +625,21 @@ def activate_scheduled_cycles(
                 .with_for_update()
             )
         )
-        if cycle.due_at <= now:
+        activation_time = now
+        mgr_eligible = True
+        if round_row is not None and cycle.due_at > now:
+            mgr_eligible = first_rotation_turn_is_eligible(
+                session, program=program, round_row=round_row, now=now
+            )
+            clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            activation_time = max(now, clock)
+        if cycle.due_at <= activation_time:
             cycle.state = "expired"
-            cycle.ended_at = now
+            cycle.ended_at = activation_time
             cycle.version += 1
             if merry_go_round and round_row is not None:
                 round_row.state = "cancelled"
-                round_row.completed_at = now
+                round_row.completed_at = activation_time
                 program.state = "paused"
                 program.version += 1
             audit = append_audit(
@@ -652,7 +694,7 @@ def activate_scheduled_cycles(
                     session,
                     identity_id=participation.identity_id,
                     scope_id=program.scope_organization_id,
-                    now=now,
+                    now=activation_time,
                 )
             ):
                 snapshot.state = "opted_out"
@@ -660,24 +702,11 @@ def activate_scheduled_cycles(
                 continue
             enrolled.append((snapshot, participation.identity_id))
 
-        if (
-            merry_go_round
-            and round_row is not None
-            and (
-                len(enrolled) != len(snapshots)
-                or not first_rotation_turn_is_eligible(
-                    session,
-                    program=program,
-                    round_row=round_row,
-                    now=now,
-                    enrollment_enabled=mgr_enrollment_enabled,
-                )
-            )
-        ):
+        if round_row is not None and (len(enrolled) != len(snapshots) or not mgr_eligible):
             cycle.state = "cancelled"
-            cycle.ended_at = now
+            cycle.ended_at = activation_time
             round_row.state = "cancelled"
-            round_row.completed_at = now
+            round_row.completed_at = activation_time
             program.state = "paused"
             program.version += 1
             action = "finance.contribution.cycle_cancelled"

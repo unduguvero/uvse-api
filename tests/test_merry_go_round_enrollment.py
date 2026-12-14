@@ -2,17 +2,26 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from queue import Queue
 from secrets import token_urlsafe
-from uuid import UUID
+from time import monotonic, sleep
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, func, select, text
+from conftest import migration_config
+from sqlalchemy import Engine, func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_fixed_deposits import _publish_kyc_requirement
-from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+    kyc_reviewer,
+)
 from test_signup_http import setup as setup
 
+from alembic import command
 from uvse_api.api.journeys import application
 from uvse_api.api.journeys.finance_contribution_recurrence import (
     activate_scheduled_cycles,
@@ -27,14 +36,17 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPayout,
     ContributionProgram,
 )
-from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
+from uvse_api.domains.finance.contribution_programs.service import (
+    ensure_branch_escrow,
+    post_contribution_payment,
+)
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
 )
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
-from uvse_api.domains.organizations.models import AdminAssignment
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
@@ -293,6 +305,11 @@ def test_enrollment_seals_only_into_next_rotation_with_durable_consent(
             session.flush()
             session.execute(text("SET CONSTRAINTS trg_mgr_enrollment_seal IMMEDIATE"))
 
+    with Session(pg_engine) as session, session.begin():
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=starts_at) == 0
+        still_queued = session.get(MerryGoRoundEnrollment, enrollment_id)
+        assert still_queued is not None and still_queued.state == "approved"
+
     def prepare() -> int:
         with Session(pg_engine) as session, session.begin():
             return prepare_recurring_cycles(
@@ -308,6 +325,12 @@ def test_enrollment_seals_only_into_next_rotation_with_durable_consent(
         new_cycle = session.get(ContributionCycle, enrollment.applied_cycle_id)
         assert new_cycle is not None and new_cycle.cycle_number == 3
         assert new_cycle.target_minor == 3 * _AMOUNT_MINOR
+        assert new_cycle.starts_at is not None
+        new_cycle_id, new_starts_at, new_due_at = (
+            new_cycle.id,
+            new_cycle.starts_at,
+            new_cycle.due_at,
+        )
         round_two_ids = set(
             session.scalars(
                 select(MerryGoRoundRecipient.identity_id).where(
@@ -357,11 +380,100 @@ def test_enrollment_seals_only_into_next_rotation_with_durable_consent(
         json=decision,
     )
     assert late.status_code == 409, late.text
+    stale = setup.client.get(client_path, headers=pending)
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["enrollment"]["state"] == "stale"
+    assert stale.json()["enrollment"]["stale_reason"] == "rotation_closed"
+
+    client_history = f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles"
+    history = setup.client.get(client_history, headers=applicant, params={"limit": 1})
+    assert history.status_code == 200, history.text
+    assert [item["cycle"]["cycle_number"] for item in history.json()["items"]] == [3]
+    assert history.json()["has_more"] is False
+    older = setup.client.get(client_history, headers=applicant, params={"before_cycle_number": 3})
+    assert older.status_code == 200, older.text
+    assert older.json()["items"] == []
+
+    scheduled = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{new_cycle_id}/schedule",
+        headers=_key(leader),
+        json={},
+    )
+    assert scheduled.status_code == 200, scheduled.text
+    with Session(pg_engine) as session, session.begin():
+        assert activate_scheduled_cycles(session, protector=setup.crypto, now=new_due_at) == 0
+        still_scheduled = session.get(ContributionCycle, new_cycle_id)
+        assert still_scheduled is not None and still_scheduled.state == "scheduled"
+
+    paid_minor = 1_234
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(
+                session, protector=setup.crypto, now=new_starts_at, mgr_enrollment_enabled=True
+            )
+            == 1
+        )
+        participation_id = session.execute(
+            select(ContributionParticipation.id).where(
+                ContributionParticipation.program_id == program_id,
+                ContributionParticipation.identity_id == applicant_id,
+            )
+        ).scalar_one()
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=applicant_id, amount_minor=paid_minor
+        )
+        post_contribution_payment(
+            session,
+            payer_identity_id=applicant_id,
+            source_wallet_id=wallet_id,
+            participation_id=participation_id,
+            cycle_id=new_cycle_id,
+            amount_minor=paid_minor,
+            idempotency_key=uuid4(),
+            request_id=uuid4(),
+        )
+    admin_history = setup.client.get(
+        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/cycles",
+        headers=leader,
+        params={"limit": 1},
+    )
+    assert admin_history.status_code == 200, admin_history.text
+    (item,) = admin_history.json()["items"]
+    assert item["cycle"]["cycle_number"] == 3
+    statement = next(
+        row for row in item["participants"] if row["membership_id"] == str(applicant_membership)
+    )
+    assert statement["assigned_minor"] == str(_AMOUNT_MINOR)
+    assert statement["paid_minor"] == str(paid_minor)
+    assert statement["remaining_minor"] == str(_AMOUNT_MINOR - paid_minor)
+
+    with (
+        pytest.raises(RuntimeError, match="enrollment history must be retained"),
+        pg_engine.begin() as connection,
+    ):
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0101_investment_catalogue")
+    with Session(pg_engine) as session:
+        retained = session.get(MerryGoRoundEnrollment, enrollment_id)
+        assert retained is not None and retained.state == "applied"
 
 
 @pytest.mark.postgres
+def test_empty_mgr_enrollment_schema_downgrades_and_reupgrades(pg_engine: Engine) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0101_investment_catalogue")
+        assert not inspect(connection).has_table("uvse_finance_mgr_enrollment")
+        command.upgrade(config, "head")
+        assert inspect(connection).has_table("uvse_finance_mgr_enrollment")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("deadline_elapses", [False, True], ids=["eligibility", "missed-start"])
 def test_two_approved_queues_cannot_commit_one_member_to_two_rotations(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, deadline_elapses: bool
 ) -> None:
     leader, assignment_id = kyc_reviewer(
         pg_engine,
@@ -376,7 +488,7 @@ def test_two_approved_queues_cannot_commit_one_member_to_two_rotations(
         )
         for index in range(5)
     ]
-    applicant, applicant_id, _ = seeded[-1]
+    applicant, applicant_id, applicant_membership_id = seeded[-1]
     now = datetime.now(UTC)
     with Session(pg_engine) as session, session.begin():
         assignment = session.get(AdminAssignment, assignment_id)
@@ -413,16 +525,24 @@ def test_two_approved_queues_cannot_commit_one_member_to_two_rotations(
         enrollment_id = UUID(requested.json()["enrollment_id"])
         enrollment_ids.append(enrollment_id)
         admin_path = f"/api/v1/admin/grow/merry-go-rounds/{program_id}/next-rotation-enrollments"
+        decision_headers = _key(leader)
+        decision = {
+            "decision": "approve",
+            "expected_revision": 1,
+            "terms_digest": terms["terms_digest"],
+        }
         approved = setup.client.post(
-            f"{admin_path}/{enrollment_id}/decision",
-            headers=_key(leader),
-            json={
-                "decision": "approve",
-                "expected_revision": 1,
-                "terms_digest": terms["terms_digest"],
-            },
+            f"{admin_path}/{enrollment_id}/decision", headers=decision_headers, json=decision
         )
         assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
+        wrong_program_id = next(candidate for candidate in programs if candidate != program_id)
+        wrong_program = setup.client.post(
+            f"/api/v1/admin/grow/merry-go-rounds/{wrong_program_id}"
+            f"/next-rotation-enrollments/{enrollment_id}/decision",
+            headers=decision_headers,
+            json=decision,
+        )
+        assert wrong_program.status_code == 404, wrong_program.text
 
     with Session(pg_engine) as session, session.begin():
         assert (
@@ -501,16 +621,32 @@ def test_two_approved_queues_cannot_commit_one_member_to_two_rotations(
             published_at=now - timedelta(days=1),
             notice_effective_at=now - timedelta(hours=1),
         )
-    with Session(pg_engine) as session, session.begin():
-        assert (
-            activate_scheduled_cycles(
-                session, protector=setup.crypto, now=new_start, mgr_enrollment_enabled=True
-            )
-            == 1
+    if deadline_elapses:
+        _activate_after_locked_membership_deadline(
+            setup, pg_engine, cycle_id=applied_cycle_id, membership_id=applicant_membership_id
         )
+    else:
+        with Session(pg_engine) as session, session.begin():
+            assert (
+                activate_scheduled_cycles(
+                    session, protector=setup.crypto, now=new_start, mgr_enrollment_enabled=True
+                )
+                == 1
+            )
+    with Session(pg_engine) as session:
         unopened = session.get(ContributionCycle, applied_cycle_id)
         assert unopened is not None
-        assert (unopened.state, unopened.collected_minor) == ("cancelled", 0)
+        expected = "expired" if deadline_elapses else "cancelled"
+        assert (unopened.state, unopened.collected_minor) == (expected, 0)
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.resource_id == applied_cycle_id,
+                    AuditRecord.action == f"finance.contribution.cycle_{expected}",
+                )
+            )
+            is not None
+        )
         assert (
             session.scalar(
                 select(func.count())
@@ -519,3 +655,54 @@ def test_two_approved_queues_cannot_commit_one_member_to_two_rotations(
             )
             == 2
         )
+
+
+def _activate_after_locked_membership_deadline(
+    setup: Setup, pg_engine: Engine, *, cycle_id: UUID, membership_id: UUID
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, cycle_id)
+        assert cycle is not None
+        starts_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        due_at = starts_at + timedelta(seconds=4)
+        cycle.starts_at = starts_at
+        cycle.due_at = due_at
+
+    backend: Queue[int] = Queue()
+
+    def activate() -> int:
+        with Session(pg_engine) as session, session.begin():
+            backend.put(session.execute(select(func.pg_backend_pid())).scalar_one())
+            return activate_scheduled_cycles(
+                session, protector=setup.crypto, now=starts_at, mgr_enrollment_enabled=True
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            assert (
+                blocker.scalar(
+                    select(Membership.id).where(Membership.id == membership_id).with_for_update()
+                )
+                == membership_id
+            )
+            future = executor.submit(activate)
+            worker_id = backend.get(timeout=2)
+            time_limit = monotonic() + 2
+            while monotonic() < time_limit:
+                blocked = blocker.scalar(
+                    text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:worker))"),
+                    {"worker": worker_id},
+                )
+                if blocked:
+                    break
+                if future.done():
+                    pytest.fail(
+                        f"activation completed before the membership lock: {future.result()}"
+                    )
+                sleep(0.02)
+            else:
+                pytest.fail("activation did not wait for the selected membership")
+            assert blocker.execute(select(func.clock_timestamp())).scalar_one() < due_at
+            while blocker.execute(select(func.clock_timestamp())).scalar_one() < due_at:
+                sleep(0.03)
+        assert future.result(timeout=10) == 1
