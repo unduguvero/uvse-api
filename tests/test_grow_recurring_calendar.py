@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Literal
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_weekly_schedule_skips_installments_before_consent() -> None:
 
 
 @pytest.mark.parametrize("cadence", ["weekly", "monthly"])
-def test_schedule_must_fit_representable_dates(cadence: str) -> None:
+def test_schedule_must_fit_representable_dates(cadence: Literal["weekly", "monthly"]) -> None:
     legacy = GrowProgramRecurringContribution(
         1, cadence, datetime(2028, 1, 1, tzinfo=UTC), 1_000_000_000
     )

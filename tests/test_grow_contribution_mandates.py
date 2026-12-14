@@ -134,7 +134,7 @@ def _scheduled_grant(
 def _wait_until_due(engine: Engine, due: datetime) -> None:
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
         deadline = monotonic() + 30
-        while connection.scalar(select(func.clock_timestamp())) < due:
+        while connection.execute(select(func.clock_timestamp())).scalar_one() < due:
             assert monotonic() < deadline
             sleep(0.05)
 
@@ -340,7 +340,9 @@ def test_due_worker_passes_locked_work_with_limit_one(
         assert cursor.next_check_at is not None and cursor.next_check_at > earlier.due
 
 
-def _direct_obligation(engine: Engine, grant: _ScheduledGrant, *, audit_count: int = 1) -> None:
+def _direct_obligation(
+    engine: Engine, grant: _ScheduledGrant, *, audit_count: int = 1, audit_amount: int = 1500
+) -> None:
     with Session(engine) as session, session.begin():
         mandate = session.get(FinanceGrowContributionMandate, grant.mandate_id)
         assert mandate is not None
@@ -354,7 +356,7 @@ def _direct_obligation(engine: Engine, grant: _ScheduledGrant, *, audit_count: i
             scope_id=grant.program_id,
             request_id=uuid4(),
             outcome="success",
-            details={"count": audit_count, "amount_minor": 1500},
+            details={"count": audit_count, "amount_minor": audit_amount},
         )
         session.add(
             FinanceGrowContributionObligation(
@@ -411,6 +413,8 @@ def test_obligation_db_guard_rejects_wrong_audit_revocation_and_racing_publicati
     error = "Grow installment requires exact due terms and authorization"
     with pytest.raises(DBAPIError, match=error):
         _direct_obligation(pg_engine, revoked, audit_count=2)
+    with pytest.raises(DBAPIError, match=error):
+        _direct_obligation(pg_engine, revoked, audit_amount=1499)
     path = f"{revoked.catalogue_path}/contribution-mandates/{revoked.mandate_id}"
     assert setup.client.delete(path, headers=revoked.headers).status_code == 200
     with pytest.raises(DBAPIError, match=error):
