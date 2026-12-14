@@ -3,10 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from queue import Queue
 from threading import Barrier, Event
 from time import monotonic, sleep
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import migration_config
@@ -19,13 +20,18 @@ from test_signup_http import Setup, _seed_contribution_client_member, kyc_review
 from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.api.journeys import application
+from uvse_api.api.journeys import application, finance_contribution_recurrence
 from uvse_api.api.journeys.finance_contribution_recurrence import (
     activate_scheduled_cycles,
     next_cycle_window,
     prepare_recurring_cycles,
 )
-from uvse_api.api.journeys.finance_merry_go_round_terms_service import TERMS_NOTICE
+from uvse_api.api.journeys.finance_merry_go_round_terms_service import (
+    TERMS_NOTICE,
+    TermsStaleReason,
+    resolve_rotation_terms,
+    write_terms_audit,
+)
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -33,9 +39,16 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPayout,
     ContributionProgram,
 )
-from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundEnrollment
+from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundEnrollment,
+    MerryGoRoundVoluntaryExit,
+)
 from uvse_api.domains.finance.merry_go_round.rotation_terms import advance_rotation_cadence
-from uvse_api.domains.finance.merry_go_round.rotation_terms_models import MerryGoRoundTermsOutcome
+from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
+    MerryGoRoundTermsNotice,
+    MerryGoRoundTermsOutcome,
+    MerryGoRoundTermsProposal,
+)
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment, Membership
@@ -309,8 +322,6 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
         original = session.get(ContributionProgram, group.program_id)
         assert original is not None
         old_version = original.version
-        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=1) == 0
-        assert session.get(MerryGoRoundTermsOutcome, proposal_id) is None
         assert (
             prepare_recurring_cycles(
                 session,
@@ -594,29 +605,216 @@ def test_two_programs_share_executives_without_a_lock_upgrade_deadlock(
     rendezvous = Barrier(2)
     monkeypatch.setattr(RequestWorkflow, "budget", lambda *_args, **_kwargs: None)
 
-    def approve(path: str, digest: str) -> int:
+    def approve(path: str, digest: str, member: Member, office: str) -> int:
         rendezvous.wait(timeout=10)
         result = setup.client.post(
             path,
-            headers=_key(group.secretary[0]),
-            json={"office": "secretary", "terms_digest": digest, "approve": True},
+            headers=_key(member[0]),
+            json={"office": office, "terms_digest": digest, "approve": True},
         )
         if result.status_code == 409:
             assert result.json()["error"]["code"] == "merry_go_round_terms_authority_busy"
         return result.status_code
 
+    challenges = (
+        (first_path, first_digest, group.secretary, "secretary"),
+        (second_vote_path, second_digest, group.treasurer, "treasurer"),
+    )
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(approve, first_path, first_digest)
-        second_job = pool.submit(approve, second_vote_path, second_digest)
-        statuses = (first.result(timeout=10), second_job.result(timeout=10))
+        approvals = [pool.submit(approve, *challenge) for challenge in challenges]
+        statuses = [approval.result(timeout=10) for approval in approvals]
     assert statuses.count(200) >= 1 and all(status in {200, 409} for status in statuses)
-    for status, path, digest in zip(
-        statuses, (first_path, second_vote_path), (first_digest, second_digest), strict=True
-    ):
+    for status, (path, digest, member, office) in zip(statuses, challenges, strict=True):
         if status == 409:
             retry = setup.client.post(
                 path,
-                headers=_key(group.secretary[0]),
-                json={"office": "secretary", "terms_digest": digest, "approve": True},
+                headers=_key(member[0]),
+                json={"office": office, "terms_digest": digest, "approve": True},
             )
             assert retry.status_code == 200, retry.text
+
+
+@pytest.mark.postgres
+def test_disabled_worker_and_database_reject_unproved_amendment_activation(
+    setup: Setup, pg_engine: Engine, terms_group: TermsGroup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = terms_group
+    approve_path, digest = _open_terms(setup, group, group.path)
+    proposal_id = UUID(approve_path.split("/")[-2])
+
+    # Proposals must suspend disabled preparation even without any enrollment or exit.
+    with Session(pg_engine) as session, session.begin():
+        assert session.scalar(select(MerryGoRoundEnrollment)) is None
+        assert session.scalar(select(MerryGoRoundVoluntaryExit)) is None
+        assert (
+            prepare_recurring_cycles(
+                session,
+                protector=setup.crypto,
+                now=datetime.now(UTC),
+                limit=1,
+            )
+            == 0
+        )
+        assert session.get(MerryGoRoundTermsOutcome, proposal_id) is None
+
+    now, _ = _advance_boundary(setup, pg_engine, group)
+    for voter, office in zip(
+        (group.replacements[0], group.secretary, group.treasurer),
+        ("chairperson", "secretary", "treasurer"),
+        strict=True,
+    ):
+        recorded = setup.client.post(
+            approve_path,
+            headers=_key(voter[0]),
+            json={"office": office, "terms_digest": digest, "approve": True},
+        )
+        assert recorded.status_code == 200, recorded.text
+
+    with Session(pg_engine) as session, session.begin():
+        proposal = session.get(MerryGoRoundTermsProposal, proposal_id)
+        assert proposal is not None
+        for acceptance_expression in (
+            "clock_timestamp() + interval '1 day'",
+            "clock_timestamp() - interval '1 day'",
+        ):
+            with (
+                pytest.raises(DBAPIError, match="Invalid MGR rotation terms acceptance evidence"),
+                session.begin_nested(),
+            ):
+                audit_id = write_terms_audit(
+                    session,
+                    proposal,
+                    "accepted",
+                    request_id=uuid4(),
+                    actor_id=group.continuing[1],
+                )
+                session.execute(
+                    text(
+                        "UPDATE uvse_finance_mgr_terms_notice "
+                        f"SET accepted_at = {acceptance_expression}, acceptance_audit_id = :audit "
+                        "WHERE proposal_id = :proposal AND identity_id = :identity"
+                    ),
+                    {"audit": audit_id, "proposal": proposal_id, "identity": group.continuing[1]},
+                )
+        notices = dict(
+            session.execute(
+                select(MerryGoRoundTermsNotice.identity_id, MerryGoRoundTermsNotice.inbox_id).where(
+                    MerryGoRoundTermsNotice.proposal_id == proposal_id
+                )
+            ).all()
+        )
+
+    for member in (group.proposer, group.continuing):
+        accepted = setup.client.post(
+            f"/api/v1/client/notifications/{notices[member[1]]}/merry-go-round-terms/accept",
+            headers=_key(member[0]),
+            json={"terms_digest": digest, "accept_terms": True},
+        )
+        assert accepted.status_code == 200, accepted.text
+
+    with Session(pg_engine) as session, session.begin():
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=1) == 0
+        assert session.get(MerryGoRoundTermsOutcome, proposal_id) is None
+
+        def violate_resolution(
+            current: Session,
+            proposal: MerryGoRoundTermsProposal,
+            *,
+            cycle_id: UUID | None,
+            stale_reason: TermsStaleReason | None,
+            alteration: str,
+        ) -> None:
+            forced_time: datetime | None = None
+            if alteration == "backdated":
+                accepted_at = current.scalar(
+                    text(
+                        "SELECT max(accepted_at) FROM uvse_finance_mgr_terms_notice WHERE proposal_id = :proposal"
+                    ),
+                    {"proposal": proposal.id},
+                )
+                assert isinstance(accepted_at, datetime)
+                forced_time = accepted_at - timedelta(microseconds=1)
+            elif alteration == "future":
+                forced_time = datetime.now(UTC) + timedelta(days=1)
+            else:
+                statements = {
+                    "inactive_member": (
+                        "UPDATE uvse_membership SET state = 'suspended' WHERE id = :membership"
+                    ),
+                    "opted_out_snapshot": (
+                        "UPDATE uvse_finance_contribution_cycle_participation SET state = 'opted_out' "
+                        "WHERE cycle_id = :cycle"
+                    ),
+                    "unapproved_participation": (
+                        "UPDATE uvse_finance_contribution_participation SET state = 'requested' "
+                        "WHERE program_id = :program AND identity_id = :identity"
+                    ),
+                }
+                current.execute(
+                    text(statements[alteration]),
+                    {
+                        "membership": group.continuing[2],
+                        "cycle": cycle_id,
+                        "program": group.program_id,
+                        "identity": group.continuing[1],
+                    },
+                )
+            resolve_rotation_terms(current, proposal, cycle_id=cycle_id, stale_reason=stale_reason)
+            outcome = next(row for row in current.new if isinstance(row, MerryGoRoundTermsOutcome))
+            assert outcome.state == "applied" and outcome.cycle_id is not None
+            if forced_time is not None:
+                outcome.resolved_at = forced_time
+
+        for alteration in (
+            "backdated",
+            "future",
+            "inactive_member",
+            "opted_out_snapshot",
+            "unapproved_participation",
+        ):
+            with (
+                pytest.raises(DBAPIError, match="Invalid (applied )?MGR rotation terms .*evidence"),
+                session.begin_nested(),
+                monkeypatch.context() as context,
+            ):
+                context.setattr(
+                    finance_contribution_recurrence,
+                    "resolve_rotation_terms",
+                    partial(violate_resolution, alteration=alteration),
+                )
+                prepare_recurring_cycles(
+                    session,
+                    protector=setup.crypto,
+                    now=now,
+                    mgr_enrollment_enabled=True,
+                )
+            assert session.get(MerryGoRoundTermsOutcome, proposal_id) is None
+
+        assert (
+            prepare_recurring_cycles(
+                session,
+                protector=setup.crypto,
+                now=now,
+                mgr_enrollment_enabled=True,
+            )
+            == 1
+        )
+        outcome = session.get(MerryGoRoundTermsOutcome, proposal_id)
+        assert outcome is not None and outcome.cycle_id is not None
+        applied_cycle = outcome.cycle_id
+
+    with Session(pg_engine) as session, session.begin():
+        # Current eligibility was an application condition. Later lifecycle changes
+        # must preserve the historical seal without reapplying that condition.
+        session.execute(
+            text("UPDATE uvse_membership SET state = 'suspended' WHERE id = :membership"),
+            {"membership": group.continuing[2]},
+        )
+        session.execute(
+            text(
+                "UPDATE uvse_finance_contribution_cycle_participation SET state = 'opted_out' "
+                "WHERE cycle_id = :cycle"
+            ),
+            {"cycle": applied_cycle},
+        )
+        session.execute(text("SET CONSTRAINTS trg_mgr_terms_final_seal IMMEDIATE"))

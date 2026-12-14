@@ -183,8 +183,9 @@ def _install_terms_guards() -> None:
     )
     op.execute(f"""
         CREATE FUNCTION uvse_mgr_terms_check_proposal() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE checked_at timestamptz := clock_timestamp();
         BEGIN
-            IF NOT EXISTS (
+            IF NEW.proposed_at > checked_at OR NOT EXISTS (
                 SELECT 1 FROM {_PROGRAM} p
                 JOIN uvse_organization g ON g.id = p.scope_organization_id
                 JOIN uvse_executive_appointment seat ON seat.id = NEW.proposer_appointment_id
@@ -197,6 +198,7 @@ def _install_terms_guards() -> None:
             ) OR NEW.rotation_number <> (
                 SELECT COALESCE(MAX(r.rotation_number),0) + 1 FROM {_RECIPIENT} r WHERE r.program_id = NEW.program_id
             ) OR NOT uvse_mgr_terms_member(NEW.proposer_membership_id, NEW.proposer_id, NEW.group_id, NEW.proposed_at)
+            OR NOT uvse_mgr_terms_member(NEW.proposer_membership_id, NEW.proposer_id, NEW.group_id, checked_at)
             OR NEW.terms_digest <> encode(sha256(convert_to(replace(jsonb_build_array(
                 'uvse-mgr-rotation-terms-v1', NEW.id, NEW.program_id, NEW.group_id,
                 NEW.rotation_number, 'KES', NEW.amount_minor, NEW.recurrence
@@ -232,14 +234,17 @@ def _install_terms_guards() -> None:
 
         CREATE FUNCTION uvse_mgr_terms_check_vote() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE proposal {_PROPOSAL}%ROWTYPE;
+                checked_at timestamptz;
         BEGIN
             SELECT * INTO STRICT proposal FROM {_PROPOSAL} WHERE id = NEW.proposal_id FOR UPDATE;
+            checked_at := clock_timestamp();
             IF EXISTS (SELECT 1 FROM {_OUTCOME} WHERE proposal_id = proposal.id)
                 OR EXISTS (
                     SELECT 1 FROM {_RECIPIENT} WHERE program_id = proposal.program_id AND rotation_number >= proposal.rotation_number
                 )
-                OR NEW.approved_at < proposal.proposed_at
+                OR NEW.approved_at < proposal.proposed_at OR NEW.approved_at > checked_at
                 OR NOT uvse_mgr_terms_member(NEW.membership_id, NEW.voter_id, proposal.group_id, NEW.approved_at)
+                OR NOT uvse_mgr_terms_member(NEW.membership_id, NEW.voter_id, proposal.group_id, checked_at)
                 OR uvse_finance_group_same_person(NEW.voter_id, proposal.proposer_id)
                 OR NEW.voter_person_key <> uvse_finance_group_person_key(NEW.voter_id)
                 OR EXISTS (
@@ -298,8 +303,10 @@ def _install_terms_guards() -> None:
 
         CREATE FUNCTION uvse_mgr_terms_check_notice() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE proposal {_PROPOSAL}%ROWTYPE;
+                checked_at timestamptz;
         BEGIN
             SELECT * INTO STRICT proposal FROM {_PROPOSAL} WHERE id = NEW.proposal_id FOR UPDATE;
+            checked_at := clock_timestamp();
             IF EXISTS (SELECT 1 FROM {_OUTCOME} WHERE proposal_id = proposal.id)
                 OR EXISTS (
                     SELECT 1 FROM {_RECIPIENT} WHERE program_id = proposal.program_id AND rotation_number >= proposal.rotation_number
@@ -321,8 +328,9 @@ def _install_terms_guards() -> None:
                             AND i.audience = 'client' AND i.notice_kind = '{_KIND}'
                             AND i.resource_type = 'finance_mgr_rotation_terms'
                             AND i.resource_id = proposal.id AND i.organization_id = proposal.group_id
-                            AND uvse_mgr_terms_current_quorum(proposal.id, clock_timestamp())
-                            AND uvse_mgr_terms_member(NEW.membership_id, NEW.identity_id, proposal.group_id, i.created_at)
+                            AND i.created_at <= checked_at
+                            AND uvse_mgr_terms_current_quorum(proposal.id, checked_at)
+                            AND uvse_mgr_terms_member(NEW.membership_id, NEW.identity_id, proposal.group_id, checked_at)
                             AND uvse_mgr_terms_audit(a.id, proposal.id, proposal.group_id, a.actor_id, 'offered', proposal.terms_digest)
                             AND EXISTS (SELECT 1 FROM {_VOTE} v WHERE v.proposal_id = proposal.id AND v.voter_id = a.actor_id)
                     )
@@ -332,8 +340,11 @@ def _install_terms_guards() -> None:
             ELSIF (NEW.proposal_id, NEW.membership_id, NEW.identity_id, NEW.inbox_id)
                 IS DISTINCT FROM (OLD.proposal_id, OLD.membership_id, OLD.identity_id, OLD.inbox_id)
                 OR OLD.accepted_at IS NOT NULL OR NEW.accepted_at IS NULL
+                OR NEW.accepted_at > checked_at
                 OR NEW.accepted_at < (SELECT created_at FROM {_INBOX} WHERE id = NEW.inbox_id)
+                OR EXISTS (SELECT 1 FROM {_VOTE} WHERE proposal_id = proposal.id AND approved_at > NEW.accepted_at)
                 OR NOT uvse_mgr_terms_member(NEW.membership_id, NEW.identity_id, proposal.group_id, NEW.accepted_at)
+                OR NOT uvse_mgr_terms_member(NEW.membership_id, NEW.identity_id, proposal.group_id, checked_at)
                 OR NOT uvse_mgr_terms_audit(NEW.acceptance_audit_id, proposal.id, proposal.group_id, NEW.identity_id, 'accepted', proposal.terms_digest)
             THEN
                 RAISE EXCEPTION 'Invalid MGR rotation terms acceptance evidence' USING ERRCODE = '23514';
@@ -342,7 +353,9 @@ def _install_terms_guards() -> None:
         END
         $$;
 
-        CREATE FUNCTION uvse_mgr_terms_seal_matches(proposal_ref uuid, cycle_ref uuid)
+        CREATE FUNCTION uvse_mgr_terms_seal_matches(
+            proposal_ref uuid, cycle_ref uuid, resolution_time timestamptz
+        )
         RETURNS boolean LANGUAGE sql STABLE AS $$
             WITH proposed AS (
                 SELECT * FROM {_PROPOSAL} WHERE id = proposal_ref
@@ -352,7 +365,7 @@ def _install_terms_guards() -> None:
             ), assenting AS (
                 SELECT n.membership_id, n.identity_id
                 FROM {_NOTICE} n JOIN roster r ON r.membership_id = n.membership_id AND r.identity_id = n.identity_id
-                WHERE n.proposal_id = proposal_ref AND n.accepted_at IS NOT NULL
+                WHERE n.proposal_id = proposal_ref AND n.accepted_at <= resolution_time
             ), snapshots AS (
                 SELECT member.identity_id, s.assigned_minor
                 FROM {_SNAPSHOT} s JOIN {_PARTICIPATION} member ON member.id = s.participation_id
@@ -387,17 +400,29 @@ def _install_terms_guards() -> None:
 
         CREATE FUNCTION uvse_mgr_terms_check_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE proposal {_PROPOSAL}%ROWTYPE;
+                checked_at timestamptz;
         BEGIN
             SELECT * INTO STRICT proposal FROM {_PROPOSAL} WHERE id = NEW.proposal_id FOR UPDATE;
+            checked_at := clock_timestamp();
             IF NOT uvse_mgr_terms_audit(NEW.audit_record_id, proposal.id, proposal.group_id, NULL, NEW.state, proposal.terms_digest)
-                OR NEW.resolved_at < proposal.proposed_at
+                OR NEW.resolved_at < proposal.proposed_at OR NEW.resolved_at > checked_at
             THEN
                 RAISE EXCEPTION 'Invalid MGR rotation terms outcome evidence' USING ERRCODE = '23514';
             END IF;
             IF NEW.state = 'applied' AND (
-                NOT uvse_mgr_terms_seal_matches(proposal.id, NEW.cycle_id)
+                NOT uvse_mgr_terms_seal_matches(proposal.id, NEW.cycle_id, NEW.resolved_at)
                 OR NOT EXISTS (SELECT 1 FROM {_CYCLE} WHERE id = NEW.cycle_id AND state = 'enrolling')
                 OR NOT uvse_mgr_terms_current_quorum(proposal.id, NEW.resolved_at)
+                OR NOT uvse_mgr_terms_current_quorum(proposal.id, checked_at)
+                OR EXISTS (
+                    SELECT 1 FROM {_RECIPIENT} r
+                    WHERE r.program_id = proposal.program_id AND r.rotation_number = proposal.rotation_number
+                        AND NOT uvse_mgr_terms_member(r.membership_id, r.identity_id, proposal.group_id, checked_at)
+                )
+                OR EXISTS (
+                    SELECT 1 FROM {_SNAPSHOT} s JOIN {_PARTICIPATION} p ON p.id = s.participation_id
+                    WHERE s.cycle_id = NEW.cycle_id AND (s.state <> 'enrolled' OR p.state <> 'approved')
+                )
             ) THEN
                 RAISE EXCEPTION 'Invalid applied MGR rotation terms evidence' USING ERRCODE = '23514';
             END IF;
@@ -433,7 +458,7 @@ def _install_terms_guards() -> None:
             IF EXISTS (
                 SELECT 1 FROM {_OUTCOME} o
                 WHERE o.state = 'applied' AND o.cycle_id = ANY(anchors)
-                    AND NOT uvse_mgr_terms_seal_matches(o.proposal_id, o.cycle_id)
+                    AND NOT uvse_mgr_terms_seal_matches(o.proposal_id, o.cycle_id, o.resolved_at)
             ) THEN
                 RAISE EXCEPTION 'MGR rotation terms seal no longer matches its exact roster' USING ERRCODE = '23514';
             END IF;
@@ -583,7 +608,7 @@ def downgrade() -> None:
     ):
         op.drop_table(table)
         op.execute(f"DROP FUNCTION uvse_mgr_terms_check_{proof}()")
-    op.execute("DROP FUNCTION uvse_mgr_terms_seal_matches(uuid, uuid)")
+    op.execute("DROP FUNCTION uvse_mgr_terms_seal_matches(uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_mgr_terms_current_quorum(uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_mgr_terms_seat_voter(uuid, uuid, uuid, uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_mgr_terms_audit(uuid, uuid, uuid, uuid, text, text)")
