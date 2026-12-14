@@ -1362,7 +1362,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "persist",
-          "line": 469,
+          "line": 473,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1382,7 +1382,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "verify",
-          "line": 676,
+          "line": 680,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1402,7 +1402,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "approve",
-          "line": 317,
+          "line": 321,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_milestone'",

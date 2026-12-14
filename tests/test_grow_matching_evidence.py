@@ -413,3 +413,8 @@ def test_matching_program_first_routes_return_retryable_busy_without_waiting_for
                 {"id": fixture.program_id},
             )
     assert setup.client.get(admin_path, headers=fixture.reviewer).json() == claim
+    missing = setup.client.get(
+        f"/api/v1/client/grow/programs/{uuid4()}/matching-milestones", headers=fixture.member
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "grow_program_catalogue_not_found"

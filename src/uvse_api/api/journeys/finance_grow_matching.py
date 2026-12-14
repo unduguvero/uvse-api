@@ -145,17 +145,21 @@ def _lock_matching_identities(session: Session, *identity_ids: UUID) -> None:
         raise JourneyError("grow_matching_authority_denied", 403)
 
 
-def _program(session: Session, program_id: UUID, *, write: bool) -> FinanceGrowProgram:
-    row = session.get(FinanceGrowProgram, program_id, with_for_update=write, populate_existing=True)
+def _program(
+    session: Session, program_id: UUID, *, missing_code: str = "grow_matching_program_not_found"
+) -> FinanceGrowProgram:
+    row = session.get(FinanceGrowProgram, program_id, with_for_update=True, populate_existing=True)
     if row is None:
-        raise JourneyError("grow_matching_program_not_found", 404)
+        raise JourneyError(missing_code, 404)
     return row
 
 
 def _member_program(
     workflow: CompletionWorkflow, actor: AuthenticatedActor, program_id: UUID
 ) -> tuple[FinanceGrowProgram, MembershipSnapshot]:
-    program = _program(workflow.session, program_id, write=True)
+    program = _program(
+        workflow.session, program_id, missing_code="grow_program_catalogue_not_found"
+    )
     _lock_matching_identities(workflow.session, actor.user_id)
     return program, _require_grow_program_member(workflow, actor, program)
 
@@ -280,7 +284,7 @@ def approve_matching_milestone(
 
         def approve() -> MatchingMilestoneView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
             _lock_matching_identities(session, actor.user_id)
             sponsor = _require_program_admin_scope(workflow, actor, program)
             grant = _selected_assignment(workflow, actor)
@@ -611,7 +615,7 @@ def read_matching_claim_for_cbo_verification(
 
         def read() -> MatchingClaimView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
             row, milestone = _claim(session, program_id, claim_id, lock=True)
             grant = _claim_verifier(workflow, actor, program, row, milestone)
             verification = session.get(GrowMatchingVerification, row.id)
@@ -642,7 +646,7 @@ def verify_matching_claim(
 
         def verify() -> MatchingClaimView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
             row, milestone = _claim(session, program_id, claim_id, lock=True)
             grant = _claim_verifier(workflow, actor, program, row, milestone)
             if body.claim_sha256 != row.claim_sha256:
