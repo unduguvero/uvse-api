@@ -20,6 +20,7 @@ from test_signup_http import (
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
+from uvse_api.api.journeys.community import SqlMemberIdentityEligibility
 from uvse_api.api.journeys.finance_fixed_deposit_worker import dispatch_fixed_deposit_maturities
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
@@ -121,6 +122,8 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         assert (
             settle_fixed_deposit_maturity(
                 session,
+                identity_eligibility=SqlMemberIdentityEligibility(session),
+                organizations=SqlOrganizationAuthority(session),
                 deposit_id=deposit_id,
                 now=due - timedelta(microseconds=1),
                 environment="test",
@@ -160,6 +163,8 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         assert (
             settle_fixed_deposit_maturity(
                 session,
+                identity_eligibility=SqlMemberIdentityEligibility(session),
+                organizations=SqlOrganizationAuthority(session),
                 deposit_id=deposit_id,
                 now=due + timedelta(days=1),
                 environment="test",
