@@ -8974,6 +8974,30 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         assert third_cycle is not None and third_cycle.state == "completed"
         assert third_round is not None and third_round.state == "completed"
         assert prior_payout is not None and prior_payout.state == "pending_approval"
+        program = session.get(ContributionProgram, program_id)
+        assert program is not None and program.state == "active"
+
+    # Model a separate pause while rotation one's first payout is still pending.
+    with Session(pg_engine) as session, session.begin():
+        program = session.get(ContributionProgram, program_id)
+        assert program is not None
+        program.state = "paused"
+        paused_version = program.version
+
+    stop = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/stop",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_program_version": paused_version},
+    )
+    assert stop.status_code == 409, stop.text
+    assert stop.json()["error"]["code"] == "merry_go_round_settlement_pending"
+    with Session(pg_engine) as session:
+        program = session.get(ContributionProgram, program_id)
+        prior_payout = session.get(ContributionPayout, previous_payout_id)
+        assert (
+            program is not None and program.state == "paused" and program.version == paused_version
+        )
+        assert prior_payout is not None and prior_payout.state == "pending_approval"
 
 
 def test_group_executive_can_propose_a_rotation_scheme(

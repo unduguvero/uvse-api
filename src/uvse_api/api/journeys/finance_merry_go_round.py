@@ -41,6 +41,10 @@ from uvse_api.domains.finance.merry_go_round.order import (
 from uvse_api.domains.finance.merry_go_round.order import (
     generate_merry_go_round_order as _generate_merry_go_round_order,
 )
+from uvse_api.domains.finance.merry_go_round.service import (
+    has_unsettled_turns,
+    latest_rotation_is_complete,
+)
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -1254,30 +1258,11 @@ def _merry_go_round_lifecycle(
                 )
                 if latest_round is None or latest_round.state not in {"completed", "cancelled"}:
                     raise JourneyError("merry_go_round_round_not_terminal", 409)
-                roster_size = session.scalar(
-                    select(func.count())
-                    .select_from(MerryGoRoundRecipient)
-                    .where(
-                        MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == 1,
-                    )
-                )
-                completed_rounds = session.scalar(
-                    select(func.count())
-                    .select_from(MerryGoRoundRound)
-                    .where(
-                        MerryGoRoundRound.program_id == program.id,
-                        MerryGoRoundRound.state == "completed",
-                    )
-                )
-                if roster_size is None or roster_size <= 0:
-                    raise JourneyError("merry_go_round_roster_unavailable", 409)
-                at_rotation_boundary = (
-                    completed_rounds is not None
-                    and completed_rounds > 0
-                    and completed_rounds % roster_size == 0
-                )
-                if latest_round.state == "completed" and not at_rotation_boundary:
+                if action == "stop" and has_unsettled_turns(session, program_id=program.id):
+                    raise JourneyError("merry_go_round_settlement_pending", 409)
+                if latest_round.state == "completed" and not latest_rotation_is_complete(
+                    session, program_id=program.id
+                ):
                     raise JourneyError("merry_go_round_rotation_incomplete", 409)
 
                 if action == "restart":
@@ -1288,6 +1273,8 @@ def _merry_go_round_lifecycle(
                             .distinct()
                         )
                     )
+                    if len(member_identity_ids) < 2:
+                        raise JourneyError("merry_go_round_roster_unavailable", 409)
                     locked_identity_ids = list(
                         session.scalars(
                             select(Identity.id)

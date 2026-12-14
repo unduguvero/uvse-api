@@ -113,6 +113,47 @@ def lock_payout_round(
     return round_row
 
 
+def has_unsettled_turns(session: Session, *, program_id: UUID) -> bool:
+    unsettled = (
+        select(MerryGoRoundRound.id)
+        .where(
+            MerryGoRoundRound.program_id == program_id,
+            MerryGoRoundRound.state.in_(("scheduled", "collecting", "release_pending")),
+        )
+        .exists()
+    )
+    return bool(session.scalar(select(unsettled)))
+
+
+def latest_rotation_is_complete(session: Session, *, program_id: UUID) -> bool:
+    """Check every distinct recipient in the latest locked rotation."""
+    recipient = MerryGoRoundRecipient
+    latest = session.scalar(
+        select(func.max(recipient.rotation_number)).where(recipient.program_id == program_id)
+    )
+    if latest is None:
+        return False
+    completed_turn = (
+        select(MerryGoRoundRound.id)
+        .where(
+            MerryGoRoundRound.program_id == program_id,
+            MerryGoRoundRound.recipient_id == recipient.id,
+            MerryGoRoundRound.state == "completed",
+        )
+        .exists()
+    )
+    incomplete_recipient = session.scalar(
+        select(recipient.id)
+        .where(
+            recipient.program_id == program_id,
+            recipient.rotation_number == latest,
+            ~completed_turn,
+        )
+        .limit(1)
+    )
+    return incomplete_recipient is None
+
+
 def complete_payout_round(
     session: Session,
     *,
@@ -127,23 +168,11 @@ def complete_payout_round(
         raise RuntimeError("merry_go_round_clock_unavailable")
     round_row.state = "completed"
     round_row.completed_at = now
-    roster_size = session.scalar(
-        select(func.count())
-        .select_from(MerryGoRoundRecipient)
-        .where(
-            MerryGoRoundRecipient.program_id == program.id,
-            MerryGoRoundRecipient.rotation_number == 1,
-        )
-    )
-    completed_rounds = session.scalar(
-        select(func.count())
-        .select_from(MerryGoRoundRound)
-        .where(
-            MerryGoRoundRound.program_id == program.id,
-            MerryGoRoundRound.state == "completed",
-        )
-    )
-    if roster_size and completed_rounds and completed_rounds % roster_size == 0:
+    if (
+        program.state == "active"
+        and not has_unsettled_turns(session, program_id=program.id)
+        and latest_rotation_is_complete(session, program_id=program.id)
+    ):
         program.state = "paused"
         program.version += 1
 
