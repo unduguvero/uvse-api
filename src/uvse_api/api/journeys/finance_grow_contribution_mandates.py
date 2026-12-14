@@ -322,10 +322,11 @@ def read_or_revoke_grow_contribution_mandate(
             revoke = request.method == "DELETE"
             row = _owned_mandate(workflow, actor, program_id, mandate_id, lock=revoke)
             if revoke and row.revoked_at is None:
-                row.revoked_at = _catalogue_now(workflow)
-                row.revoked_audit_id = _record_effect(
+                audit_id = _record_effect(
                     workflow, actor, mandate_id=row.id, program_id=program_id, revoking=True
                 )
+                row.revoked_at = _catalogue_now(workflow)
+                row.revoked_audit_id = audit_id
                 session.flush()
                 workflow.session_view(actor)
             return _view(row)
