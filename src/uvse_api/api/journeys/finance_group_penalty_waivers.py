@@ -511,8 +511,9 @@ def read_group_penalty_waiver(
             hint = _selected_group_hint(workflow, actor, group_id)
             # Match approval's lock order so the available-seat check sees one case revision.
             decision = _decision(session, group_id, case_id, lock="read")
+            _selected_member_scope(workflow, actor, _clock(session), lock=True)
             now = _clock(session)
-            membership = _selected_member_scope(workflow, actor, now, lock=True)
+            membership = _selected_member_scope(workflow, actor, now)
             if membership.id != hint.id or membership.group_id != group_id:
                 raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
 

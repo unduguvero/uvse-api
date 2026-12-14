@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -216,6 +217,57 @@ def _propose(
         setup.client.post(group.path, json=request, headers=_key(group.outsider)).status_code == 404
     )
     return f"{group.path}/{result['case_id']}", {"terms_digest": result["terms_digest"]}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expiry_source", ["membership", "session"])
+def test_waiver_reason_requires_current_authority_after_membership_lock(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture, expiry_source: str
+) -> None:
+    path, _ = _propose(setup, group_waiver)
+    headers, identity_id, membership_id = group_waiver.replacement_one
+    assert setup.client.get(path, headers=headers).status_code == 200
+    with Session(pg_engine) as session, session.begin():
+        now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        expires_at = now + timedelta(seconds=4)
+        if expiry_source == "membership":
+            membership = session.get(Membership, membership_id)
+            assert membership is not None
+            membership.expires_at = expires_at
+        else:
+            identity_session = session.scalars(
+                select(IdentitySession).where(IdentitySession.user_id == identity_id)
+            ).one()
+            identity_session.expires_at = expires_at
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pg_engine.begin() as connection:
+            connection.execute(
+                select(Membership.id).where(Membership.id == membership_id).with_for_update()
+            ).scalar_one()
+            pending = executor.submit(setup.client.get, path, headers=headers)
+            timeout_at = monotonic() + 3
+            while monotonic() < timeout_at:
+                connection.execute(text("SELECT pg_stat_clear_snapshot()"))
+                blocked = connection.execute(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "AND query LIKE '%uvse_membership%' AND query LIKE '%FOR SHARE%')"
+                    )
+                ).scalar_one()
+                if blocked:
+                    break
+                assert not pending.done()
+                sleep(0.02)
+            else:
+                pytest.fail("Waiver review did not wait on the selected membership lock")
+            remaining = (expires_at - datetime.now(UTC)).total_seconds()
+            if remaining > 0:
+                sleep(remaining + 0.02)
+        denied = pending.result(timeout=10)
+    assert denied.status_code in {401, 403, 404}
+    assert "reason" not in denied.json()
 
 
 @pytest.mark.postgres
