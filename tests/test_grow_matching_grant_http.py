@@ -14,15 +14,22 @@ from test_signup_http import Setup, _seed_contribution_client_member, kyc_review
 from test_signup_http import setup as setup
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
-from uvse_api.domains.finance.programs.matching_grant_models import GrowMatchingGrantSettlement
+from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy
+from uvse_api.domains.finance.programs.matching_grant_models import (
+    GrowMatchingGrantApproval,
+    GrowMatchingGrantSettlement,
+)
+from uvse_api.domains.finance.programs.matching_models import GrowMatchingVerification
 from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import (
     ensure_organization_wallet,
     ensure_personal_wallet,
 )
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
@@ -31,9 +38,42 @@ def _key(headers: dict[str, str]) -> dict[str, str]:
     return {**headers, "Idempotency-Key": token_urlsafe(24)}
 
 
+def _publish_ttl(engine: Engine, seconds: int) -> None:
+    with Session(engine) as session, session.begin():
+        key = "finance.organization.source_approval"
+        version = session.execute(
+            select(func.max(FinanceApprovalPolicy.version)).where(
+                FinanceApprovalPolicy.policy_key == key
+            )
+        ).scalar_one()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.grow.matching.grant_ttl",
+            resource_type="finance_approval_policy",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceApprovalPolicy(
+                policy_key=key,
+                version=version + 1,
+                approval_ttl_seconds=seconds,
+                state="published",
+                created_at=now,
+                published_at=now,
+                effective_at=now,
+                created_audit_record_id=audit.id,
+                published_audit_record_id=audit.id,
+            )
+        )
+
+
 @pytest.mark.postgres
+@pytest.mark.parametrize("expire_first", [False, True])
 def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, expire_first: bool
 ) -> None:
     sponsor, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=None)
     independent_funder, _ = kyc_reviewer(
@@ -86,6 +126,23 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
                 JournalLine(source, "debit", 1000),
                 JournalLine(wallet.ledger_account_id, "credit", 1000),
             ),
+        )
+        post_journal(
+            session,
+            source_type="test.grow.matching.initial_member_balance",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(source, "debit", 75),
+                JournalLine(member_wallet.ledger_account_id, "credit", 75),
+            ),
+        )
+        create_hold(
+            session,
+            wallet_id=member_wallet_id,
+            source_type="test.grow.matching.member_hold",
+            source_id=uuid4(),
+            amount_minor=50,
         )
     admin = f"/api/v1/admin/grow/programs/{program_id}"
     client = f"/api/v1/client/grow/programs/{program_id}"
@@ -146,6 +203,15 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
         },
     )
     assert verified.status_code == 200, verified.text
+    if not expire_first:
+        with Session(pg_engine) as session, session.begin():
+            verifier_id = session.get_one(
+                GrowMatchingVerification, UUID(evidence["claim_id"])
+            ).verified_by
+            session.get_one(Identity, verifier_id).status = "suspended"
+        assert setup.client.get(f"{case_url}/grant-offer", headers=sponsor).status_code == 409
+        with Session(pg_engine) as session, session.begin():
+            session.get_one(Identity, verifier_id).status = "active"
     offer = setup.client.get(f"{case_url}/grant-offer", headers=sponsor)
     assert offer.status_code == 200, offer.text
     assert offer.json()["available_budget_minor"] == "0"
@@ -177,6 +243,8 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
         json={"request_sha256": intent["request_sha256"], "decision": "approved"},
     )
     assert funded.status_code == 200 and funded.json()["state"] == "funded", funded.text
+    if expire_first:
+        _publish_ttl(pg_engine, 7)
     accepted = setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval)
     assert accepted.status_code == 200, accepted.text
     authority = accepted.json()
@@ -188,6 +256,53 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
         == "100"
     )
     settle_url = f"{case_url}/grant-settlement"
+    if expire_first:
+        original = authority
+        renewal = {**approval, "renew_expired_approval_sha256": original["approval_sha256"]}
+        assert (
+            setup.client.put(
+                f"{case_url}/grant-approval", headers=sponsor, json=renewal
+            ).status_code
+            == 409
+        )
+        expiry = datetime.fromisoformat(original["expires_at"])
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "SELECT pg_sleep(greatest(0, extract(epoch FROM (:expiry - clock_timestamp()))))"
+                ),
+                {"expiry": expiry},
+            )
+        expired = setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval)
+        assert expired.json() == {**original, "state": "expired"}
+        open_offer = setup.client.get(f"{case_url}/grant-offer", headers=sponsor).json()
+        assert open_offer["available_budget_minor"] == "500"
+        assert open_offer["renewable_approval_sha256"] == original["approval_sha256"]
+        assert (
+            setup.client.post(
+                settle_url, headers=sponsor, json={"approval_sha256": original["approval_sha256"]}
+            ).status_code
+            == 409
+        )
+        _publish_ttl(pg_engine, 259200)
+        renewed = setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=renewal)
+        assert renewed.status_code == 200, renewed.text
+        authority = renewed.json()
+        assert authority["approval_sha256"] != original["approval_sha256"]
+        assert (
+            setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=renewal).json()
+            == authority
+        )
+        assert (
+            setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval).json()
+            == expired.json()
+        )
+        assert (
+            setup.client.get(f"{case_url}/grant-offer", headers=sponsor).json()[
+                "available_budget_minor"
+            ]
+            == "100"
+        )
     settle = {"approval_sha256": authority["approval_sha256"]}
     assert setup.client.post(settle_url, headers=independent_funder, json=settle).status_code == 409
     assert setup.client.post(settle_url, headers=verifier, json=settle).status_code == 403
@@ -201,8 +316,13 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
     assert setup.client.get(owner_receipt, headers=member).json() == receipt
     assert setup.client.get(owner_receipt, headers=nonowner).status_code == 404
     with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(GrowMatchingGrantApproval)) == (
+            2 if expire_first else 1
+        )
         assert session.scalar(select(func.count()).select_from(GrowMatchingGrantSettlement)) == 1
-        assert session.get_one(FinanceWalletBalance, member_wallet_id).posted_minor == 400
+        balance = session.get_one(FinanceWalletBalance, member_wallet_id)
+        assert balance.posted_minor == 475
+        assert balance.held_minor == 50
         assert (
             session.scalar(
                 select(func.count())

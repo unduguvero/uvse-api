@@ -57,6 +57,7 @@ from uvse_api.domains.finance.programs.models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.contracts import AssignmentSnapshot, ScopedRole
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -74,6 +75,7 @@ class MatchingGrantOfferView(Contract):
     eligible_minor: str
     maximum_match_minor: str
     available_budget_minor: str
+    renewable_approval_sha256: Digest | None
     currency: Literal["KES"] = "KES"
 
 
@@ -81,6 +83,7 @@ class MatchingGrantApprovalRequest(Contract):
     claim_sha256: Digest
     verification_audit_id: UUID
     amount_minor: PositiveMoney
+    renew_expired_approval_sha256: Digest | None = None
 
 
 class MatchingGrantSettlementRequest(Contract):
@@ -177,6 +180,17 @@ def _matching_authority(
         raise JourneyError("grow_matching_verified_claim_required", 409)
     if _require_sponsor(workflow, actor, program) != sponsor:
         raise JourneyError("grow_matching_sponsor_authority_denied", 403)
+    active_identities = workflow.session.scalar(
+        select(func.count())
+        .select_from(Identity)
+        .where(
+            Identity.id.in_(interested),
+            Identity.status == "active",
+            Identity.activated_at <= _catalogue_now(workflow),
+        )
+    )
+    if active_identities != len(interested):
+        raise JourneyError("grow_matching_verified_claim_required", 409)
     return sponsor
 
 
@@ -317,10 +331,14 @@ def read_matching_grant_offer(
 
         def read() -> MatchingGrantOfferView:
             actor = _actor(workflow, Audience.ADMIN)
-            _, claim, milestone, budget, verification, _ = _context(
+            program, claim, milestone, budget, verification, grant = _context(
                 workflow, actor, program_id, claim_id
             )
-            now = _catalogue_now(workflow)
+            latest = _latest_approval(session, claim.id)
+            paid = session.get(GrowMatchingGrantSettlement, claim.id)
+            available = _available(session, budget, _catalogue_now(workflow))
+            if _matching_authority(workflow, actor, program, claim, verification) != grant:
+                raise JourneyError("grow_matching_sponsor_authority_denied", 403)
             maximum = min(
                 milestone.maximum_award_minor,
                 verification.eligible_minor * milestone.cap_bps // 10_000,
@@ -331,7 +349,14 @@ def read_matching_grant_offer(
                 verification_audit_id=verification.audit_id,
                 eligible_minor=str(verification.eligible_minor),
                 maximum_match_minor=str(maximum),
-                available_budget_minor=str(_available(session, budget, now)),
+                available_budget_minor=str(available),
+                renewable_approval_sha256=(
+                    latest.approval_sha256
+                    if latest is not None
+                    and paid is None
+                    and latest.expires_at <= _catalogue_now(workflow)
+                    else None
+                ),
             )
 
         return command(request, session, read)
@@ -373,19 +398,42 @@ def approve_matching_grant(
                 raise JourneyError("grow_matching_grant_exceeds_verified_amount", 422)
             policy_time = _admission_clock(workflow)
             policy, _ = _approval_policy(session, at=policy_time, amount=body.amount_minor)
-            approval = _latest_approval(session, claim.id)
+            predecessor_sha256 = body.renew_expired_approval_sha256
+            replay = session.scalar(
+                select(GrowMatchingGrantApproval).where(
+                    GrowMatchingGrantApproval.claim_id == claim.id,
+                    GrowMatchingGrantApproval.renewed_from_sha256 == predecessor_sha256,
+                )
+            )
             posting = session.get(GrowMatchingGrantSettlement, claim.id)
-            if approval is not None and (posting is not None or approval.expires_at > policy_time):
+            if replay is not None:
                 if (
-                    approval.approved_by != actor.user_id
-                    or approval.approved_assignment_id != grant.id
-                    or approval.amount_minor != body.amount_minor
-                    or approval.verification_audit_id != verification.audit_id
+                    replay.approved_by != actor.user_id
+                    or replay.approved_assignment_id != grant.id
+                    or replay.amount_minor != body.amount_minor
+                    or replay.verification_audit_id != verification.audit_id
                 ):
                     raise JourneyError("grow_matching_grant_already_approved", 409)
-                if posting is None and approval.approval_policy_id != policy.id:
+                if _matching_authority(workflow, actor, program, claim, verification) != grant:
+                    raise JourneyError("grow_matching_sponsor_authority_denied", 403)
+                now = _catalogue_now(workflow)
+                receipt = posting if posting and posting.approval_id == replay.id else None
+                if (
+                    receipt is None
+                    and replay.expires_at > now
+                    and replay.approval_policy_id != policy.id
+                ):
                     raise JourneyError("grow_matching_grant_approval_stale", 409)
-                return _view(approval, posting, policy_time)
+                return _view(replay, receipt, now)
+            if predecessor_sha256 is not None:
+                latest = _latest_approval(session, claim.id)
+                if (
+                    latest is None
+                    or latest.approval_sha256 != predecessor_sha256
+                    or latest.expires_at > policy_time
+                    or posting is not None
+                ):
+                    raise JourneyError("grow_matching_expired_grant_approval_required", 409)
             if _available(session, budget, policy_time) < body.amount_minor:
                 raise JourneyError("grow_matching_budget_unencumbered_funds_required", 409)
             if _matching_authority(workflow, actor, program, claim, verification) != grant:
@@ -401,6 +449,7 @@ def approve_matching_grant(
                 str(actor.user_id),
                 str(grant.id),
                 str(body.amount_minor),
+                predecessor_sha256 or "",
             )
             audit = append_audit(
                 session,
@@ -426,6 +475,7 @@ def approve_matching_grant(
                 approval_policy_id=policy.id,
                 amount_minor=body.amount_minor,
                 approval_sha256=digest,
+                renewed_from_sha256=predecessor_sha256,
                 approved_by=actor.user_id,
                 approved_assignment_id=grant.id,
                 approved_at=policy_time,
@@ -530,6 +580,8 @@ def settle_matching_grant(
             if existing is not None:
                 if existing.approval_id != approval.id:
                     raise JourneyError("grow_matching_budget_reconciliation_required", 409)
+                if _matching_authority(workflow, actor, program, claim, verification) != grant:
+                    raise JourneyError("grow_matching_sponsor_authority_denied", 403)
                 return _view(approval, existing, _catalogue_now(workflow))
             wallet = _locked_beneficiary_wallet(session, budget, claim.subject_id)
             now = _admission_clock(workflow)

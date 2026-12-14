@@ -42,7 +42,13 @@ def upgrade() -> None:
         _ref("verification_audit_id", "uvse_audit_record"),
         _ref("approval_policy_id", "uvse_finance_approval_policy"),
         sa.Column("amount_minor", sa.BigInteger(), nullable=False),
-        sa.Column("approval_sha256", sa.String(64), nullable=False),
+        sa.Column("approval_sha256", sa.String(64), nullable=False, unique=True),
+        sa.Column(
+            "renewed_from_sha256",
+            sa.String(64),
+            sa.ForeignKey(f"{_APPROVAL}.approval_sha256", ondelete="RESTRICT"),
+            unique=True,
+        ),
         _ref("approved_by", "uvse_identity"),
         _ref("approved_assignment_id", "uvse_admin_assignment"),
         sa.Column("approved_at", sa.DateTime(timezone=True), nullable=False),
@@ -57,6 +63,13 @@ def upgrade() -> None:
     )
     op.create_index("ix_grow_matching_grant_budget", _APPROVAL, ["budget_id", "expires_at"])
     op.create_index("ix_grow_matching_grant_claim", _APPROVAL, ["claim_id", "approved_at"])
+    op.create_index(
+        "uq_grow_matching_grant_initial",
+        _APPROVAL,
+        ["claim_id"],
+        unique=True,
+        postgresql_where=sa.text("renewed_from_sha256 IS NULL"),
+    )
     op.create_table(
         _POSTED,
         sa.Column("claim_id", sa.Uuid(), primary_key=True),
@@ -121,11 +134,13 @@ def _install_authority() -> None:
                   AND foundation.kind = 'foundation' AND foundation.state = 'active'
                   AND budget.sponsor_id IN (branch.id, foundation.id)
                   AND sponsor_role.user_id = sponsor_actor.id AND sponsor_actor.status = 'active'
+                  AND sponsor_actor.activated_at <= clock_timestamp()
                   AND sponsor_role.organization_id = budget.sponsor_id
                   AND sponsor_role.scope_kind = budget.sponsor_kind AND sponsor_role.role = budget.sponsor_kind || '_admin'
                   AND sponsor_role.state = 'active' AND sponsor_role.starts_at <= clock_timestamp()
                   AND (sponsor_role.expires_at IS NULL OR sponsor_role.expires_at > clock_timestamp())
                   AND verifier_role.user_id = verifier_actor.id AND verifier_actor.status = 'active'
+                  AND verifier_actor.activated_at <= clock_timestamp()
                   AND verifier_role.organization_id = cbo.id AND verifier_role.scope_kind = 'cbo'
                   AND verifier_role.role = 'cbo_admin'
                   AND verifier_role.state = 'active' AND verifier_role.starts_at <= clock_timestamp()
@@ -140,7 +155,8 @@ def _install_authority() -> None:
                     ORDER BY latest.version DESC LIMIT 1
                   )
                   AND approval.expires_at = approval.approved_at + make_interval(secs => policy.approval_ttl_seconds)
-                  AND approval.approved_at <= clock_timestamp() AND approval.expires_at > clock_timestamp()
+                  AND approval.approved_at BETWEEN verification.verified_at AND clock_timestamp()
+                  AND approval.expires_at > clock_timestamp()
             )
         $$;
 
@@ -164,6 +180,7 @@ def _install_authority() -> None:
         DECLARE
             owner {_BUDGET}%ROWTYPE;
             claim {_CLAIM}%ROWTYPE;
+            predecessor {_APPROVAL}%ROWTYPE;
             digest text;
         BEGIN
             IF TG_OP <> 'INSERT' THEN
@@ -175,6 +192,17 @@ def _install_authority() -> None:
             SELECT * INTO STRICT owner FROM {_BUDGET} WHERE id = NEW.budget_id FOR UPDATE;
             SELECT * INTO STRICT claim FROM {_CLAIM} WHERE id = NEW.claim_id;
             PERFORM pg_advisory_xact_lock_shared(438170112);
+            SELECT * INTO predecessor FROM {_APPROVAL} approval
+                WHERE approval.claim_id = claim.id
+                ORDER BY approval.approved_at DESC, approval.id DESC LIMIT 1;
+            IF NEW.renewed_from_sha256 IS DISTINCT FROM predecessor.approval_sha256
+                OR (predecessor.id IS NOT NULL AND (
+                    predecessor.budget_id <> NEW.budget_id OR predecessor.expires_at > NEW.approved_at
+                ))
+            THEN
+                RAISE EXCEPTION 'Grow matching grant renewal requires its expired predecessor'
+                    USING ERRCODE = '23514';
+            END IF;
             IF NOT uvse_grow_matching_grant_current(NEW)
                 OR NOT uvse_grow_matching_budget_chart(owner)
                 OR NEW.amount_minor > uvse_grow_matching_grant_remaining(owner.id, NULL)
@@ -190,7 +218,8 @@ def _install_authority() -> None:
             digest := uvse_grow_matching_digest(ARRAY[
                 'uvse.grow.matching.grant.approval.v1', NEW.id::text, claim.claim_sha256,
                 NEW.verification_audit_id::text, owner.terms_sha256, NEW.approval_policy_id::text,
-                NEW.approved_by::text, NEW.approved_assignment_id::text, NEW.amount_minor::text
+                NEW.approved_by::text, NEW.approved_assignment_id::text, NEW.amount_minor::text,
+                coalesce(NEW.renewed_from_sha256, '')
             ]);
             IF NEW.approval_sha256 IS DISTINCT FROM digest OR NOT EXISTS (
                 SELECT 1 FROM uvse_audit_record audit WHERE audit.id = NEW.audit_id

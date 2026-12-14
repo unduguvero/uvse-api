@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -31,6 +32,12 @@ class GrowMatchingGrantApproval(Base):
         ),
         Index("ix_grow_matching_grant_budget", "budget_id", "expires_at"),
         Index("ix_grow_matching_grant_claim", "claim_id", "approved_at"),
+        Index(
+            "uq_grow_matching_grant_initial",
+            "claim_id",
+            unique=True,
+            postgresql_where=text("renewed_from_sha256 IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -47,7 +54,14 @@ class GrowMatchingGrantApproval(Base):
         ForeignKey("uvse_finance_approval_policy.id", ondelete="RESTRICT")
     )
     amount_minor: Mapped[int] = mapped_column(BigInteger)
-    approval_sha256: Mapped[str] = mapped_column(String(64))
+    approval_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    renewed_from_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey(
+            "uvse_finance_grow_matching_grant_approval.approval_sha256", ondelete="RESTRICT"
+        ),
+        unique=True,
+    )
     approved_by: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
     approved_assignment_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")
