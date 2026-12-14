@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 133,
-  "literal_call_site_count": 149,
+  "literal_action_count": 134,
+  "literal_call_site_count": 150,
   "dynamic_call_site_count": 43,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1427,7 +1427,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1590,
+          "line": 1750,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1438,7 +1438,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1685,
+          "line": 1845,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1467,7 +1467,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "publish_policy",
-          "line": 1804,
+          "line": 1964,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1556,7 +1556,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 960,
+          "line": 1120,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1567,7 +1567,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1243,
+          "line": 1403,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1596,7 +1596,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_invalidate_quote",
-          "line": 1297,
+          "line": 1457,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1774,7 +1774,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 264,
+          "line": 424,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1785,7 +1785,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 313,
+          "line": 473,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1796,7 +1796,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 750,
+          "line": 910,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1807,7 +1807,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1090,
+          "line": 1250,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1842,6 +1842,26 @@
         "tests/test_signup_http.py::test_foundation_wallet_requires_its_selected_foundation_admin_scope"
       ],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.wallet.statement_exported",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "read",
+          "line": 369,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_wallet_statement_export.py::test_wallet_statement_exports_only_the_selected_owner_and_exact_period"
+      ],
+      "recipient_channel_policy": "Only the selected Client wallet owner gets an uncached CSV. The scoped audit retains the wallet and count of exported journal entries. No notification is sent."
     },
     {
       "action": "finance.withdrawal.dispatch_started",

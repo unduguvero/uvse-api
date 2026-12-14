@@ -1,15 +1,18 @@
 """Read-only audience and assignment scoped finance overview and statements."""
 
+import csv
 import hashlib
 import json
-from datetime import datetime, timedelta
+import re
+from datetime import UTC, datetime, timedelta
+from io import StringIO
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, StrictInt, model_validator
-from sqlalchemy import case, func, or_, select, text
+from pydantic import AwareDatetime, Field, StrictInt, model_validator
+from sqlalchemy import case, func, or_, select, text, true
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -62,6 +65,9 @@ router = APIRouter(
 )
 _FINANCE_POLICY_LOCK = 438_170_112
 MAX_APPROVAL_TTL_SECONDS = 2_147_483_647
+_WALLET_EXPORT_LIMIT = 1000
+_WALLET_EXPORT_PERIOD = timedelta(days=31)
+_WALLET_OPERATION = re.compile(r"[a-z0-9_][a-z0-9_.-]{0,79}")
 
 
 class FinanceWalletView(Contract):
@@ -231,6 +237,160 @@ class FinancePolicyHistoryItem(Contract):
 
 class FinancePolicyHistoryResponse(Contract):
     items: list[FinancePolicyHistoryItem]
+
+
+@router.get(
+    "/client/finance/wallet/statement.csv",
+    response_class=Response,
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
+)
+def export_client_wallet_statement(
+    request: Request, start: AwareDatetime, end: AwareDatetime
+) -> Response:
+    """Download the selected Client's own posted wallet statement for a UTC time range."""
+
+    def run(session: Session) -> Response:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("finance_wallet_statement_export", str(actor.user_id), limit=12)
+
+        def read() -> Response:
+            if workflow.session_view(actor).membership_id is None:
+                raise PermissionError("finance_wallet_scope_denied")
+            if not timedelta(0) < end - start <= _WALLET_EXPORT_PERIOD:
+                raise JourneyError("finance_wallet_statement_period_invalid", 422)
+            observed_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            if end > observed_at:
+                raise JourneyError("finance_wallet_statement_period_invalid", 422)
+            wallet = session.scalar(
+                select(FinanceWallet).where(
+                    FinanceWallet.identity_id == actor.user_id,
+                    FinanceWallet.purpose == "personal",
+                    FinanceWallet.currency == "KES",
+                )
+            )
+            if wallet is None:
+                raise JourneyError("finance_wallet_unavailable", 404)
+
+            ledger = (
+                select(
+                    FinanceJournalEntry.id.label("entry_id"),
+                    FinanceJournalEntry.direction,
+                    FinanceJournalEntry.amount_minor,
+                    FinanceJournalBatch.posted_at,
+                    FinanceJournalBatch.source_type.label("operation"),
+                )
+                .join(
+                    FinanceJournalBatch,
+                    FinanceJournalBatch.id == FinanceJournalEntry.journal_batch_id,
+                )
+                .where(
+                    FinanceJournalEntry.account_id == wallet.ledger_account_id,
+                    FinanceJournalBatch.posted_at < end,
+                )
+                .cte("wallet_statement_ledger")
+            )
+            opening = (
+                select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (ledger.c.direction == "credit", ledger.c.amount_minor),
+                                else_=-ledger.c.amount_minor,
+                            )
+                        ),
+                        0,
+                    ).label("amount_minor")
+                )
+                .where(ledger.c.posted_at < start)
+                .cte("wallet_statement_opening")
+            )
+            period = (
+                select(ledger)
+                .where(ledger.c.posted_at >= start)
+                .order_by(ledger.c.posted_at, ledger.c.entry_id)
+                .limit(_WALLET_EXPORT_LIMIT + 1)
+                .cte("wallet_statement_period")
+            )
+            rows = session.execute(
+                select(
+                    opening.c.amount_minor.label("opening_minor"),
+                    period.c.entry_id,
+                    period.c.posted_at,
+                    period.c.direction,
+                    period.c.amount_minor,
+                    period.c.operation,
+                )
+                .select_from(opening)
+                .outerjoin(period, true())
+                .order_by(period.c.posted_at, period.c.entry_id)
+            ).all()
+            if len(rows) > _WALLET_EXPORT_LIMIT:
+                raise JourneyError("finance_wallet_statement_too_many_entries", 422)
+
+            output = StringIO(newline="")
+            writer = csv.writer(output)
+            writer.writerow(
+                (
+                    "record_type",
+                    "entry_id",
+                    "posted_at_utc",
+                    "direction",
+                    "amount_minor",
+                    "currency",
+                    "operation",
+                )
+            )
+            balance = int(rows[0].opening_minor)
+            writer.writerow(
+                ("opening", "", start.astimezone(UTC).isoformat(), "", balance, "KES", "")
+            )
+            entry_count = 0
+            for row in rows:
+                if row.entry_id is None:
+                    continue
+                amount = int(row.amount_minor)
+                balance += amount if row.direction == "credit" else -amount
+                writer.writerow(
+                    (
+                        "entry",
+                        row.entry_id,
+                        row.posted_at.astimezone(UTC).isoformat(),
+                        row.direction,
+                        amount,
+                        "KES",
+                        row.operation if _WALLET_OPERATION.fullmatch(row.operation) else "other",
+                    )
+                )
+                entry_count += 1
+            writer.writerow(
+                ("closing", "", end.astimezone(UTC).isoformat(), "", balance, "KES", "")
+            )
+            append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.wallet.statement_exported",
+                resource_type="finance_wallet",
+                resource_id=wallet.id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"count": entry_count},
+            )
+            return Response(
+                output.getvalue(),
+                media_type="text/csv",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": 'attachment; filename="wallet-statement.csv"',
+                    "Pragma": "no-cache",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 def _overview(
