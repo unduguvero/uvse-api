@@ -3129,7 +3129,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_mgr_discipline.py",
       "function": "_record",
-      "line": 441,
+      "line": 453,
       "actor_type": "'user'",
       "actor_id": "context.actor.user_id",
       "resource_type": "DISCIPLINE_RESOURCE",
