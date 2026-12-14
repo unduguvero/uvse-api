@@ -320,7 +320,7 @@ class GrowProgramEnrollmentView(Contract):
     title: str
     terms: str
     terms_sha256: str
-    recurring_contribution: GrowProgramRecurringContributionView | None
+    recurring_contribution: GrowProgramRecurringContributionView | None = None
     state: Literal["requested", "invited", "enrolled", "declined"]
     created_at: datetime
     invited_at: datetime | None
@@ -1542,9 +1542,10 @@ def _store_invitation_result(
 
 
 def _enrollment_response(stored: StoredResult) -> GrowProgramEnrollmentView | JSONResponse:
+    view = GrowProgramEnrollmentView.model_validate(stored.body)
     if stored.status_code == 200:
-        return JSONResponse(status_code=200, content=stored.body)
-    return GrowProgramEnrollmentView.model_validate(stored.body)
+        return JSONResponse(status_code=200, content=view.model_dump(mode="json"))
+    return view
 
 
 @router.post(

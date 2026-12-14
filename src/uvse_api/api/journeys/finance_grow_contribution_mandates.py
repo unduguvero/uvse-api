@@ -22,6 +22,7 @@ from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.programs.contracts import (
+    evaluate_grow_program_membership_eligibility,
     grow_program_recurring_from_storage,
     grow_program_terms_digest,
 )
@@ -36,6 +37,7 @@ from uvse_api.domains.finance.programs.models import (
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
@@ -148,6 +150,24 @@ def _record_effect(
     return audit.id
 
 
+def _require_recurring_scope(
+    workflow: RequestWorkflow,
+    membership: MembershipSnapshot,
+    publisher_id: UUID,
+    version: FinanceGrowProgramVersion,
+) -> None:
+    permitted, _ = evaluate_grow_program_membership_eligibility(
+        publisher_organization_id=publisher_id,
+        membership=membership,
+        stored_rules=version.eligibility_rules,
+    )
+    if not permitted:
+        raise JourneyError("grow_program_contribution_scope_denied", 403)
+    eligibility = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
+    if eligibility.status.restricted:
+        raise JourneyError("finance_member_restricted", 403)
+
+
 def _grant(
     workflow: RequestWorkflow,
     actor: AuthenticatedActor,
@@ -155,7 +175,7 @@ def _grant(
     body: GrowContributionMandateRequest,
 ) -> FinanceGrowContributionMandate:
     session = workflow.session
-    _, membership = _lock_member_program(workflow, actor, program_id)
+    program, membership = _lock_member_program(workflow, actor, program_id)
     version = session.scalar(
         select(FinanceGrowProgramVersion)
         .where(
@@ -220,9 +240,7 @@ def _grant(
     )
     if wallet is None:
         raise JourneyError("finance_wallet_unavailable", 409)
-    eligibility = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
-    if eligibility.status.restricted:
-        raise JourneyError("finance_member_restricted", 403)
+    _require_recurring_scope(workflow, membership, program.publisher_organization_id, version)
     _, refreshed = _lock_member_program(workflow, actor, program_id)
     if refreshed != membership or not workflow.mfa.require_recent(actor):
         raise JourneyError("grow_program_contribution_authority_expired", 403)
@@ -252,6 +270,7 @@ def _grant(
     session.add(row)
     session.flush()
     _, current = _lock_member_program(workflow, actor, program_id)
+    _require_recurring_scope(workflow, current, program.publisher_organization_id, version)
     if current != membership or not workflow.mfa.require_recent(actor):
         raise JourneyError("grow_program_contribution_authority_expired", 403)
     return row

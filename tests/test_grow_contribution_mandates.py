@@ -1,22 +1,26 @@
 """Grow program terms and wallet debit authority are separate durable records."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
+from threading import Event
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_fixed_deposits import _publish_kyc_requirement
 from test_finance_lending_api import _add_recent_totp_proof
 from test_grow_program_catalogue_http import _published_grow_program
 from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
-from uvse_api.api.journeys import application, finance_requests
+from uvse_api.api.journeys import application, finance_grow_contribution_mandates, finance_requests
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.models import Membership
 
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
@@ -33,6 +37,7 @@ def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof
         pg_engine,
         mode="open",
         capacity=None,
+        eligible_organization_ids=(setup.group_id,),
         recurring_contribution={
             "amount_minor": "120000",
             "frequency": "weekly",
@@ -40,8 +45,8 @@ def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof
             "installments": 4,
         },
     )
-    owner_headers, owner_id, _ = _seed_contribution_client_member(
-        setup, pg_engine, email="recurring-mandate-owner@example.test"
+    owner_headers, owner_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="recurring-mandate-owner@example.test", group_id=setup.group_id
     )
     other_headers, other_id, _ = _seed_contribution_client_member(
         setup, pg_engine, email="recurring-mandate-other@example.test"
@@ -93,6 +98,18 @@ def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof
     assert accepted.status_code == 201, accepted.text
     assert setup.client.get(path, headers=owner_headers).status_code == 404
 
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get_one(Membership, membership_id)
+        membership.group_id = None
+        membership.group_parent_id = None
+    wrong_cohort = setup.client.post(path, headers=_key(owner_headers), json=body)
+    assert wrong_cohort.status_code == 403, wrong_cohort.text
+    assert wrong_cohort.json()["error"]["code"] == "grow_program_contribution_scope_denied"
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get_one(Membership, membership_id)
+        membership.group_id = setup.group_id
+        membership.group_parent_id = setup.cbo_id
+
     denied = setup.client.post(
         path, headers=_key(owner_headers), json={**body, "authorize_recurring_debit": False}
     )
@@ -125,6 +142,34 @@ def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof
     replacement = setup.client.post(path, headers=_key(owner_headers), json=body)
     assert replacement.status_code == 201, replacement.text
     assert replacement.json()["mandate_id"] != mandate["mandate_id"]
+    replacement_path = f"{path}/{replacement.json()['mandate_id']}"
+    assert setup.client.delete(replacement_path, headers=owner_headers).status_code == 200
+
+    waiting = Event()
+    proceed = Event()
+    original_enqueue = finance_grow_contribution_mandates.enqueue
+
+    def pause_at_effect(session, **values):
+        if values["event_type"] == "finance.grow.program_contribution_mandate.authorized":
+            waiting.set()
+            assert proceed.wait(5)
+        return original_enqueue(session, **values)
+
+    monkeypatch.setattr(finance_grow_contribution_mandates, "enqueue", pause_at_effect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(setup.client.post, path, headers=_key(owner_headers), json=body)
+        try:
+            assert waiting.wait(5)
+            with Session(pg_engine) as session, session.begin():
+                now = session.execute(select(func.clock_timestamp())).scalar_one()
+                _publish_kyc_requirement(session, setup, published_at=now, notice_effective_at=now)
+        finally:
+            proceed.set()
+        changed_policy = in_flight.result(timeout=5)
+    assert changed_policy.status_code == 403, changed_policy.text
+    assert changed_policy.json()["error"]["code"] == "finance_member_restricted"
+    historical = setup.client.get(replacement_path, headers=owner_headers)
+    assert historical.status_code == 200 and historical.json()["state"] == "revoked"
 
     with pg_engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 0
@@ -135,7 +180,7 @@ def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof
                     "SELECT count(*) FROM uvse_audit_record WHERE resource_type='finance_grow_contribution_mandate'"
                 )
             )
-            == 3
+            == 4
         )
     with (
         pytest.raises(DBAPIError, match="single revocation"),

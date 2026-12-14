@@ -470,6 +470,7 @@ def _published_grow_program(
     capacity: int | None,
     eligibility: str = "Active members of a Foundation community.",
     recurring_contribution: dict[str, str | int] | None = None,
+    eligible_organization_ids: tuple[UUID, ...] = (),
 ) -> tuple[dict[str, str], str]:
     admin, _ = kyc_reviewer(
         pg_engine,
@@ -484,6 +485,15 @@ def _published_grow_program(
         "sponsor": "Foundation Grow team",
         "scope_organization_id": str(setup.foundation_id),
         "eligibility": eligibility,
+        "eligibility_rules": (
+            {
+                "eligible_organization_ids": [
+                    str(organization_id) for organization_id in eligible_organization_ids
+                ]
+            }
+            if eligible_organization_ids
+            else None
+        ),
         "capacity": capacity,
         "enrollment_mode": mode,
         "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
@@ -809,9 +819,34 @@ def test_open_grow_program_enrollment_is_idempotent_and_enforces_capacity(
     assert first.json()["catalogue_version"] == 1
     assert first.json()["state_revision"] == 1
 
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE uvse_idempotency_record SET response = response - 'recurring_contribution' "
+                "WHERE operation = 'finance.grow.program_enrollment.create'"
+            )
+        )
     replay = setup.client.post(enrollment_url, headers={**first_member, "Idempotency-Key": key})
     assert replay.status_code == 201, replay.text
     assert replay.json() == first.json()
+
+    existing_key = token_urlsafe(24)
+    existing = setup.client.post(
+        enrollment_url, headers={**first_member, "Idempotency-Key": existing_key}
+    )
+    assert existing.status_code == 200, existing.text
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE uvse_idempotency_record SET response = response - 'recurring_contribution' "
+                "WHERE operation = 'finance.grow.program_enrollment.create' AND status_code=200"
+            )
+        )
+    existing_replay = setup.client.post(
+        enrollment_url, headers={**first_member, "Idempotency-Key": existing_key}
+    )
+    assert existing_replay.status_code == 200
+    assert existing_replay.json() == existing.json()
 
     full = setup.client.post(
         enrollment_url,
