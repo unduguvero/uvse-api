@@ -3,15 +3,17 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 from time import monotonic, sleep
 
 import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
-from test_signup_http import Setup
+from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import finance_provider_statement_worker
 from uvse_api.api.journeys.finance_provider_statement_worker import (
     dispatch_provider_statement_reconciliation_jobs,
 )
@@ -20,13 +22,106 @@ from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementBatch,
     FinanceProviderStatementCase,
+    FinanceProviderStatementRun,
 )
 from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
+from uvse_api.infrastructure.jobs.models import DurableJob
 
 _STATEMENTS = "/api/v1/admin/finance/provider-statements"
 _CASES = "/api/v1/admin/finance/provider-statement-cases"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("permanent", [False, True])
+def test_provider_statement_redrive_is_audited_scoped_and_fenced(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, permanent: bool
+) -> None:
+    administrator = setup.admin_headers
+    _add_recent_totp_proof(pg_engine, administrator)
+    end = datetime.now(UTC) - timedelta(minutes=1)
+    imported = setup.client.post(
+        _STATEMENTS,
+        headers=administrator,
+        json={
+            "provider_key": "mpesa_daraja_stk",
+            "statement_reference": "SYNTHETIC-REDRIVE",
+            "window_start": (end - timedelta(minutes=10)).isoformat(),
+            "window_end": end.isoformat(),
+            "records": [],
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    batch_id = imported.json()["batch_id"]
+    path = f"{_STATEMENTS}/{batch_id}/redrive"
+    scoped_admin, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    assert setup.client.get(path, headers=scoped_admin).status_code == 403
+
+    def fail_before_matching(_session, _lease):
+        if permanent:
+            raise ValueError("synthetic invalid input")
+        raise RuntimeError("synthetic temporary crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(finance_provider_statement_worker, "_MAX_ATTEMPTS", 1)
+        patch.setattr(
+            finance_provider_statement_worker,
+            "_execute_statement_reconciliation",
+            fail_before_matching,
+        )
+        assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
+
+    snapshot = setup.client.get(path, headers=administrator)
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json() == {
+        "batch_id": batch_id,
+        "attempt_count": 1,
+        "lease_generation": 1,
+        "job_status": "dead_letter",
+        "redrive_available": not permanent,
+    }
+    payload = {"expected_lease_generation": 1}
+    wrong_generation = setup.client.post(
+        path,
+        headers={**administrator, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_lease_generation": 2},
+    )
+    assert wrong_generation.status_code == 409
+    if permanent:
+        assert setup.client.post(path, headers=administrator, json=payload).status_code == 409
+        assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 0
+        return
+    conflicting = {**administrator, "Idempotency-Key": token_urlsafe(24)}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(setup.client.post, path, headers=administrator, json=payload)
+        second = pool.submit(setup.client.post, path, headers=conflicting, json=payload)
+        outcomes = first.result(timeout=10), second.result(timeout=10)
+    assert sorted(outcome.status_code for outcome in outcomes) == [200, 409]
+    winning_headers = administrator if outcomes[0].status_code == 200 else conflicting
+    receipt = next(outcome.json() for outcome in outcomes if outcome.status_code == 200)
+    assert receipt["job_status"] == "pending" and receipt["attempt_count"] == 0
+    assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
+    assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 0
+    assert setup.client.get(path, headers=administrator).json()["job_status"] == "completed"
+    assert setup.client.post(path, headers=winning_headers, json=payload).json() == receipt
+    with Session(pg_engine) as session:
+        jobs = list(session.scalars(select(DurableJob)))
+        assert len(jobs) == 1 and jobs[0].lease_generation == 2
+        assert session.scalar(select(func.count()).select_from(FinanceProviderStatementRun)) == 1
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
+        audit = session.scalars(
+            select(AuditRecord).where(AuditRecord.action == "finance.provider_statement.redriven")
+        ).one()
+        assert str(audit.resource_id) == batch_id
+        assert audit.details == {
+            "purpose": "sandbox_statement_reconciliation",
+            "previous_state": "dead_letter",
+            "count": 1,
+            "version": 1,
+        }
 
 
 @pytest.mark.postgres

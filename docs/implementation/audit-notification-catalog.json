@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 137,
-  "literal_call_site_count": 153,
+  "literal_action_count": 138,
+  "literal_call_site_count": 154,
   "dynamic_call_site_count": 52,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1552,7 +1552,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 291,
+          "line": 444,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -1585,6 +1585,26 @@
         "tests/test_finance_provider_reconciliation.py::test_durable_reconciliation_worker_records_result_without_settling_intent"
       ],
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
+    },
+    {
+      "action": "finance.provider_statement.redriven",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
+          "function": "persist",
+          "line": 299,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_provider_statement'",
+          "resource_id": "batch_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_statement_authority.py::test_provider_statement_redrive_is_audited_scoped_and_fenced"
+      ],
+      "recipient_channel_policy": "The selected platform reconciliation operator receives the sandbox retry receipt. The command records previous attempt and lease state without sending member notifications or applying ledger corrections."
     },
     {
       "action": "finance.provider_statement_case.changed",

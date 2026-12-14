@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
@@ -45,6 +46,12 @@ router = APIRouter(
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 Provider = Literal["mpesa_daraja_stk", "mpesa_daraja_b2c"]
 JobStatus = Literal["pending", "leased", "completed", "dead_letter", "unavailable"]
+_REDRIVABLE_ERRORS = (
+    "attempts_exhausted",
+    "handler_failed",
+    "dependency_unavailable",
+    "temporary_unavailable",
+)
 Direction = Literal["debit", "credit"]
 Finding = Literal[
     "ledger_mismatch",
@@ -190,6 +197,152 @@ def _retain_operator_authority(
     except PermissionError:
         raise JourneyError("finance_provider_statement_access_denied", 403) from None
     _require_operator(workflow, actor, write=write)
+
+
+class ProviderStatementRedriveRequest(Contract):
+    expected_lease_generation: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)]
+
+
+class ProviderStatementRedriveView(Contract):
+    batch_id: UUID
+    attempt_count: int
+    lease_generation: int
+    job_status: JobStatus
+    redrive_available: bool
+
+
+def _statement_job(session: Session, batch_id: UUID, *, lock: bool = False) -> DurableJob:
+    query = select(DurableJob).where(
+        DurableJob.job_type == PROVIDER_STATEMENT_JOB_TYPE,
+        DurableJob.subject_type == "provider_statement_batch",
+        DurableJob.subject_id == batch_id,
+        DurableJob.dedupe_key == f"provider-statement:{batch_id}",
+        DurableJob.scope_id.is_(None),
+        DurableJob.generation.is_(None),
+        DurableJob.payload_schema_version == 1,
+    )
+    if lock:
+        query = query.with_for_update()
+    row = session.scalar(query.execution_options(populate_existing=True))
+    if row is None or session.get(FinanceProviderStatementBatch, batch_id) is None:
+        raise JourneyError("finance_provider_statement_job_unavailable", 404)
+    return row
+
+
+def _redrive_view(session: Session, job: DurableJob) -> ProviderStatementRedriveView:
+    has_result = session.scalar(
+        select(
+            select(FinanceProviderStatementRun.id)
+            .where(FinanceProviderStatementRun.batch_id == job.subject_id)
+            .exists()
+        )
+    )
+    return ProviderStatementRedriveView(
+        batch_id=job.subject_id,
+        attempt_count=job.attempts,
+        lease_generation=job.lease_generation,
+        job_status=cast(JobStatus, job.status),
+        redrive_available=(
+            job.status == "dead_letter"
+            and job.lease_generation > 0
+            and job.last_error_code in _REDRIVABLE_ERRORS
+            and job.result_id is None
+            and not has_result
+        ),
+    )
+
+
+@router.get("/{batch_id}/redrive", response_model=ProviderStatementRedriveView)
+def read_provider_statement_redrive(
+    batch_id: UUID, request: Request
+) -> ProviderStatementRedriveView | JSONResponse:
+    def run(session: Session) -> ProviderStatementRedriveView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+
+        def read() -> ProviderStatementRedriveView:
+            _require_operator(workflow, actor)
+            job = _statement_job(session, batch_id)
+            result = _redrive_view(session, job)
+            _retain_operator_authority(workflow, actor)
+            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+                result.redrive_available = False
+            return result
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post("/{batch_id}/redrive", response_model=ProviderStatementRedriveView)
+def redrive_provider_statement(
+    batch_id: UUID, body: ProviderStatementRedriveRequest, key: IdempotencyKey, request: Request
+) -> ProviderStatementRedriveView | JSONResponse:
+    def run(session: Session) -> ProviderStatementRedriveView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+
+        def redrive() -> ProviderStatementRedriveView:
+            _require_operator(workflow, actor, write=True)
+            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+                raise JourneyError("finance_provider_statement_redrive_unavailable", 503)
+
+            def persist(current: Session) -> StoredResult:
+                job = _statement_job(current, batch_id, lock=True)
+                previous = _redrive_view(current, job)
+                _retain_operator_authority(workflow, actor, write=True)
+                if (
+                    not previous.redrive_available
+                    or job.lease_generation != body.expected_lease_generation
+                ):
+                    raise JourneyError("finance_provider_statement_redrive_conflict", 409)
+                append_audit(
+                    current,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.provider_statement.redriven",
+                    resource_type="finance_provider_statement",
+                    resource_id=batch_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={
+                        "purpose": "sandbox_statement_reconciliation",
+                        "previous_state": job.status,
+                        "count": job.attempts,
+                        "version": job.lease_generation,
+                    },
+                )
+                job.status = "pending"
+                job.attempts = 0
+                job.last_error_code = None
+                job.next_attempt_at = current.execute(select(func.clock_timestamp())).scalar_one()
+                current.flush()
+                receipt = ProviderStatementRedriveView(
+                    batch_id=batch_id,
+                    attempt_count=0,
+                    lease_generation=job.lease_generation,
+                    job_status="pending",
+                    redrive_available=False,
+                )
+                return StoredResult(200, receipt.model_dump(mode="json"))
+
+            try:
+                outcome = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.provider_statement.redrive:{batch_id}",
+                    key=key,
+                    payload=body.model_dump(mode="json"),
+                    command=persist,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            _retain_operator_authority(workflow, actor, write=True)
+            return ProviderStatementRedriveView.model_validate(outcome.body)
+
+        return command(request, session, redrive)
+
+    return execute(request, run)
 
 
 def _batch_fields() -> Select[FinanceProviderStatementBatch, int, str, UUID | None]:
