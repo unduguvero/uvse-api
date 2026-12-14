@@ -82,6 +82,8 @@ def _open_tranche(
     source_goal: ContributionProgram,
     source_cycle: ContributionCycle,
     body: GoalTrancheRequest,
+    *,
+    capacity_available: bool,
 ) -> GoalTrancheReceipt:
     session = workflow.session
     if source_cycle.version != body.expected_source_version:
@@ -94,10 +96,7 @@ def _open_tranche(
     ):
         raise JourneyError("finance_goal_tranche_source_target_not_met", 409)
     branch_id = _require_eligible(workflow, membership)
-    limit = workflow.settings.finance_max_open_personal_goals
-    if limit is not None and not has_personal_goal_capacity(
-        session, owner_id=membership.user_id, limit=limit
-    ):
+    if not capacity_available:
         raise JourneyError("personal_goal_creation_limit_reached", 409)
     try:
         escrow = ensure_branch_escrow(
@@ -228,6 +227,12 @@ def open_personal_goal_tranche(
             actor = workflow.actor(Audience.CLIENT, business=True)
             if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
                 raise JourneyError("finance_goal_tranche_sandbox_unavailable", 503)
+            # Ordinary goal creation acquires the capacity lock before inserting
+            # its owner FK. Take that lock before MFA acquires the identity.
+            limit = workflow.settings.finance_max_open_personal_goals
+            capacity_available = limit is None or has_personal_goal_capacity(
+                session, owner_id=actor.user_id, limit=limit
+            )
             membership = _selected_owner(workflow, actor)
             try:
                 source_goal, source_cycle = lock_goal_cycle(session, cycle_id)
@@ -243,7 +248,14 @@ def open_personal_goal_tranche(
             def persist(_session: Session) -> StoredResult:
                 nonlocal fresh
                 fresh = True
-                opened = _open_tranche(workflow, membership, source_goal, source_cycle, body)
+                opened = _open_tranche(
+                    workflow,
+                    membership,
+                    source_goal,
+                    source_cycle,
+                    body,
+                    capacity_available=capacity_available,
+                )
                 return StoredResult(201, opened.model_dump(mode="json"))
 
             try:

@@ -1,9 +1,13 @@
 """A continuation tranche leaves original funds and co-saver rights intact."""
 
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from threading import Event
+from time import monotonic, sleep
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 from test_finance_goal_continuation import _complete_target
 from test_finance_goal_exceptions import Goal, _key
@@ -11,7 +15,7 @@ from test_finance_goal_exceptions import goal as goal
 from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
-from uvse_api.api.journeys import application
+from uvse_api.api.journeys import application, finance_contribution_programs
 from uvse_api.domains.finance.contribution_programs.goal_tranche_models import (
     ContributionGoalTranche,
 )
@@ -133,3 +137,70 @@ def test_owner_only_tranche_respects_the_shared_personal_goal_cap(
     assert denied.json()["error"]["code"] == "personal_goal_creation_limit_reached"
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(ContributionGoalTranche)) == 0
+
+
+@pytest.mark.postgres
+def test_concurrent_ordinary_goal_and_tranche_share_capacity_without_deadlock(
+    setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_version, due_at = _complete_target(setup, pg_engine, goal)
+    settings = application.get_settings().model_copy(update={"finance_max_open_personal_goals": 2})
+    monkeypatch.setattr(application, "get_settings", lambda: settings)
+    original = finance_contribution_programs.has_personal_goal_capacity
+    database_owner: Queue[int] = Queue()
+    release = Event()
+
+    def retain_cap(session: Session, *, owner_id: UUID, limit: int) -> bool:
+        capacity = original(session, owner_id=owner_id, limit=limit)
+        database_owner.put(session.execute(select(func.pg_backend_pid())).scalar_one())
+        assert release.wait(10)
+        return capacity
+
+    monkeypatch.setattr(finance_contribution_programs, "has_personal_goal_capacity", retain_cap)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        proposal = pool.submit(
+            setup.client.post,
+            "/api/v1/client/grow/contribution-programs",
+            headers=_key(goal.owner),
+            json={
+                "scope_organization_id": str(setup.cbo_id),
+                "program_type": "personal_goal",
+                "title": "Second synthetic goal",
+                "target_minor": "7500",
+                "due_at": due_at,
+            },
+        )
+        try:
+            holder = database_owner.get(timeout=8)
+            tranche = pool.submit(
+                setup.client.post,
+                f"{goal.cycle_path}/goal-tranches",
+                headers=_key(goal.owner),
+                json={
+                    "expected_source_version": source_version,
+                    "target_minor": "7500",
+                    "due_at": due_at,
+                    "wallet_pin": "123456",
+                },
+            )
+            deadline = monotonic() + 6
+            with Session(pg_engine) as monitor:
+                while monotonic() < deadline:
+                    if monitor.scalar(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                            "AND locktype = 'advisory' AND :holder = ANY(pg_blocking_pids(pid)))"
+                        ),
+                        {"holder": holder},
+                    ):
+                        break
+                    sleep(0.025)
+                else:
+                    pytest.fail("The tranche did not wait on the ordinary goal capacity lock")
+        finally:
+            release.set()
+        normal = proposal.result(timeout=12)
+        denied = tranche.result(timeout=12)
+    assert normal.status_code == 201, normal.text
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == "personal_goal_creation_limit_reached"

@@ -677,7 +677,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_goal_tranches.py",
           "function": "_open_tranche",
-          "line": 170,
+          "line": 169,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'contribution_goal_tranche'",
