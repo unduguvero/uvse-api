@@ -74,6 +74,8 @@ class _FundingDependencyUnavailable(RuntimeError):
 
 
 class _FundingAuthorityEnded(RuntimeError):
+    outcome: GrowFundingOutcome
+
     def __init__(self, outcome: GrowFundingOutcome) -> None:
         self.outcome = outcome
         super().__init__(outcome)
@@ -276,7 +278,7 @@ def _process_job(session: Session, lease: JobLease, *, environment: str) -> tupl
             admitted_at=decided_at,
         )
         with session.begin_nested():
-            audit = record_grow_savings_outcome(
+            audit_id = record_grow_savings_outcome(
                 session,
                 obligation=obligation,
                 mandate=mandate,
@@ -289,14 +291,14 @@ def _process_job(session: Session, lease: JobLease, *, environment: str) -> tupl
             )
             NotificationInboxService(session).enqueue(
                 NotificationEvent(
-                    audit.id,
+                    audit_id,
                     mandate.identity_id,
                     Audience.CLIENT,
                     "finance.contribution.paid",
                     _OBLIGATION,
                     obligation.id,
                 ),
-                audit_record_id=audit.id,
+                audit_record_id=audit_id,
                 # This audit is program-scoped. Inbox organization_id has an organization FK.
                 require_matching_resource=False,
             )

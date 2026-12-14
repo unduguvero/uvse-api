@@ -282,7 +282,7 @@ def _install_guards() -> None:
                   AND wallet.purpose = 'personal' AND wallet.currency = 'KES' AND wallet.state = 'active'
                   AND owner.status = 'active' AND owner.security_version = mandate.security_version
                   AND membership.state = 'active' AND membership.starts_at <= clock_timestamp()
-                  AND (membership.ends_at IS NULL OR membership.ends_at > clock_timestamp())
+                  AND (membership.expires_at IS NULL OR membership.expires_at > clock_timestamp())
                   AND pin.revision = mandate.pin_revision
                   AND account.state = 'active' AND account.currency = 'KES'
                   AND account.account_type = 'liability' AND account.normal_side = 'credit'

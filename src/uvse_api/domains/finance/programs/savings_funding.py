@@ -8,7 +8,6 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.programs.contracts import grow_program_recurring_from_storage
@@ -160,7 +159,7 @@ def record_grow_savings_outcome(
     debit_limit_policy_id: UUID | None = None,
     source: FinanceWallet | None = None,
     custody: FinanceAccount | None = None,
-) -> AuditRecord:
+) -> UUID:
     require_transaction(session)
     if outcome == "posted" and (
         source is None or custody is None or source.id != mandate.wallet_id
@@ -218,4 +217,4 @@ def record_grow_savings_outcome(
         resource_type="finance_grow_contribution_obligation",
         resource_id=obligation.id,
     )
-    return audit
+    return audit.id
