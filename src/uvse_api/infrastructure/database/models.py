@@ -78,6 +78,9 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRound,
     MerryGoRoundVoluntaryExit,
 )
+from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
+    MerryGoRoundRecoveryAttempt,
+)
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryMandate,
     MerryGoRoundRecoveryNotice,
@@ -342,6 +345,7 @@ __all__ = [
     "ContributionPayout",
     "ContributionRefund",
     "MerryGoRoundObligationAllocation",
+    "MerryGoRoundRecoveryAttempt",
     "MerryGoRoundRecoveryMandate",
     "MerryGoRoundRecoveryNotice",
     "MerryGoRoundRecoveryVisibility",

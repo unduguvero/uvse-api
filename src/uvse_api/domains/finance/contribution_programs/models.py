@@ -413,6 +413,9 @@ class ContributionPaymentCommand(Base):
     __table_args__ = (
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(
+            "funding_basis IN ('owner_wallet','overdue_wallet_recovery')", name="funding_basis"
+        ),
         CheckConstraint("state IN ('pending','posted','cancelled')", name="state"),
         CheckConstraint(
             "(state = 'posted' AND journal_batch_id IS NOT NULL) OR "
@@ -447,6 +450,9 @@ class ContributionPaymentCommand(Base):
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    funding_basis: Mapped[str] = mapped_column(
+        String(32), default="owner_wallet", server_default="owner_wallet"
+    )
     journal_batch_id: Mapped[UUID | None]
     audit_record_id: Mapped[UUID]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

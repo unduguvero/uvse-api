@@ -136,6 +136,7 @@ def _record_merry_go_round_payout_hold(
     cycle_id: UUID,
     scope_id: UUID,
     request_id: UUID,
+    reason_code: str = "recipient_wallet_unavailable",
 ) -> None:
     audit = append_audit(
         session,
@@ -150,7 +151,7 @@ def _record_merry_go_round_payout_hold(
         details={
             "purpose": "merry_go_round_payout",
             "state": "held_for_review",
-            "reason_code": "recipient_wallet_unavailable",
+            "reason_code": reason_code,
         },
     )
     enqueue(
@@ -278,10 +279,15 @@ def post_contribution_payment(
     authority: OrganizationAuthority | None = None,
     collect_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
     admit_manual_merry_go_round: Callable[[WalletCollectionPayment, int], None] | None = None,
+    recover_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one member installment from their personal wallet to the cycle escrow."""
     require_transaction(session)
-    if collect_from_mandate is None:
+    recovering = recover_from_mandate is not None
+    if recovering and collect_from_mandate is not None:
+        raise ValueError("contribution_payment_authority_invalid")
+    automation = recover_from_mandate or collect_from_mandate
+    if automation is None:
         if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
             raise ValueError("contribution_payment_amount_invalid")
     elif amount_minor is not None or admit_manual_merry_go_round is not None:
@@ -306,7 +312,8 @@ def post_contribution_payment(
             )
         )
         if (
-            collect_from_mandate is not None
+            automation is not None
+            or existing.funding_basis != "owner_wallet"
             or allocation is None
             or existing.cycle_id != cycle_id
             or existing.source_wallet_id != source_wallet_id
@@ -348,13 +355,16 @@ def post_contribution_payment(
         or program.state != "active"
         or cycle is None
         or cycle.escrow_account_id is None
-        or cycle.program_version != program.version
+        or (not recovering and cycle.program_version != program.version)
     ):
         raise ValueError("contribution_cycle_unavailable")
     deadline_clock = session.scalar(select(func.clock_timestamp()))
     if deadline_clock is None:
         raise RuntimeError("contribution_cycle_clock_unavailable")
-    if cycle.due_at <= deadline_clock:
+    if recovering:
+        if cycle.due_at >= deadline_clock:
+            raise ValueError("contribution_cycle_recovery_not_overdue")
+    elif cycle.due_at <= deadline_clock:
         raise ValueError("contribution_cycle_deadline_elapsed")
     participation = session.scalar(
         select(ContributionParticipation)
@@ -427,8 +437,8 @@ def post_contribution_payment(
             or 0
         )
     net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
-    automated = collect_from_mandate is not None
-    if collect_from_mandate is not None or admit_manual_merry_go_round is not None:
+    automated = automation is not None
+    if automated or admit_manual_merry_go_round is not None:
         if program.program_type != "merry_go_round":
             raise ValueError("contribution_payment_mandate_product_invalid")
         context = WalletCollectionPayment(
@@ -443,12 +453,12 @@ def post_contribution_payment(
                 cycle.target_minor - cycle.collected_minor,
             ),
         )
-        if collect_from_mandate is not None:
-            amount_minor = collect_from_mandate(context)
+        if automation is not None:
+            amount_minor = automation(context)
         elif admit_manual_merry_go_round is not None and amount_minor is not None:
             admit_manual_merry_go_round(context, amount_minor)
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
-        if cycle.due_at <= deadline_clock:
+        if not recovering and cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")
     if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
         raise ValueError("contribution_payment_amount_invalid")
@@ -458,6 +468,12 @@ def post_contribution_payment(
     if cycle.collected_minor + amount_minor > cycle.target_minor:
         raise ValueError("contribution_cycle_target_exceeded")
 
+    funding_basis = "overdue_wallet_recovery" if recovering else "owner_wallet"
+    purpose = "contribution_payment"
+    if recovering:
+        purpose = "merry_go_round_wallet_recovery"
+    elif automated:
+        purpose = "merry_go_round_wallet_collection"
     audit = append_audit(
         session,
         actor_type="system" if automated else "user",
@@ -468,9 +484,7 @@ def post_contribution_payment(
         scope_id=program.scope_organization_id,
         request_id=request_id,
         outcome="success",
-        details={
-            "purpose": "merry_go_round_wallet_collection" if automated else "contribution_payment"
-        },
+        details={"purpose": purpose},
     )
     command = ContributionPaymentCommand(
         cycle_id=cycle.id,
@@ -481,6 +495,7 @@ def post_contribution_payment(
         amount_minor=amount_minor,
         currency="KES",
         state="pending",
+        funding_basis=funding_basis,
         audit_record_id=audit.id,
     )
     session.add(command)
@@ -1589,6 +1604,10 @@ def reconcile_contribution_cycle(
     return expected_minor
 
 
+class MerryGoRoundRecipientRecoveryFunding(ValueError):
+    """A reconciled recipient contribution includes fallback funding."""
+
+
 def _require_merry_go_round_recipient_obligation(
     session: Session,
     *,
@@ -1622,31 +1641,35 @@ def _require_merry_go_round_recipient_obligation(
         )
         .with_for_update(read=True)
     )
-    payments = list(
-        session.scalars(
-            select(ContributionPaymentAllocation)
-            .where(
-                ContributionPaymentAllocation.cycle_id == cycle_id,
-                ContributionPaymentAllocation.participation_id == participation.id,
-            )
-            .with_for_update(read=True)
+    payments = session.execute(
+        select(ContributionPaymentAllocation, ContributionPaymentCommand.funding_basis)
+        .join(
+            ContributionPaymentCommand,
+            ContributionPaymentCommand.id == ContributionPaymentAllocation.payment_command_id,
         )
-    )
+        .where(
+            ContributionPaymentAllocation.cycle_id == cycle_id,
+            ContributionPaymentAllocation.participation_id == participation.id,
+        )
+        .with_for_update(read=True)
+    ).all()
     if (
         assigned_minor <= 0
         or allocation is None
         or allocation.amount_minor != assigned_minor
-        or sum(payment.amount_minor for payment in payments) != assigned_minor
+        or sum(payment.amount_minor for payment, _basis in payments) != assigned_minor
         or any(
             payment.payer_identity_id != recipient_identity_id
             or (wallet := session.get(FinanceWallet, payment.source_wallet_id)) is None
             or wallet.identity_id != recipient_identity_id
             or wallet.purpose != "personal"
             or payment.refunded_minor != 0
-            for payment in payments
+            for payment, _basis in payments
         )
     ):
         raise ValueError("merry_go_round_recipient_obligation_unsettled")
+    if any(basis != "owner_wallet" for _payment, basis in payments):
+        raise MerryGoRoundRecipientRecoveryFunding("merry_go_round_recipient_obligation_unsettled")
     return assigned_minor
 
 
@@ -1734,11 +1757,13 @@ def auto_post_merry_go_round_payout(
         or payout.beneficiary_organization_id is not None
     ):
         raise ValueError("merry_go_round_payout_recipient_conflict")
-    _require_merry_go_round_recipient_obligation(
-        session,
-        cycle_id=cycle.id,
-        recipient_identity_id=recipient.identity_id,
-    )
+    recipient_has_recovery_funding = False
+    try:
+        _require_merry_go_round_recipient_obligation(
+            session, cycle_id=cycle.id, recipient_identity_id=recipient.identity_id
+        )
+    except MerryGoRoundRecipientRecoveryFunding:
+        recipient_has_recovery_funding = True
     reconciled_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
     allocations = list(
         session.scalars(
@@ -1779,7 +1804,7 @@ def auto_post_merry_go_round_payout(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if wallet is None or wallet.state != "active":
+    if recipient_has_recovery_funding or wallet is None or wallet.state != "active":
         if payout is None:
             payout = ContributionPayout(
                 cycle_id=cycle.id,
@@ -1803,6 +1828,11 @@ def auto_post_merry_go_round_payout(
             cycle_id=cycle.id,
             scope_id=program.scope_organization_id,
             request_id=request_id,
+            reason_code=(
+                "recipient_recovery_funding"
+                if recipient_has_recovery_funding
+                else "recipient_wallet_unavailable"
+            ),
         )
         session.flush()
         return payout
@@ -2137,6 +2167,12 @@ def approve_contribution_payout(
         and not _has_approved_goal_completion(session, cycle.id)
     ):
         raise ValueError("personal_goal_completion_approval_required")
+    if completes_approval and program.program_type == "merry_go_round":
+        if payout.beneficiary_identity_id is None:
+            raise ValueError("merry_go_round_recipient_unavailable")
+        _require_merry_go_round_recipient_obligation(
+            session, cycle_id=cycle.id, recipient_identity_id=payout.beneficiary_identity_id
+        )
     setattr(payout, target_field, approver_id)
     complete = payout.branch_approved_by is not None and payout.owner_approved_by is not None
     if complete:

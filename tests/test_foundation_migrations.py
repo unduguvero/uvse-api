@@ -176,6 +176,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_contribution_refund",
         "uvse_finance_merry_go_round_obligation_allocation",
         "uvse_finance_merry_go_round_recipient",
+        "uvse_finance_mgr_recovery_attempt",
         "uvse_finance_mgr_recovery_mandate",
         "uvse_finance_mgr_recovery_notice",
         "uvse_finance_mgr_recovery_visibility",
