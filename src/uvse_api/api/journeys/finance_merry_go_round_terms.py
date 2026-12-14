@@ -39,6 +39,13 @@ from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
+from uvse_api.domains.finance.merry_go_round.discipline import (
+    rotation_discipline_exclusions,
+    try_lock_discipline_roster,
+)
+from uvse_api.domains.finance.merry_go_round.discipline_models import (
+    MerryGoRoundDisciplineRosterSeal,
+)
 from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
     MerryGoRoundTermsNotice,
     MerryGoRoundTermsOutcome,
@@ -321,6 +328,7 @@ def propose_next_rotation_terms(
 
         def change() -> RotationTermsView:
             _require_open(session, program, body.rotation_number)
+            _lock_discipline_terms(session, program.scope_organization_id)
             if proposal_for_rotation(session, program.id, body.rotation_number) is not None:
                 raise JourneyError("merry_go_round_terms_already_proposed", 409)
             try:
@@ -332,6 +340,7 @@ def propose_next_rotation_terms(
             roster = continuing_roster(
                 session,
                 program.id,
+                group_id=program.scope_organization_id,
                 previous_rotation=body.rotation_number - 1,
             )
             if len(roster) < 2 or len(roster) * body.amount_minor > MGR_MAX_TARGET_MINOR:
@@ -398,7 +407,10 @@ def approve_next_rotation_terms(
         proposal = _proposal(session, program, proposal_id)
         votes = votes_for(session, proposal.id)
         roster = continuing_roster(
-            session, program.id, previous_rotation=proposal.rotation_number - 1
+            session,
+            program.id,
+            group_id=proposal.group_id,
+            previous_rotation=proposal.rotation_number - 1,
         )
         members = {(membership.id, actor.user_id)} | {
             (row.membership_id, row.identity_id) for row in roster
@@ -446,7 +458,14 @@ def approve_next_rotation_terms(
             session.add(vote)
             session.flush()
             if len(votes) + 1 == len(ExecutiveOffice):
-                expected = {(row.membership_id, row.identity_id) for row in roster}
+                _lock_discipline_terms(session, proposal.group_id)
+                final_roster = continuing_roster(
+                    session,
+                    program.id,
+                    group_id=proposal.group_id,
+                    previous_rotation=proposal.rotation_number - 1,
+                )
+                expected = {(row.membership_id, row.identity_id) for row in final_roster}
                 if (
                     len(expected) < 2
                     or exact_active_members(
@@ -460,7 +479,7 @@ def approve_next_rotation_terms(
                 notify_terms_members(
                     session,
                     proposal,
-                    roster=roster,
+                    roster=final_roster,
                     request_id=workflow.request_id,
                     actor_id=actor.user_id,
                 )
@@ -520,6 +539,30 @@ def _notice_proposal(
     return proposal, _program(session, proposal.program_id, member, lock=lock)
 
 
+def _lock_discipline_terms(session: Session, group_id: UUID) -> None:
+    if not try_lock_discipline_roster(session, group_id):
+        raise JourneyError("mgr_discipline_roster_busy", 409)
+
+
+def _require_notified_recipient(
+    session: Session,
+    proposal: MerryGoRoundTermsProposal,
+    identity_id: UUID,
+) -> None:
+    seal = session.get(
+        MerryGoRoundDisciplineRosterSeal, (proposal.program_id, proposal.rotation_number)
+    )
+    if seal is None:
+        _lock_discipline_terms(session, proposal.group_id)
+    if identity_id in rotation_discipline_exclusions(
+        session,
+        group_id=proposal.group_id,
+        program_id=proposal.program_id,
+        rotation_number=proposal.rotation_number,
+    ):
+        raise JourneyError("merry_go_round_terms_unavailable", 404)
+
+
 @router.get(_NOTICE_PATH, response_model=RotationTermsView)
 def get_notified_rotation_terms(
     notification_id: UUID, request: Request
@@ -530,6 +573,7 @@ def get_notified_rotation_terms(
         session = workflow.session
         notice = _notice(session, notification_id, membership, actor)
         proposal, _program_row = _notice_proposal(session, notice, membership)
+        _require_notified_recipient(session, proposal, actor.user_id)
         return _view(session, proposal, notice=notice)
 
     return _run(request, read)
@@ -546,6 +590,7 @@ def accept_notified_rotation_terms(
         notice = _notice(session, notification_id, membership, actor)
         proposal, program = _notice_proposal(session, notice, membership, lock=True)
         notice = _notice(session, notification_id, membership, actor)
+        _require_notified_recipient(session, proposal, actor.user_id)
 
         def change() -> RotationTermsView:
             if body.terms_digest != proposal.terms_digest:
@@ -558,6 +603,7 @@ def accept_notified_rotation_terms(
                 for row in continuing_roster(
                     session,
                     program.id,
+                    group_id=proposal.group_id,
                     previous_rotation=proposal.rotation_number - 1,
                 )
             }:

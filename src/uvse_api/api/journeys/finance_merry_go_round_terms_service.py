@@ -9,7 +9,7 @@ from itertools import combinations
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
 )
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
+from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundVoluntaryExit,
@@ -143,14 +144,18 @@ def votes_for(session: Session, proposal_id: UUID) -> list[MerryGoRoundTermsVote
 
 
 def continuing_roster(
-    session: Session, program_id: UUID, *, previous_rotation: int
+    session: Session, program_id: UUID, *, group_id: UUID, previous_rotation: int
 ) -> list[MerryGoRoundRecipient]:
+    excluded = rotation_discipline_exclusions(
+        session, group_id=group_id, program_id=program_id, rotation_number=previous_rotation + 1
+    )
     return list(
         session.scalars(
             select(MerryGoRoundRecipient)
             .where(
                 MerryGoRoundRecipient.program_id == program_id,
                 MerryGoRoundRecipient.rotation_number == previous_rotation,
+                MerryGoRoundRecipient.identity_id.not_in(excluded) if excluded else true(),
                 ~select(MerryGoRoundVoluntaryExit.id)
                 .where(MerryGoRoundVoluntaryExit.recipient_id == MerryGoRoundRecipient.id)
                 .exists(),

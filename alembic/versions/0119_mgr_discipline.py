@@ -23,6 +23,7 @@ _SEAL = "uvse_finance_mgr_discipline_roster_seal"
 _FENCE = "uvse_finance_mgr_discipline_fence_order"
 _RECIPIENT = "uvse_finance_merry_go_round_recipient"
 _PROGRAM = "uvse_finance_contribution_program"
+_TERMS_NOTICE = "uvse_finance_mgr_terms_notice"
 _INBOX = "uvse_notification_inbox"
 _CONSTRAINT = "ck_uvse_notification_inbox_notice_kind"
 _KIND = "finance.contribution.mgr.discipline_notice"
@@ -447,6 +448,27 @@ def _roster_sealing() -> None:
         $$;
         CREATE TRIGGER trg_mgr_discipline_seal BEFORE INSERT ON {_RECIPIENT}
             FOR EACH ROW EXECUTE FUNCTION uvse_seal_mgr_discipline_roster();
+
+
+        CREATE FUNCTION uvse_guard_mgr_discipline_terms_recipient() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE proposal uvse_finance_mgr_terms_proposal; cutoff bigint;
+        BEGIN
+            SELECT * INTO STRICT proposal FROM uvse_finance_mgr_terms_proposal WHERE id = NEW.proposal_id;
+            IF NOT uvse_try_lock_mgr_discipline_roster(proposal.group_id) THEN
+                RAISE EXCEPTION 'MGR discipline Group roster is busy' USING ERRCODE = '55P03';
+            END IF;
+            SELECT coalesce(fence_order, 0) INTO cutoff FROM {_SEAL}
+            WHERE program_id = proposal.program_id AND rotation_number = proposal.rotation_number;
+            IF NEW.identity_id IN (
+                SELECT uvse_mgr_discipline_exclusions(proposal.group_id, proposal.program_id, proposal.rotation_number, cutoff)
+            ) THEN
+                RAISE EXCEPTION 'MGR prospective terms recipient has a confirmed exclusion' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+        CREATE TRIGGER trg_mgr_discipline_terms_recipient BEFORE INSERT OR UPDATE ON {_TERMS_NOTICE}
+            FOR EACH ROW EXECUTE FUNCTION uvse_guard_mgr_discipline_terms_recipient();
     """)
     _guard_roster(exclusions=True)
 
@@ -632,6 +654,8 @@ def downgrade() -> None:
         {"kind": _KIND},
     ):
         raise RuntimeError("MGR discipline evidence prevents downgrade")
+    op.execute(f"DROP TRIGGER trg_mgr_discipline_terms_recipient ON {_TERMS_NOTICE}")
+    op.execute("DROP FUNCTION uvse_guard_mgr_discipline_terms_recipient()")
     op.execute(f"DROP TRIGGER trg_mgr_discipline_seal ON {_RECIPIENT}")
     _guard_roster(exclusions=False)
     op.execute("DROP FUNCTION uvse_seal_mgr_discipline_roster()")

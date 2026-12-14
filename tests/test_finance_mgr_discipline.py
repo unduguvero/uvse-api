@@ -26,6 +26,7 @@ from alembic import command
 from uvse_api.api.journeys.finance_contribution_recurrence import prepare_recurring_cycles
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import current_rotation_cursor
+from uvse_api.api.journeys.finance_merry_go_round_terms_service import TERMS_NOTICE
 from uvse_api.api.journeys.finance_mgr_discipline import router
 from uvse_api.api.journeys.finance_mgr_discipline_worker import (
     observe_discipline_notice,
@@ -57,6 +58,7 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rot
 from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms_models import MerryGoRoundTermsNotice
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import Membership, Organization
@@ -142,6 +144,8 @@ def discipline_case(
         assert plan is not None
         plan.state = "active"
         plan.approved_by = group.proposer[1]
+        plan.approved_at = now
+        plan.proposed_target_minor = 50_000
         create_hold(
             session,
             wallet_id=group.wallet_id,
@@ -220,12 +224,55 @@ def discipline_case(
         return DisciplineFixture(case.id, program_id, subject[1], journal_count)
 
 
+def _propose_terms(
+    setup: Setup, program_id: UUID, group: GroupFixture, rotation: int
+) -> tuple[str, UUID, str]:
+    path = f"/api/v1/client/grow/merry-go-rounds/{program_id}/next-rotation-terms"
+    response = setup.client.post(
+        path,
+        headers=_key(group.proposer),
+        json={"rotation_number": rotation, "amount_minor": 60_000, "recurrence": "weekly"},
+    )
+    assert response.status_code == 201, response.text
+    return path, UUID(response.json()["proposal_id"]), response.json()["terms_digest"]
+
+
+def _approve_terms(
+    setup: Setup,
+    proposal: tuple[str, UUID, str],
+    officer: tuple[dict[str, str], UUID, UUID],
+    office: str,
+) -> None:
+    path, proposal_id, digest = proposal
+    accepted = setup.client.post(
+        f"{path}/{proposal_id}/approve",
+        headers=_key(officer),
+        json={"office": office, "terms_digest": digest, "approve": True},
+    )
+    assert accepted.status_code == 200, accepted.text
+
+
+def _terms_notices(engine: Engine, proposal_id: UUID) -> dict[UUID, UUID]:
+    with Session(engine) as session:
+        return {
+            row.recipient_id: row.id
+            for row in session.scalars(
+                select(NotificationInboxItem).where(
+                    NotificationInboxItem.resource_id == proposal_id,
+                    NotificationInboxItem.notice_kind == TERMS_NOTICE,
+                )
+            )
+        }
+
+
 @pytest.mark.postgres
+@pytest.mark.parametrize("terms_delivered_before_exclusion", [True, False])
 def test_private_response_and_unanimous_independent_future_exclusion(
     setup: Setup,
     pg_engine: Engine,
     group_waiver: GroupFixture,
     discipline_case: DisciplineFixture,
+    terms_delivered_before_exclusion: bool,
 ) -> None:
     case = discipline_case
     group = group_waiver
@@ -444,6 +491,12 @@ def test_private_response_and_unanimous_independent_future_exclusion(
     assert pending_admin.json() == {"items": [case_reference], "next_cursor": None}
     assert setup.client.get(group_queue, headers=group.proposer[0]).json()["items"] == []
 
+    historical = _propose_terms(setup, case.program_id, group, 2)
+    _approve_terms(setup, historical, group.replacement_one, "chairperson")
+    _approve_terms(setup, historical, subject, "secretary")
+    _approve_terms(setup, historical, group.treasurer, "treasurer")
+    historical_notice = _terms_notices(pg_engine, historical[1])[subject[1]]
+
     decision_headers = {**admin, "Idempotency-Key": token_urlsafe(24)}
     with Session(pg_engine) as session, session.begin():
         _seed_second_roster(session, case.program_id, group)
@@ -492,6 +545,12 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         )
         assert deferred.status_code == 409, deferred.text
         assert deferred.json()["error"]["code"] == "mgr_discipline_roster_busy"
+
+    prospective = _propose_terms(setup, case.program_id, group, 3)
+    _approve_terms(setup, prospective, group.replacement_one, "chairperson")
+    _approve_terms(setup, prospective, subject, "secretary")
+    if terms_delivered_before_exclusion:
+        _approve_terms(setup, prospective, group.treasurer, "treasurer")
 
     # Suspend the real CBO request after it acquires the Group fence but before it commits.
     gate = 83_649_216
@@ -555,6 +614,42 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         assert replay.status_code == 200, replay.text
         assert replay.json() == {"case_id": str(case.case_id), "state": "confirmed"}
     assert setup.client.get(cbo_queue, headers=admin).json()["items"] == []
+    earlier = setup.client.get(
+        f"/api/v1/client/notifications/{historical_notice}/merry-go-round-terms",
+        headers=subject[0],
+    )
+    assert earlier.status_code == 200 and earlier.json()["rotation_number"] == 2
+    continuing_ids = {group.observer[1], group.replacement_two[1]}
+    if terms_delivered_before_exclusion:
+        notices = _terms_notices(pg_engine, prospective[1])
+        assert set(notices) == continuing_ids | {subject[1]}
+        owner_inbox = setup.client.get("/api/v1/client/notifications", headers=subject[0])
+        assert any(item["id"] == str(notices[subject[1]]) for item in owner_inbox.json()["items"])
+        path = f"/api/v1/client/notifications/{notices[subject[1]]}/merry-go-round-terms"
+        assert setup.client.get(path, headers=subject[0]).status_code == 404
+        assert (
+            setup.client.post(
+                f"{path}/accept",
+                headers=_key(subject),
+                json={"terms_digest": prospective[2], "accept_terms": True},
+            ).status_code
+            == 404
+        )
+        with pytest.raises(
+            IntegrityError, match="MGR prospective terms recipient has a confirmed exclusion"
+        ):
+            with Session(pg_engine) as session, session.begin():
+                offered = session.scalars(
+                    select(MerryGoRoundTermsNotice).where(
+                        MerryGoRoundTermsNotice.inbox_id == notices[subject[1]],
+                    )
+                ).one()
+                offered.accepted_at = datetime.now(UTC)
+                session.flush()
+    else:
+        _approve_terms(setup, prospective, group.treasurer, "treasurer")
+        assert set(_terms_notices(pg_engine, prospective[1])) == continuing_ids
+
     with pytest.raises(
         IntegrityError, match="MGR future roster includes a member with confirmed exclusion"
     ):
