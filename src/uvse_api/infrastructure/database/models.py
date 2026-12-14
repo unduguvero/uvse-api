@@ -32,6 +32,12 @@ from uvse_api.domains.finance.contributions.group_governance_models import (
     FinanceGroupPenaltyResolution,
     FinanceGroupPenaltyWaiver,
 )
+from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
+    FinanceGroupPenaltyPolicyProposal,
+    FinanceGroupPenaltyPolicyVersion,
+    FinanceGroupPenaltyPolicyVote,
+    FinanceGroupPenaltyRotationPolicy,
+)
 from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionPayment,
@@ -297,6 +303,10 @@ __all__ = [
     "FinanceGroupGovernanceVote",
     "FinanceGroupPenaltyAssessment",
     "FinanceGroupPenaltyPayment",
+    "FinanceGroupPenaltyPolicyProposal",
+    "FinanceGroupPenaltyPolicyVersion",
+    "FinanceGroupPenaltyPolicyVote",
+    "FinanceGroupPenaltyRotationPolicy",
     "FinanceGroupPenaltyResolution",
     "FinanceGroupPenaltyWaiver",
     "ContributionPayment",

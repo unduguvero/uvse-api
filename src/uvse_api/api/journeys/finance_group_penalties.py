@@ -23,6 +23,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.group_governance_models import (
     FinanceGroupPenaltyResolution,
 )
+from uvse_api.domains.finance.contributions.group_penalty_policy import group_penalty_for_cycle
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
 )
@@ -36,7 +37,6 @@ from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.database.transactions import require_transaction, unit_of_work
 
-_DEFAULT_POLICY_VERSION = 1
 _CYCLE_STATES = ("active", "release_pending", "completed", "expired")
 
 
@@ -216,11 +216,15 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
         member_id = member.identity_id
         if member_id is None:
             continue
+        policy_version, penalty_minor = group_penalty_for_cycle(
+            session, cycle_id=period.id, group_id=group_id
+        )
         amount_minor = calculate_late_penalty_minor(
             target_minor=current_snapshot.assigned_minor,
             paid_minor=int(paid),
             due_at=period.due_at,
             assessed_at=now,
+            penalty_minor=penalty_minor,
         )
         if amount_minor is None:
             continue
@@ -233,7 +237,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
             scope_id=group_id,
             request_id=uuid4(),
             outcome="success",
-            details={"amount_minor": amount_minor, "version": _DEFAULT_POLICY_VERSION},
+            details={"amount_minor": amount_minor, "version": policy_version},
         )
         session.add(
             assessment(
@@ -243,7 +247,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
                 currency="KES",
                 amount_minor=amount_minor,
                 outstanding_at_due_minor=current_snapshot.assigned_minor - int(paid),
-                policy_version=_DEFAULT_POLICY_VERSION,
+                policy_version=policy_version,
                 due_at=period.due_at,
                 assessed_at=now,
                 audit_record_id=audit.id,
