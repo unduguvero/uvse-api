@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_group_penalties import group_penalty_cycle_has_opened
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
@@ -19,6 +20,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionProgram,
 )
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
@@ -121,12 +123,16 @@ def pay_group_penalty(
     if already_paid is not None:
         return assessment, already_paid
 
-    cycle_state = session.scalar(
-        select(ContributionCycle.state)
+    payable_cycle = session.scalar(
+        select(ContributionCycle.id)
         .join(ContributionCycleParticipation)
-        .where(ContributionCycleParticipation.id == assessment_id)
+        .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
+        .where(
+            ContributionCycleParticipation.id == assessment_id,
+            group_penalty_cycle_has_opened(),
+        )
     )
-    if cycle_state == "expired":
+    if payable_cycle is None:
         raise JourneyError("finance_group_penalty_assessment_not_effective", 409)
 
     source_id = session.scalar(

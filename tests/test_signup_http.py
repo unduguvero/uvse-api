@@ -9008,11 +9008,13 @@ def test_group_executive_can_propose_a_rotation_scheme(
         activate_scheduled_cycles,
         prepare_recurring_cycles,
     )
+    from uvse_api.api.journeys.finance_group_penalties import materialize_group_penalty_assessments
     from uvse_api.domains.audit.records.models import AuditRecord
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
+        ContributionCycleParticipation,
         ContributionEscrowAccount,
         ContributionParticipation,
         ContributionPaymentAllocation,
@@ -9024,6 +9026,7 @@ def test_group_executive_can_propose_a_rotation_scheme(
     from uvse_api.domains.finance.contribution_programs.service import (
         _require_merry_go_round_recipient_obligation,
     )
+    from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
     from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
     from uvse_api.domains.finance.merry_go_round.models import (
@@ -10406,6 +10409,23 @@ def test_group_executive_can_propose_a_rotation_scheme(
         assert recovered_round.state == "collecting"
         assert missed is not None and missed.state == "expired"
         assert previous is not None and previous.state == "active"
+
+        # A declined extension can expire a cycle whose actual collection window opened.
+        previous.state = "expired"
+        session.flush()
+        materialize_group_penalty_assessments(
+            session, now=missed_due + timedelta(seconds=1), limit=50
+        )
+        assessed_cycle_ids = set(
+            session.scalars(
+                select(ContributionCycleParticipation.cycle_id)
+                .join(FinanceGroupPenaltyAssessment)
+                .where(
+                    ContributionCycleParticipation.cycle_id.in_((next_cycle_id, missed_cycle_id))
+                )
+            )
+        )
+        assert assessed_cycle_ids == {next_cycle_id}
 
 
 @pytest.mark.postgres

@@ -4,13 +4,14 @@ import argparse
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Engine, ScalarSelect, case, func, select
+from sqlalchemy import ColumnElement, Engine, ScalarSelect, and_, case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
@@ -22,6 +23,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
 from uvse_api.domains.finance.contributions.service import calculate_late_penalty_minor
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.organizations.contracts import OrganizationKind
 from uvse_api.domains.organizations.models import Organization
@@ -30,8 +32,35 @@ from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.database.transactions import require_transaction, unit_of_work
 
 _DEFAULT_POLICY_VERSION = 1
-# The scheduler only marks cycles expired when their collection window never opened.
-_CYCLE_STATES = ("active", "release_pending", "completed")
+_CYCLE_STATES = ("active", "release_pending", "completed", "expired")
+
+
+def group_penalty_cycle_has_opened() -> ColumnElement[bool]:
+    """Preserve elapsed collecting rounds and exclude durable missed-start evidence."""
+    missed_start = (
+        select(AuditRecord.id)
+        .where(
+            AuditRecord.resource_type == "finance_contribution_cycle",
+            AuditRecord.resource_id == ContributionCycle.id,
+            AuditRecord.scope_id == ContributionProgram.scope_organization_id,
+            AuditRecord.actor_type == "system",
+            AuditRecord.action == "finance.contribution.cycle_expired",
+            AuditRecord.outcome == "success",
+        )
+        .correlate(ContributionCycle, ContributionProgram)
+        .exists()
+    )
+    opened_round = (
+        select(MerryGoRoundRound.id)
+        .where(
+            MerryGoRoundRound.program_id == ContributionCycle.program_id,
+            MerryGoRoundRound.cycle_id == ContributionCycle.id,
+            MerryGoRoundRound.state.in_(("collecting", "release_pending", "completed")),
+        )
+        .correlate(ContributionCycle)
+        .exists()
+    )
+    return and_(~missed_start, or_(ContributionCycle.state != "expired", opened_round))
 
 
 def _own_paid_at_deadline() -> ScalarSelect[int]:
@@ -102,6 +131,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
             participation.state == "approved",
             participation.identity_id.is_not(None),
             cycle.state.in_(_CYCLE_STATES),
+            group_penalty_cycle_has_opened(),
             cycle.due_at < now,
             program.program_type == "merry_go_round",
             program.owner_type == "organization",

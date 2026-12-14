@@ -271,6 +271,17 @@ def test_missed_start_never_creates_or_collects_a_group_penalty(pg_engine) -> No
         )
         session.add(missed)
         session.flush()
+        append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.cycle_expired",
+            resource_type="finance_contribution_cycle",
+            resource_id=missed.id,
+            scope_id=group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        missed_cycle_id = missed.id
         assignment = ContributionCycleParticipation(
             cycle_id=missed.id,
             participation_id=snapshot.participation_id,
@@ -313,6 +324,19 @@ def test_missed_start_never_creates_or_collects_a_group_penalty(pg_engine) -> No
         group = SqlOrganizationAuthority(session).scope(group_id)
         assert group is not None
         member = MembershipSnapshot(uuid4(), member_id, group.ancestry[1], group_id, group)
+        with pytest.raises(JourneyError, match="finance_group_penalty_assessment_not_effective"):
+            pay_group_penalty(
+                session,
+                assessment_id=missed_assignment_id,
+                membership=member,
+                request_id=uuid4(),
+                environment="test",
+            )
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        assert missed is not None
+        # An extension could set this state without ever opening the underlying round.
+        missed.state = "active"
+        session.flush()
         with pytest.raises(JourneyError, match="finance_group_penalty_assessment_not_effective"):
             pay_group_penalty(
                 session,
