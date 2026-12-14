@@ -122,6 +122,7 @@ def _funded_turn(
         session.flush()
         participation_ids = []
         wallets = []
+        recipient_ids = []
         for position, (_, identity_id, membership_id) in enumerate(participants, 1):
             participation = ContributionParticipation(
                 program_id=program.id,
@@ -143,6 +144,7 @@ def _funded_turn(
             session.add_all((participation, recipient))
             session.flush()
             participation_ids.append(participation.id)
+            recipient_ids.append(recipient.id)
             session.add(
                 ContributionCycleParticipation(
                     cycle_id=cycle.id,
@@ -151,22 +153,21 @@ def _funded_turn(
                     state="enrolled",
                 )
             )
-            if position == 1:
-                session.add(
-                    MerryGoRoundRound(
-                        program_id=program.id,
-                        cycle_id=cycle.id,
-                        round_number=1,
-                        recipient_id=recipient.id,
-                        state="collecting",
-                    )
-                )
             wallets.append(
                 _fund_synthetic_personal_wallet(
                     session, identity_id=identity_id, amount_minor=ASSIGNMENT_MINOR
                 )
             )
         program.state = "active"
+        session.add(
+            MerryGoRoundRound(
+                program_id=program.id,
+                cycle_id=cycle.id,
+                round_number=1,
+                recipient_id=recipient_ids[0],
+                state="collecting",
+            )
+        )
         session.flush()
         for index, minor in (
             (0, 3),
