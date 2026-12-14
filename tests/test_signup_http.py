@@ -11269,7 +11269,6 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
         ContributionCycle,
         ContributionCycleParticipation,
         ContributionParticipation,
-        ContributionPaymentAllocation,
         ContributionProgram,
     )
     from uvse_api.domains.finance.contribution_programs.service import (
@@ -11476,13 +11475,7 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             authority=authority,
             admit_collective_goal=admit_payment,
         )
-        refunded_payment = session.scalar(
-            select(ContributionPaymentAllocation).where(
-                ContributionPaymentAllocation.cycle_id == cycles[1].id
-            )
-        )
-        assert refunded_payment is not None
-        refunded_payment.refunded_minor = 100
+        refund_cycle_id = cycles[1].id
         cycles[0].state = "completed"
         cycles[0].due_at = now - timedelta(days=2)
         cycles[1].state = "expired"
@@ -11516,8 +11509,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert second.status_code == 200, second.text
     assert second.json()["items"][0]["cycle"]["cycle_number"] == 2
     assert second.json()["items"][0]["participant"]["paid_minor"] == "300"
-    assert second.json()["items"][0]["participant"]["refunded_minor"] == "100"
-    assert second.json()["items"][0]["participant"]["remaining_minor"] == "300"
+    assert second.json()["items"][0]["participant"]["refunded_minor"] == "0"
+    assert second.json()["items"][0]["participant"]["remaining_minor"] == "200"
     assert second.json()["items"][0]["participant"]["is_overdue"] is True
     third = setup.client.get(
         client_path,
@@ -11538,6 +11531,38 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
         ).status_code
         == 422
     )
+
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="statement-group-leader@example.test",
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="statement-branch-custodian@example.test",
+    )
+    refund_request = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{refund_cycle_id}/refunds",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert refund_request.status_code == 200, refund_request.text
+    [refund] = refund_request.json()
+    refund_path = f"/api/v1/admin/grow/contribution-refunds/{refund['record_id']}/approve"
+    owner_approval = setup.client.post(
+        f"{refund_path}/owner_admin",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval.status_code == 200, owner_approval.text
+    posted = setup.client.post(
+        f"{refund_path}/branch_custodian",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
 
     client_payments_path = f"/api/v1/client/grow/contribution-programs/{program_id}/payments"
     client_payments = setup.client.get(
@@ -11566,15 +11591,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert {
         (row["amount_minor"], row["refunded_minor"], row["net_paid_minor"])
         for row in [first_payment, *client_payments_next.json()["items"]]
-    } == {("500", "0", "500"), ("300", "100", "200")}
+    } == {("500", "0", "500"), ("300", "300", "0")}
 
-    admin_headers, _ = kyc_reviewer(
-        pg_engine,
-        role="group_leader",
-        organization_id=setup.group_id,
-        kind="group",
-        email="statement-group-leader@example.test",
-    )
     admin_path = f"/api/v1/admin/grow/contribution-programs/{program_id}/cycles"
     admin_history = setup.client.get(
         admin_path, params={"limit": 2, "participant_limit": 1}, headers=admin_headers
@@ -11584,7 +11602,7 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert admin_history.json()["items"][1]["participants"][0]["membership_id"] == str(
         membership_id
     )
-    assert admin_history.json()["items"][1]["participants"][0]["is_overdue"] is True
+    assert admin_history.json()["items"][1]["participants"][0]["is_overdue"] is False
     assert admin_history.json()["items"][1]["participants_has_more"] is True
     next_participant_id = admin_history.json()["items"][1]["next_before_participation_id"]
     assert next_participant_id == str(UUID(int=4001))
