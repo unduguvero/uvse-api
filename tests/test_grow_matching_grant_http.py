@@ -1,0 +1,225 @@
+"""An exact sponsor can approve and settle a verified matching grant once."""
+
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
+from test_grow_program_catalogue_http import _published_grow_program
+from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
+from test_signup_http import setup as setup
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.programs.matching_grant_models import GrowMatchingGrantSettlement
+from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import (
+    ensure_organization_wallet,
+    ensure_personal_wallet,
+)
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+
+def _key(headers: dict[str, str]) -> dict[str, str]:
+    return {**headers, "Idempotency-Key": token_urlsafe(24)}
+
+
+@pytest.mark.postgres
+def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    sponsor, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=None)
+    independent_funder, _ = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=setup.foundation_id, kind="foundation"
+    )
+    verifier, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    for headers in (sponsor, independent_funder, verifier):
+        _add_recent_totp_proof(pg_engine, headers)
+    member, member_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="grow-matching-grant-owner@example.test", group_id=setup.group_id
+    )
+    nonowner, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="grow-matching-grant-nonowner@example.test", group_id=setup.group_id
+    )
+    with Session(pg_engine) as session, session.begin():
+        version_id = session.execute(
+            select(FinanceGrowProgramVersion.id).where(
+                FinanceGrowProgramVersion.program_id == UUID(program_id)
+            )
+        ).scalar_one()
+        member_wallet = ensure_personal_wallet(session, identity_id=member_id)
+        member_wallet_id = member_wallet.id
+        owner_scope = SqlOrganizationAuthority(session).scope(setup.foundation_id)
+        assert owner_scope is not None
+        wallet = ensure_organization_wallet(session, scope=owner_scope)
+        source = ensure_account(
+            session,
+            code="test:grow:matching:grant:cash",
+            name="Synthetic sponsor budget cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.grow.matching.grant_sponsor",
+            resource_type="finance_wallet",
+            resource_id=wallet.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.grow.matching.grant_sponsor",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(source, "debit", 1000),
+                JournalLine(wallet.ledger_account_id, "credit", 1000),
+            ),
+        )
+    admin = f"/api/v1/admin/grow/programs/{program_id}"
+    client = f"/api/v1/client/grow/programs/{program_id}"
+    version = f"{admin}/versions/{version_id}"
+    budget_url = f"{version}/matching-budget"
+    budget = setup.client.put(budget_url, headers=sponsor, json={"ceiling_minor": 500})
+    assert budget.status_code == 200, budget.text
+    now = datetime.now(UTC)
+    milestone_path = f"{version}/matching-milestones/supplies"
+    milestone = setup.client.put(
+        milestone_path,
+        headers=sponsor,
+        json={
+            "code": "supplies",
+            "opens_at": (now - timedelta(hours=1)).isoformat(),
+            "closes_at": (now + timedelta(days=2)).isoformat(),
+            "cap_bps": 5000,
+            "maximum_award_minor": 400,
+        },
+    )
+    assert milestone.status_code == 200, milestone.text
+    terms = milestone.json()
+    catalogue = f"/api/v1/client/grow/program-catalogue/{program_id}"
+    enrolled = setup.client.post(f"{catalogue}/enroll", headers=_key(member))
+    assert enrolled.status_code == 201, enrolled.text
+    accepted = setup.client.post(
+        f"{catalogue}/terms/accept",
+        headers=_key(member),
+        json={
+            "accepted": True,
+            "version_id": str(version_id),
+            "terms_sha256": enrolled.json()["terms_sha256"],
+        },
+    )
+    assert accepted.status_code == 201, accepted.text
+    claim = setup.client.post(
+        f"{client}/matching-milestones/{terms['milestone_id']}/claims",
+        headers=_key(member),
+        json={
+            "terms_sha256": terms["terms_sha256"],
+            "expense_minor": 1000,
+            "evidence_id": str(uuid4()),
+            "evidence_sha256": "a" * 64,
+        },
+    )
+    assert claim.status_code == 201, claim.text
+    evidence = claim.json()
+    case_url = f"{admin}/matching-claims/{evidence['claim_id']}"
+    verified = setup.client.put(
+        f"{case_url}/verification",
+        headers=verifier,
+        json={
+            "claim_sha256": evidence["claim_sha256"],
+            "decision": "verified",
+            "eligible_minor": 900,
+            "evidence_id": str(uuid4()),
+            "evidence_sha256": "b" * 64,
+        },
+    )
+    assert verified.status_code == 200, verified.text
+    offer = setup.client.get(f"{case_url}/grant-offer", headers=sponsor)
+    assert offer.status_code == 200, offer.text
+    assert offer.json()["available_budget_minor"] == "0"
+    assert offer.json()["maximum_match_minor"] == "400"
+    approval = {
+        "claim_sha256": evidence["claim_sha256"],
+        "verification_audit_id": offer.json()["verification_audit_id"],
+        "amount_minor": 400,
+    }
+    assert (
+        setup.client.put(f"{case_url}/grant-approval", headers=verifier, json=approval).status_code
+        == 403
+    )
+    assert (
+        setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval).status_code
+        == 409
+    )
+
+    funding = setup.client.post(
+        f"{budget_url}/funding",
+        headers=_key(sponsor),
+        json={"terms_sha256": budget.json()["terms_sha256"], "amount_minor": 500},
+    )
+    assert funding.status_code == 201, funding.text
+    intent = funding.json()
+    funded = setup.client.put(
+        f"{budget_url}/funding/{intent['intent_id']}/decision",
+        headers=independent_funder,
+        json={"request_sha256": intent["request_sha256"], "decision": "approved"},
+    )
+    assert funded.status_code == 200 and funded.json()["state"] == "funded", funded.text
+    accepted = setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval)
+    assert accepted.status_code == 200, accepted.text
+    authority = accepted.json()
+    assert authority["state"] == "approved"
+    assert (
+        setup.client.get(f"{case_url}/grant-offer", headers=sponsor).json()[
+            "available_budget_minor"
+        ]
+        == "100"
+    )
+    settle_url = f"{case_url}/grant-settlement"
+    settle = {"approval_sha256": authority["approval_sha256"]}
+    assert setup.client.post(settle_url, headers=independent_funder, json=settle).status_code == 409
+    assert setup.client.post(settle_url, headers=verifier, json=settle).status_code == 403
+    posted = setup.client.post(settle_url, headers=sponsor, json=settle)
+    assert posted.status_code == 200, posted.text
+    receipt = posted.json()
+    assert receipt["state"] == "posted"
+    assert receipt["amount_minor"] == "400"
+    assert setup.client.post(settle_url, headers=sponsor, json=settle).json() == receipt
+    owner_receipt = f"{client}/matching-claims/{evidence['claim_id']}/grant"
+    assert setup.client.get(owner_receipt, headers=member).json() == receipt
+    assert setup.client.get(owner_receipt, headers=nonowner).status_code == 404
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(GrowMatchingGrantSettlement)) == 1
+        assert session.get_one(FinanceWalletBalance, member_wallet_id).posted_minor == 400
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceJournalEntry)
+                .where(FinanceJournalEntry.journal_batch_id == UUID(receipt["journal_batch_id"]))
+            )
+            == 2
+        )
+    with pytest.raises(
+        DBAPIError, match="Grow matching grant journal requires its exact debit and credit"
+    ):
+        with pg_engine.begin() as connection:
+            connection.execute(
+                text("""
+                INSERT INTO uvse_finance_journal_entry
+                    (id, journal_batch_id, line_number, account_id, direction, amount_minor, currency)
+                SELECT gen_random_uuid(), journal_batch_id, line_number + 2, account_id, direction, amount_minor, currency
+                FROM uvse_finance_journal_entry WHERE journal_batch_id = :journal
+            """),
+                {"journal": UUID(receipt["journal_batch_id"])},
+            )

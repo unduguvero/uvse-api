@@ -139,6 +139,10 @@ from uvse_api.domains.finance.programs.matching_budget_models import (
     GrowMatchingBudgetIntent,
     GrowMatchingBudgetPosting,
 )
+from uvse_api.domains.finance.programs.matching_grant_models import (
+    GrowMatchingGrantApproval,
+    GrowMatchingGrantSettlement,
+)
 from uvse_api.domains.finance.programs.matching_models import (
     GrowMatchingClaim,
     GrowMatchingMilestone,
@@ -362,6 +366,8 @@ __all__ = [
     "FinanceGrowContributionSchedule",
     "FinanceGrowProgram",
     "GrowMatchingClaim",
+    "GrowMatchingGrantApproval",
+    "GrowMatchingGrantSettlement",
     "GrowMatchingBudget",
     "GrowMatchingBudgetDecision",
     "GrowMatchingBudgetIntent",
