@@ -40,6 +40,7 @@ WORKDIR /app
 COPY --from=build --chown=10001:10001 /opt/venv /opt/venv
 COPY --from=build --chown=10001:10001 /app/alembic /app/alembic
 COPY --from=build --chown=10001:10001 /app/alembic.ini /app/alembic.ini
+COPY --chown=10001:10001 --chmod=0444 uvse-hcode-service.py /app/uvse-hcode-service.py
 
 USER 10001:10001
 
