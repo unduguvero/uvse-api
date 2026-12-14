@@ -11273,10 +11273,12 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
         ContributionProgram,
     )
     from uvse_api.domains.finance.contribution_programs.service import (
-        ensure_branch_escrow,
+        WalletCollectionPayment,
+        ensure_collective_goal_escrow,
         post_contribution_payment,
     )
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
@@ -11343,9 +11345,6 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             session, other_member_id, other_member_token, "other-statement-member@example.test"
         )
         authority = SqlOrganizationAuthority(session)
-        escrow = ensure_branch_escrow(
-            session, authority=authority, branch_organization_id=setup.branch_id
-        )
         wallet = ensure_personal_wallet(session, identity_id=member_id)
         program = ContributionProgram(
             owner_type="organization",
@@ -11357,10 +11356,13 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             title="Group school fees",
             beneficiary_type="organization",
             beneficiary_organization_id=setup.group_id,
-            state="active",
+            state="proposed",
             version=1,
         )
         session.add(program)
+        session.flush()
+        escrow = ensure_collective_goal_escrow(session, authority=authority, program=program)
+        program.state = "active"
         session.flush()
         participation = ContributionParticipation(
             id=UUID(int=4001),
@@ -11436,6 +11438,20 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
                 JournalLine(wallet.ledger_account_id, "credit", 800),
             ),
         )
+
+        def admit_payment(
+            payment: WalletCollectionPayment, amount: int
+        ) -> tuple[UUID | None, datetime]:
+            clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            policy = authorize_wallet_debit(
+                session,
+                source=payment.wallet,
+                total_debit_minor=amount,
+                environment="test",
+                admitted_at=clock,
+            )
+            return policy, clock
+
         post_contribution_payment(
             session,
             payer_identity_id=member_id,
@@ -11445,6 +11461,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             amount_minor=500,
             idempotency_key=uuid4(),
             request_id=uuid4(),
+            authority=authority,
+            admit_collective_goal=admit_payment,
         )
         post_contribution_payment(
             session,
@@ -11455,6 +11473,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             amount_minor=300,
             idempotency_key=uuid4(),
             request_id=uuid4(),
+            authority=authority,
+            admit_collective_goal=admit_payment,
         )
         refunded_payment = session.scalar(
             select(ContributionPaymentAllocation).where(

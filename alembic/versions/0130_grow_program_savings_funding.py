@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0130_grow_savings_funding"
-down_revision: str | None = "0124_grow_contribution_schedule"
+down_revision: str | None = "0129_collective_installment_post"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
