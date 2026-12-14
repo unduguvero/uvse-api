@@ -232,7 +232,7 @@ def lock_terms_authority(
                 select(Identity.id)
                 .where(Identity.id.in_(identity_id for _, identity_id in subjects))
                 .order_by(Identity.id)
-                .with_for_update(read=True, nowait=True)
+                .with_for_update(nowait=True)
             ).all()
             offices = _executives(session, group_id, lock=True)
             if {row.id for row in earlier} != {row.id for row in offices}:
@@ -261,6 +261,25 @@ def lock_terms_authority(
         raise TermsAuthorityBusy from None
 
 
+def may_cast_terms_vote(
+    authority: TermsAuthority,
+    conflicts: GroupDecisionConflicts,
+    *,
+    voter_id: UUID,
+    membership_id: UUID,
+    seat: ExecutiveAppointmentSnapshot,
+) -> bool:
+    if not conflicts.may_vote(voter_id=voter_id, membership_id=membership_id, seat=seat):
+        return False
+    if seat.user_id == voter_id and seat.membership_id == membership_id:
+        return True
+    return not any(
+        not conflicts.interested(incumbent.user_id)
+        and conflicts.same_person(voter_id, incumbent.user_id)
+        for incumbent in authority.seats.values()
+    )
+
+
 def approvals_are_current(
     session: Session,
     proposal: MerryGoRoundTermsProposal,
@@ -285,7 +304,13 @@ def approvals_are_current(
     return all(
         vote.appointment_id == (seat := authority.seats[ExecutiveOffice(vote.office)]).id
         and authority.people.person_key(vote.voter_id) == vote.voter_person_key
-        and conflicts.may_vote(voter_id=vote.voter_id, membership_id=vote.membership_id, seat=seat)
+        and may_cast_terms_vote(
+            authority,
+            conflicts,
+            voter_id=vote.voter_id,
+            membership_id=vote.membership_id,
+            seat=seat,
+        )
         for vote in votes
     ) and all(
         not conflicts.same_person(first.voter_id, second.voter_id)

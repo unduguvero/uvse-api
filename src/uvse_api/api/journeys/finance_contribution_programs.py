@@ -50,6 +50,10 @@ from uvse_api.domains.finance.contribution_programs.service import (
     require_ordinary_incomplete_goal_closeout,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
+from uvse_api.domains.finance.merry_go_round.rotation_terms import (
+    advance_rotation_cadence,
+    terms_for_rotation_cycle,
+)
 from uvse_api.domains.finance.merry_go_round.service import (
     is_unfunded_missed_turn,
     merry_go_round_cycle_applies_to_member,
@@ -551,7 +555,21 @@ def _view(
     closeout: ContributionCloseoutRequest | None = None,
     can_request_completion: bool = False,
     can_request_end: bool = False,
+    *,
+    session: Session | None = None,
 ) -> ProgramView:
+    governed = (
+        terms_for_rotation_cycle(session, cycle)
+        if session is not None and cycle is not None and program.program_type == "merry_go_round"
+        else None
+    )
+    assigned = (
+        cycle_participation.assigned_minor
+        if governed is not None and cycle_participation is not None
+        else participation.assigned_minor
+        if participation is not None
+        else None
+    )
     target = cycle.target_minor if cycle is not None else program.proposed_target_minor
     due = cycle.due_at if cycle is not None else program.proposed_due_at
     if target is None or due is None:
@@ -585,7 +603,10 @@ def _view(
         funding_mode=cast(
             Literal["fixed_total", "matched_per_participant", "rotation"], program.funding_mode
         ),
-        recurrence=cast(Literal["weekly", "monthly"] | None, program.recurrence),
+        recurrence=cast(
+            Literal["weekly", "monthly"] | None,
+            governed.recurrence if governed is not None else program.recurrence,
+        ),
         title=program.title,
         target_minor=str(target),
         collected_minor=str(cycle.collected_minor if cycle else 0),
@@ -597,11 +618,7 @@ def _view(
         cycle_version=cycle.version if cycle else None,
         participation_id=participation.id if participation else None,
         participation_state=participation.state if participation else None,
-        assigned_minor=(
-            str(participation.assigned_minor)
-            if participation and participation.assigned_minor is not None
-            else None
-        ),
+        assigned_minor=str(assigned) if assigned is not None else None,
         cycle_state=cycle.state if cycle else None,
         cycle_number=cycle.cycle_number if cycle else None,
         cycle_starts_at=cycle.starts_at if cycle else None,
@@ -2837,6 +2854,7 @@ def list_client_programs(
                             and cycle.collected_minor >= cycle.target_minor
                         ),
                         can_request_end=closeout_allowed,
+                        session=session,
                     )
                 )
             return ProgramPage(items=items)
@@ -2875,6 +2893,7 @@ def list_admin_programs(
                         cycle,
                         extension=_pending_extension(session, cycle.id if cycle else None),
                         closeout=_pending_closeout(session, cycle.id if cycle else None),
+                        session=session,
                     )
                 )
             return ProgramPage(items=items)
@@ -5251,8 +5270,18 @@ def schedule_admin_contribution_cycle(
             ):
                 raise JourneyError("contribution_cycle_participants_changed", 409)
             now = _now(workflow)
-            due_at = body.due_at or cycle.due_at
             approved_start = max(cycle.starts_at, now)
+            governed = (
+                terms_for_rotation_cycle(session, cycle)
+                if program.program_type == "merry_go_round"
+                else None
+            )
+            if body.due_at is not None:
+                due_at = body.due_at
+            elif governed is not None:
+                due_at = advance_rotation_cadence(approved_start, governed.recurrence)
+            else:
+                due_at = cycle.due_at
             if (
                 due_at.tzinfo is None
                 or due_at.utcoffset() is None
@@ -5260,7 +5289,7 @@ def schedule_admin_contribution_cycle(
                 or due_at <= approved_start
             ):
                 raise JourneyError("contribution_deadline_invalid", 422)
-            if body.due_at is not None:
+            if body.due_at is not None or governed is not None:
                 cycle.due_at = due_at
             cycle.starts_at = approved_start
             cycle.state = "scheduled"

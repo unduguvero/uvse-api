@@ -1,6 +1,5 @@
 """Bounded, idempotent preparation of approved recurring contribution cycles."""
 
-import calendar
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -42,6 +41,9 @@ from uvse_api.domains.finance.merry_go_round.order import (
     generate_merry_go_round_order,
     membership_order_digest,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms import (
+    advance_rotation_cadence as _advance,
+)
 from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
 from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
     MerryGoRoundTermsOutcome,
@@ -70,24 +72,13 @@ _MGR_PRIOR_ROUND_STATES = {
 }
 
 
-def _advance(value: datetime, recurrence: str) -> datetime:
-    if recurrence == "weekly":
-        return value + timedelta(days=7)
-    if recurrence != "monthly":
-        raise ValueError("contribution_recurrence_invalid")
-    month_index = value.year * 12 + value.month
-    year, month_zero = divmod(month_index, 12)
-    month = month_zero + 1
-    day = min(value.day, calendar.monthrange(year, month)[1])
-    return value.replace(year=year, month=month, day=day)
-
-
 def next_cycle_window(
     previous_start: datetime,
     previous_due: datetime,
     *,
     recurrence: str,
     now: datetime,
+    governed_cadence: bool = False,
 ) -> tuple[datetime, datetime]:
     """Advance the anchored calendar cadence, skipping starts already elapsed."""
     if any(
@@ -101,7 +92,8 @@ def next_cycle_window(
     next_start = _advance(previous_start, recurrence)
     while next_start <= now:
         next_start = _advance(next_start, recurrence)
-    return next_start, next_start + duration
+    due = _advance(next_start, recurrence) if governed_cadence else next_start + duration
+    return next_start, due
 
 
 def _notify(
@@ -203,13 +195,16 @@ def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
     )
     changed_terms = (
         select(MerryGoRoundTermsProposal.id)
-        .join(
+        .outerjoin(
             MerryGoRoundTermsOutcome,
             MerryGoRoundTermsOutcome.proposal_id == MerryGoRoundTermsProposal.id,
         )
         .where(
             MerryGoRoundTermsProposal.program_id == ContributionProgram.id,
-            MerryGoRoundTermsOutcome.state == "applied",
+            or_(
+                MerryGoRoundTermsOutcome.proposal_id.is_(None),
+                MerryGoRoundTermsOutcome.state == "applied",
+            ),
         )
         .correlate(ContributionProgram)
         .exists()
@@ -421,11 +416,10 @@ def prepare_recurring_cycles(
             else None
         )
         current_amount = effective[0].amount_minor if effective is not None else None
-        current_cadence = effective[0].recurrence if effective is not None else program.recurrence
         amendment = None
         stale_terms: TermsStaleReason | None = None
         cycle_amount = current_amount
-        cycle_cadence = current_cadence
+        cycle_cadence = effective[0].recurrence if effective is not None else program.recurrence
         eligibility_now = now
         if cursor is not None and candidates:
             lock_enrollment_members(
@@ -607,9 +601,8 @@ def prepare_recurring_cycles(
             previous.due_at,
             recurrence=cycle_cadence,
             now=now,
+            governed_cadence=cycle_amount is not None,
         )
-        if cycle_cadence != current_cadence:
-            due_at = _advance(starts_at, cycle_cadence)
         cycle = ContributionCycle(
             id=next_cycle_id,
             program_id=program.id,

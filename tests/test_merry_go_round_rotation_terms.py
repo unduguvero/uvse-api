@@ -3,6 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from queue import Queue
+from threading import Barrier, Event
+from time import monotonic, sleep
 from uuid import UUID
 
 import pytest
@@ -19,9 +22,11 @@ from alembic import command
 from uvse_api.api.journeys import application
 from uvse_api.api.journeys.finance_contribution_recurrence import (
     activate_scheduled_cycles,
+    next_cycle_window,
     prepare_recurring_cycles,
 )
 from uvse_api.api.journeys.finance_merry_go_round_terms_service import TERMS_NOTICE
+from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
@@ -29,9 +34,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundEnrollment
+from uvse_api.domains.finance.merry_go_round.rotation_terms import advance_rotation_cadence
 from uvse_api.domains.finance.merry_go_round.rotation_terms_models import MerryGoRoundTermsOutcome
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment
+from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment, Membership
 
 type Member = tuple[dict[str, str], UUID, UUID]
 
@@ -196,9 +203,27 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
     assert vote(group.proposer, "chairperson") == 403
     assert vote(group.replacements[0], "secretary") == 403
     assert vote(group.unrelated, "chairperson") == 404
+    assert vote(group.secretary, "chairperson") == 403
     assert vote(group.secretary, "secretary", "f" * 64) == 409
+    if stale_reason is None:
+        linked = _seed_contribution_client_member(
+            setup,
+            pg_engine,
+            group_id=setup.group_id,
+            email="mgr-terms-linked-secretary@example.com",
+        )
+        _add_recent_totp_proof(pg_engine, linked[0])
+        with Session(pg_engine) as session, session.begin():
+            person = VerifiedPerson(verification_method="manual_photo_id")
+            session.add(person)
+            session.flush()
+            session.add_all(
+                IdentityPersonBinding(person_id=person.id, identity_id=member[1])
+                for member in (group.secretary, linked)
+            )
+        assert vote(linked, "chairperson") == 403
     assert vote(group.secretary, "secretary") == 200
-    assert vote(group.secretary, "chairperson") == 409
+    assert vote(group.secretary, "chairperson") == 403
     with ThreadPoolExecutor(max_workers=2) as executor:
         votes = [executor.submit(vote, member, "chairperson") for member in group.replacements]
         assert sorted(future.result(timeout=10) for future in votes) == [200, 409]
@@ -284,6 +309,8 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
         original = session.get(ContributionProgram, group.program_id)
         assert original is not None
         old_version = original.version
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=1) == 0
+        assert session.get(MerryGoRoundTermsOutcome, proposal_id) is None
         assert (
             prepare_recurring_cycles(
                 session,
@@ -334,6 +361,22 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
                     )
                 )
             ) == {_OLD_AMOUNT}
+        revised_cycle_id = next_cycle.id
+        assert next_cycle.starts_at is not None
+        override_due = next_cycle.starts_at + timedelta(days=4)
+        if stale_reason is None:
+            with (
+                pytest.raises(DBAPIError, match="no longer matches its exact roster"),
+                session.begin_nested(),
+            ):
+                session.execute(
+                    text(
+                        "UPDATE uvse_finance_contribution_cycle_participation "
+                        "SET assigned_minor = assigned_minor + 1 WHERE cycle_id = :cycle"
+                    ),
+                    {"cycle": revised_cycle_id},
+                )
+                session.execute(text("SET CONSTRAINTS trg_mgr_terms_final_seal IMMEDIATE"))
         with pytest.raises(DBAPIError, match="evidence is immutable"), session.begin_nested():
             session.execute(
                 text(
@@ -341,6 +384,53 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
                 ),
                 {"id": proposal_id},
             )
+
+    if stale_reason is None:
+        programmes = setup.client.get(
+            "/api/v1/client/grow/contribution-programs", headers=group.continuing[0]
+        )
+        assert programmes.status_code == 200, programmes.text
+        item = next(
+            row for row in programmes.json()["items"] if row["program_id"] == str(group.program_id)
+        )
+        assert (item["recurrence"], item["assigned_minor"]) == ("monthly", str(_NEW_AMOUNT))
+        scheduled = setup.client.post(
+            f"/api/v1/admin/grow/contribution-cycles/{revised_cycle_id}/schedule",
+            headers=_key(group.leader),
+            json={"due_at": override_due.isoformat()},
+        )
+        assert scheduled.status_code == 200, scheduled.text
+        with Session(pg_engine) as session, session.begin():
+            revised = session.get(ContributionCycle, revised_cycle_id)
+            assert revised is not None and revised.starts_at is not None
+            assert revised.due_at == override_due
+            assert (
+                activate_scheduled_cycles(
+                    session,
+                    protector=setup.crypto,
+                    now=revised.starts_at,
+                    mgr_enrollment_enabled=True,
+                )
+                == 1
+            )
+            assert (
+                prepare_recurring_cycles(
+                    session,
+                    protector=setup.crypto,
+                    now=revised.starts_at,
+                    mgr_enrollment_enabled=True,
+                )
+                == 1
+            )
+            following = session.scalar(
+                select(ContributionCycle).where(
+                    ContributionCycle.program_id == group.program_id,
+                    ContributionCycle.cycle_number == revised.cycle_number + 1,
+                )
+            )
+            assert following is not None and following.starts_at is not None
+            assert following.due_at == advance_rotation_cadence(following.starts_at, "monthly")
+            assert following.target_minor == 2 * _NEW_AMOUNT
 
     unused_applicant = group.replacements[1]
     future = setup.client.get(admission, headers=unused_applicant[0])
@@ -377,3 +467,156 @@ def test_empty_rotation_terms_migration_reverses_the_enrollment_and_inbox_proofs
             text("SELECT pg_get_functiondef('uvse_guard_mgr_enrollment()'::regprocedure)")
         )
         assert isinstance(source, str) and "uvse_mgr_terms_enrollment" in source
+
+
+def test_governed_monthly_deadline_uses_actual_start_after_an_admin_override() -> None:
+    start, due = next_cycle_window(
+        datetime(2028, 1, 31, 12, tzinfo=UTC),
+        datetime(2028, 2, 4, 12, tzinfo=UTC),
+        recurrence="monthly",
+        now=datetime(2028, 2, 2, 12, tzinfo=UTC),
+        governed_cadence=True,
+    )
+    assert start == datetime(2028, 2, 29, 12, tzinfo=UTC)
+    assert due == datetime(2028, 3, 29, 12, tzinfo=UTC)
+
+
+def _open_terms(setup: Setup, group: TermsGroup, path: str) -> tuple[str, str]:
+    response = setup.client.post(
+        path,
+        headers=_key(group.proposer[0]),
+        json={"rotation_number": 2, "amount_minor": _NEW_AMOUNT, "recurrence": "monthly"},
+    )
+    assert response.status_code == 201, response.text
+    result = response.json()
+    return f"{path}/{result['proposal_id']}/approve", result["terms_digest"]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("from_notice", [False, True])
+def test_terms_read_reauthorizes_after_membership_expires_in_budget_wait(
+    setup: Setup,
+    pg_engine: Engine,
+    terms_group: TermsGroup,
+    from_notice: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = terms_group
+    approve_path, digest = _open_terms(setup, group, group.path)
+    path = group.path
+    if from_notice:
+        for voter, office in zip(
+            (group.replacements[0], group.secretary, group.treasurer),
+            ("chairperson", "secretary", "treasurer"),
+            strict=True,
+        ):
+            accepted = setup.client.post(
+                approve_path,
+                headers=_key(voter[0]),
+                json={"office": office, "terms_digest": digest, "approve": True},
+            )
+            assert accepted.status_code == 200, accepted.text
+        with Session(pg_engine) as session:
+            notice_id = session.scalar(
+                select(NotificationInboxItem.id).where(
+                    NotificationInboxItem.recipient_id == group.continuing[1],
+                    NotificationInboxItem.notice_kind == TERMS_NOTICE,
+                )
+            )
+            assert notice_id is not None
+        path = f"/api/v1/client/notifications/{notice_id}/merry-go-round-terms"
+    assert setup.client.get(path, headers=group.continuing[0]).status_code == 200
+    key_queue: Queue[str] = Queue()
+    resume = Event()
+    original_budget = RequestWorkflow.budget
+
+    def observe_budget(
+        workflow: RequestWorkflow, operation: str, subject: str, *, limit: int = 10
+    ) -> None:
+        key_queue.put(workflow.protector.digest(subject, context=f"rate-limit:{operation}:subject"))
+        assert resume.wait(timeout=10)
+        original_budget(workflow, operation, subject, limit=limit)
+
+    monkeypatch.setattr(RequestWorkflow, "budget", observe_budget)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(setup.client.get, path, headers=group.continuing[0])
+        budget = key_queue.get(timeout=10)
+        with Session(pg_engine) as session, session.begin():
+            expiry = session.scalar(text("SELECT clock_timestamp() + interval '4 seconds'"))
+            member = session.get(Membership, group.continuing[2])
+            assert expiry is not None and member is not None
+            member.expires_at = expiry
+        with Session(pg_engine) as holder, holder.begin():
+            holder.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"uvse.rate:{budget}"},
+            )
+            backend = holder.scalar(text("SELECT pg_backend_pid()"))
+            resume.set()
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                if holder.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                        "AND :backend = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"backend": backend},
+                ):
+                    break
+                sleep(0.025)
+            else:
+                pytest.fail("Terms request did not reach the held budget lock before expiry")
+            while holder.scalar(text("SELECT clock_timestamp() < :expiry"), {"expiry": expiry}):
+                sleep(0.025)
+        response = request.result(timeout=10)
+    assert response.status_code in {403, 404}, response.text
+    assert "amount_minor" not in response.json()
+
+
+@pytest.mark.postgres
+def test_two_programs_share_executives_without_a_lock_upgrade_deadlock(
+    setup: Setup, pg_engine: Engine, terms_group: TermsGroup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = terms_group
+    with Session(pg_engine) as session, session.begin():
+        approved = session.get(ContributionProgram, group.program_id)
+        assert approved is not None and approved.approved_by is not None
+        second, _, _ = _seed_rotation(
+            session,
+            setup,
+            [(group.secretary[1], group.secretary[2]), (group.treasurer[1], group.treasurer[2])],
+            approved.approved_by,
+            datetime.now(UTC),
+        )
+    second_path = f"/api/v1/client/grow/merry-go-rounds/{second}/next-rotation-terms"
+    first_path, first_digest = _open_terms(setup, group, group.path)
+    second_vote_path, second_digest = _open_terms(setup, group, second_path)
+    rendezvous = Barrier(2)
+    monkeypatch.setattr(RequestWorkflow, "budget", lambda *_args, **_kwargs: None)
+
+    def approve(path: str, digest: str) -> int:
+        rendezvous.wait(timeout=10)
+        result = setup.client.post(
+            path,
+            headers=_key(group.secretary[0]),
+            json={"office": "secretary", "terms_digest": digest, "approve": True},
+        )
+        if result.status_code == 409:
+            assert result.json()["error"]["code"] == "merry_go_round_terms_authority_busy"
+        return result.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(approve, first_path, first_digest)
+        second_job = pool.submit(approve, second_vote_path, second_digest)
+        statuses = (first.result(timeout=10), second_job.result(timeout=10))
+    assert statuses.count(200) >= 1 and all(status in {200, 409} for status in statuses)
+    for status, path, digest in zip(
+        statuses, (first_path, second_vote_path), (first_digest, second_digest), strict=True
+    ):
+        if status == 409:
+            retry = setup.client.post(
+                path,
+                headers=_key(group.secretary[0]),
+                json={"office": "secretary", "terms_digest": digest, "approve": True},
+            )
+            assert retry.status_code == 200, retry.text

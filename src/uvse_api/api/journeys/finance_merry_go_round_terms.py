@@ -28,6 +28,7 @@ from uvse_api.api.journeys.finance_merry_go_round_terms_service import (
     database_clock,
     exact_active_members,
     lock_terms_authority,
+    may_cast_terms_vote,
     notify_terms_members,
     proposal_for_rotation,
     terms_digest,
@@ -121,16 +122,19 @@ def _run(
 ) -> RotationTermsView | JSONResponse:
     def run(session: Session) -> RotationTermsView | JSONResponse:
         workflow = RequestWorkflow(session, request)
+        actor, membership = _business_member(workflow)
+        if not mgr_enrollment_sandbox_enabled(workflow.settings):
+            raise JourneyError("merry_go_round_terms_sandbox_unavailable", 503)
+        workflow.budget("merry_go_round_terms", str(actor.user_id), limit=120)
 
         def invoke() -> RotationTermsView:
-            actor, membership = _business_member(workflow)
-            if not mgr_enrollment_sandbox_enabled(workflow.settings):
-                raise JourneyError("merry_go_round_terms_sandbox_unavailable", 503)
-            workflow.budget("merry_go_round_terms", str(actor.user_id), limit=120)
+            _require_current_scope(workflow, actor, membership)
             try:
-                return operation(workflow, actor, membership)
+                result = operation(workflow, actor, membership)
             except TermsAuthorityBusy:
                 raise JourneyError("merry_go_round_terms_authority_busy", 409) from None
+            _require_current_scope(workflow, actor, membership)
+            return result
 
         return command(request, session, invoke)
 
@@ -214,14 +218,28 @@ def _view(
     )
 
 
+def _require_current_scope(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, membership: MembershipSnapshot
+) -> None:
+    current_actor, current_membership = _business_member(workflow)
+    if (
+        current_actor.session_id != actor.session_id
+        or current_actor.user_id != actor.user_id
+        or current_membership.id != membership.id
+        or current_membership.group_id != membership.group_id
+        or current_membership.cbo_id != membership.cbo_id
+        or current_membership.scope.organization_id != membership.scope.organization_id
+        or current_membership.scope.foundation_id != membership.scope.foundation_id
+    ):
+        raise JourneyError("merry_go_round_terms_unavailable", 404)
+
+
 def _require_current_actor(
     workflow: RequestWorkflow, actor: AuthenticatedActor, membership: MembershipSnapshot
 ) -> None:
     if not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
-    current_actor, current_membership = _business_member(workflow)
-    if current_actor.session_id != actor.session_id or current_membership.id != membership.id:
-        raise JourneyError("merry_go_round_terms_unavailable", 404)
+    _require_current_scope(workflow, actor, membership)
 
 
 def _command_once(
@@ -390,7 +408,9 @@ def approve_next_rotation_terms(
         )
         conflicts = GroupDecisionConflicts(authority.people, {proposal.proposer_id})
         seat = authority.seats.get(body.office)
-        if seat is None or not conflicts.may_vote(
+        if seat is None or not may_cast_terms_vote(
+            authority,
+            conflicts,
             voter_id=actor.user_id,
             membership_id=membership.id,
             seat=seat,

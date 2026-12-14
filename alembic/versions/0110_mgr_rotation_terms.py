@@ -20,6 +20,7 @@ _OUTCOME = "uvse_finance_mgr_terms_outcome"
 _PROGRAM = "uvse_finance_contribution_program"
 _CYCLE = "uvse_finance_contribution_cycle"
 _SNAPSHOT = "uvse_finance_contribution_cycle_participation"
+_PARTICIPATION = "uvse_finance_contribution_participation"
 _RECIPIENT = "uvse_finance_merry_go_round_recipient"
 _ROUND = "uvse_finance_merry_go_round_round"
 _INBOX = "uvse_notification_inbox"
@@ -208,6 +209,27 @@ def _install_terms_guards() -> None:
         END
         $$;
 
+        CREATE FUNCTION uvse_mgr_terms_seat_voter(
+            seat_ref uuid, voter_ref uuid, membership_ref uuid, proposer_ref uuid, group_ref uuid, checked_at timestamptz
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_executive_appointment seat
+                WHERE seat.id = seat_ref AND (
+                    (seat.member_user_id = voter_ref AND seat.membership_id = membership_ref)
+                    OR (uvse_finance_group_same_person(seat.member_user_id, proposer_ref)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM uvse_executive_appointment incumbent
+                            WHERE incumbent.organization_id = group_ref AND incumbent.organization_kind = 'group'
+                                AND incumbent.id <> seat_ref AND incumbent.state = 'active'
+                                AND incumbent.appointed_at <= checked_at
+                                AND uvse_mgr_terms_member(incumbent.membership_id, incumbent.member_user_id, group_ref, checked_at)
+                                AND NOT uvse_finance_group_same_person(incumbent.member_user_id, proposer_ref)
+                                AND uvse_finance_group_same_person(incumbent.member_user_id, voter_ref)
+                        ))
+                )
+            )
+        $$;
+
         CREATE FUNCTION uvse_mgr_terms_check_vote() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE proposal {_PROPOSAL}%ROWTYPE;
         BEGIN
@@ -230,8 +252,10 @@ def _install_terms_guards() -> None:
                         AND seat.organization_kind = 'group' AND seat.office = NEW.office
                         AND seat.state = 'active' AND seat.appointed_at <= NEW.approved_at
                         AND uvse_mgr_terms_member(seat.membership_id, seat.member_user_id, proposal.group_id, NEW.approved_at)
-                        AND ((seat.member_user_id = NEW.voter_id AND seat.membership_id = NEW.membership_id)
-                            OR uvse_finance_group_same_person(seat.member_user_id, proposal.proposer_id))
+                        AND uvse_mgr_terms_seat_voter(
+                            seat.id, NEW.voter_id, NEW.membership_id, proposal.proposer_id,
+                            proposal.group_id, NEW.approved_at
+                        )
                 )
                 OR NOT uvse_mgr_terms_audit(NEW.audit_record_id, proposal.id, proposal.group_id, NEW.voter_id, 'approved', proposal.terms_digest)
             THEN
@@ -260,8 +284,9 @@ def _install_terms_guards() -> None:
                         OR NOT uvse_mgr_terms_member(v.membership_id, v.voter_id, p.group_id, at_time)
                         OR uvse_finance_group_person_key(v.voter_id) <> v.voter_person_key
                         OR uvse_finance_group_same_person(v.voter_id, p.proposer_id)
-                        OR NOT ((seat.member_user_id = v.voter_id AND seat.membership_id = v.membership_id)
-                            OR uvse_finance_group_same_person(seat.member_user_id, p.proposer_id))
+                        OR NOT uvse_mgr_terms_seat_voter(
+                            seat.id, v.voter_id, v.membership_id, p.proposer_id, p.group_id, at_time
+                        )
                     )
                 )
                 AND NOT EXISTS (
@@ -317,6 +342,49 @@ def _install_terms_guards() -> None:
         END
         $$;
 
+        CREATE FUNCTION uvse_mgr_terms_seal_matches(proposal_ref uuid, cycle_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            WITH proposed AS (
+                SELECT * FROM {_PROPOSAL} WHERE id = proposal_ref
+            ), roster AS (
+                SELECT r.membership_id, r.identity_id
+                FROM {_RECIPIENT} r JOIN proposed p ON r.program_id = p.program_id AND r.rotation_number = p.rotation_number
+            ), assenting AS (
+                SELECT n.membership_id, n.identity_id
+                FROM {_NOTICE} n JOIN roster r ON r.membership_id = n.membership_id AND r.identity_id = n.identity_id
+                WHERE n.proposal_id = proposal_ref AND n.accepted_at IS NOT NULL
+            ), snapshots AS (
+                SELECT member.identity_id, s.assigned_minor
+                FROM {_SNAPSHOT} s JOIN {_PARTICIPATION} member ON member.id = s.participation_id
+                JOIN proposed p ON member.program_id = p.program_id
+                WHERE s.cycle_id = cycle_ref AND member.target_type = 'member'
+            )
+            SELECT EXISTS (
+                SELECT 1 FROM {_CYCLE} c JOIN proposed p ON c.program_id = p.program_id
+                JOIN {_ROUND} t ON t.cycle_id = c.id AND t.program_id = p.program_id
+                JOIN {_RECIPIENT} first ON first.id = t.recipient_id AND first.program_id = p.program_id
+                WHERE c.id = cycle_ref AND first.rotation_number = p.rotation_number AND first.position = 1
+                    AND c.target_minor = p.amount_minor * (SELECT count(*) FROM roster)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM {_ROUND} earlier
+                        JOIN {_RECIPIENT} r ON r.id = earlier.recipient_id AND r.program_id = p.program_id
+                        WHERE earlier.program_id = p.program_id AND earlier.round_number < t.round_number
+                            AND r.rotation_number = p.rotation_number
+                    )
+            )
+            AND (SELECT count(*) FROM roster) >= 2
+            AND NOT EXISTS (SELECT * FROM roster EXCEPT SELECT * FROM assenting)
+            AND (SELECT count(*) FROM {_SNAPSHOT} WHERE cycle_id = cycle_ref) = (SELECT count(*) FROM roster)
+            AND NOT EXISTS (
+                SELECT r.identity_id, p.amount_minor FROM roster r CROSS JOIN proposed p
+                EXCEPT SELECT * FROM snapshots
+            )
+            AND NOT EXISTS (
+                SELECT * FROM snapshots
+                EXCEPT SELECT r.identity_id, p.amount_minor FROM roster r CROSS JOIN proposed p
+            )
+        $$;
+
         CREATE FUNCTION uvse_mgr_terms_check_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE proposal {_PROPOSAL}%ROWTYPE;
         BEGIN
@@ -327,34 +395,49 @@ def _install_terms_guards() -> None:
                 RAISE EXCEPTION 'Invalid MGR rotation terms outcome evidence' USING ERRCODE = '23514';
             END IF;
             IF NEW.state = 'applied' AND (
-                NOT EXISTS (
-                    SELECT 1 FROM {_CYCLE} c JOIN {_ROUND} t ON t.cycle_id = c.id
-                    JOIN {_RECIPIENT} r ON r.id = t.recipient_id
-                    WHERE c.id = NEW.cycle_id AND c.program_id = proposal.program_id AND c.state = 'enrolling'
-                        AND t.program_id = proposal.program_id AND r.rotation_number = proposal.rotation_number
-                        AND c.target_minor = proposal.amount_minor * (
-                            SELECT count(*) FROM {_RECIPIENT} member
-                            WHERE member.program_id = proposal.program_id AND member.rotation_number = proposal.rotation_number
-                        )
-                )
+                NOT uvse_mgr_terms_seal_matches(proposal.id, NEW.cycle_id)
+                OR NOT EXISTS (SELECT 1 FROM {_CYCLE} WHERE id = NEW.cycle_id AND state = 'enrolling')
                 OR NOT uvse_mgr_terms_current_quorum(proposal.id, NEW.resolved_at)
-                OR EXISTS (
-                    SELECT 1 FROM {_RECIPIENT} r
-                    WHERE r.program_id = proposal.program_id AND r.rotation_number = proposal.rotation_number
-                        AND NOT EXISTS (
-                            SELECT 1 FROM {_NOTICE} n WHERE n.proposal_id = proposal.id
-                                AND n.membership_id = r.membership_id AND n.identity_id = r.identity_id
-                                AND n.accepted_at IS NOT NULL AND n.accepted_at <= NEW.resolved_at
-                        )
-                )
-                OR NOT EXISTS (SELECT 1 FROM {_SNAPSHOT} WHERE cycle_id = NEW.cycle_id)
-                OR EXISTS (
-                    SELECT 1 FROM {_SNAPSHOT} WHERE cycle_id = NEW.cycle_id AND assigned_minor <> proposal.amount_minor
-                )
             ) THEN
                 RAISE EXCEPTION 'Invalid applied MGR rotation terms evidence' USING ERRCODE = '23514';
             END IF;
             RETURN NEW;
+        END
+        $$;
+
+        CREATE FUNCTION uvse_mgr_terms_keep_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE anchors uuid[];
+        BEGIN
+            IF TG_TABLE_NAME = '{_OUTCOME}' THEN
+                anchors := ARRAY[NEW.cycle_id];
+            ELSIF TG_TABLE_NAME IN ('{_SNAPSHOT}', '{_ROUND}') THEN
+                anchors := ARRAY[
+                    CASE WHEN TG_OP <> 'DELETE' THEN NEW.cycle_id END,
+                    CASE WHEN TG_OP <> 'INSERT' THEN OLD.cycle_id END
+                ];
+            ELSIF TG_TABLE_NAME = '{_CYCLE}' THEN
+                anchors := ARRAY[
+                    CASE WHEN TG_OP <> 'DELETE' THEN NEW.id END,
+                    CASE WHEN TG_OP <> 'INSERT' THEN OLD.id END
+                ];
+            ELSIF TG_TABLE_NAME = '{_RECIPIENT}' THEN
+                SELECT array_agg(o.cycle_id) INTO anchors FROM {_OUTCOME} o
+                JOIN {_PROPOSAL} p ON p.id = o.proposal_id
+                WHERE (TG_OP <> 'DELETE' AND p.program_id = NEW.program_id AND p.rotation_number = NEW.rotation_number)
+                    OR (TG_OP <> 'INSERT' AND p.program_id = OLD.program_id AND p.rotation_number = OLD.rotation_number);
+            ELSE
+                SELECT array_agg(s.cycle_id) INTO anchors FROM {_SNAPSHOT} s
+                WHERE (TG_OP <> 'DELETE' AND s.participation_id = NEW.id)
+                    OR (TG_OP <> 'INSERT' AND s.participation_id = OLD.id);
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM {_OUTCOME} o
+                WHERE o.state = 'applied' AND o.cycle_id = ANY(anchors)
+                    AND NOT uvse_mgr_terms_seal_matches(o.proposal_id, o.cycle_id)
+            ) THEN
+                RAISE EXCEPTION 'MGR rotation terms seal no longer matches its exact roster' USING ERRCODE = '23514';
+            END IF;
+            RETURN NULL;
         END
         $$;
         """)
@@ -373,6 +456,16 @@ def _install_terms_guards() -> None:
             "FOR EACH ROW EXECUTE FUNCTION uvse_mgr_terms_immutable();"
             f"CREATE TRIGGER trg_mgr_terms_no_truncate BEFORE TRUNCATE ON {table} "
             "FOR EACH STATEMENT EXECUTE FUNCTION uvse_mgr_terms_immutable();"
+        )
+
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER trg_mgr_terms_final_seal AFTER INSERT ON {_OUTCOME} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_mgr_terms_keep_seal()"
+    )
+    for table in (_SNAPSHOT, _ROUND, _CYCLE, _RECIPIENT, _PARTICIPATION):
+        op.execute(
+            f"CREATE CONSTRAINT TRIGGER trg_mgr_terms_final_seal AFTER INSERT OR UPDATE OR DELETE ON {table} "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_mgr_terms_keep_seal()"
         )
 
 
@@ -479,6 +572,9 @@ def downgrade() -> None:
     op.execute(
         "DROP FUNCTION uvse_mgr_terms_enrollment(uuid, integer, uuid, integer, bigint, text)"
     )
+    for table in (_OUTCOME, _SNAPSHOT, _ROUND, _CYCLE, _RECIPIENT, _PARTICIPATION):
+        op.execute(f"DROP TRIGGER trg_mgr_terms_final_seal ON {table}")
+    op.execute("DROP FUNCTION uvse_mgr_terms_keep_seal()")
     for table, proof in (
         (_OUTCOME, "outcome"),
         (_NOTICE, "notice"),
@@ -487,7 +583,9 @@ def downgrade() -> None:
     ):
         op.drop_table(table)
         op.execute(f"DROP FUNCTION uvse_mgr_terms_check_{proof}()")
+    op.execute("DROP FUNCTION uvse_mgr_terms_seal_matches(uuid, uuid)")
     op.execute("DROP FUNCTION uvse_mgr_terms_current_quorum(uuid, timestamptz)")
+    op.execute("DROP FUNCTION uvse_mgr_terms_seat_voter(uuid, uuid, uuid, uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_mgr_terms_audit(uuid, uuid, uuid, uuid, text, text)")
     op.execute("DROP FUNCTION uvse_mgr_terms_member(uuid, uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_mgr_terms_immutable()")
