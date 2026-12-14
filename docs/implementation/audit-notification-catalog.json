@@ -2848,7 +2848,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
       "function": "audit_enrollment",
-      "line": 267,
+      "line": 271,
       "actor_type": "'user' if actor_id is not None else 'system'",
       "actor_id": "actor_id",
       "resource_type": "ENROLLMENT_RESOURCE",

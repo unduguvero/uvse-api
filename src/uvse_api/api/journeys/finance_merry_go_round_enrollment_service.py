@@ -243,6 +243,10 @@ def member_enrollment_eligibility(
         return None
     kyc = read_kyc_snapshot(session, identity_id, lock=True)
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    now = max(clock, now)
+    member = authority.membership(membership_id, identity_id, now=now, lock=True)
+    if member is None or member.group_id != group_id:
+        return None
     return evaluate_member_eligibility(
         session,
         membership=member,
@@ -250,7 +254,7 @@ def member_enrollment_eligibility(
         kyc_verified_for_scope=(
             kyc.status is KycStatus.VERIFIED and kyc.organization_id == group_id
         ),
-        now=max(clock, now),
+        now=now,
     )
 
 
@@ -333,8 +337,12 @@ def _enrollment_approval_current(
     if enrollment.reviewer_assignment_id is None or enrollment.reviewer_id is None:
         return False
     authority = SqlOrganizationAuthority(session)
+    clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     assignment = authority.assignment(
-        enrollment.reviewer_assignment_id, enrollment.reviewer_id, now=now, lock=True
+        enrollment.reviewer_assignment_id,
+        enrollment.reviewer_id,
+        now=max(clock, now),
+        lock=True,
     )
     people = SqlPersonLinkAuthority(session)
     return (
@@ -376,10 +384,6 @@ def apply_approved_enrollments(
             or target_minor + candidate.assigned_minor > MGR_MAX_TARGET_MINOR
         ):
             reason = "roster_unavailable"
-        elif not _enrollment_approval_current(
-            session, candidate, program.scope_organization_id, now
-        ):
-            reason = "reviewer_unavailable"
         elif has_other_active_rotation(
             session, member_identity_ids=[candidate.identity_id], program_id=program.id
         ):
@@ -392,7 +396,14 @@ def apply_approved_enrollments(
                 group_id=program.scope_organization_id,
                 now=now,
             )
-            reason = "member_ineligible" if eligibility is None or eligibility.restricted else None
+            if eligibility is None or eligibility.restricted:
+                reason = "member_ineligible"
+            elif not _enrollment_approval_current(
+                session, candidate, program.scope_organization_id, now
+            ):
+                reason = "reviewer_unavailable"
+            else:
+                reason = None
         if reason is not None:
             _stale_enrollment(
                 session, enrollment=candidate, group_id=program.scope_organization_id, reason=reason

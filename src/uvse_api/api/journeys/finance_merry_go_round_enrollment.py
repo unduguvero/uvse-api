@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
-from uvse_api.api.journeys.finance_contribution_programs import _admin_scope, _business_member
+from uvse_api.api.journeys.finance_contribution_programs import _admin_scope, _business_member, _now
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     MGR_MAX_TARGET_MINOR,
     MGR_ROSTER_CAPACITY,
@@ -212,7 +212,8 @@ def _eligible_join(
         is not None
     ):
         raise JourneyError("merry_go_round_already_enrolled", 409)
-    return now
+    signed_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    return signed_at
 
 
 @router.get(_CLIENT_PATH, response_model=EnrollmentPreview)
@@ -418,15 +419,15 @@ def review_next_rotation_enrollment(
                 ) == workflow.person_links.person_key(enrollment.identity_id):
                     raise JourneyError("merry_go_round_enrollment_self_review_denied", 403)
                 if body.decision == "approve":
-                    now = _eligible_join(
+                    _eligible_join(
                         session,
                         program=program,
                         membership_id=enrollment.membership_id,
                         identity_id=enrollment.identity_id,
                     )
                     _require_roster_room(session, program.id, terms)
-                else:
-                    now = session.execute(select(func.clock_timestamp())).scalar_one()
+                _admin_scope(workflow, actor, program.scope_organization_id)
+                now = _now(workflow)
                 action: Literal["approved", "declined"] = (
                     "approved" if body.decision == "approve" else "declined"
                 )
