@@ -2,7 +2,7 @@
 
 from hmac import digest
 from secrets import token_urlsafe
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -18,7 +18,10 @@ from test_signup_http import (
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.savings.organization_funding_models import (
     OrganizationSavingsMemberContribution,
@@ -28,6 +31,35 @@ from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+
+def _historical_credit(session: Session, destination: UUID, amount_minor: int) -> None:
+    cash = ensure_account(
+        session,
+        code="test:collective-savings:cash",
+        name="Synthetic collective savings cash",
+        account_type="asset",
+        normal_side="debit",
+    )
+    reference = uuid4()
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.test.collective.savings",
+        resource_type="finance_savings_account",
+        request_id=reference,
+        outcome="success",
+    )
+    post_journal(
+        session,
+        source_type="test.collective.savings",
+        source_id=reference,
+        audit_record_id=audit.id,
+        lines=(
+            JournalLine(cash, "debit", amount_minor),
+            JournalLine(destination, "credit", amount_minor),
+        ),
+    )
 
 
 @pytest.mark.postgres
@@ -45,6 +77,7 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
     )
     owner_role = "group_leader" if kind == "group" else "cbo_admin"
     owner, _ = kyc_reviewer(pg_engine, role=owner_role, organization_id=org, kind=kind)
+    original_minor = 250 if kind == "cbo" else 0
     with Session(pg_engine) as session, session.begin():
         pin = digest(
             b"p" * 64, b"uvse.wallet-pin.v1\0" + payer.bytes + b"\0" + b"123456", "sha256"
@@ -65,6 +98,7 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
                 session, authority=SqlOrganizationAuthority(session), organization_id=org
             )
             former_cbo_account = former.id
+            _historical_credit(session, former.ledger_account_id, original_minor)
     _add_recent_totp_proof(pg_engine, actor)
     root = f"/api/v1/client/finance/organization-savings/{org}"
     query = setup.client.get(f"{root}/member-funding", headers=actor)
@@ -82,12 +116,9 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
         "disclosure_sha256": terms["disclosure_sha256"],
     }
     key = {**actor, "Idempotency-Key": token_urlsafe(24)}
-    assert (
-        setup.client.post(
-            command_path, headers=key, json={**body, "accepts_organization_ownership": False}
-        ).status_code
-        == 422
-    )
+    for invalid in (False, 1, 1.0):
+        revised = {**body, "accepts_organization_ownership": invalid}
+        assert setup.client.post(command_path, headers=key, json=revised).status_code == 422
     assert (
         setup.client.post(
             command_path, headers=key, json={**body, "disclosure_sha256": "a" * 64}
@@ -108,7 +139,7 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
         f"/api/v1/admin/finance/organizations/{org}/savings", headers=owner
     )
     assert statement.status_code == 200, statement.text
-    assert statement.json()["posted_minor"] == "600"
+    assert statement.json()["posted_minor"] == str(original_minor + 600)
     assert str(payer) not in statement.text
     with Session(pg_engine) as session:
         row = session.get_one(
@@ -159,3 +190,18 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
         session.begin(),
     ):
         session.get_one(FinanceWallet, wallet_id).ledger_account_id = destination
+
+    with Session(pg_engine) as session, session.begin():
+        _historical_credit(session, destination, MAX_MINOR_UNITS - 800 - original_minor)
+    overflow = setup.client.post(
+        command_path,
+        headers={**actor, "Idempotency-Key": token_urlsafe(24)},
+        json={**body, "amount_minor": 201},
+    )
+    assert overflow.status_code == 409, overflow.text
+    assert overflow.json()["error"]["code"] == "finance_organization_savings_limit_exceeded"
+    after = setup.client.get(f"/api/v1/admin/finance/organizations/{org}/savings", headers=owner)
+    assert after.status_code == 200, after.text
+    assert after.json()["posted_minor"] == str(MAX_MINOR_UNITS - 200)
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 400

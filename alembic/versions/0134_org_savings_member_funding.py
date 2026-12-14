@@ -87,6 +87,11 @@ def upgrade() -> None:
                   AND branch.state = 'active' AND foundation.kind = 'foundation' AND foundation.state = 'active'
                   AND destination.state = 'active' AND destination.account_type = 'liability'
                   AND destination.normal_side = 'credit' AND destination.currency = 'KES'
+                  AND (
+                      SELECT coalesce(sum(CASE WHEN entry.direction = 'credit'
+                                              THEN entry.amount_minor ELSE -entry.amount_minor END), 0)
+                      FROM uvse_finance_journal_entry entry WHERE entry.account_id = destination.id
+                  ) BETWEEN NEW.amount_minor AND 9223372036854775807
                   AND NOT EXISTS (
                       SELECT 1 FROM uvse_finance_wallet impostor WHERE impostor.ledger_account_id = destination.id
                   )

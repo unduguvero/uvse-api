@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, error_respons
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
     lock_debit_limit_policy_admission,
@@ -36,7 +37,10 @@ from uvse_api.domains.finance.savings.organization_funding_models import (
     ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
     OrganizationSavingsMemberContribution,
 )
-from uvse_api.domains.finance.savings.service import ensure_organization_savings_account
+from uvse_api.domains.finance.savings.service import (
+    ensure_organization_savings_account,
+    read_organization_savings_statement,
+)
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.infrastructure.idempotency.service import (
@@ -65,6 +69,13 @@ class CollectiveSavingsDisclosure(Contract):
 class MemberSavingsContributionRequest(PersonalSavingsMovementRequest):
     disclosure_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     accepts_organization_ownership: Literal[True]
+
+    @field_validator("accepts_organization_ownership", mode="before")
+    @classmethod
+    def require_explicit_ownership_acceptance(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("finance_collective_savings_explicit_ownership_required")
+        return True
 
 
 class MemberSavingsContributionReceipt(Contract):
@@ -196,6 +207,14 @@ def contribute_to_collective_savings(
                 destination = ensure_organization_savings_account(
                     current, authority=workflow.organizations, organization_id=organization_id
                 )
+                scope = workflow.organizations.scope(organization_id, lock=True)
+                if scope is None:
+                    raise JourneyError("finance_organization_savings_not_found", 404)
+                before = read_organization_savings_statement(
+                    current, scope=scope, before=None, limit=1
+                )
+                if before.posted_minor > MAX_MINOR_UNITS - body.amount_minor:
+                    raise JourneyError("finance_organization_savings_limit_exceeded", 409)
                 lock_debit_limit_policy_admission(current)
                 now = _now(current)
                 policy = authorize_wallet_debit(
@@ -240,6 +259,7 @@ def contribute_to_collective_savings(
                     ),
                 )
                 _require_wallet_liability(current, wallet.ledger_account_id, actor.user_id)
+                read_organization_savings_statement(current, scope=scope, before=None, limit=1)
                 rechecked = revalidate_member_movement_scope(workflow, actor, member)
                 status = member_eligibility_for_membership(
                     workflow, rechecked, now=None, lock=True
@@ -286,6 +306,7 @@ def contribute_to_collective_savings(
                     "finance_savings_organization_owner_required",
                     "finance_savings_account_unavailable",
                     "finance_savings_account_ownership_conflict",
+                    "finance_organization_savings_reconciliation_required",
                     "finance_insufficient_available_funds",
                     "finance_debit_transaction_limit_exceeded",
                     "finance_debit_daily_limit_exceeded",
