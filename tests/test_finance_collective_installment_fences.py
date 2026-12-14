@@ -18,7 +18,6 @@ from test_finance_collective_goal_installments import (
     _approve_business_plan,
     _body,
     _decision,
-    _mount,
     _previous,
     _propose,
     _request_path,
@@ -61,7 +60,6 @@ def test_independent_installment_review_excludes_a_linked_nonvoting_proposer(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, historical: bool
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="group")
-    _mount(setup)
     linked_admin, assignment_id = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -177,7 +175,6 @@ def test_collective_budget_floor_survives_both_approval_revision_lock_orders(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, winner: str
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="group")
-    _mount(setup)
     _add_recent_totp_proof(pg_engine, case.reviewer)
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
@@ -262,7 +259,6 @@ def test_collective_installment_private_read_rechecks_scope_after_goal_snapshot_
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="cbo")
-    _mount(setup)
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
@@ -314,7 +310,6 @@ def test_collective_generic_payout_entrypoints_and_legacy_ledger_are_fenced(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="group")
-    _mount(setup)
     branch, _ = kyc_reviewer(
         pg_engine,
         role="branch_admin",
@@ -485,7 +480,6 @@ def test_collective_installment_queue_keeps_review_rows_and_budget_in_one_snapsh
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="group")
-    _mount(setup)
     writer, _ = kyc_reviewer(
         pg_engine, role="group_leader", organization_id=case.organization_id, kind="group"
     )

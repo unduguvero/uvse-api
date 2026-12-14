@@ -15,6 +15,9 @@ from uvse_api.api.journeys.finance_cbo_subscription_funding import (
 from uvse_api.api.journeys.finance_cbo_subscription_policies import (
     router as finance_cbo_subscription_policies_router,
 )
+from uvse_api.api.journeys.finance_collective_goal_installments import (
+    router as finance_collective_goal_installments_router,
+)
 from uvse_api.api.journeys.finance_collective_goal_plans import (
     router as finance_collective_goal_plans_router,
 )
@@ -96,6 +99,7 @@ api_router.include_router(finance_activation_router)
 api_router.include_router(finance_cbo_subscription_policies_router)
 api_router.include_router(finance_cbo_subscription_funding_router)
 api_router.include_router(finance_collective_goal_plans_router)
+api_router.include_router(finance_collective_goal_installments_router)
 api_router.include_router(finance_requests_router)
 api_router.include_router(finance_provider_statements_router)
 api_router.include_router(finance_provider_cases_router)

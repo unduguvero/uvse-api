@@ -11,7 +11,6 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, func, inspect, select, text, update
@@ -23,7 +22,6 @@ from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.api.journeys.finance_collective_goal_installments import router
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.collective_installment_models import (
     CollectiveGoalInstallment,
@@ -41,17 +39,6 @@ def _previous(config: Config) -> str:
     revision = ScriptDirectory.from_config(config).get_revision("0120_collective_installments")
     assert revision is not None and isinstance(revision.down_revision, str)
     return revision.down_revision
-
-
-def _mount(setup: Setup) -> None:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if not any(
-        getattr(route, "path", None)
-        == "/api/v1/client/grow/collective-goals/{goal_id}/business-plans/{plan_id}/installments"
-        for route in app.routes
-    ):
-        app.include_router(router, prefix="/api/v1")
 
 
 def _propose(setup: Setup, case: Case, *, prior: int = 0) -> dict[str, object]:
@@ -114,7 +101,6 @@ def test_collective_installments_reserve_and_review_exact_evidence_with_no_custo
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind=kind)
-    _mount(setup)
     plan = _propose(setup, case)
     path = _request_path(case, plan)
     pending_body = _body(plan, 60_000)
@@ -279,7 +265,6 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="group")
-    _mount(setup)
     _add_recent_totp_proof(pg_engine, case.reviewer)
     linked_reviewers = []
     for identity_id in (case.proposer[1], case.beneficiary[1], case.alternate[1]):
@@ -380,7 +365,6 @@ def test_collective_installment_stale_admin_approval_rolls_back_after_outbox_wai
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind="cbo")
-    _mount(setup)
     _add_recent_totp_proof(pg_engine, case.reviewer)
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
