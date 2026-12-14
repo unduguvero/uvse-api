@@ -95,6 +95,7 @@ def _seed_second_roster(session: Session, program_id: UUID, group: GroupFixture)
 
 @pytest.fixture
 def discipline_case(
+    setup: Setup,
     group_waiver: GroupFixture,
     pg_engine: Engine,
     request: pytest.FixtureRequest,
