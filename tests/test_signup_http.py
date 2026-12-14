@@ -10434,7 +10434,9 @@ def test_group_executive_can_propose_a_rotation_scheme(
     (
         ("closed", 5_000, (2_500, 1_250, 1_250)),
         ("active", 5_000, (2_500, 1_250, 1_250)),
+        ("active", 5_001, (2_501, 1_250, 1_250)),
         ("active", 5_002, (2_501, 1_250, 1_251)),
+        ("active", 5_003, (2_501, 1_251, 1_251)),
     ),
 )
 def test_merry_go_round_durable_auto_payout_and_wallet_review(
@@ -14627,7 +14629,7 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
     invalid_amount = setup.client.post(
         approval_url,
         headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
-        json={**approval_body, "per_member_minor": "3"},
+        json={**approval_body, "per_member_minor": "2"},
     )
     assert invalid_amount.status_code == 422, invalid_amount.text
     assert invalid_amount.json()["error"]["code"] == "merry_go_round_amount_below_minimum"

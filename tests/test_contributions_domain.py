@@ -12,6 +12,7 @@ from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 @pytest.mark.parametrize(
     ("amount_minor", "split"),
     (
+        (3, (1, 1, 1)),
         (4, (2, 1, 1)),
         (50_000, (25_000, 12_500, 12_500)),
         (50_001, (25_001, 12_500, 12_500)),
@@ -30,7 +31,7 @@ def test_merry_go_round_split_conserves_cents(
     assert sum(split) == amount_minor
 
 
-@pytest.mark.parametrize("amount_minor", (-1, 0, 3, MAX_MINOR_UNITS + 1))
+@pytest.mark.parametrize("amount_minor", (-1, 0, 2, MAX_MINOR_UNITS + 1))
 def test_merry_go_round_split_requires_a_valid_obligation(amount_minor: int) -> None:
     with pytest.raises(ValueError, match="merry_go_round_allocation_rounding_policy_unavailable"):
         split_merry_go_round_minor(amount_minor)

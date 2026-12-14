@@ -17,7 +17,7 @@ _EXACT_SPLIT = {
     "cycle_pot_split": "cycle_pot_minor * 4 = amount_minor",
 }
 _ROUNDED_SPLIT = {
-    "amount_minimum": "amount_minor >= 4",
+    "amount_minimum": "amount_minor >= 3",
     "share_capital_split": (
         "share_capital_minor = amount_minor / 2 + CASE WHEN amount_minor % 4 = 1 THEN 1 ELSE 0 END"
     ),

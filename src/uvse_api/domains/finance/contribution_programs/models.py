@@ -494,7 +494,7 @@ class MerryGoRoundObligationAllocation(Base):
 
     __tablename__ = "uvse_finance_merry_go_round_obligation_allocation"
     __table_args__ = (
-        CheckConstraint("amount_minor >= 4", name="amount_minimum"),
+        CheckConstraint("amount_minor >= 3", name="amount_minimum"),
         CheckConstraint(
             "share_capital_minor > 0 AND cbo_savings_minor > 0 AND cycle_pot_minor > 0",
             name="split_positive",

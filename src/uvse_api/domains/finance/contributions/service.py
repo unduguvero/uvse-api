@@ -5,7 +5,7 @@ from datetime import datetime
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 
 DEFAULT_LATE_PENALTY_MINOR = 10_000
-MERRY_GO_ROUND_MIN_SPLIT_MINOR = 4
+MERRY_GO_ROUND_MIN_SPLIT_MINOR = 3
 
 
 def split_merry_go_round_minor(amount_minor: int) -> tuple[int, int, int]:
