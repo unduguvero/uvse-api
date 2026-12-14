@@ -12,18 +12,21 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_welfare_contributions import record_synthetic_welfare_contribution
+from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
 from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
-from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
-from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.welfare.custody import close_expired_welfare_funds
+from uvse_api.domains.finance.welfare.funding_models import WELFARE_FUNDING_SOURCE
 from uvse_api.domains.finance.welfare.models import WelfareFund
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.organizations.models import AdminAssignment, Organization
+
+pytestmark = pytest.mark.usefixtures("welfare_pin_settings")
 
 
 def _admin(engine: Engine, role: str, organization: UUID, kind: str) -> tuple[dict[str, str], UUID]:
@@ -77,37 +80,6 @@ def _open(
     return path, proposal_id, deadline, beneficiary_id
 
 
-def _credit(engine: Engine, fund_id: UUID, amount: int) -> None:
-    with Session(engine) as session, session.begin():
-        fund = session.get_one(WelfareFund, fund_id)
-        source = ensure_account(
-            session,
-            code="test:welfare:uses",
-            name="Synthetic welfare deposit",
-            account_type="asset",
-            normal_side="debit",
-        )
-        audit = append_audit(
-            session,
-            actor_type="system",
-            action="finance.test.welfare_custody",
-            resource_type="finance_welfare_fund",
-            resource_id=fund_id,
-            request_id=uuid4(),
-            outcome="success",
-        )
-        post_journal(
-            session,
-            source_type="test.welfare.custody",
-            source_id=uuid4(),
-            audit_record_id=audit.id,
-            lines=(
-                JournalLine(source, "debit", amount),
-                JournalLine(fund.ledger_account_id, "credit", amount),
-            ),
-        )
-
-
 def _body(amount: int, *, kind: str = "payout") -> dict[str, str]:
     return {
         "kind": kind,
@@ -126,7 +98,7 @@ def test_welfare_every_payout_requires_two_independent_exact_approvals(
     cbo, _ = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
     branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
     path, fund_id, _, _ = _open(setup, pg_engine, leader, target=target, partial=partial)
-    _credit(pg_engine, fund_id, 1000)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
     cases = f"{path}/use-cases"
     key = {**leader, "Idempotency-Key": token_urlsafe(24)}
     body = _body(800)
@@ -173,7 +145,7 @@ def test_welfare_every_payout_requires_two_independent_exact_approvals(
             session.scalar(
                 select(func.count())
                 .select_from(FinanceJournalBatch)
-                .where(FinanceJournalBatch.source_type == "test.welfare.custody")
+                .where(FinanceJournalBatch.source_type == WELFARE_FUNDING_SOURCE)
             )
             == 1
         )
@@ -196,14 +168,14 @@ def test_welfare_reservation_serializes_and_linked_reviewers_cannot_fill_both_ro
     cbo, cbo_grant = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
     branch, branch_grant = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
     path, fund_id, _, _ = _open(setup, pg_engine, leader, target=1000)
-    _credit(pg_engine, fund_id, 900)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 900)
     base = f"{path}/use-cases"
     attempted = setup.client.post(
         base, json=_body(800), headers={**leader, "Idempotency-Key": token_urlsafe(24)}
     )
     assert attempted.status_code == 409
     assert attempted.json()["error"]["code"] == "finance_welfare_partial_not_disclosed"
-    _credit(pg_engine, fund_id, 100)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 100)
 
     def reserve() -> tuple[int, dict[str, str]]:
         result = setup.client.post(
@@ -239,7 +211,7 @@ def test_welfare_retry_waits_for_fund_before_identity_and_rechecks_active_hierar
     cbo, cbo_grant = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
     branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
     path, fund_id, _, _ = _open(setup, pg_engine, leader, target=1000)
-    _credit(pg_engine, fund_id, 1000)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
     created = setup.client.post(
         f"{path}/use-cases",
         json=_body(800),
@@ -280,8 +252,8 @@ def test_welfare_closed_balance_requires_disclosed_residual_case_and_both_decisi
     declined, other_id, other_deadline, _ = _open(
         setup, pg_engine, leader, target=900, deadline_seconds=20
     )
-    _credit(pg_engine, fund_id, 1000)
-    _credit(pg_engine, other_id, 1000)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
+    record_synthetic_welfare_contribution(setup, pg_engine, other_id, 1000)
 
     def residual_case(path: str) -> Response:
         return setup.client.post(

@@ -95,6 +95,7 @@ def list_audit(
                         (
                             DISCIPLINE_RESOURCE,
                             "finance_welfare_fund",
+                            "finance_welfare_contribution",
                             "finance_welfare_fund_proposal",
                             "finance_welfare_use_case",
                         )

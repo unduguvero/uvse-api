@@ -23,6 +23,7 @@ from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOU
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
+from uvse_api.domains.finance.welfare.funding_models import WELFARE_FUNDING_SOURCE
 from uvse_api.infrastructure.database.transactions import require_transaction
 
 _LIMIT_POLICY_LOCK = 438_170_113
@@ -180,6 +181,7 @@ def _remaining_wallet_debit_limits(
                         FIXED_DEPOSIT_FUNDING_SOURCE,
                         GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,
+                        WELFARE_FUNDING_SOURCE,
                     )
                 ),
                 (batch.source_type == "finance.contribution.payment")

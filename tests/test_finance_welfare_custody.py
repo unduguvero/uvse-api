@@ -11,6 +11,8 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_welfare_contributions import record_synthetic_welfare_contribution
+from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
@@ -19,6 +21,8 @@ from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.welfare.custody import close_expired_welfare_funds
 from uvse_api.domains.finance.welfare.models import WelfareFund
+
+pytestmark = pytest.mark.usefixtures("welfare_pin_settings")
 
 
 @pytest.mark.postgres
@@ -90,8 +94,7 @@ def test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance(
             lines=(JournalLine(debit, "debit", 25000), JournalLine(credit, "credit", 25000)),
         )
 
-    with Session(pg_engine) as session, session.begin():
-        post_fixture(session)
+    record_synthetic_welfare_contribution(setup, pg_engine, proposal_id, 25000)
     assert setup.client.get(fund_path, headers=leader).json()["restricted_balance_minor"] == "25000"
     with (
         pytest.raises(DBAPIError, match="Welfare custody requires a governed settlement"),
@@ -121,7 +124,7 @@ def test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance(
     ):
         post_fixture(session)
     with pg_engine.connect() as connection:
-        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 1
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 2
         assert connection.scalar(text("SELECT count(*) FROM uvse_finance_hold")) == 0
         assert (
             connection.scalar(

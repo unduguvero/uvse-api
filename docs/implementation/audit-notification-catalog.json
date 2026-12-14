@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 148,
-  "literal_call_site_count": 164,
+  "literal_action_count": 149,
+  "literal_call_site_count": 165,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2058,6 +2058,26 @@
         "tests/test_finance_welfare_custody.py::test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance"
       ],
       "recipient_channel_policy": "The sandbox worker records a deadline closure and leaves the full residual in the restricted liability. The exact authorized Group Leader can retrieve the resulting fund state. No member notification or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.fund.contributed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_contributions.py",
+          "function": "persist",
+          "line": 329,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_contribution'",
+          "resource_id": "contribution_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_contributions.py::test_welfare_wallet_contribution_uses_exact_disclosure_and_preserves_own_receipt"
+      ],
+      "recipient_channel_policy": "Only the paying member receives a receipt after current scope, recent MFA and Wallet PIN checks. An exact debit and equal dedicated fund credit share the same audit and journal. General staff audit queries exclude the contribution evidence. No external notification is sent."
     },
     {
       "action": "finance.welfare.fund.opened",
