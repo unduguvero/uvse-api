@@ -254,7 +254,7 @@ def _install_terms_guards() -> None:
                     SELECT 1 FROM {_VOTE} v
                     JOIN uvse_executive_appointment seat ON seat.id = v.appointment_id
                     WHERE v.proposal_id = p.id AND (
-                        seat.state <> 'active' OR seat.appointed_at > at_time
+                        seat.state <> 'active' OR seat.appointed_at > at_time OR v.approved_at > at_time
                         OR seat.organization_id <> p.group_id OR seat.office <> v.office
                         OR NOT uvse_mgr_terms_member(seat.membership_id, seat.member_user_id, p.group_id, at_time)
                         OR NOT uvse_mgr_terms_member(v.membership_id, v.voter_id, p.group_id, at_time)
@@ -296,7 +296,7 @@ def _install_terms_guards() -> None:
                             AND i.audience = 'client' AND i.notice_kind = '{_KIND}'
                             AND i.resource_type = 'finance_mgr_rotation_terms'
                             AND i.resource_id = proposal.id AND i.organization_id = proposal.group_id
-                            AND uvse_mgr_terms_current_quorum(proposal.id, i.created_at)
+                            AND uvse_mgr_terms_current_quorum(proposal.id, clock_timestamp())
                             AND uvse_mgr_terms_member(NEW.membership_id, NEW.identity_id, proposal.group_id, i.created_at)
                             AND uvse_mgr_terms_audit(a.id, proposal.id, proposal.group_id, a.actor_id, 'offered', proposal.terms_digest)
                             AND EXISTS (SELECT 1 FROM {_VOTE} v WHERE v.proposal_id = proposal.id AND v.voter_id = a.actor_id)

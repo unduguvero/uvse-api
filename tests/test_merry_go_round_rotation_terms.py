@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+from conftest import migration_config
 from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -14,6 +15,8 @@ from test_merry_go_round_enrollment import _key, _seed_rotation
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
+from alembic import command
+from uvse_api.api.journeys import application
 from uvse_api.api.journeys.finance_contribution_recurrence import (
     activate_scheduled_cycles,
     prepare_recurring_cycles,
@@ -154,15 +157,25 @@ def _advance_boundary(setup: Setup, pg_engine: Engine, group: TermsGroup) -> tup
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("all_members_accept", [True, False])
+@pytest.mark.parametrize("stale_reason", [None, "not_all_members_accepted", "authority_changed"])
 def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_assent(
     setup: Setup,
     pg_engine: Engine,
     terms_group: TermsGroup,
-    all_members_accept: bool,
+    stale_reason: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     group = terms_group
     proposed_terms = {"rotation_number": 2, "amount_minor": _NEW_AMOUNT, "recurrence": "monthly"}
+    production = application.get_settings().model_copy(update={"environment": "production"})
+    with monkeypatch.context() as context:
+        context.setattr(application, "get_settings", lambda: production)
+        unavailable = setup.client.post(
+            group.path, headers=_key(group.proposer[0]), json=proposed_terms
+        )
+        assert unavailable.status_code == 503
+        assert unavailable.json()["error"]["code"] == "merry_go_round_terms_sandbox_unavailable"
+
     denied = setup.client.post(group.path, headers=_key(group.continuing[0]), json=proposed_terms)
     assert denied.status_code == 403, denied.text
     proposed = setup.client.post(group.path, headers=_key(group.proposer[0]), json=proposed_terms)
@@ -218,7 +231,7 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
             json={"terms_digest": "f" * 64, "accept_terms": True},
         )
         assert old_digest.status_code == 409, old_digest.text
-        if member is group.proposer or all_members_accept:
+        if member is group.proposer or stale_reason != "not_all_members_accepted":
             body = {"terms_digest": draft["terms_digest"], "accept_terms": True}
             headers = _key(member[0])
             first = setup.client.post(notice_path + "/accept", headers=headers, json=body)
@@ -252,6 +265,18 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
         },
     )
     assert reviewed.status_code == 200, reviewed.text
+
+    if stale_reason == "authority_changed":
+        with Session(pg_engine) as session, session.begin():
+            seat = session.scalar(
+                select(ExecutiveAppointment).where(
+                    ExecutiveAppointment.member_user_id == group.treasurer[1]
+                )
+            )
+            assert seat is not None
+            seat.state = "revoked"
+            seat.revoked_at = datetime.now(UTC)
+            seat.version += 1
 
     now, second_id = _advance_boundary(setup, pg_engine, group)
     with Session(pg_engine) as session, session.begin():
@@ -289,7 +314,7 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
         assert held is not None and held.state == "pending_approval"
         assert outcome is not None and next_cycle is not None and enrollment is not None
         assert original.version == old_version and original.recurrence == "weekly"
-        if all_members_accept:
+        if stale_reason is None:
             assert outcome.state == "applied" and outcome.cycle_id == next_cycle.id
             assert next_cycle.target_minor == 2 * _NEW_AMOUNT
             assert (
@@ -298,7 +323,7 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
             )
             assert enrollment.state == "stale" and enrollment.stale_reason == "terms_changed"
         else:
-            assert outcome.state == "stale" and outcome.stale_reason == "not_all_members_accepted"
+            assert outcome.state == "stale" and outcome.stale_reason == stale_reason
             assert next_cycle.target_minor == 3 * _OLD_AMOUNT
             assert enrollment.state == "applied"
         for cycle_id in (group.cycle_id, second_id):
@@ -321,7 +346,7 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
     future = setup.client.get(admission, headers=unused_applicant[0])
     assert future.status_code == 200, future.text
     assert future.json()["assigned_minor"] == str(
-        _NEW_AMOUNT if all_members_accept else _OLD_AMOUNT
+        _NEW_AMOUNT if stale_reason is None else _OLD_AMOUNT
     )
     future_request = setup.client.post(
         admission,
@@ -333,3 +358,22 @@ def test_rotation_terms_require_three_distinct_votes_and_exact_notified_member_a
         },
     )
     assert future_request.status_code == 200, future_request.text
+
+
+@pytest.mark.postgres
+def test_empty_rotation_terms_migration_reverses_the_enrollment_and_inbox_proofs(
+    pg_engine: Engine,
+) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0109_fixed_maturity_notice")
+        source = connection.scalar(
+            text("SELECT pg_get_functiondef('uvse_guard_mgr_enrollment()'::regprocedure)")
+        )
+        assert isinstance(source, str) and "uvse_mgr_terms_enrollment" not in source
+        command.upgrade(config, "0110_mgr_rotation_terms")
+        source = connection.scalar(
+            text("SELECT pg_get_functiondef('uvse_guard_mgr_enrollment()'::regprocedure)")
+        )
+        assert isinstance(source, str) and "uvse_mgr_terms_enrollment" in source
