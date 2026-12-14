@@ -50,6 +50,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     require_ordinary_incomplete_goal_closeout,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
+from uvse_api.domains.finance.merry_go_round.service import is_unfunded_missed_turn
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
@@ -5208,9 +5209,14 @@ def schedule_admin_contribution_cycle(
                     "release_pending": {"release_pending"},
                     "completed": {"completed"},
                     "cancelled": {"cancelled"},
+                    "expired": {"cancelled"},
                 }
                 if previous_round is None or previous_round.state not in allowed_round_states.get(
                     previous_cycle.state, set()
+                ):
+                    raise JourneyError("contribution_cycle_not_approvable", 409)
+                if previous_cycle.state == "expired" and not is_unfunded_missed_turn(
+                    session, cycle=previous_cycle, round_row=previous_round
                 ):
                     raise JourneyError("contribution_cycle_not_approvable", 409)
             elif previous_cycle.state not in {"completed", "cancelled"}:

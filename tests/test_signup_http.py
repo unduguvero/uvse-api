@@ -10369,8 +10369,33 @@ def test_group_executive_can_propose_a_rotation_scheme(
         ).one()
         missed = session.get(ContributionCycle, missed_cycle_id)
         previous = session.get(ContributionCycle, next_cycle_id)
+        retried_cycle = session.get(ContributionCycle, retried_round.cycle_id)
+        assert retried_cycle is not None and retried_cycle.starts_at is not None
+        retried_cycle_id, retried_start = retried_cycle.id, retried_cycle.starts_at
         assert retried_round.recipient_id == missed_recipient_id
         assert retried_round.state == "scheduled"
+        assert missed is not None and missed.state == "expired"
+        assert previous is not None and previous.state == "active"
+
+    scheduled_retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{retried_cycle_id}/schedule",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert scheduled_retry.status_code == 200, scheduled_retry.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(session, protector=setup.crypto, now=retried_start, limit=10)
+            == 1
+        )
+        recovered = session.get(ContributionCycle, retried_cycle_id)
+        recovered_round = session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == retried_cycle_id)
+        ).one()
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        previous = session.get(ContributionCycle, next_cycle_id)
+        assert recovered is not None and recovered.state == "active"
+        assert recovered_round.state == "collecting"
         assert missed is not None and missed.state == "expired"
         assert previous is not None and previous.state == "active"
 

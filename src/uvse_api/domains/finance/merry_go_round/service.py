@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -12,6 +12,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPaymentAllocation,
     ContributionPayout,
     ContributionProgram,
+    MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
@@ -172,16 +173,30 @@ def require_current_turn_for_refund(session: Session, *, cycle: ContributionCycl
 def is_unfunded_missed_turn(
     session: Session, *, cycle: ContributionCycle, round_row: MerryGoRoundRound
 ) -> bool:
-    if cycle.state != "expired" or cycle.collected_minor != 0 or round_row.state != "cancelled":
+    if (
+        cycle.state != "expired"
+        or cycle.collected_minor != 0
+        or round_row.state != "cancelled"
+        or round_row.cycle_id != cycle.id
+        or round_row.program_id != cycle.program_id
+    ):
         return False
-    return (
-        session.scalar(
-            select(ContributionPaymentAllocation.id)
-            .where(ContributionPaymentAllocation.cycle_id == cycle.id)
-            .limit(1)
+    history_exists = session.scalar(
+        select(
+            or_(
+                select(ContributionPaymentAllocation.id)
+                .where(ContributionPaymentAllocation.cycle_id == cycle.id)
+                .exists(),
+                select(MerryGoRoundObligationAllocation.id)
+                .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)
+                .exists(),
+                select(ContributionPayout.id)
+                .where(ContributionPayout.cycle_id == cycle.id)
+                .exists(),
+            )
         )
-        is None
     )
+    return not history_exists
 
 
 def complete_payout_round(
