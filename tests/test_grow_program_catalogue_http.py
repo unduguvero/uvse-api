@@ -383,6 +383,12 @@ def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
         "budget_minor": None,
         "benefits": "Business mentoring.",
         "terms": "Participation terms v1.",
+        "recurring_contribution": {
+            "amount_minor": "2000",
+            "frequency": "weekly",
+            "first_due_at": (now + timedelta(days=8)).isoformat(),
+            "installments": 4,
+        },
     }
     submitted = setup.client.post(
         "/api/v1/client/grow/program-catalogue/proposals",
@@ -429,6 +435,8 @@ def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
         expected_rule = {"eligible_organization_ids": [str(setup.group_id)]}
         assert proposal.eligibility_rules == expected_rule
         assert version.eligibility_rules == expected_rule
+        assert version.recurring_contribution == proposal.recurring_contribution
+        assert version.recurring_contribution == proposal_body["recurring_contribution"]
 
     group_member, _ = kyc_reviewer(
         pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
@@ -461,6 +469,7 @@ def _published_grow_program(
     mode: str,
     capacity: int | None,
     eligibility: str = "Active members of a Foundation community.",
+    recurring_contribution: dict[str, str | int] | None = None,
 ) -> tuple[dict[str, str], str]:
     admin, _ = kyc_reviewer(
         pg_engine,
@@ -483,6 +492,7 @@ def _published_grow_program(
         "budget_minor": None,
         "benefits": "Business mentoring.",
         "terms": "Participation terms v1.",
+        "recurring_contribution": recurring_contribution,
     }
     created = setup.client.post(
         "/api/v1/admin/grow/program-catalogue",
@@ -1879,6 +1889,128 @@ def test_grow_terms_acceptance_binds_member_to_exact_immutable_version(
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version")) == migration_head()
         )
+
+
+@pytest.mark.postgres
+def test_grow_acceptance_seals_recurring_amount_schedule_and_count_without_debit(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from datetime import timezone
+    from uuid import uuid4
+
+    from conftest import migration_config
+
+    from alembic import command
+
+    now = datetime.now(UTC)
+    first_due = (now + timedelta(days=7)).astimezone(timezone(timedelta(hours=3)))
+    terms = {
+        "amount_minor": "25000",
+        "frequency": "monthly",
+        "first_due_at": first_due.isoformat(),
+        "installments": 6,
+    }
+    admin, program_id = _published_grow_program(
+        setup, pg_engine, mode="open", capacity=None, recurring_contribution=terms
+    )
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    endpoint = f"/api/v1/client/grow/program-catalogue/{program_id}"
+    enrolled = setup.client.post(
+        f"{endpoint}/enroll", headers={**member, "Idempotency-Key": token_urlsafe(24)}
+    )
+    assert enrolled.status_code == 201, enrolled.text
+    original = enrolled.json()
+    revealed_terms = original["recurring_contribution"]
+    assert {
+        **revealed_terms,
+        "first_due_at": datetime.fromisoformat(revealed_terms["first_due_at"]).isoformat(),
+    } == {**terms, "first_due_at": first_due.astimezone(UTC).isoformat()}
+    original_hash = original["terms_sha256"]
+    text_only_hash = hashlib.sha256(original["terms"].encode("utf-8")).hexdigest()
+    assert original_hash != text_only_hash
+
+    start_amount = int(terms["amount_minor"])
+    change = {
+        "expected_version": 1,
+        "title": "Community enterprise cohort",
+        "objective": "Support member-led local businesses.",
+        "sponsor": "Foundation Grow team",
+        "eligibility": "Active members of a Foundation community.",
+        "enrollment_mode": "open",
+        "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly cohort sessions.",
+        "benefits": "Business mentoring.",
+        "terms": original["terms"],
+        "recurring_contribution": {**terms, "amount_minor": str(start_amount + 1)},
+    }
+    revisions = f"/api/v1/admin/grow/program-catalogue/{program_id}/revisions"
+    invalid = setup.client.post(
+        revisions,
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={**change, "recurring_contribution": {**terms, "amount_minor": "9223372036854775807"}},
+    )
+    assert invalid.status_code == 422, invalid.text
+    revised = setup.client.post(
+        revisions, headers={**admin, "Idempotency-Key": token_urlsafe(24)}, json=change
+    )
+    assert revised.status_code == 201, revised.text
+    updated_hash = revised.json()["terms_sha256"]
+    assert updated_hash not in {original_hash, text_only_hash}
+    published = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/{program_id}/publish",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 2},
+    )
+    assert published.status_code == 200, published.text
+    assert published.json()["terms_sha256"] == updated_hash
+
+    acceptance = {"accepted": True, "version_id": original["version_id"]}
+    for submitted in (updated_hash, text_only_hash):
+        denied = setup.client.post(
+            f"{endpoint}/terms/accept",
+            headers={**member, "Idempotency-Key": token_urlsafe(24)},
+            json={**acceptance, "terms_sha256": submitted},
+        )
+        assert denied.status_code == 409, denied.text
+    with (
+        pytest.raises(DBAPIError, match="digest does not match published terms"),
+        pg_engine.begin() as connection,
+    ):
+        connection.execute(
+            text(
+                """INSERT INTO uvse_finance_grow_program_terms_acceptance
+                    (id,enrollment_id,program_id,version_id,identity_id,membership_id,
+                     terms_sha256,created_audit_id)
+                    SELECT :id,id,program_id,version_id,identity_id,membership_id,:wrong,:audit
+                    FROM uvse_finance_grow_program_enrollment WHERE id=:enrollment"""
+            ),
+            {
+                "id": uuid4(),
+                "wrong": text_only_hash,
+                "audit": uuid4(),
+                "enrollment": original["enrollment_id"],
+            },
+        )
+    accepted = setup.client.post(
+        f"{endpoint}/terms/accept",
+        headers={**member, "Idempotency-Key": token_urlsafe(24)},
+        json={**acceptance, "terms_sha256": original_hash},
+    )
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["terms_sha256"] == original_hash
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_hold")) == 0
+    with (
+        pytest.raises(
+            RuntimeError, match="Grow recurring contribution terms history must be retained"
+        ),
+        pg_engine.begin() as connection,
+    ):
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0116_collective_goal_plan")
 
 
 @pytest.mark.postgres

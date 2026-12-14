@@ -19,6 +19,28 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
 
+_RECURRING_TERMS_CHECK = r"""
+CASE
+    WHEN recurring_contribution IS NULL THEN true
+    WHEN jsonb_typeof(recurring_contribution) = 'object'
+         AND recurring_contribution ?& ARRAY['amount_minor','frequency','first_due_at','installments']
+         AND recurring_contribution - ARRAY['amount_minor','frequency','first_due_at','installments'] = '{}'::jsonb
+         AND jsonb_typeof(recurring_contribution -> 'amount_minor') = 'string'
+         AND recurring_contribution ->> 'amount_minor' ~ '^[1-9][0-9]{0,18}$'
+         AND jsonb_typeof(recurring_contribution -> 'installments') = 'number'
+         AND recurring_contribution ->> 'installments' ~ '^[1-9][0-9]{0,9}$'
+         AND recurring_contribution ->> 'frequency' IN ('weekly','monthly')
+         AND jsonb_typeof(recurring_contribution -> 'first_due_at') = 'string'
+         AND recurring_contribution ->> 'first_due_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?\+00:00$'
+    THEN
+         (recurring_contribution ->> 'installments')::numeric <= 2147483647
+         AND (recurring_contribution ->> 'amount_minor')::numeric *
+             (recurring_contribution ->> 'installments')::numeric <= 9223372036854775807
+         AND (recurring_contribution ->> 'first_due_at')::timestamptz >= enrollment_opens_at
+    ELSE false
+END
+"""
+
 
 class FinanceGrowProgram(Base):
     """Stable catalogue identity owned by one Foundation or Branch."""
@@ -65,6 +87,7 @@ class FinanceGrowProgramVersion(Base):
         CheckConstraint("capacity IS NULL OR capacity > 0", name="capacity"),
         CheckConstraint("budget_minor IS NULL OR budget_minor >= 0", name="budget"),
         CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(_RECURRING_TERMS_CHECK, name="recurring_terms"),
         CheckConstraint(
             "eligibility_rules IS NULL OR ("
             "jsonb_typeof(eligibility_rules) = 'object' AND "
@@ -141,6 +164,9 @@ class FinanceGrowProgramVersion(Base):
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     benefits: Mapped[str] = mapped_column(String(2000))
     terms: Mapped[str] = mapped_column(String(4000))
+    recurring_contribution: Mapped[dict[str, str | int] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
     state: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
     created_by: Mapped[UUID]
     created_audit_id: Mapped[UUID]
@@ -266,6 +292,7 @@ class FinanceGrowProgramProposal(Base):
         CheckConstraint("capacity IS NULL OR capacity > 0", name="capacity"),
         CheckConstraint("budget_minor IS NULL OR budget_minor >= 0", name="budget"),
         CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(_RECURRING_TERMS_CHECK, name="recurring_terms"),
         CheckConstraint(
             "eligibility_rules IS NULL OR ("
             "jsonb_typeof(eligibility_rules) = 'object' AND "
@@ -379,6 +406,9 @@ class FinanceGrowProgramProposal(Base):
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     benefits: Mapped[str] = mapped_column(String(2000))
     terms: Mapped[str] = mapped_column(String(4000))
+    recurring_contribution: Mapped[dict[str, str | int] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
     state: Mapped[str] = mapped_column(String(16), default="submitted", server_default="submitted")
     state_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     created_audit_id: Mapped[UUID]

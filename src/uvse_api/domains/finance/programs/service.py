@@ -1,7 +1,6 @@
 """Caller-transaction operations for the versioned Grow program catalogue."""
 
 from datetime import datetime
-from hashlib import sha256
 from hmac import compare_digest
 from uuid import UUID, uuid4
 
@@ -14,6 +13,8 @@ from uvse_api.domains.finance.programs.contracts import (
     evaluate_grow_program_membership_eligibility,
     grow_program_eligibility_rules_from_storage,
     grow_program_eligibility_rules_to_storage,
+    grow_program_recurring_from_storage,
+    grow_program_terms_digest,
 )
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
@@ -66,6 +67,9 @@ def _create_version(
         budget_minor=content.budget_minor,
         benefits=content.benefits,
         terms=content.terms,
+        recurring_contribution=(
+            content.recurring_contribution.storage() if content.recurring_contribution else None
+        ),
         state="draft",
         created_by=actor_id,
         created_audit_id=audit.id,
@@ -694,6 +698,9 @@ def submit_grow_program_proposal(
         currency="KES",
         benefits=content.benefits,
         terms=content.terms,
+        recurring_contribution=(
+            content.recurring_contribution.storage() if content.recurring_contribution else None
+        ),
         state="submitted",
         state_revision=1,
         created_audit_id=audit.id,
@@ -766,6 +773,9 @@ def decide_grow_program_proposal(
             budget_minor=proposal.budget_minor,
             benefits=proposal.benefits,
             terms=proposal.terms,
+            recurring_contribution=grow_program_recurring_from_storage(
+                proposal.recurring_contribution
+            ),
         )
         program, _draft = create_grow_program_draft(
             session,
@@ -859,7 +869,9 @@ def accept_grow_program_terms(
     )
     if version is None:
         raise ValueError("grow_program_terms_version_unavailable")
-    expected_digest = sha256(version.terms.encode("utf-8")).hexdigest()
+    expected_digest = grow_program_terms_digest(
+        version.terms, grow_program_recurring_from_storage(version.recurring_contribution)
+    )
     if not compare_digest(expected_digest, submitted_terms_sha256):
         raise ValueError("grow_program_terms_hash_conflict")
     existing = session.scalar(

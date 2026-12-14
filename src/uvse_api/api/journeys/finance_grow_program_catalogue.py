@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, JsonValue, StrictInt, StringConstraints, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, StrictInt, StringConstraints, model_validator
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
@@ -18,8 +18,11 @@ from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.programs.contracts import (
     GrowProgramContent,
     GrowProgramEligibilityRules,
+    GrowProgramRecurringContribution,
     evaluate_grow_program_membership_eligibility,
     grow_program_eligibility_rules_from_storage,
+    grow_program_recurring_from_storage,
+    grow_program_terms_digest,
 )
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
@@ -73,6 +76,18 @@ class GrowProgramEligibilityRulesRequest(Contract):
         return self
 
 
+class GrowProgramRecurringContributionView(Contract):
+    amount_minor: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,18}$")]
+    frequency: Literal["weekly", "monthly"]
+    first_due_at: AwareDatetime
+    installments: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)]
+
+    def terms(self) -> GrowProgramRecurringContribution:
+        return GrowProgramRecurringContribution(
+            int(self.amount_minor), self.frequency, self.first_due_at, self.installments
+        )
+
+
 class GrowProgramCatalogueContentRequest(Contract):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     objective: Annotated[
@@ -98,6 +113,7 @@ class GrowProgramCatalogueContentRequest(Contract):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
     ]
     terms: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    recurring_contribution: GrowProgramRecurringContributionView | None = None
 
     @model_validator(mode="after")
     def validate_window_and_budget(self) -> "GrowProgramCatalogueContentRequest":
@@ -111,6 +127,11 @@ class GrowProgramCatalogueContentRequest(Contract):
             raise ValueError("grow_program_catalogue_enrollment_window_invalid")
         if self.budget_minor is not None and int(self.budget_minor) > MAX_MINOR_UNITS:
             raise ValueError("grow_program_catalogue_budget_invalid")
+        if (
+            self.recurring_contribution is not None
+            and self.recurring_contribution.terms().first_due_at < self.enrollment_opens_at
+        ):
+            raise ValueError("grow_program_recurring_terms_before_enrollment")
         return self
 
     def content(self) -> GrowProgramContent:
@@ -132,6 +153,11 @@ class GrowProgramCatalogueContentRequest(Contract):
             budget_minor=int(self.budget_minor) if self.budget_minor is not None else None,
             benefits=self.benefits,
             terms=self.terms,
+            recurring_contribution=(
+                self.recurring_contribution.terms()
+                if self.recurring_contribution is not None
+                else None
+            ),
         )
 
 
@@ -146,6 +172,10 @@ def _grow_content_payload(body: GrowProgramCatalogueContentRequest) -> dict[str,
             payload.pop("eligibility_rules")
             canonical = ",".join(sorted(organization_ids)).encode("ascii")
             payload["eligibility_rules_sha256"] = sha256(canonical).hexdigest()
+    if body.recurring_contribution is None:
+        payload.pop("recurring_contribution", None)
+    else:
+        payload["recurring_contribution"] = body.recurring_contribution.terms().storage()
     return payload
 
 
@@ -206,6 +236,8 @@ class GrowProgramCatalogueView(Contract):
     currency: Literal["KES"]
     benefits: str
     terms: str
+    terms_sha256: str
+    recurring_contribution: GrowProgramRecurringContributionView | None
     state: Literal["draft", "published"]
     created_at: datetime
     published_at: datetime | None
@@ -244,6 +276,7 @@ class GrowProgramProposalView(Contract):
     currency: Literal["KES"]
     benefits: str
     terms: str
+    recurring_contribution: GrowProgramRecurringContributionView | None
     state: Literal["submitted", "published", "declined"]
     state_revision: int
     created_at: datetime
@@ -287,6 +320,7 @@ class GrowProgramEnrollmentView(Contract):
     title: str
     terms: str
     terms_sha256: str
+    recurring_contribution: GrowProgramRecurringContributionView | None
     state: Literal["requested", "invited", "enrolled", "declined"]
     created_at: datetime
     invited_at: datetime | None
@@ -297,11 +331,26 @@ class GrowProgramEnrollmentPage(Contract):
     items: list[GrowProgramEnrollmentView]
 
 
+def _recurring_terms(
+    stored: object,
+) -> tuple[GrowProgramRecurringContribution | None, GrowProgramRecurringContributionView | None]:
+    try:
+        contribution = grow_program_recurring_from_storage(stored)
+    except ValueError:
+        raise JourneyError("grow_program_recurring_terms_invalid", 503) from None
+    return contribution, (
+        GrowProgramRecurringContributionView.model_validate(contribution.storage())
+        if contribution is not None
+        else None
+    )
+
+
 def _view(
     program: FinanceGrowProgram,
     version: FinanceGrowProgramVersion,
     membership: MembershipSnapshot | None = None,
 ) -> GrowProgramCatalogueView:
+    contribution, contribution_view = _recurring_terms(version.recurring_contribution)
     member_eligible: bool | None = None
     member_eligibility_reason: str | None = None
     if membership is not None:
@@ -334,6 +383,8 @@ def _view(
         currency=cast(Literal["KES"], version.currency),
         benefits=version.benefits,
         terms=version.terms,
+        terms_sha256=grow_program_terms_digest(version.terms, contribution),
+        recurring_contribution=contribution_view,
         state=cast(Literal["draft", "published"], version.state),
         created_at=version.created_at,
         published_at=version.published_at,
@@ -365,6 +416,7 @@ def _admin_view(
 def _enrollment_view(
     enrollment: FinanceGrowProgramEnrollment, version: FinanceGrowProgramVersion
 ) -> GrowProgramEnrollmentView:
+    contribution, contribution_view = _recurring_terms(version.recurring_contribution)
     return GrowProgramEnrollmentView(
         enrollment_id=enrollment.id,
         program_id=enrollment.program_id,
@@ -374,7 +426,8 @@ def _enrollment_view(
         membership_id=enrollment.membership_id,
         title=version.title,
         terms=version.terms,
-        terms_sha256=sha256(version.terms.encode("utf-8")).hexdigest(),
+        terms_sha256=grow_program_terms_digest(version.terms, contribution),
+        recurring_contribution=contribution_view,
         state=cast(Literal["requested", "invited", "enrolled", "declined"], enrollment.state),
         created_at=enrollment.created_at,
         invited_at=enrollment.invited_at,
@@ -383,6 +436,7 @@ def _enrollment_view(
 
 
 def _proposal_view(proposal: FinanceGrowProgramProposal) -> GrowProgramProposalView:
+    _, contribution_view = _recurring_terms(proposal.recurring_contribution)
     return GrowProgramProposalView(
         proposal_id=proposal.id,
         proposer_organization_id=proposal.proposer_organization_id,
@@ -406,6 +460,7 @@ def _proposal_view(proposal: FinanceGrowProgramProposal) -> GrowProgramProposalV
         currency=cast(Literal["KES"], proposal.currency),
         benefits=proposal.benefits,
         terms=proposal.terms,
+        recurring_contribution=contribution_view,
         state=cast(Literal["submitted", "published", "declined"], proposal.state),
         state_revision=proposal.state_revision,
         created_at=proposal.created_at,
