@@ -115,6 +115,11 @@ def _actor(workflow: RequestWorkflow, audience: Audience) -> AuthenticatedActor:
     return actor
 
 
+def _refresh_actor(workflow: RequestWorkflow, actor: AuthenticatedActor) -> None:
+    if workflow.actor(actor.audience, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+
+
 def _scoped_role(scope: OrganizationScope) -> ScopedRole:
     return ScopedRole.GROUP_LEADER if scope.kind == OrganizationKind.GROUP else ScopedRole.CBO_ADMIN
 
@@ -127,6 +132,7 @@ def _scope_for(workflow: RequestWorkflow, organization_id: UUID) -> Organization
 
 
 def _mfa(workflow: RequestWorkflow, actor: AuthenticatedActor) -> None:
+    _refresh_actor(workflow, actor)
     if not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
 
@@ -197,9 +203,10 @@ def _executive(
 
 
 def _policy(session: Session, amount: int) -> tuple[FinanceApprovalPolicy, int]:
-    session.execute(
-        text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _FINANCE_POLICY_LOCK}
-    )
+    if not session.scalar(
+        text("SELECT pg_try_advisory_xact_lock_shared(:key)"), {"key": _FINANCE_POLICY_LOCK}
+    ):
+        raise JourneyError("finance_org_savings_policy_busy", 409)
     policy = session.scalar(
         select(FinanceApprovalPolicy)
         .where(
@@ -237,7 +244,10 @@ def _wallet(
     wallet_id = session.scalar(select(FinanceWallet.id).where(*predicate))
     if wallet_id is None or (expected_id is not None and wallet_id != expected_id):
         raise JourneyError("finance_org_savings_source_wallet_unavailable", 409)
-    lock_wallet_debit_admission(session, wallet_id)
+    # General finance quotes hold this admission lock before acquiring identity
+    # and policy locks. A contended savings command must release its locks and retry.
+    if not lock_wallet_debit_admission(session, wallet_id, wait=False):
+        raise JourneyError("finance_org_savings_wallet_busy", 409)
     wallet = session.scalar(
         select(FinanceWallet)
         .where(FinanceWallet.id == wallet_id, *predicate)
@@ -517,6 +527,10 @@ def request_organization_wallet_funding(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            _refresh_actor(workflow, actor)
+            if _executive(workflow, actor, scope) != appointment:
+                raise JourneyError("finance_executive_required", 403)
+            _mfa(workflow, actor)
             result = FundingView.model_validate(stored.body)
             return _view(
                 _request(session, organization_id, result.request_id, movement, lock=False),
@@ -740,6 +754,7 @@ def review_organization_wallet_funding(
             workflow.person_links.lock_identities(
                 {actor.user_id, row.requester_id, *(d.reviewer_id for d in choices)}
             )
+            _refresh_actor(workflow, actor)
             reviewer = _reviewer(workflow, actor, organization_id, lock=True)
             if reviewer != hint:
                 raise JourneyError("finance_org_savings_funding_review_denied", 403)
@@ -841,6 +856,7 @@ def review_organization_wallet_funding(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            _refresh_actor(workflow, actor)
             if _reviewer(workflow, actor, organization_id, lock=True) != reviewer:
                 raise JourneyError("finance_org_savings_funding_review_denied", 403)
             return _view(row, _decisions(session, row.id))
@@ -866,7 +882,7 @@ def list_organization_wallet_funding(
 
         def read() -> FundingQueue:
             actor = _actor(workflow, Audience.ADMIN)
-            _reviewer(workflow, actor, organization_id, lock=True)
+            reviewer = _reviewer(workflow, actor, organization_id, lock=True)
             model = OrganizationSavingsWalletMovement
             statement = (
                 select(model)
@@ -877,8 +893,12 @@ def list_organization_wallet_funding(
             if after is not None:
                 statement = statement.where(model.id > after)
             rows = list(session.scalars(statement))
+            items = [_view(row, _decisions(session, row.id)) for row in rows[:limit]]
+            _refresh_actor(workflow, actor)
+            if _reviewer(workflow, actor, organization_id, lock=True) != reviewer:
+                raise JourneyError("finance_org_savings_funding_review_denied", 403)
             return FundingQueue(
-                items=[_view(row, _decisions(session, row.id)) for row in rows[:limit]],
+                items=items,
                 next_after=rows[limit - 1].id if len(rows) > limit else None,
             )
 
@@ -905,6 +925,7 @@ def read_or_cancel_own_wallet_funding(
             actor = _actor(workflow, Audience.CLIENT)
             writing = request.method == "POST"
             row = _request(session, organization_id, funding_id, movement, lock=writing)
+            _refresh_actor(workflow, actor)
             if row.requester_id != actor.user_id:
                 raise JourneyError("finance_org_savings_funding_not_found", 404)
             if writing:
@@ -923,7 +944,17 @@ def read_or_cancel_own_wallet_funding(
                     request_id=workflow.request_id,
                     actor_id=actor.user_id,
                 )
-            return _view(row, _decisions(session, row.id))
+            receipt = _view(row, _decisions(session, row.id))
+            _refresh_actor(workflow, actor)
+            if writing:
+                current_member = _selected_member_scope(workflow, actor, _now(session), lock=True)
+                if (
+                    current_member.id != member.id
+                    or _scope(current_member, organization_id) != row.organization_kind
+                ):
+                    raise JourneyError("finance_org_savings_funding_not_found", 404)
+                _mfa(workflow, actor)
+            return receipt
 
         return command(request, session, operate)
 

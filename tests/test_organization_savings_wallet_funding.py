@@ -1,13 +1,16 @@
 """An organization's held and independently approved wallet funding is posted once."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
+from threading import Event
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import JsonValue
 from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -18,11 +21,15 @@ from test_organization_savings_member_funding import _historical_credit
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import finance_organization_savings_wallet_funding as movements
+from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import MerryGoRoundObligationAllocation
 from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.holds.service import release_hold
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
@@ -38,11 +45,15 @@ from uvse_api.domains.finance.savings.organization_wallet_funding_models import 
 from uvse_api.domains.finance.savings.service import ensure_organization_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding
+from uvse_api.domains.iam.sessions.service import resolve_token, revoke_own_session
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.models import AdminAssignment
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.idempotency.service import StoredResult
 
 pytestmark = pytest.mark.postgres
 
@@ -565,3 +576,218 @@ def test_unknown_savings_debit_blocks_withdrawal_settlement(
     assert own.json()["state"] == "pending" and own.json()["completed_approvals"] == 0
     with Session(pg_engine) as session:
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 3000
+
+
+def test_contended_finance_wallet_admission_releases_savings_locks(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, wallet_id, client, admin = _fund_group_wallet(setup, pg_engine, monkeypatch, kind="group")
+    _policy(pg_engine)
+    pending = _request(setup, client, case, 100)
+    review = f"{admin}/{pending['request_id']}/decisions"
+    review_body = {"terms_sha256": pending["terms_sha256"], "approve": True}
+    review_headers = _headers(case.reviewer)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with Session(pg_engine) as other, other.begin():
+            lock_wallet_debit_admission(other, wallet_id)
+            for url, headers, body in (
+                (client, _headers(case.proposer[0]), {"amount_minor": 50, "wallet_pin": "123456"}),
+                (review, review_headers, review_body),
+            ):
+                future = workers.submit(setup.client.post, url, headers=headers, json=body)
+                busy = future.result(timeout=5)
+                assert busy.status_code == 409, busy.text
+                assert busy.json()["error"]["code"] == "finance_org_savings_wallet_busy"
+        with Session(pg_engine) as publisher, publisher.begin():
+            publisher.execute(select(func.pg_advisory_xact_lock(movements._FINANCE_POLICY_LOCK)))
+            future = workers.submit(
+                setup.client.post, review, headers=review_headers, json=review_body
+            )
+            busy = future.result(timeout=5)
+            assert busy.status_code == 409, busy.text
+            assert busy.json()["error"]["code"] == "finance_org_savings_policy_busy"
+    original = setup.client.get(f"{client}/{pending['request_id']}", headers=case.proposer[0])
+    assert original.json()["state"] == "pending" and original.json()["completed_approvals"] == 0
+    retried = setup.client.post(review, headers=review_headers, json=review_body)
+    assert retried.status_code == 200 and retried.json()["state"] == "posted"
+
+
+def test_savings_cancellation_rechecks_revocation_after_waiting_for_request(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, wallet_id, client, _ = _fund_group_wallet(setup, pg_engine, monkeypatch, kind="group")
+    _policy(pg_engine)
+    created = _request(setup, client, case, 100)
+    request_id = UUID(str(created["request_id"]))
+    entered = Event()
+    original = movements._actor
+
+    def observe_actor(workflow: RequestWorkflow, audience: Audience) -> AuthenticatedActor:
+        actor = original(workflow, audience)
+        entered.set()
+        return actor
+
+    monkeypatch.setattr(movements, "_actor", observe_actor)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with Session(pg_engine) as locker, locker.begin():
+            locker.get_one(OrganizationSavingsWalletMovement, request_id, with_for_update=True)
+            future = workers.submit(
+                setup.client.post, f"{client}/{request_id}/cancel", headers=case.proposer[0]
+            )
+            assert entered.wait(timeout=5)
+            with Session(pg_engine) as revoker, revoker.begin():
+                bearer = case.proposer[0]["Authorization"].partition(" ")[2]
+                actor = resolve_token(revoker, bearer, expected_audience=Audience.CLIENT)
+                assert actor is not None
+                assert revoke_own_session(
+                    revoker, actor, session_id=actor.session_id, request_id=uuid4()
+                )
+        denied = future.result(timeout=5)
+    assert denied.status_code == 401, denied.text
+    assert denied.json()["error"]["code"] == "authentication_required"
+    with Session(pg_engine) as session:
+        pending = session.get_one(OrganizationSavingsWalletMovement, request_id)
+        assert pending.state == "pending" and pending.final_audit_id is None
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 100
+
+
+@pytest.mark.parametrize(
+    ("verdict", "violation"),
+    [("approved", "completed quorum"), ("declined", "exact terminal request")],
+)
+def test_savings_database_requires_atomic_final_decision(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str,
+    violation: str,
+) -> None:
+    case, _, client, _ = _fund_group_wallet(setup, pg_engine, monkeypatch, kind="group")
+    _policy(pg_engine)
+    created = _request(setup, client, case, 100)
+    request_id = UUID(str(created["request_id"]))
+    with (
+        pytest.raises(DBAPIError, match=violation),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        assignment = session.scalars(
+            select(AdminAssignment).where(
+                AdminAssignment.organization_id == case.organization_id,
+                AdminAssignment.role == "group_leader",
+            )
+        ).one()
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=assignment.user_id,
+            action="finance.savings.organization.wallet_movement_reviewed",
+            resource_type=movements.FUNDING_RESOURCE,
+            resource_id=request_id,
+            scope_id=case.organization_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "terms_sha256": f"sha256:{created['terms_sha256']}",
+                "assignment_id": str(assignment.id),
+                "state": verdict,
+            },
+        )
+        session.add(
+            OrganizationSavingsWalletMovementDecision(
+                id=uuid4(),
+                request_id=request_id,
+                reviewer_id=assignment.user_id,
+                assignment_id=assignment.id,
+                decision=verdict,
+                reason="Synthetic decision evidence" if verdict == "declined" else None,
+                audit_id=audit.id,
+                decided_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+            )
+        )
+
+
+def test_savings_database_rejects_unlinked_hold_finalization_and_projection_change(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, wallet_id, client, _ = _fund_group_wallet(setup, pg_engine, monkeypatch, kind="group")
+    _policy(pg_engine)
+    created = _request(setup, client, case, 100)
+    with Session(pg_engine) as session:
+        request = session.get_one(
+            OrganizationSavingsWalletMovement, UUID(str(created["request_id"]))
+        )
+        hold_id = request.hold_id
+    assert hold_id is not None
+    with (
+        pytest.raises(DBAPIError, match="original exact request and state"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        assert release_hold(session, hold_id=hold_id)
+    with (
+        pytest.raises(DBAPIError, match="exact held projection"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        session.get_one(FinanceWalletBalance, wallet_id).held_minor = 0
+    with (
+        pytest.raises(DBAPIError, match="hold evidence is immutable"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        session.get_one(FinanceHold, hold_id).amount_minor = 1
+
+
+def test_savings_idempotent_replay_requires_recent_mfa_after_wait(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, wallet_id, client, _ = _fund_group_wallet(setup, pg_engine, monkeypatch, kind="group")
+    _policy(pg_engine)
+    headers = _headers(case.proposer[0])
+    body = {"amount_minor": 100, "wallet_pin": "123456"}
+    original = setup.client.post(client, headers=headers, json=body)
+    assert original.status_code == 201, original.text
+    with Session(pg_engine) as session, session.begin():
+        bearer = case.proposer[0]["Authorization"].partition(" ")[2]
+        actor = resolve_token(session, bearer, expected_audience=Audience.CLIENT)
+        assert actor is not None
+        proof = session.get_one(MfaSessionProof, actor.session_id)
+        now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        deadline = now + timedelta(seconds=3)
+        proof.verified_at = deadline - timedelta(seconds=300)
+    actual = movements.execute_once
+    reached_replay = Event()
+
+    def delayed(
+        session: Session,
+        *,
+        principal_id: UUID,
+        operation: str,
+        key: str,
+        payload: dict[str, JsonValue],
+        command: Callable[[Session], StoredResult],
+    ) -> StoredResult:
+        result = actual(
+            session,
+            principal_id=principal_id,
+            operation=operation,
+            key=key,
+            payload=payload,
+            command=command,
+        )
+        reached_replay.set()
+        current: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        sleep(max((deadline - current).total_seconds(), 0) + 0.02)
+        return result
+
+    monkeypatch.setattr(movements, "execute_once", delayed)
+    expired = setup.client.post(client, headers=headers, json=body)
+    assert reached_replay.is_set()
+    assert expired.status_code == 403, expired.text
+    assert expired.json()["error"]["code"] == "mfa_recent_proof_required"
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(OrganizationSavingsWalletMovement)) == 1
+        )
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 100

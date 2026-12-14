@@ -51,13 +51,19 @@ def lock_debit_limit_policy_admission(session: Session) -> None:
     session.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK})
 
 
-def lock_wallet_debit_admission(session: Session, wallet_id: UUID) -> None:
-    """Serializes Client admissions before any shared wallet lock is acquired."""
+def lock_wallet_debit_admission(session: Session, wallet_id: UUID, *, wait: bool = True) -> bool:
+    """Serialize wallet admissions or report contention to a caller holding downstream locks."""
     require_transaction(session)
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:wallet, 0))"),
-        {"wallet": f"finance:wallet-debit:{wallet_id}"},
-    )
+    bind = {"wallet": f"finance:wallet-debit:{wallet_id}"}
+    if not wait:
+        return (
+            session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:wallet, 0))"), bind
+            )
+            is True
+        )
+    session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:wallet, 0))"), bind)
+    return True
 
 
 def lock_member_wallet_for_movement(session: Session, identity_id: UUID) -> FinanceWallet:

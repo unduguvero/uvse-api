@@ -17,6 +17,9 @@ _DECISION = "uvse_finance_org_savings_wallet_movement_decision"
 _SOURCE = "finance.savings.organization.wallet_funded"
 _WITHDRAWAL = "finance.savings.organization.wallet_withdrawn"
 _AUDIT = "finance_org_savings_wallet_movement"
+_HOLD = "uvse_finance_hold"
+_BALANCE = "uvse_finance_wallet_balance"
+_HOLD_SOURCE = "finance.savings.organization.funding"
 
 
 def _fk(name: str, target: str, *, nullable: bool = False) -> sa.Column[UUID]:
@@ -370,7 +373,7 @@ def upgrade() -> None:
             END IF;
             IF NEW.movement = 'funding' THEN
                 SELECT * INTO hold FROM uvse_finance_hold WHERE id = NEW.hold_id FOR SHARE;
-                IF hold.source_type IS DISTINCT FROM 'finance.savings.organization.funding'
+                IF hold.source_type IS DISTINCT FROM '{_HOLD_SOURCE}'
                     OR hold.source_id IS DISTINCT FROM NEW.id OR hold.wallet_id IS DISTINCT FROM NEW.wallet_id
                     OR hold.amount_minor IS DISTINCT FROM NEW.amount_minor OR hold.expires_at IS DISTINCT FROM NEW.expires_at
                 THEN
@@ -534,6 +537,127 @@ def upgrade() -> None:
         $$;
         """
     )
+    op.execute(
+        f"""
+        CREATE FUNCTION uvse_guard_org_savings_wallet_decision_final() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            move {_REQUEST}%ROWTYPE;
+        BEGIN
+            SELECT * INTO STRICT move FROM {_REQUEST} WHERE id = NEW.request_id;
+            IF NEW.decision = 'declined' AND move.state <> 'declined' THEN
+                RAISE EXCEPTION 'Organization savings decline requires the exact terminal request'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF NEW.decision = 'approved' AND (
+                SELECT count(*) FROM {_DECISION} WHERE request_id = move.id AND decision = 'approved'
+            ) >= move.required_approvals AND (
+                move.state <> 'posted' OR NOT uvse_org_savings_wallet_exact_journal(move)
+            ) THEN
+                RAISE EXCEPTION 'Organization savings completed quorum requires the exact posting'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NULL;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_org_savings_wallet_hold_shape() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                IF OLD.source_type = '{_HOLD_SOURCE}' THEN
+                    RAISE EXCEPTION 'Organization savings funding holds are retained' USING ERRCODE = '23514';
+                END IF;
+                RETURN OLD;
+            END IF;
+            IF (OLD.source_type = '{_HOLD_SOURCE}' OR NEW.source_type = '{_HOLD_SOURCE}') AND (
+                (to_jsonb(OLD) - ARRAY['state','finalized_at']) IS DISTINCT FROM
+                (to_jsonb(NEW) - ARRAY['state','finalized_at'])
+                OR (OLD.state <> 'active' AND OLD IS DISTINCT FROM NEW)
+            ) THEN
+                RAISE EXCEPTION 'Organization savings funding hold evidence is immutable' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_require_org_savings_hold_projection(wallet_ref uuid) RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE
+            projection bigint;
+        BEGIN
+            SELECT held_minor INTO projection FROM {_BALANCE} WHERE wallet_id = wallet_ref FOR SHARE NOWAIT;
+            IF projection IS DISTINCT FROM (
+                SELECT coalesce(sum(amount_minor), 0) FROM {_HOLD}
+                WHERE wallet_id = wallet_ref AND state = 'active'
+            ) THEN
+                RAISE EXCEPTION 'Organization savings funding requires the exact held projection'
+                    USING ERRCODE = '23514';
+            END IF;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_org_savings_wallet_hold_final() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            move {_REQUEST}%ROWTYPE;
+            hold_row {_HOLD}%ROWTYPE;
+        BEGIN
+            SELECT * INTO STRICT hold_row FROM {_HOLD} WHERE id = NEW.id;
+            SELECT * INTO move FROM {_REQUEST} WHERE hold_id = hold_row.id;
+            IF move.movement IS DISTINCT FROM 'funding'
+                OR hold_row.source_id IS DISTINCT FROM move.id
+                OR hold_row.wallet_id IS DISTINCT FROM move.wallet_id
+                OR hold_row.amount_minor IS DISTINCT FROM move.amount_minor
+                OR hold_row.expires_at IS DISTINCT FROM move.expires_at
+                OR hold_row.state IS DISTINCT FROM (CASE move.state
+                    WHEN 'pending' THEN 'active' WHEN 'posted' THEN 'consumed'
+                    WHEN 'expired' THEN 'expired' ELSE 'released' END)
+                OR (hold_row.state <> 'active' AND
+                    NOT hold_row.finalized_at BETWEEN hold_row.created_at AND clock_timestamp())
+                OR (hold_row.state = 'consumed' AND hold_row.finalized_at >= move.expires_at)
+                OR (hold_row.state = 'expired' AND hold_row.finalized_at < move.expires_at)
+            THEN
+                RAISE EXCEPTION 'Organization savings funding hold requires the original exact request and state'
+                    USING ERRCODE = '23514';
+            END IF;
+            PERFORM uvse_require_org_savings_hold_projection(hold_row.wallet_id);
+            RETURN NULL;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_org_savings_wallet_balance_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            wallet_ref uuid;
+        BEGIN
+            FOR wallet_ref IN
+                SELECT DISTINCT wallet_id FROM (VALUES (OLD.wallet_id), (NEW.wallet_id)) wallets(wallet_id)
+                WHERE EXISTS (
+                    SELECT 1 FROM {_HOLD} hold WHERE hold.wallet_id = wallets.wallet_id
+                        AND hold.source_type = '{_HOLD_SOURCE}'
+                )
+            LOOP
+                PERFORM uvse_require_org_savings_hold_projection(wallet_ref);
+            END LOOP;
+            RETURN NULL;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER org_savings_wallet_decision_proof AFTER INSERT ON {_DECISION} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_guard_org_savings_wallet_decision_final()"
+    )
+    op.execute(
+        f"CREATE TRIGGER org_savings_wallet_hold_shape BEFORE UPDATE OR DELETE ON {_HOLD} "
+        "FOR EACH ROW EXECUTE FUNCTION uvse_guard_org_savings_wallet_hold_shape()"
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER org_savings_wallet_hold_proof AFTER INSERT OR UPDATE ON {_HOLD} "
+        f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_type = '{_HOLD_SOURCE}') "
+        "EXECUTE FUNCTION uvse_guard_org_savings_wallet_hold_final()"
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER org_savings_wallet_projection_proof AFTER INSERT OR UPDATE OF "
+        f"wallet_id, held_minor OR DELETE ON {_BALANCE} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_guard_org_savings_wallet_balance_projection()"
+    )
     for table, guard in (
         (_REQUEST, "uvse_guard_org_savings_wallet_funding"),
         (_DECISION, "uvse_guard_org_savings_wallet_funding_decision"),
@@ -562,6 +686,23 @@ def downgrade() -> None:
     op.execute(f"LOCK TABLE {_REQUEST} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_REQUEST})")):
         raise RuntimeError("Organization savings funding history must be retained")
+    for table, trigger, function in (
+        (
+            _BALANCE,
+            "org_savings_wallet_projection_proof",
+            "uvse_guard_org_savings_wallet_balance_projection",
+        ),
+        (_HOLD, "org_savings_wallet_hold_proof", "uvse_guard_org_savings_wallet_hold_final"),
+        (_HOLD, "org_savings_wallet_hold_shape", "uvse_guard_org_savings_wallet_hold_shape"),
+        (
+            _DECISION,
+            "org_savings_wallet_decision_proof",
+            "uvse_guard_org_savings_wallet_decision_final",
+        ),
+    ):
+        op.execute(f"DROP TRIGGER {trigger} ON {table}")
+        op.execute(f"DROP FUNCTION {function}()")
+    op.execute("DROP FUNCTION uvse_require_org_savings_hold_projection(uuid)")
     op.execute("DROP TRIGGER org_savings_wallet_funding_entry_proof ON uvse_finance_journal_entry")
     op.execute("DROP TRIGGER org_savings_wallet_funding_batch_proof ON uvse_finance_journal_batch")
     op.execute("DROP FUNCTION uvse_guard_org_savings_wallet_funding_journal()")
