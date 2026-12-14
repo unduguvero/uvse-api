@@ -336,6 +336,23 @@ def heartbeat_job(
     return True
 
 
+def defer_job(session: Session, lease: JobLease) -> bool:
+    """Return a live lease without charging a claim when its subject is suspended."""
+    require_transaction(session)
+    locked = _locked_lease(session, lease, None)
+    if locked is None:
+        return False
+    job, _ = locked
+    job.status = "pending"
+    job.attempts -= 1
+    job.lease_token = None
+    job.lease_owner = None
+    job.leased_until = None
+    job.heartbeat_at = None
+    session.flush()
+    return True
+
+
 def retry_job(
     session: Session,
     lease: JobLease,

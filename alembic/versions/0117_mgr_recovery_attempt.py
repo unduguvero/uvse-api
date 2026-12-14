@@ -490,8 +490,38 @@ def _install_wallet_priority() -> None:
                   )
                   AND (
                       eligibility.id IS NULL
-                      OR (snapshot.mgr_admitted_at < eligibility.effective_at
-                          AND snapshot.mgr_admission_membership_id = notice.membership_id)
+                      OR (
+                          roster.approved_at < eligibility.effective_at
+                          AND roster.created_at < eligibility.effective_at
+                          AND EXISTS (
+                              SELECT 1 FROM uvse_audit_record audit
+                              WHERE audit.scope_id = notice.group_id AND audit.outcome = 'success'
+                                AND audit.occurred_at = snapshot.created_at
+                                AND (
+                                    (snapshot.mgr_admitted_at < eligibility.effective_at
+                                     AND snapshot.mgr_admission_audit_id = audit.id
+                                     AND snapshot.mgr_admission_membership_id = notice.membership_id)
+                                    OR CASE
+                                        WHEN snapshot.mgr_admitted_at IS NULL
+                                         AND current_setting('track_commit_timestamp') = 'on'
+                                         AND snapshot.xmin = audit.xmin
+                                         AND audit.xmin NOT IN ('0'::xid, '1'::xid, '2'::xid)
+                                        THEN pg_xact_commit_timestamp(audit.xmin) < eligibility.effective_at
+                                        ELSE false
+                                    END
+                                )
+                                AND (
+                                    (turn.round_number = 1 AND audit.actor_type = 'user'
+                                     AND audit.actor_id = roster.approved_by
+                                     AND audit.action = 'finance.contribution.merry_go_round_approved'
+                                     AND audit.resource_type = 'finance_merry_go_round_round'
+                                     AND audit.resource_id = turn.id)
+                                    OR (audit.actor_type = 'system' AND audit.action = 'finance.contribution.cycle_prepared'
+                                        AND audit.resource_type = 'finance_contribution_cycle'
+                                        AND audit.resource_id = cycle.id)
+                                )
+                          )
+                      )
                       OR (
                           (NOT eligibility.kyc_required OR EXISTS (
                               SELECT 1 FROM uvse_kyc_case kyc WHERE kyc.user_id = notice.member_id

@@ -9,7 +9,8 @@ import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from test_finance_group_penalty_policy import _close_turn, _turn
+from test_finance_fixed_deposits import _publish_kyc_requirement
+from test_finance_group_penalty_policy import _close_turn, _program, _turn
 from test_finance_group_penalty_waivers import GroupFixture, Member, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_recovery import RecoveryFixture, _authorize
@@ -63,11 +64,15 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import MerryGoRoundRecoveryNotice
+from uvse_api.domains.finance.merry_go_round.recovery_priority import (
+    has_eligible_overdue_wallet_recovery,
+)
 from uvse_api.domains.finance.policies.debit_limits import lock_debit_limit_policy_publication
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
+from uvse_api.infrastructure.jobs.service import claim_jobs, retry_job
 
 _TEST = Settings(environment="test")
 
@@ -500,6 +505,53 @@ def test_older_recovery_retry_keeps_precedence_for_the_same_wallet(
 
 
 @pytest.mark.postgres
+def test_queued_recovery_survives_pause_racing_its_retry_and_resumes(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    _synthetic_committed_grace(pg_engine, case.obligation_id)
+    mandate, _, _ = _authorize(setup, case)
+    with Session(pg_engine) as session, session.begin():
+        now = recovery_clock(session)
+        _enqueue_due(session, now=now, limit=1)
+        (lease,) = claim_jobs(session, worker_id="synthetic-retry", job_type=RECOVERY_JOB, now=now)
+        assert retry_job(session, lease, error_code="temporary_unavailable", now=now)
+        job = session.get(DurableJob, lease.job_id)
+        assert job is not None
+        job.next_attempt_at = now
+
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as admin:
+        with admin.begin():
+            pid = admin.execute(select(func.pg_backend_pid())).scalar_one()
+            program = admin.get(ContributionProgram, case.program_id, with_for_update=True)
+            assert program is not None
+            program.state = "paused"
+            admin.flush()
+            running = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, pid)
+        assert running.result(timeout=10) == 0
+
+    assert _dispatch(pg_engine) == 0
+    with Session(pg_engine) as session, session.begin():
+        job = session.get(DurableJob, lease.job_id)
+        assert job is not None and job.subject_id == mandate
+        assert job.status == "pending" and job.attempts == 1 and job.lease_generation == 2
+        assert job.last_error_code == "temporary_unavailable" and job.next_attempt_at == now
+        assert session.get(MerryGoRoundRecoveryAttempt, case.obligation_id) is None
+        program = session.get(ContributionProgram, case.program_id)
+        assert program is not None
+        program.state = "active"
+    assert _dispatch(pg_engine) == 1
+    with Session(pg_engine) as session:
+        assert _attempt(session, case.obligation_id).applied_minor == 12_345
+        job = session.get(DurableJob, lease.job_id)
+        assert job is not None and job.status == "completed" and job.attempts == 2
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -831,6 +883,86 @@ def test_eligible_overdue_recovery_precedes_upcoming_same_wallet(
             ContributionPaymentAllocation, upcoming_mandate.allocation_id
         )
         assert upcoming_payment is not None and upcoming_payment.amount_minor == 5000
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("matching_transaction", [True, False])
+def test_overdue_priority_uses_exact_markerless_admission_when_commit_tracking_is_available(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    group_waiver: GroupFixture,
+    matching_transaction: bool,
+) -> None:
+    case = recovery_case
+    with Session(pg_engine) as session, session.begin():
+        historical = _turn(
+            session, group_waiver, _program(session, group_waiver).id, rotation=1, position=1
+        )
+        cycle = session.get(ContributionCycle, historical.cycle_id)
+        assert cycle is not None
+        cycle.escrow_account_id = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=setup.branch_id,
+        ).id
+        enrollment = session.scalars(
+            select(ContributionCycleParticipation)
+            .join(
+                ContributionParticipation,
+                ContributionParticipation.id == ContributionCycleParticipation.participation_id,
+            )
+            .where(
+                ContributionCycleParticipation.cycle_id == historical.cycle_id,
+                ContributionParticipation.identity_id == case.actor[1],
+            )
+        ).one()
+        assert enrollment.mgr_admitted_at is None
+        obligation_id = enrollment.id
+        audit = AuditRecord(
+            actor_type="user",
+            actor_id=group_waiver.observer[1],
+            action="finance.contribution.merry_go_round_approved",
+            resource_type="finance_merry_go_round_round",
+            resource_id=historical.round_id,
+            scope_id=group_waiver.group_id,
+            request_id=uuid4(),
+            outcome="success",
+            occurred_at=enrollment.created_at,
+            details={"state": "collecting"},
+        )
+        if matching_transaction:
+            session.add(audit)
+    if not matching_transaction:
+        with Session(pg_engine) as session, session.begin():
+            session.add(audit)
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    _synthetic_committed_grace(pg_engine, obligation_id)
+    _grant(setup, member=case.actor, obligation_id=obligation_id, maximum_minor=12_345)
+    with Session(pg_engine) as session, session.begin():
+        now = recovery_clock(session)
+        _publish_kyc_requirement(
+            session, setup, published_at=now - timedelta(days=1), notice_effective_at=now
+        )
+        tracking = session.execute(text("SHOW track_commit_timestamp")).scalar_one() == "on"
+    eligibility = setup.client.get("/api/v1/client/finance/eligibility", headers=case.actor[0])
+    assert eligibility.status_code == 200 and eligibility.json()["restricted"] is True
+    eligible = matching_transaction and tracking
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(
+                    has_eligible_overdue_wallet_recovery(
+                        case.wallet_id, now=recovery_clock(session), require_debit_policy=False
+                    )
+                )
+            )
+            is eligible
+        )
+    assert _dispatch(pg_engine) == 1
+    with Session(pg_engine) as session:
+        result = session.get(MerryGoRoundRecoveryAttempt, obligation_id)
+        assert (result is not None and result.applied_minor == 12_345) is eligible
 
 
 @pytest.mark.postgres

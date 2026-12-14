@@ -27,6 +27,7 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt import (
     MANDATE_JOB_RESOURCE,
     RECOVERY_JOB,
     InvalidRecovery,
+    RecoverySuspended,
     RetryRecovery,
     earlier_wallet_recovery_exists,
     execute_recovery_attempt,
@@ -50,6 +51,7 @@ from uvse_api.infrastructure.jobs.service import (
     JobLease,
     claim_jobs,
     complete_job,
+    defer_job,
     enqueue_job,
     execute_job,
     retry_job,
@@ -174,6 +176,23 @@ def dispatch_mgr_wallet_recovery(engine: Engine, settings: Settings, *, limit: i
         .correlate(DurableJob)
         .scalar_subquery()
     )
+    program_paused = (
+        select(ContributionProgram.id)
+        .join(
+            MerryGoRoundRecoveryNotice,
+            MerryGoRoundRecoveryNotice.program_id == ContributionProgram.id,
+        )
+        .join(
+            MerryGoRoundRecoveryMandate,
+            MerryGoRoundRecoveryMandate.obligation_id == MerryGoRoundRecoveryNotice.obligation_id,
+        )
+        .where(
+            MerryGoRoundRecoveryMandate.id == DurableJob.subject_id,
+            ContributionProgram.state == "paused",
+        )
+        .correlate(DurableJob)
+        .exists()
+    )
     processed = 0
     for _ in range(limit):
         with Session(engine) as session, session.begin():
@@ -187,7 +206,10 @@ def dispatch_mgr_wallet_recovery(engine: Engine, settings: Settings, *, limit: i
                 worker_id="finance.mgr.wallet_recovery",
                 job_type=RECOVERY_JOB,
                 now=now,
-                eligible_when=~earlier_wallet_recovery_exists(DurableJob.subject_id, now=now),
+                eligible_when=(
+                    ~program_paused
+                    & ~earlier_wallet_recovery_exists(DurableJob.subject_id, now=now)
+                ),
                 limit=1,
                 lease_seconds=120,
                 order_by=(case_order.asc().nulls_last(), obligation_order.asc().nulls_last()),
@@ -204,6 +226,9 @@ def dispatch_mgr_wallet_recovery(engine: Engine, settings: Settings, *, limit: i
                     ),
                 ):
                     continue
+            except RecoverySuspended:
+                defer_job(session, lease)
+                continue
             except (InvalidRecovery, CollectionSkipped):
                 complete_job(session, lease)
             except DBAPIError as error:

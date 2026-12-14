@@ -56,6 +56,10 @@ class RetryRecovery(RuntimeError):
     """A timely mandate could not acquire all prerequisite evidence safely."""
 
 
+class RecoverySuspended(RuntimeError):
+    """A program paused before this mandate could be used."""
+
+
 def current_rotation_strikes(session: Session, *, program_id: UUID, member_id: UUID) -> int:
     """Count strikes in the latest opened rotation and retain all earlier evidence."""
     now = recovery_clock(session)
@@ -262,6 +266,11 @@ def execute_recovery_attempt(
     membership = authority.membership(notice.membership_id, notice.member_id, now=now)
     if membership is None or mandate.revoked_at is not None or now >= mandate.expires_at:
         return None
+    program = session.get(
+        ContributionProgram, notice.program_id, with_for_update=True, populate_existing=True
+    )
+    if program is not None and program.state == "paused":
+        raise RecoverySuspended("mgr_recovery_program_paused")
     eligibility = recovery_attempt_eligibility(
         session,
         authority=authority,
@@ -278,7 +287,6 @@ def execute_recovery_attempt(
     ):
         raise RetryRecovery("mgr_recovery_earlier_wallet_mandate")
 
-    program = session.get(ContributionProgram, notice.program_id, populate_existing=True)
     cycle = session.get(ContributionCycle, notice.cycle_id, populate_existing=True)
     wallet = session.get(FinanceWallet, mandate.wallet_id, populate_existing=True)
     escrow = session.get(ContributionEscrowAccount, notice.escrow_id, populate_existing=True)
