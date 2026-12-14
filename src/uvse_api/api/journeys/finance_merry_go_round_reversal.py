@@ -139,6 +139,7 @@ def _once(
     operation: str,
     key: str,
     payload: dict[str, JsonValue],
+    reauthorize: Callable[[], object],
     persist: Callable[[], ReversalView],
 ) -> ReversalView:
     try:
@@ -150,6 +151,7 @@ def _once(
             payload=payload,
             command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
         )
+        reauthorize()
     except IdempotencyConflict:
         raise JourneyError("idempotency_payload_conflict", 409) from None
     except PermissionError as failure:
@@ -194,6 +196,7 @@ def open_reversal_case(
                 operation="admin.finance.mgr.reversal.open",
                 key=idempotency_key,
                 payload={"cycle_id": str(cycle_id), "reason_code": body.reason_code},
+                reauthorize=lambda: current("group", group_id),
                 persist=lambda: _view(
                     session,
                     request_reversal(
@@ -278,6 +281,9 @@ def approve_reversal_case(
                     "side": side,
                     "snapshot_digest": body.snapshot_digest,
                 },
+                reauthorize=lambda: read_reversal(
+                    session, case_id=case_id, side=side, current_authority=current
+                ),
                 persist=lambda: _view(
                     session,
                     approve_reversal(

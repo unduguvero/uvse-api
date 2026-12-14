@@ -45,8 +45,9 @@ from uvse_api.domains.finance.share_capital.service import (
     read_member_share_capital_history,
     read_share_capital_aggregate,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.organizations.contracts import OrganizationKind, ScopedRole
+from uvse_api.domains.organizations.models import AdminAssignment
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 ASSIGNMENT_MINOR = 10_003
@@ -229,15 +230,17 @@ def _unattributed_debit(session: Session, cycle_id: UUID) -> None:
         ("busy_then_reversible", None),
         ("unattributed_pool_debit", "unencumbered_balance_unproved"),
         ("posted_payout", "payout_already_issued"),
+        ("held_payout", "existing_payout_review"),
+        ("revoked_approval", "approval_authority_changed"),
     ],
 )
 def test_mgr_governed_reversal_is_exact_or_remains_pending(
     setup: Setup, pg_engine: Engine, scenario: str, blocker: str | None
 ) -> None:
     cycle_id, member_ids, wallets = _funded_turn(
-        setup, pg_engine, complete=scenario == "posted_payout"
+        setup, pg_engine, complete=scenario in {"posted_payout", "held_payout"}
     )
-    group, _ = kyc_reviewer(
+    group, group_assignment_id = kyc_reviewer(
         pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
     )
     branch, _ = kyc_reviewer(
@@ -267,7 +270,16 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
         assert session.scalar(select(func.count()).select_from(ContributionRefund)) == 0
         if scenario == "unattributed_pool_debit":
             _unattributed_debit(session, cycle_id)
-        if scenario == "posted_payout":
+        if scenario == "revoked_approval":
+            assignment = session.get(AdminAssignment, group_assignment_id)
+            assert assignment is not None
+            assignment.state = "revoked"
+            assignment.revoked_at = datetime.now(UTC)
+        if scenario == "held_payout":
+            wallet = session.get(FinanceWallet, wallets[0])
+            assert wallet is not None
+            wallet.state = "frozen"
+        if scenario in {"posted_payout", "held_payout"}:
             auto_post_merry_go_round_payout(
                 session,
                 cycle_id=cycle_id,
@@ -330,8 +342,9 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
         if blocker is not None:
             assert not inverse and not refunds
             assert all(payment.refunded_minor == 0 for payment in payments)
-            if scenario == "posted_payout":
-                assert session.scalars(select(ContributionPayout)).one().state == "posted"
+            if scenario in {"posted_payout", "held_payout"}:
+                expected_payout = "posted" if scenario == "posted_payout" else "held_for_review"
+                assert session.scalars(select(ContributionPayout)).one().state == expected_payout
             return
         assert len(inverse) == 1
         assert session.get(FinanceJournalBatch, inverse[0].journal_batch_id) is not None
