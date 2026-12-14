@@ -103,7 +103,7 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
         )
         for index in range(roster_size)
     ]
-    outsider, _, _ = _seed_contribution_client_member(
+    outsider, outsider_identity_id, outsider_membership_id = _seed_contribution_client_member(
         setup, pg_engine, group_id=setup.group_id, email="mgr-exit-outsider@example.com"
     )
     departing, departing_identity_id, departing_membership_id = members[0]
@@ -214,6 +214,24 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
             session, member_identity_ids=[members[1][1]], program_id=uuid4()
         )
 
+    with Session(pg_engine) as session, session.begin():
+        assignment = session.get(AdminAssignment, assignment_id)
+        assert assignment is not None
+        another_program_id, _, _ = _seed_rotation(
+            session,
+            setup,
+            [
+                (departing_identity_id, departing_membership_id),
+                (outsider_identity_id, outsider_membership_id),
+            ],
+            assignment.user_id,
+            datetime.now(UTC),
+        )
+        assert another_program_id != program_id
+        assert has_other_active_rotation(
+            session, member_identity_ids=[departing_identity_id], program_id=program_id
+        )
+
     restart = setup.client.post(
         f"/api/v1/admin/grow/merry-go-rounds/{program_id}/restart",
         headers=_key(leader),
@@ -221,6 +239,19 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
     )
     assert restart.status_code == 200, restart.text
     with Session(pg_engine) as session, session.begin():
+        restart_notices = set(
+            session.scalars(
+                select(NotificationInboxItem.recipient_id).where(
+                    NotificationInboxItem.resource_id == program_id,
+                    NotificationInboxItem.notice_kind
+                    == "finance.contribution.merry_go_round_restarted",
+                )
+            )
+        )
+        assert restart_notices == {identity_id for _, identity_id, _ in members[1:]}
+        other = session.get(ContributionProgram, another_program_id)
+        assert other is not None
+        other.state = "paused"
         prepared = prepare_recurring_cycles(
             session, protector=setup.crypto, now=datetime.now(UTC), mgr_enrollment_enabled=True
         )
@@ -282,6 +313,28 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
                 )
             )
             assert notified == {identity_id for _, identity_id, _ in members[1:]}
+
+    current = setup.client.get(
+        f"/api/v1/client/grow/merry-go-rounds/{program_id}", headers=departing
+    )
+    assert current.status_code == 200, current.text
+    for field in (
+        "cycle_number",
+        "recipient_membership_id",
+        "target_minor",
+        "collected_minor",
+        "assigned_minor",
+        "remaining_minor",
+    ):
+        assert current.json()[field] is None
+    discovery = setup.client.get("/api/v1/client/grow/contribution-programs", headers=departing)
+    assert discovery.status_code == 200, discovery.text
+    previous = next(
+        row for row in discovery.json()["items"] if row["program_id"] == str(program_id)
+    )
+    for field in ("cycle_id", "participation_id", "assigned_minor", "cycle_assigned_minor"):
+        assert previous[field] is None
+    assert previous["can_request_extension"] is False
 
     history = setup.client.get(
         f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles", headers=departing

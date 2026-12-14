@@ -50,7 +50,11 @@ from uvse_api.domains.finance.contribution_programs.service import (
     require_ordinary_incomplete_goal_closeout,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
-from uvse_api.domains.finance.merry_go_round.service import is_unfunded_missed_turn
+from uvse_api.domains.finance.merry_go_round.service import (
+    is_unfunded_missed_turn,
+    merry_go_round_cycle_applies_to_member,
+    merry_go_round_cycle_roster,
+)
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
@@ -2781,6 +2785,19 @@ def list_client_programs(
                     )
                 )
                 cycle = _latest_cycle(session, row.id)
+                hide_cycle = (
+                    row.program_type == "merry_go_round"
+                    and cycle is not None
+                    and not merry_go_round_cycle_applies_to_member(
+                        session,
+                        cycle_id=cycle.id,
+                        membership_id=membership.id,
+                        identity_id=actor.user_id,
+                    )
+                )
+                if hide_cycle:
+                    cycle = None
+                    participation = None
                 cycle_participation = (
                     session.scalar(
                         select(ContributionCycleParticipation).where(
@@ -2811,7 +2828,7 @@ def list_client_programs(
                             if is_initiator and closeout is None
                             else None
                         ),
-                        can_request_extension=is_initiator and closeout is None,
+                        can_request_extension=is_initiator and closeout is None and not hide_cycle,
                         cycle_participation=cycle_participation,
                         closeout=closeout if is_initiator else None,
                         can_request_completion=(
@@ -3772,12 +3789,8 @@ def approve_payout(
                     else None
                 )
                 if cycle is not None and program is not None and completion_audit is not None:
-                    recipient_ids = session.scalars(
-                        select(MerryGoRoundRecipient.identity_id)
-                        .where(MerryGoRoundRecipient.program_id == program.id)
-                        .order_by(MerryGoRoundRecipient.position)
-                    )
-                    for recipient_id in recipient_ids:
+                    for recipient in session.scalars(merry_go_round_cycle_roster(cycle.id)):
+                        recipient_id = recipient.identity_id
                         identity = session.get(Identity, recipient_id, populate_existing=True)
                         if identity is None or identity.status != "active":
                             continue

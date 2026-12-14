@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import Engine, String, cast, func, literal, or_, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -17,7 +17,8 @@ from uvse_api.domains.finance.contribution_programs.service import (
     auto_post_merry_go_round_payout,
 )
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
-from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient
+from uvse_api.domains.finance.merry_go_round.service import merry_go_round_cycle_roster
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -160,29 +161,16 @@ def _notify_completion(
     audit = session.get(AuditRecord, batch.audit_record_id) if batch is not None else None
     if audit is None:
         raise RuntimeError("merry_go_round_payout_audit_unavailable")
-    assigned = aliased(MerryGoRoundRecipient)
-    recipient = MerryGoRoundRecipient
-    recipient_ids = session.scalars(
-        select(recipient.identity_id)
-        .join(
-            assigned,
-            (assigned.program_id == recipient.program_id)
-            & (assigned.rotation_number == recipient.rotation_number),
-        )
-        .join(MerryGoRoundRound, MerryGoRoundRound.recipient_id == assigned.id)
-        .join(Identity, Identity.id == recipient.identity_id)
-        .where(
-            MerryGoRoundRound.program_id == program.id,
-            MerryGoRoundRound.cycle_id == cycle.id,
-            Identity.status == "active",
-        )
-        .order_by(recipient.identity_id)
+    recipients = session.scalars(
+        merry_go_round_cycle_roster(cycle.id)
+        .join(Identity, Identity.id == MerryGoRoundRecipient.identity_id)
+        .where(Identity.status == "active")
     )
-    for recipient_id in recipient_ids:
+    for recipient in recipients:
         _notify(
             session,
             protector,
-            recipient_id=recipient_id,
+            recipient_id=recipient.identity_id,
             audience=Audience.CLIENT,
             notice_kind="finance.contribution.merry_go_round.cycle_completed",
             resource_id=cycle.id,

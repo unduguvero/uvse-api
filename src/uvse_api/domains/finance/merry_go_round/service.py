@@ -4,8 +4,8 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -20,6 +20,7 @@ from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
+    MerryGoRoundVoluntaryExit,
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 
@@ -116,6 +117,51 @@ def lock_payout_round(
     ):
         raise ValueError("merry_go_round_payout_recipient_conflict")
     return round_row
+
+
+def merry_go_round_cycle_roster(cycle_id: UUID) -> Select[MerryGoRoundRecipient]:
+    """Return the immutable roster belonging to a cycle's assigned turn."""
+    recipient = MerryGoRoundRecipient
+    assigned = aliased(MerryGoRoundRecipient)
+    return (
+        select(recipient)
+        .join_from(
+            recipient,
+            assigned,
+            (assigned.program_id == recipient.program_id)
+            & (assigned.rotation_number == recipient.rotation_number),
+        )
+        .join(
+            MerryGoRoundRound,
+            (MerryGoRoundRound.recipient_id == assigned.id)
+            & (MerryGoRoundRound.program_id == assigned.program_id),
+        )
+        .where(MerryGoRoundRound.cycle_id == cycle_id)
+        .order_by(recipient.position)
+    )
+
+
+def merry_go_round_cycle_applies_to_member(
+    session: Session, *, cycle_id: UUID, membership_id: UUID, identity_id: UUID
+) -> bool:
+    """Authorize live cycle details for the exact roster member with no recorded exit."""
+    member = MerryGoRoundRecipient
+    exit_exists = (
+        select(MerryGoRoundVoluntaryExit.id)
+        .where(MerryGoRoundVoluntaryExit.recipient_id == member.id)
+        .correlate(member)
+        .exists()
+    )
+    return (
+        session.scalar(
+            merry_go_round_cycle_roster(cycle_id).where(
+                member.membership_id == membership_id,
+                member.identity_id == identity_id,
+                ~exit_exists,
+            )
+        )
+        is not None
+    )
 
 
 def has_unsettled_turns(session: Session, *, program_id: UUID) -> bool:
