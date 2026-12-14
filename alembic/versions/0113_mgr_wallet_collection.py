@@ -13,8 +13,10 @@ depends_on: str | Sequence[str] | None = None
 
 _MANDATE = "uvse_finance_mgr_wallet_mandate"
 _PAYMENT = "uvse_finance_contribution_payment_command"
+_ALLOCATION = "uvse_finance_contribution_payment_allocation"
 _GUARD = "uvse_mgr_wallet_mandate_evidence"
 _PAYMENT_GUARD = "uvse_mgr_wallet_collection_payment_evidence"
+_RETAIN_PAYMENT = "uvse_mgr_wallet_collection_retain_payment"
 
 
 def upgrade() -> None:
@@ -292,11 +294,44 @@ def upgrade() -> None:
         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {_PAYMENT_GUARD}()"
     )
 
+    op.execute(
+        f"""
+        CREATE FUNCTION {_RETAIN_PAYMENT}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_TABLE_NAME = '{_PAYMENT}' THEN
+                IF NEW IS DISTINCT FROM OLD AND EXISTS (
+                    SELECT 1 FROM {_MANDATE} mandate
+                    JOIN {_ALLOCATION} allocation ON allocation.id = mandate.allocation_id
+                    WHERE allocation.payment_command_id = OLD.id
+                ) THEN
+                    RAISE EXCEPTION 'Posted MGR wallet payment evidence is immutable'
+                        USING ERRCODE = '23514';
+                END IF;
+            ELSIF (to_jsonb(NEW) - 'refunded_minor') IS DISTINCT FROM
+                  (to_jsonb(OLD) - 'refunded_minor') AND EXISTS (
+                SELECT 1 FROM {_MANDATE} mandate WHERE mandate.allocation_id = OLD.id
+            ) THEN
+                RAISE EXCEPTION 'MGR wallet allocation evidence is immutable' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+        """
+    )
+    for table in (_PAYMENT, _ALLOCATION):
+        op.execute(
+            f"CREATE TRIGGER {_RETAIN_PAYMENT} BEFORE UPDATE ON {table} "
+            f"FOR EACH ROW EXECUTE FUNCTION {_RETAIN_PAYMENT}()"
+        )
+
 
 def downgrade() -> None:
     op.execute(f"LOCK TABLE {_MANDATE} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_MANDATE})")):
         raise RuntimeError("MGR wallet mandate history prevents downgrade")
+    for table in (_PAYMENT, _ALLOCATION):
+        op.execute(f"DROP TRIGGER {_RETAIN_PAYMENT} ON {table}")
+    op.execute(f"DROP FUNCTION {_RETAIN_PAYMENT}()")
     op.execute(f"DROP TRIGGER {_PAYMENT_GUARD} ON {_PAYMENT}")
     op.execute(f"DROP FUNCTION {_PAYMENT_GUARD}()")
     op.execute(f"DROP TRIGGER {_GUARD}_truncate ON {_MANDATE}")

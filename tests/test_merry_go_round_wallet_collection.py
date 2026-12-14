@@ -354,9 +354,13 @@ def test_concurrent_jobs_preserve_held_funds_and_split_only_full_assignment(
         assert command is not None
         audit = session.get(AuditRecord, command.audit_record_id)
         assert audit is not None and audit.actor_type == "user" and audit.actor_id == other[1]
+    assert _dispatch(pg_engine, limit=1) == 1
+    with Session(pg_engine) as session:
+        assert _row(session, min(first_mandate, second_mandate)).state == "collected"
+        assert _row(session, max(first_mandate, second_mandate)).state == "authorized"
     with ThreadPoolExecutor(max_workers=2) as executor:
         processed = list(executor.map(lambda _: _dispatch(pg_engine), range(2)))
-    assert sum(processed) == 2 and _dispatch(pg_engine) == 0
+    assert sum(processed) == 1 and _dispatch(pg_engine) == 0
     with Session(pg_engine) as session:
         partial = _row(session, first_mandate)
         complete = _row(session, second_mandate)
@@ -386,6 +390,18 @@ def test_concurrent_jobs_preserve_held_funds_and_split_only_full_assignment(
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=owner[1], amount_minor=10_000)
     assert _dispatch(pg_engine) == 0
+    with pytest.raises(IntegrityError, match="wallet payment evidence is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            command_id = _payment(session, _row(session, first_mandate)).payment_command_id
+            original = session.get(ContributionPaymentCommand, command_id)
+            assert original is not None
+            original.amount_minor -= 1
+    with pytest.raises(IntegrityError, match="wallet allocation evidence is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            _payment(session, _row(session, first_mandate)).amount_minor -= 1
+    with Session(pg_engine) as session, session.begin():
+        # The ordinary cancellation path still records an accumulating refund.
+        _payment(session, _row(session, first_mandate)).refunded_minor = 1
 
 
 @pytest.mark.postgres
