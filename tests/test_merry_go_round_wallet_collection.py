@@ -472,7 +472,7 @@ def test_future_window_and_revised_deadline_do_not_use_older_consent(
 
 def _wait_for_backend_lock(engine: Engine, blocker_pid: int) -> None:
     limit = monotonic() + 5
-    with engine.connect() as observer:
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
         while monotonic() < limit:
             blocked = observer.scalar(
                 text(
@@ -493,7 +493,7 @@ def test_deadline_after_the_trailing_database_wait_rolls_back_the_effects(
     setup: Setup, pg_engine: Engine, effect: str
 ) -> None:
     owner, other = _members(setup, pg_engine)
-    cycle_id = _turn(setup, pg_engine, [owner, other], until_due=timedelta(seconds=3))
+    cycle_id = _turn(setup, pg_engine, [owner, other], until_due=timedelta(seconds=4))
     with Session(pg_engine) as session, session.begin():
         balance_wallet_id = _fund_synthetic_personal_wallet(
             session, identity_id=owner[1], amount_minor=20_000
@@ -592,7 +592,7 @@ def test_collection_rechecks_after_real_lock_wait(
         setup,
         pg_engine,
         [owner, other],
-        until_due=timedelta(seconds=3) if change == "deadline" else timedelta(hours=1),
+        until_due=timedelta(seconds=4) if change == "deadline" else timedelta(hours=1),
     )
     with Session(pg_engine) as session, session.begin():
         wallet_id = _fund_synthetic_personal_wallet(
@@ -622,7 +622,7 @@ def test_collection_rechecks_after_real_lock_wait(
                 if change == "expires":
                     membership = blocker.get(Membership, owner[2])
                     assert membership is not None
-                    membership.expires_at = database_clock(blocker) + timedelta(seconds=1)
+                    membership.expires_at = database_clock(blocker) + timedelta(seconds=2)
                     expires_at = membership.expires_at
                     # A separate committed fixture establishes a time-bound scope before the wait.
                     blocker.expire(membership)
