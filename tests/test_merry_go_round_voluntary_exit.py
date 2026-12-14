@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_fixed_deposits import _publish_kyc_requirement
 from test_finance_lending_api import _add_recent_totp_proof
 from test_merry_go_round_enrollment import _key, _seed_rotation
 from test_signup_http import (
@@ -39,6 +40,7 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRound,
     MerryGoRoundVoluntaryExit,
 )
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -114,9 +116,7 @@ def _waive_exit_penalty(
     assert decision.json()["state"] == "waived"
 
 
-def _fund_and_settle_turn(
-    pg_engine: Engine, setup: Setup, cycle_id: UUID, *, turn_number: int, roster_size: int
-) -> None:
+def _fund_turn(pg_engine: Engine, cycle_id: UUID, *, roster_size: int) -> None:
     with Session(pg_engine) as session, session.begin():
         participants = session.scalars(
             select(ContributionParticipation)
@@ -142,6 +142,11 @@ def _fund_and_settle_turn(
                 request_id=uuid4(),
                 authority=authority,
             )
+
+
+def _settle_funded_turn(
+    pg_engine: Engine, setup: Setup, cycle_id: UUID, *, turn_number: int, roster_size: int
+) -> UUID:
     assert (
         dispatch_merry_go_round_payout_jobs(
             pg_engine, setup.crypto, worker_id=f"test.mgr.voluntary-exit-{turn_number}"
@@ -155,6 +160,25 @@ def _fund_and_settle_turn(
         assert payout.state == "posted"
         assert payout.amount_minor == 12_500 * roster_size
         assert payout.journal_batch_id is not None
+        assert payout.destination_wallet_id is not None
+        return payout.destination_wallet_id
+
+
+def _open_seeded_collection(
+    pg_engine: Engine, first_cycle_id: UUID, pending_payout_id: UUID
+) -> None:
+    """Reuse the seeded roster and replace its synthetic pending payout with collection."""
+    with Session(pg_engine) as session, session.begin():
+        pending_payout = session.get(ContributionPayout, pending_payout_id)
+        first_cycle = session.get(ContributionCycle, first_cycle_id)
+        first_turn = session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == first_cycle_id)
+        ).one()
+        assert pending_payout is not None and first_cycle is not None
+        session.delete(pending_payout)
+        first_cycle.collected_minor = 0
+        first_cycle.state = "active"
+        first_turn.state = "collecting"
 
 
 @pytest.mark.postgres
@@ -198,18 +222,7 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "merry_go_round_exit_unsettled_rotation"
 
-    # Replace the deliberately unfunded test hold with ordinary collection.
-    with Session(pg_engine) as session, session.begin():
-        pending_payout = session.get(ContributionPayout, pending_payout_id)
-        first_cycle = session.get(ContributionCycle, first_cycle_id)
-        first_turn = session.scalars(
-            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == first_cycle_id)
-        ).one()
-        assert pending_payout is not None and first_cycle is not None
-        session.delete(pending_payout)
-        first_cycle.collected_minor = 0
-        first_cycle.state = "active"
-        first_turn.state = "collecting"
+    _open_seeded_collection(pg_engine, first_cycle_id, pending_payout_id)
     cycle_id = first_cycle_id
     for turn in range(1, roster_size + 1):
         if turn > 1:
@@ -235,7 +248,8 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
                 cycle.state = "active"
                 round_row.state = "collecting"
                 cycle_id = cycle.id
-        _fund_and_settle_turn(pg_engine, setup, cycle_id, turn_number=turn, roster_size=roster_size)
+        _fund_turn(pg_engine, cycle_id, roster_size=roster_size)
+        _settle_funded_turn(pg_engine, setup, cycle_id, turn_number=turn, roster_size=roster_size)
 
     if late_history:
         # Move the synthetic first turn's historical deadline before its posted payments.
@@ -375,7 +389,8 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
         )
 
     if following_cycle_id is not None:
-        _fund_and_settle_turn(
+        _fund_turn(pg_engine, following_cycle_id, roster_size=roster_size - 1)
+        _settle_funded_turn(
             pg_engine,
             setup,
             following_cycle_id,
@@ -421,3 +436,55 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
     )
     assert history.status_code == 200, history.text
     assert len(history.json()["items"]) == roster_size
+
+
+@pytest.mark.postgres
+def test_existing_mgr_payout_credits_restricted_recipient_without_relaxing_restrictions(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _, assignment_id = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    members = [
+        _seed_contribution_client_member(
+            setup,
+            pg_engine,
+            group_id=setup.group_id,
+            email=f"mgr-payout-restriction-{index}@example.com",
+        )
+        for index in range(2)
+    ]
+    headers, recipient_id, _ = members[0]
+    clock = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        assignment = session.get(AdminAssignment, assignment_id)
+        assert assignment is not None
+        _, cycle_id, pending_payout_id = _seed_rotation(
+            session,
+            setup,
+            [(identity_id, membership_id) for _, identity_id, membership_id in members],
+            assignment.user_id,
+            clock,
+        )
+    _open_seeded_collection(pg_engine, cycle_id, pending_payout_id)
+    _fund_turn(pg_engine, cycle_id, roster_size=2)
+    with Session(pg_engine) as session, session.begin():
+        _publish_kyc_requirement(
+            session,
+            setup,
+            published_at=clock - timedelta(days=2),
+            notice_effective_at=clock - timedelta(days=1),
+        )
+
+    path = "/api/v1/client/finance/eligibility"
+    eligibility = setup.client.get(path, headers=headers)
+    assert eligibility.status_code == 200 and eligibility.json()["restricted"] is True
+    wallet_id = _settle_funded_turn(pg_engine, setup, cycle_id, turn_number=1, roster_size=2)
+    with Session(pg_engine) as session:
+        wallet = session.get(FinanceWallet, wallet_id)
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert wallet is not None and wallet.identity_id == recipient_id
+        assert balance is not None and balance.posted_minor == 25_000
+
+    eligibility_after = setup.client.get(path, headers=headers)
+    assert eligibility_after.status_code == 200 and eligibility_after.json()["restricted"] is True
