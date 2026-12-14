@@ -75,6 +75,9 @@ from uvse_api.api.journeys.finance_organization_savings import (
 from uvse_api.api.journeys.finance_organization_savings_funding import (
     router as finance_organization_savings_funding_router,
 )
+from uvse_api.api.journeys.finance_organization_savings_wallet_funding import (
+    router as finance_organization_savings_wallet_funding_router,
+)
 from uvse_api.api.journeys.finance_personal_savings import router as finance_personal_savings_router
 from uvse_api.api.journeys.finance_provider_cases import router as finance_provider_cases_router
 from uvse_api.api.journeys.finance_provider_statements import (
@@ -132,6 +135,7 @@ api_router.include_router(finance_welfare_uses_router)
 api_router.include_router(finance_welfare_settlements_router)
 api_router.include_router(finance_organization_savings_router)
 api_router.include_router(finance_organization_savings_funding_router)
+api_router.include_router(finance_organization_savings_wallet_funding_router)
 api_router.include_router(finance_fixed_deposits_router)
 api_router.include_router(finance_goal_continuation_router)
 api_router.include_router(finance_goal_exceptions_router)

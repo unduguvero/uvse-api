@@ -1,0 +1,445 @@
+"""Hold and independently approve exact organization savings wallet funding."""
+
+from collections.abc import Sequence
+from uuid import UUID
+
+import sqlalchemy as sa
+
+from alembic import op
+
+revision: str = "0136_org_savings_wallet_funding"
+down_revision: str | None = "0134_org_savings_member_funding"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_REQUEST = "uvse_finance_org_savings_wallet_funding"
+_DECISION = "uvse_finance_org_savings_wallet_funding_decision"
+_SOURCE = "finance.savings.organization.wallet_funded"
+_AUDIT = "finance_org_savings_wallet_funding"
+
+
+def _fk(name: str, target: str, *, nullable: bool = False) -> sa.Column[UUID]:
+    return sa.Column(name, sa.Uuid(), sa.ForeignKey(target, ondelete="RESTRICT"), nullable=nullable)
+
+
+def upgrade() -> None:
+    op.create_table(
+        _REQUEST,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        _fk("organization_id", "uvse_organization.id"),
+        sa.Column("organization_kind", sa.String(16), nullable=False),
+        _fk("source_wallet_id", "uvse_finance_wallet.id"),
+        _fk("source_ledger_id", "uvse_finance_account.id"),
+        _fk("savings_account_id", "uvse_finance_savings_account.id"),
+        _fk("savings_ledger_id", "uvse_finance_account.id"),
+        _fk("requester_id", "uvse_identity.id"),
+        _fk("membership_id", "uvse_membership.id"),
+        _fk("appointment_id", "uvse_executive_appointment.id"),
+        sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+        _fk("approval_policy_id", "uvse_finance_approval_policy.id"),
+        _fk("debit_limit_policy_id", "uvse_finance_debit_limit_policy.id", nullable=True),
+        sa.Column("required_approvals", sa.Integer(), nullable=False),
+        sa.Column("terms_sha256", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        _fk("hold_id", "uvse_finance_hold.id"),
+        _fk("request_audit_id", "uvse_audit_record.id"),
+        sa.Column("state", sa.String(16), nullable=False),
+        _fk("final_audit_id", "uvse_audit_record.id", nullable=True),
+        _fk("journal_id", "uvse_finance_journal_batch.id", nullable=True),
+        sa.Column("finalized_at", sa.DateTime(timezone=True), nullable=True),
+        sa.CheckConstraint("organization_kind IN ('group','cbo')", name="scope"),
+        sa.CheckConstraint("amount_minor > 0", name="amount"),
+        sa.CheckConstraint("required_approvals BETWEEN 1 AND 11", name="approval_count"),
+        sa.CheckConstraint("terms_sha256 ~ '^[a-f0-9]{64}$'", name="terms_digest"),
+        sa.CheckConstraint("expires_at > created_at", name="expiry"),
+        sa.CheckConstraint(
+            "(state = 'pending' AND final_audit_id IS NULL AND finalized_at IS NULL AND journal_id IS NULL) OR "
+            "(state = 'posted' AND final_audit_id IS NOT NULL AND finalized_at IS NOT NULL AND journal_id IS NOT NULL) OR "
+            "(state IN ('declined','cancelled','expired') AND final_audit_id IS NOT NULL AND finalized_at IS NOT NULL AND journal_id IS NULL)",
+            name="state",
+        ),
+        sa.UniqueConstraint("hold_id", name="uq_org_savings_wallet_funding_hold"),
+        sa.UniqueConstraint("request_audit_id", name="uq_org_savings_wallet_funding_request_audit"),
+        sa.UniqueConstraint("final_audit_id", name="uq_org_savings_wallet_funding_final_audit"),
+        sa.UniqueConstraint("journal_id", name="uq_org_savings_wallet_funding_journal"),
+    )
+    op.create_index(
+        "ix_org_savings_wallet_funding_scope", _REQUEST, ["organization_id", "state", "id"]
+    )
+    op.create_index("ix_org_savings_wallet_funding_due", _REQUEST, ["state", "expires_at"])
+    op.create_index(
+        "ix_org_savings_wallet_funding_usage",
+        _REQUEST,
+        ["source_wallet_id", "state", "finalized_at"],
+    )
+    op.create_table(
+        _DECISION,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        _fk("request_id", f"{_REQUEST}.id"),
+        _fk("reviewer_id", "uvse_identity.id"),
+        _fk("assignment_id", "uvse_admin_assignment.id"),
+        sa.Column("decision", sa.String(16), nullable=False),
+        sa.Column("reason", sa.String(240), nullable=True),
+        _fk("audit_id", "uvse_audit_record.id"),
+        sa.Column("decided_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("decision IN ('approved','declined')", name="decision"),
+        sa.CheckConstraint(
+            "decision = 'approved' OR (reason IS NOT NULL AND length(btrim(reason)) > 0)",
+            name="decline_reason",
+        ),
+        sa.UniqueConstraint(
+            "request_id", "reviewer_id", name="uq_org_savings_wallet_funding_reviewer"
+        ),
+        sa.UniqueConstraint("audit_id", name="uq_org_savings_wallet_funding_decision_audit"),
+    )
+    op.execute(
+        f"""
+        CREATE FUNCTION uvse_org_savings_wallet_funding_terms(funding {_REQUEST})
+        RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
+            SELECT encode(sha256(decode(array_to_string(
+                ARRAY(SELECT encode(convert_to(part, 'UTF8'), 'hex') FROM unnest(ARRAY[
+                    'uvse.org.savings.wallet-funding.v1', funding.id::text, funding.organization_id::text,
+                    funding.organization_kind, funding.source_wallet_id::text, funding.source_ledger_id::text,
+                    funding.savings_account_id::text, funding.savings_ledger_id::text, funding.requester_id::text,
+                    funding.membership_id::text, funding.appointment_id::text, funding.amount_minor::text,
+                    funding.approval_policy_id::text, coalesce(funding.debit_limit_policy_id::text, ''),
+                    funding.required_approvals::text, funding.hold_id::text
+                ]) part), '00'
+            ), 'hex')), 'hex')
+        $$;
+
+        CREATE FUNCTION uvse_org_savings_wallet_funding_accounts(funding {_REQUEST})
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_wallet wallet
+                JOIN uvse_finance_account source ON source.id = wallet.ledger_account_id
+                JOIN uvse_finance_savings_account target ON target.id = funding.savings_account_id
+                JOIN uvse_finance_account savings ON savings.id = target.ledger_account_id
+                JOIN uvse_organization owner ON owner.id = wallet.organization_id
+                JOIN uvse_organization cbo ON cbo.id = CASE owner.kind
+                    WHEN 'group' THEN owner.parent_id ELSE owner.id END
+                JOIN uvse_organization branch ON branch.id = cbo.parent_id
+                JOIN uvse_organization foundation ON foundation.id = branch.parent_id
+                WHERE wallet.id = funding.source_wallet_id AND wallet.organization_id = funding.organization_id
+                  AND wallet.organization_kind = funding.organization_kind AND wallet.identity_id IS NULL
+                  AND owner.kind = funding.organization_kind AND owner.state = 'active'
+                  AND cbo.kind = 'cbo' AND cbo.state = 'active'
+                  AND branch.kind = 'branch' AND branch.state = 'active'
+                  AND foundation.kind = 'foundation' AND foundation.state = 'active'
+                  AND wallet.state = 'active' AND wallet.currency = 'KES' AND wallet.purpose = 'general'
+                  AND source.id = funding.source_ledger_id
+                  AND source.code = concat_ws(chr(58), 'wallet', 'organization', funding.organization_id::text, 'general')
+                  AND source.account_type = 'liability' AND source.normal_side = 'credit'
+                  AND source.currency = 'KES' AND source.state = 'active'
+                  AND target.owner_type = 'organization' AND target.owner_identity_id IS NULL
+                  AND target.owner_organization_id = funding.organization_id
+                  AND target.owner_organization_kind = funding.organization_kind
+                  AND target.currency = 'KES' AND target.state = 'active'
+                  AND savings.id = funding.savings_ledger_id AND savings.id <> source.id
+                  AND savings.currency = 'KES' AND savings.state = 'active'
+                  AND savings.account_type = 'liability' AND savings.normal_side = 'credit'
+                  AND (
+                    (funding.organization_kind = 'group' AND target.purpose = 'group_savings'
+                     AND savings.code = 'finance:savings:group_savings:' || funding.organization_id::text)
+                    OR
+                    (funding.organization_kind = 'cbo' AND target.purpose = 'cbo_savings'
+                     AND savings.code = 'finance:mgr:savings:' || funding.organization_id::text)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_wallet impersonator WHERE impersonator.ledger_account_id = savings.id
+                  )
+            )
+        $$;
+
+        CREATE FUNCTION uvse_org_savings_wallet_funding_executive(funding {_REQUEST}, at_time timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_executive_appointment appointment
+                WHERE appointment.id = funding.appointment_id AND appointment.state = 'active'
+                  AND appointment.member_user_id = funding.requester_id
+                  AND appointment.membership_id = funding.membership_id
+                  AND appointment.organization_id = funding.organization_id
+                  AND appointment.organization_kind = funding.organization_kind
+                  AND appointment.appointed_at <= at_time
+                  AND appointment.office IN ('chairperson', 'secretary', 'treasurer')
+                  AND uvse_collective_goal_member(
+                      funding.membership_id, funding.requester_id,
+                      funding.organization_id, funding.organization_kind, at_time, false
+                  )
+            )
+        $$;
+
+        CREATE FUNCTION uvse_org_savings_wallet_funding_policy(funding {_REQUEST}, at_time timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_approval_policy policy WHERE policy.id = funding.approval_policy_id
+                  AND policy.id = (
+                    SELECT current.id FROM uvse_finance_approval_policy current
+                    WHERE current.policy_key = 'finance.organization.source_approval'
+                      AND current.state = 'published' AND current.effective_at <= at_time
+                    ORDER BY current.version DESC LIMIT 1
+                  )
+                  AND funding.expires_at = funding.created_at + make_interval(secs => policy.approval_ttl_seconds)
+                  AND funding.required_approvals = 1 + coalesce((
+                      SELECT max(tier.additional_approvals) FROM uvse_finance_approval_tier tier
+                      WHERE tier.policy_id = policy.id AND tier.minimum_amount_minor <= funding.amount_minor
+                  ), 0)
+                  AND funding.debit_limit_policy_id IS NOT DISTINCT FROM (
+                      SELECT debit.id FROM uvse_finance_debit_limit_policy debit
+                      WHERE debit.published_at IS NOT NULL ORDER BY debit.version DESC LIMIT 1
+                  )
+            )
+        $$;
+
+        CREATE FUNCTION uvse_org_savings_funding_live_reviewer(
+            decision {_DECISION}, funding {_REQUEST}, at_time timestamptz
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT NOT uvse_collective_goal_same_person(decision.reviewer_id, funding.requester_id)
+              AND EXISTS (
+                SELECT 1 FROM uvse_admin_assignment grant_row
+                JOIN uvse_identity reviewer ON reviewer.id = grant_row.user_id
+                JOIN uvse_organization owner ON owner.id = grant_row.organization_id
+                WHERE grant_row.id = decision.assignment_id AND reviewer.id = decision.reviewer_id
+                  AND reviewer.status = 'active' AND reviewer.activated_at <= at_time
+                  AND owner.id = funding.organization_id AND owner.kind = funding.organization_kind
+                  AND owner.state = 'active' AND grant_row.scope_kind = owner.kind
+                  AND grant_row.role = CASE owner.kind WHEN 'group' THEN 'group_leader' ELSE 'cbo_admin' END
+                  AND grant_row.state = 'active' AND grant_row.starts_at <= at_time
+                  AND (grant_row.expires_at IS NULL OR grant_row.expires_at > at_time)
+              )
+        $$;
+
+        CREATE FUNCTION uvse_org_savings_wallet_exact_journal(funding {_REQUEST})
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_journal_batch batch
+                JOIN uvse_finance_journal_entry source ON source.journal_batch_id = batch.id
+                JOIN uvse_finance_journal_entry savings ON savings.journal_batch_id = batch.id
+                WHERE batch.id = funding.journal_id AND batch.source_type = '{_SOURCE}'
+                  AND batch.source_id = funding.id AND batch.audit_record_id = funding.final_audit_id
+                  AND batch.posted_at = funding.finalized_at AND batch.state = 'posted'
+                  AND source.account_id = funding.source_ledger_id AND source.direction = 'debit'
+                  AND savings.account_id = funding.savings_ledger_id AND savings.direction = 'credit'
+                  AND source.amount_minor = funding.amount_minor AND savings.amount_minor = funding.amount_minor
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry line WHERE line.journal_batch_id = batch.id) = 2
+            )
+        $$;
+        """
+    )
+    op.execute(
+        f"""
+        CREATE FUNCTION uvse_guard_org_savings_wallet_funding() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            checked_at timestamptz := clock_timestamp();
+            audit uvse_audit_record%ROWTYPE;
+            hold uvse_finance_hold%ROWTYPE;
+        BEGIN
+            IF TG_OP NOT IN ('INSERT','UPDATE') THEN
+                RAISE EXCEPTION 'Organization savings funding history is retained' USING ERRCODE = '23514';
+            END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Organization savings funding requires current wallet visibility' USING ERRCODE = '23514';
+            END IF;
+            SELECT * INTO hold FROM uvse_finance_hold WHERE id = NEW.hold_id FOR SHARE;
+            checked_at := clock_timestamp();
+            IF hold.source_type IS DISTINCT FROM 'finance.savings.organization.funding'
+                OR hold.source_id IS DISTINCT FROM NEW.id OR hold.wallet_id IS DISTINCT FROM NEW.source_wallet_id
+                OR hold.amount_minor IS DISTINCT FROM NEW.amount_minor OR hold.expires_at IS DISTINCT FROM NEW.expires_at
+            THEN
+                RAISE EXCEPTION 'Organization savings funding requires its exact wallet hold' USING ERRCODE = '23514';
+            END IF;
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.state <> 'pending' OR hold.state <> 'active'
+                    OR NEW.created_at > checked_at OR NEW.expires_at <= checked_at
+                    OR NEW.terms_sha256 IS DISTINCT FROM uvse_org_savings_wallet_funding_terms(NEW)
+                    OR NOT uvse_org_savings_wallet_funding_policy(NEW, checked_at)
+                    OR NOT uvse_org_savings_wallet_funding_accounts(NEW)
+                    OR NOT uvse_org_savings_wallet_funding_executive(NEW, checked_at)
+                    OR NOT EXISTS (
+                        SELECT 1 FROM uvse_audit_record request_audit WHERE request_audit.id = NEW.request_audit_id
+                          AND request_audit.action = 'finance.savings.organization.wallet_funding_requested'
+                          AND request_audit.actor_type = 'user' AND request_audit.actor_id = NEW.requester_id
+                          AND request_audit.resource_type = '{_AUDIT}' AND request_audit.resource_id = NEW.id
+                          AND request_audit.scope_id = NEW.organization_id AND request_audit.outcome = 'success'
+                          AND request_audit.details->>'terms_sha256' = 'sha256:' || NEW.terms_sha256
+                          AND request_audit.details->>'state' = 'pending'
+                          AND request_audit.details->'amount_minor' = to_jsonb(NEW.amount_minor)
+                    )
+                THEN
+                    RAISE EXCEPTION 'Organization savings funding requires exact authority, policy and terms' USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF OLD.state <> 'pending' OR NEW.state = 'pending'
+                OR (to_jsonb(OLD) - ARRAY['state','finalized_at','journal_id','final_audit_id'])
+                  IS DISTINCT FROM (to_jsonb(NEW) - ARRAY['state','finalized_at','journal_id','final_audit_id'])
+                OR NEW.finalized_at NOT BETWEEN NEW.created_at AND checked_at
+            THEN
+                RAISE EXCEPTION 'Organization savings funding terms and final history are immutable' USING ERRCODE = '23514';
+            END IF;
+            SELECT * INTO audit FROM uvse_audit_record WHERE id = NEW.final_audit_id;
+            IF audit.resource_type IS DISTINCT FROM '{_AUDIT}' OR audit.resource_id IS DISTINCT FROM NEW.id
+                OR audit.scope_id IS DISTINCT FROM NEW.organization_id OR audit.outcome IS DISTINCT FROM 'success'
+                OR audit.details->>'terms_sha256' IS DISTINCT FROM 'sha256:' || NEW.terms_sha256
+                OR audit.details->>'state' IS DISTINCT FROM NEW.state
+            THEN
+                RAISE EXCEPTION 'Organization savings funding requires exact final audit evidence' USING ERRCODE = '23514';
+            END IF;
+            IF NEW.state <> 'posted' THEN
+                IF audit.action <> 'finance.savings.organization.wallet_funding_ended'
+                    OR (NEW.state = 'expired' AND (
+                        hold.state <> 'expired' OR checked_at < NEW.expires_at
+                    ))
+                    OR (NEW.state IN ('cancelled', 'declined') AND hold.state <> 'released')
+                    OR (NEW.state = 'cancelled' AND audit.actor_id IS DISTINCT FROM NEW.requester_id)
+                    OR (NEW.state = 'declined' AND NOT EXISTS (
+                        SELECT 1 FROM {_DECISION} veto WHERE veto.request_id = NEW.id
+                          AND veto.decision = 'declined' AND veto.reviewer_id = audit.actor_id
+                    ))
+                THEN
+                    RAISE EXCEPTION 'Organization savings funding termination requires release and exact authority'
+                        USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF hold.state <> 'consumed' OR checked_at >= NEW.expires_at
+                OR NOT uvse_org_savings_wallet_funding_policy(NEW, checked_at)
+                OR NOT uvse_org_savings_wallet_funding_accounts(NEW)
+                OR NOT uvse_org_savings_wallet_funding_executive(NEW, checked_at)
+                OR NOT uvse_org_savings_wallet_exact_journal(NEW)
+                OR NOT (
+                    SELECT coalesce(sum(CASE WHEN line.direction = 'credit' THEN line.amount_minor ELSE -line.amount_minor END), 0)
+                    FROM uvse_finance_journal_entry line WHERE line.account_id = NEW.savings_ledger_id
+                ) BETWEEN NEW.amount_minor AND 9223372036854775807
+                OR audit.action <> '{_SOURCE}' OR audit.actor_type <> 'user'
+                OR audit.details->'amount_minor' IS DISTINCT FROM to_jsonb(NEW.amount_minor)
+                OR (SELECT count(*) FROM {_DECISION} decision
+                    WHERE decision.request_id = NEW.id AND decision.decision = 'approved') <> NEW.required_approvals
+                OR NOT EXISTS (
+                    SELECT 1 FROM {_DECISION} decision WHERE decision.request_id = NEW.id
+                      AND decision.decision = 'approved' AND decision.reviewer_id = audit.actor_id
+                ) OR EXISTS (
+                    SELECT 1 FROM {_DECISION} prior_vote WHERE prior_vote.request_id = NEW.id
+                      AND (prior_vote.decision <> 'approved' OR NOT uvse_org_savings_funding_live_reviewer(prior_vote, NEW, checked_at))
+                ) OR EXISTS (
+                    SELECT 1 FROM {_DECISION} a JOIN {_DECISION} b ON a.request_id = b.request_id AND a.id < b.id
+                    WHERE a.request_id = NEW.id AND uvse_collective_goal_same_person(a.reviewer_id, b.reviewer_id)
+                )
+            THEN
+                RAISE EXCEPTION 'Organization savings funding requires independent approvals and exact savings journal'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_org_savings_wallet_funding_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            funding {_REQUEST}%ROWTYPE;
+            checked_at timestamptz;
+        BEGIN
+            IF TG_OP <> 'INSERT' THEN
+                RAISE EXCEPTION 'Organization savings funding decisions are immutable' USING ERRCODE = '23514';
+            END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Organization savings funding requires current approval visibility' USING ERRCODE = '23514';
+            END IF;
+            SELECT * INTO funding FROM {_REQUEST} WHERE id = NEW.request_id FOR UPDATE;
+            checked_at := clock_timestamp();
+            IF funding.state IS DISTINCT FROM 'pending' OR checked_at >= funding.expires_at
+                OR NEW.decided_at NOT BETWEEN funding.created_at AND checked_at
+                OR NOT uvse_org_savings_funding_live_reviewer(NEW, funding, checked_at)
+                OR EXISTS (
+                    SELECT 1 FROM {_DECISION} prior WHERE prior.request_id = funding.id
+                      AND uvse_collective_goal_same_person(prior.reviewer_id, NEW.reviewer_id)
+                )
+                OR NOT EXISTS (
+                    SELECT 1 FROM uvse_audit_record audit WHERE audit.id = NEW.audit_id
+                      AND audit.action = 'finance.savings.organization.wallet_funding_reviewed'
+                      AND audit.actor_type = 'user' AND audit.actor_id = NEW.reviewer_id
+                      AND audit.resource_type = '{_AUDIT}' AND audit.resource_id = funding.id
+                      AND audit.scope_id = funding.organization_id AND audit.outcome = 'success'
+                      AND audit.details->>'terms_sha256' = 'sha256:' || funding.terms_sha256
+                      AND audit.details->>'assignment_id' = NEW.assignment_id::text
+                      AND audit.details->>'state' = NEW.decision
+                )
+            THEN
+                RAISE EXCEPTION 'Organization savings funding requires exact independent financial review'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_org_savings_wallet_funding_journal() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            batch uvse_finance_journal_batch%ROWTYPE;
+        BEGIN
+            IF TG_TABLE_NAME = 'uvse_finance_journal_batch' THEN
+                batch := NEW;
+            ELSE
+                SELECT * INTO STRICT batch FROM uvse_finance_journal_batch WHERE id = NEW.journal_batch_id;
+            END IF;
+            IF batch.source_type = '{_SOURCE}' AND NOT EXISTS (
+                SELECT 1 FROM {_REQUEST} funding WHERE funding.journal_id = batch.id
+                  AND funding.state = 'posted' AND uvse_org_savings_wallet_exact_journal(funding)
+            ) THEN
+                RAISE EXCEPTION 'Organization savings funding journal requires its exact two entries and receipt'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NULL;
+        END;
+        $$;
+        """
+    )
+    for table, guard in (
+        (_REQUEST, "uvse_guard_org_savings_wallet_funding"),
+        (_DECISION, "uvse_guard_org_savings_wallet_funding_decision"),
+    ):
+        op.execute(
+            f"CREATE TRIGGER {table}_guard BEFORE INSERT OR UPDATE OR DELETE ON {table} "
+            f"FOR EACH ROW EXECUTE FUNCTION {guard}()"
+        )
+        op.execute(
+            f"CREATE TRIGGER {table}_retain BEFORE TRUNCATE ON {table} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION {guard}()"
+        )
+    op.execute(
+        "CREATE CONSTRAINT TRIGGER org_savings_wallet_funding_batch_proof AFTER INSERT "
+        "ON uvse_finance_journal_batch DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        f"WHEN (NEW.source_type = '{_SOURCE}') EXECUTE FUNCTION uvse_guard_org_savings_wallet_funding_journal()"
+    )
+    op.execute(
+        "CREATE CONSTRAINT TRIGGER org_savings_wallet_funding_entry_proof AFTER INSERT "
+        "ON uvse_finance_journal_entry DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_guard_org_savings_wallet_funding_journal()"
+    )
+
+
+def downgrade() -> None:
+    op.execute(f"LOCK TABLE {_REQUEST} IN ACCESS EXCLUSIVE MODE")
+    if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_REQUEST})")):
+        raise RuntimeError("Organization savings funding history must be retained")
+    op.execute("DROP TRIGGER org_savings_wallet_funding_entry_proof ON uvse_finance_journal_entry")
+    op.execute("DROP TRIGGER org_savings_wallet_funding_batch_proof ON uvse_finance_journal_batch")
+    op.execute("DROP FUNCTION uvse_guard_org_savings_wallet_funding_journal()")
+    for table, guard in (
+        (_DECISION, "uvse_guard_org_savings_wallet_funding_decision"),
+        (_REQUEST, "uvse_guard_org_savings_wallet_funding"),
+    ):
+        op.execute(f"DROP TRIGGER {table}_guard ON {table}")
+        op.execute(f"DROP TRIGGER {table}_retain ON {table}")
+        op.execute(f"DROP FUNCTION {guard}()")
+    op.execute(f"DROP FUNCTION uvse_org_savings_wallet_exact_journal({_REQUEST})")
+    op.execute(
+        f"DROP FUNCTION uvse_org_savings_funding_live_reviewer({_DECISION}, {_REQUEST}, timestamptz)"
+    )
+    op.execute(f"DROP FUNCTION uvse_org_savings_wallet_funding_policy({_REQUEST}, timestamptz)")
+    op.execute(f"DROP FUNCTION uvse_org_savings_wallet_funding_executive({_REQUEST}, timestamptz)")
+    op.execute(f"DROP FUNCTION uvse_org_savings_wallet_funding_accounts({_REQUEST})")
+    op.execute(f"DROP FUNCTION uvse_org_savings_wallet_funding_terms({_REQUEST})")
+    op.drop_table(_DECISION)
+    op.drop_table(_REQUEST)

@@ -526,7 +526,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2678,
+          "line": 2636,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -583,7 +583,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5594,
+          "line": 5553,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -621,7 +621,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5793,
+          "line": 5752,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -639,7 +639,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "reconcile",
-          "line": 4698,
+          "line": 4657,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_cycle'",
@@ -657,7 +657,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 4825,
+          "line": 4784,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_extension_request'",
@@ -715,7 +715,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_post_goal_withdrawal",
-          "line": 946,
+          "line": 942,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -771,7 +771,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 1145,
+          "line": 1141,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -963,7 +963,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2421,
+          "line": 2412,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -983,7 +983,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2737,
+          "line": 2728,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1001,7 +1001,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2530,
+          "line": 2521,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1019,7 +1019,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1430,
+          "line": 1421,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1037,7 +1037,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1315,
+          "line": 1306,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1073,7 +1073,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 578,
+          "line": 574,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -1134,7 +1134,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 2256,
+          "line": 2224,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1152,7 +1152,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3243,
+          "line": 3202,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1190,7 +1190,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3037,
+          "line": 3001,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1208,7 +1208,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2707,
+          "line": 2665,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -3278,6 +3278,86 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.savings.organization.wallet_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "_post_funding",
+          "line": 612,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
+      ],
+      "recipient_channel_policy": "The same transaction records the balanced same-organization journal, audit, internal outbox and consumed hold."
+    },
+    {
+      "action": "finance.savings.organization.wallet_funding_ended",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/organization_wallet_funding.py",
+          "function": "terminate_wallet_funding",
+          "line": 35,
+          "actor_type": "'system' if actor_id is None else 'user'",
+          "actor_id": "actor_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "request.id",
+          "scope_id": "request.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_org_wallet_savings_policy_drift_and_expiry_release_reservations"
+      ],
+      "recipient_channel_policy": "Terminal approval rejection, cancellation or expiry retains its audit and releases the exact hold. No provider or email is called."
+    },
+    {
+      "action": "finance.savings.organization.wallet_funding_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 445,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row_id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
+      ],
+      "recipient_channel_policy": "The selected executive receives a private request receipt. The audit and internal outbox link its exact policy, terms and wallet hold."
+    },
+    {
+      "action": "finance.savings.organization.wallet_funding_reviewed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 715,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
+      ],
+      "recipient_channel_policy": "Only currently authorized source reviewers can respond. Review evidence and internal outbox commit together."
     }
   ],
   "dynamic_call_sites": [

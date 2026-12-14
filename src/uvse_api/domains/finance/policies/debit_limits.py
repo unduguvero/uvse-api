@@ -28,6 +28,9 @@ from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOU
 from uvse_api.domains.finance.savings.organization_funding_models import (
     ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
 )
+from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
+    OrganizationSavingsWalletFunding,
+)
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -104,6 +107,7 @@ def _remaining_wallet_debit_limits(
     source: FinanceWallet,
     environment: str,
     admitted_at: datetime | None,
+    exclude_savings_funding_id: UUID | None = None,
 ) -> tuple[UUID, tuple[int, int, int]] | None:
     require_transaction(session)
     if environment == "production":
@@ -170,6 +174,16 @@ def _remaining_wallet_debit_limits(
     penalty_usage = select(
         penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
+    savings = OrganizationSavingsWalletFunding
+    savings_reserved = savings.state == "pending"
+    savings_usage = select(
+        savings.amount_minor, savings.finalized_at, savings_reserved.label("reserved")
+    ).where(
+        savings.source_wallet_id == source.id,
+        or_(savings_reserved, (savings.state == "posted") & (savings.finalized_at >= month)),
+    )
+    if exclude_savings_funding_id is not None:
+        savings_usage = savings_usage.where(savings.id != exclude_savings_funding_id)
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
     governed_contribution_payment = (
@@ -217,7 +231,7 @@ def _remaining_wallet_debit_limits(
         )
     )
     usage = request_usage.union_all(
-        subscription_usage, penalty_usage, sponsor_budget_usage, direct_journal_usage
+        subscription_usage, penalty_usage, sponsor_budget_usage, savings_usage, direct_journal_usage
     ).subquery()
     daily_used, monthly_used = session.execute(
         select(
@@ -244,10 +258,15 @@ def authorize_wallet_debit(
     total_debit_minor: int,
     environment: str,
     admitted_at: datetime | None = None,
+    exclude_savings_funding_id: UUID | None = None,
 ) -> UUID | None:
     """Requires source serialization through commit. Counts holds and posted debits once."""
     current = _remaining_wallet_debit_limits(
-        session, source=source, environment=environment, admitted_at=admitted_at
+        session,
+        source=source,
+        environment=environment,
+        admitted_at=admitted_at,
+        exclude_savings_funding_id=exclude_savings_funding_id,
     )
     if current is None:
         return None

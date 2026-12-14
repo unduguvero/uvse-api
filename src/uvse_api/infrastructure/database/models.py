@@ -184,6 +184,10 @@ from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.savings.organization_funding_models import (
     OrganizationSavingsMemberContribution,
 )
+from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
+    OrganizationSavingsWalletFunding,
+    OrganizationSavingsWalletFundingDecision,
+)
 from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
 from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
@@ -334,6 +338,8 @@ __all__ = [
     "FinanceFixedDepositRollover",
     "FinanceSavingsAccount",
     "OrganizationSavingsMemberContribution",
+    "OrganizationSavingsWalletFunding",
+    "OrganizationSavingsWalletFundingDecision",
     "FinanceShareCapitalPurchase",
     "FinanceLoanProductPolicy",
     "FinanceLoanApplication",
