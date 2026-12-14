@@ -8,8 +8,8 @@ from hmac import compare_digest
 from typing import Final
 from uuid import UUID
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -40,6 +40,7 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationKind,
 )
 from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.jobs.service import JobLease, enqueue_job
 
 CONSENT_VERSION: Final = 1
@@ -373,12 +374,47 @@ _RESOLVED_ERRORS = {
 }
 
 
+def has_earlier_wallet_collection(
+    obligation_id: UUID | InstrumentedAttribute[UUID], *, now: datetime
+) -> ColumnElement[bool]:
+    """An earlier due mandate on the same wallet keeps priority while its job retries."""
+    candidate = aliased(MerryGoRoundWalletMandate)
+    earlier = aliased(MerryGoRoundWalletMandate)
+    retry = aliased(DurableJob)
+    return (
+        select(earlier.id)
+        .select_from(candidate)
+        .join(earlier, earlier.wallet_id == candidate.wallet_id)
+        .join(retry, retry.subject_id == earlier.id)
+        .where(
+            candidate.id == obligation_id,
+            candidate.state == "authorized",
+            earlier.state == "authorized",
+            earlier.due_at > now,
+            earlier.starts_at <= now,
+            earlier.due_at <= now + timedelta(hours=6),
+            or_(
+                earlier.due_at < candidate.due_at,
+                and_(earlier.due_at == candidate.due_at, earlier.id < candidate.id),
+            ),
+            retry.job_type == COLLECTION_JOB,
+            retry.subject_type == MANDATE_RESOURCE,
+            retry.scope_id == earlier.group_id,
+            retry.generation == CONSENT_VERSION,
+            retry.status.in_(("pending", "leased")),
+        )
+        .correlate(DurableJob)
+        .exists()
+    )
+
+
 def _collection_clock(
     session: Session,
     mandate: MerryGoRoundWalletMandate,
     authority: OrganizationAuthority,
     *,
     escrow_branch_id: UUID | None = None,
+    require_admission: Callable[[UUID, UUID, MembershipSnapshot], None] | None = None,
 ) -> datetime:
     hierarchy = authority.scope(mandate.group_id, lock=True)
     if (
@@ -397,6 +433,12 @@ def _collection_clock(
     member = authority.membership(mandate.membership_id, mandate.identity_id, now=now)
     if member is None or member.scope != hierarchy or not _matches_owner(mandate, member):
         raise CollectionSkipped("scope_changed")
+    if require_admission is not None:
+        require_admission(mandate.id, mandate.cycle_id, member)
+        now = database_clock(session)
+        active = authority.membership(mandate.membership_id, mandate.identity_id, now=now)
+        if active != member:
+            raise CollectionSkipped("scope_changed")
     if now >= mandate.due_at:
         raise CollectionSkipped("window_closed")
     if now < window_opens(mandate.starts_at, mandate.due_at):
@@ -410,6 +452,7 @@ def _collectible_amount(
     payment: WalletCollectionPayment,
     environment: str,
     authority: OrganizationAuthority,
+    require_admission: Callable[[UUID, UUID, MembershipSnapshot], None],
 ) -> tuple[UUID | None, int]:
     if (
         payment.program.id != mandate.program_id
@@ -458,7 +501,11 @@ def _collectible_amount(
             raise CollectionSkipped("debit_limit_unavailable") from error
         raise
     _collection_clock(
-        session, mandate, authority, escrow_branch_id=payment.escrow.branch_organization_id
+        session,
+        mandate,
+        authority,
+        escrow_branch_id=payment.escrow.branch_organization_id,
+        require_admission=require_admission,
     )
     if payment.remaining_minor <= 0:
         raise CollectionSkipped("already_funded")
@@ -518,6 +565,7 @@ def execute_collection(
     environment: str,
     authority: OrganizationAuthority,
     lock_owner: Callable[[MerryGoRoundWalletMandate], bool],
+    require_admission: Callable[[UUID, UUID, MembershipSnapshot], None],
     receipt: Callable[[MerryGoRoundWalletMandate, ContributionPaymentAllocation], None],
 ) -> tuple[str, UUID]:
     require_transaction(session)
@@ -544,7 +592,9 @@ def execute_collection(
 
     def resolve_amount(payment: WalletCollectionPayment) -> int:
         nonlocal policy_id
-        policy_id, amount = _collectible_amount(session, mandate, payment, environment, authority)
+        policy_id, amount = _collectible_amount(
+            session, mandate, payment, environment, authority, require_admission
+        )
         return amount
 
     try:
@@ -555,6 +605,11 @@ def execute_collection(
             if not owner_active or membership is None or not _matches_owner(mandate, membership):
                 raise CollectionSkipped("scope_changed")
             lock_wallet_debit_admission(session, mandate.wallet_id)
+            clock = database_clock(session)
+            if clock < mandate.due_at and session.scalar(
+                select(has_earlier_wallet_collection(mandate.id, now=clock))
+            ):
+                raise RuntimeError("mgr_wallet_collection_earlier_mandate_pending")
             allocation = post_contribution_payment(
                 session,
                 payer_identity_id=mandate.identity_id,
@@ -577,7 +632,7 @@ def execute_collection(
             )
             receipt(mandate, allocation)
             session.flush()
-            _collection_clock(session, mandate, authority)
+            _collection_clock(session, mandate, authority, require_admission=require_admission)
     except (ValueError, PermissionError) as error:
         reason = (
             str(error) if isinstance(error, CollectionSkipped) else _RESOLVED_ERRORS.get(str(error))

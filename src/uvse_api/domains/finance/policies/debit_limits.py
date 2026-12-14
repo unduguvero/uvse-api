@@ -7,10 +7,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import case, false, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.finance.contribution_programs.models import ContributionPaymentAllocation
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionPaymentCommand,
+    ContributionProgram,
+)
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
-from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
@@ -136,15 +139,15 @@ def _remaining_wallet_debit_limits(
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
-    collected_from_mandate = (
-        select(MerryGoRoundWalletMandate.id)
-        .join(
-            ContributionPaymentAllocation,
-            ContributionPaymentAllocation.id == MerryGoRoundWalletMandate.allocation_id,
-        )
+    merry_go_round_payment = (
+        select(ContributionPaymentCommand.id)
+        .join(ContributionCycle, ContributionCycle.id == ContributionPaymentCommand.cycle_id)
+        .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
         .where(
-            MerryGoRoundWalletMandate.state == "collected",
-            ContributionPaymentAllocation.journal_batch_id == batch.id,
+            ContributionPaymentCommand.id == batch.source_id,
+            ContributionPaymentCommand.state == "posted",
+            ContributionPaymentCommand.journal_batch_id == batch.id,
+            ContributionProgram.program_type == "merry_go_round",
         )
         .correlate(batch)
         .exists()
@@ -163,7 +166,7 @@ def _remaining_wallet_debit_limits(
                         SHARE_CAPITAL_PURCHASE_SOURCE,
                     )
                 ),
-                (batch.source_type == "finance.contribution.payment") & collected_from_mandate,
+                (batch.source_type == "finance.contribution.payment") & merry_go_round_payment,
             ),
             batch.posted_at >= month,
         )

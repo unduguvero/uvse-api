@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hmac import digest
+from secrets import token_urlsafe
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -28,9 +29,11 @@ from uvse_api.api.journeys.finance_merry_go_round_collection_worker import (
 from uvse_api.core.config import Settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.contribution_programs import service as contribution_posting
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionEscrowAccount,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
@@ -41,6 +44,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     ensure_branch_escrow,
     post_contribution_payment,
 )
+from uvse_api.domains.finance.ledger.service import JournalLine
 from uvse_api.domains.finance.merry_go_round.collection import (
     AUTHORIZED,
     COLLECTION_JOB,
@@ -53,6 +57,7 @@ from uvse_api.domains.finance.merry_go_round.collection import (
 )
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
+from uvse_api.domains.finance.policies.debit_limits import lock_debit_limit_policy_publication
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
@@ -72,7 +77,7 @@ _Member = tuple[dict[str, str], UUID, UUID]
 def _members(setup: Setup, engine: Engine) -> list[_Member]:
     return [
         _seed_contribution_client_member(
-            setup, engine, email=f"wallet-collection-{index}@example.test", group_id=setup.group_id
+            setup, engine, email=f"wallet-collection-{index}@example.com", group_id=setup.group_id
         )
         for index in range(2)
     ]
@@ -155,16 +160,26 @@ def _turn(
             )
         session.flush()
         program.state = "active"
-        session.add(
-            MerryGoRoundRound(
-                program_id=program.id,
-                cycle_id=cycle.id,
-                round_number=1,
-                recipient_id=roster[0].id,
-                state="collecting",
-            )
+        first_turn = MerryGoRoundRound(
+            program_id=program.id,
+            cycle_id=cycle.id,
+            round_number=1,
+            recipient_id=roster[0].id,
+            state="collecting",
         )
+        session.add(first_turn)
         session.flush()
+        append_audit(
+            session,
+            actor_type="user",
+            actor_id=members[0][1],
+            action="finance.contribution.merry_go_round_approved",
+            resource_type="finance_merry_go_round_round",
+            resource_id=first_turn.id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
         return cycle.id
 
 
@@ -470,19 +485,18 @@ def test_future_window_and_revised_deadline_do_not_use_older_consent(
         assert _balance(session, wallet_id).posted_minor == 25_000
 
 
-def _wait_for_backend_lock(engine: Engine, blocker_pid: int) -> None:
+def _wait_for_backend_lock(engine: Engine, blocker_pid: int) -> int:
     limit = monotonic() + 5
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
         while monotonic() < limit:
             blocked = observer.scalar(
                 text(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
-                    "WHERE :pid = ANY(pg_blocking_pids(pid)))"
+                    "SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)) LIMIT 1"
                 ),
                 {"pid": blocker_pid},
             )
-            if blocked:
-                return
+            if isinstance(blocked, int):
+                return blocked
             sleep(0.02)
     pytest.fail("collection never waited behind the transaction barrier")
 
@@ -687,6 +701,199 @@ def test_database_disallows_changed_consent_or_auto_payment_without_fenced_resol
         )
         assert revoked.state == "revoked"
     assert _dispatch(pg_engine) == 1
+
+
+@pytest.mark.postgres
+def test_manual_admission_and_worker_share_wallet_limit_without_lock_inversion(
+    setup: Setup,
+    pg_engine: Engine,
+) -> None:
+    owner, other = _members(setup, pg_engine)
+    cycle_id = _turn(setup, pg_engine, [owner, other])
+    with Session(pg_engine) as session, session.begin():
+        wallet = _fund_synthetic_personal_wallet(session, identity_id=owner[1], amount_minor=20_000)
+        _publish_cap(session, 6000)
+    mandate_id = _consent(pg_engine, owner, cycle_id)
+    with Session(pg_engine) as session:
+        participation_id = _row(session, mandate_id).participation_id
+    path = f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments"
+    body = {"amount_minor": "4000", "participation_id": str(participation_id)}
+    headers = {**owner[0], "Idempotency-Key": token_urlsafe(24)}
+    with ThreadPoolExecutor(max_workers=2) as executor, Session(pg_engine) as publication:
+        with publication.begin():
+            blocker_pid = publication.execute(select(func.pg_backend_pid())).scalar_one()
+            lock_debit_limit_policy_publication(publication)
+            manual = executor.submit(setup.client.post, path, headers=headers, json=body)
+            manual_pid = _wait_for_backend_lock(pg_engine, blocker_pid)
+            worker = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, manual_pid)
+        manual_result = manual.result(timeout=10)
+        assert manual_result.status_code == 201, manual_result.text
+        assert worker.result(timeout=10) == 1
+    assert setup.client.post(path, headers=headers, json=body).status_code == 201
+    denied = setup.client.post(
+        path,
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={**body, "amount_minor": "1"},
+    )
+    assert (
+        denied.status_code == 409
+        and denied.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+    )
+    with Session(pg_engine) as session:
+        assert _payment(session, _row(session, mandate_id)).amount_minor == 2000
+        assert _balance(session, wallet).posted_minor == 14_000
+        assert session.scalar(select(func.count()).select_from(ContributionPaymentCommand)) == 2
+
+
+@pytest.mark.postgres
+def test_backed_off_earlier_mandate_keeps_same_wallet_priority(
+    setup: Setup,
+    pg_engine: Engine,
+) -> None:
+    owner, other = _members(setup, pg_engine)
+    early = _turn(setup, pg_engine, [owner, other])
+    late = _turn(setup, pg_engine, [owner, other], until_due=timedelta(hours=2))
+    with Session(pg_engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=owner[1], amount_minor=9000)
+        _fund_synthetic_personal_wallet(session, identity_id=other[1], amount_minor=9000)
+    early_id = _consent(pg_engine, owner, early, 6000)
+    late_id = _consent(pg_engine, owner, late, 6000)
+    other_id = _consent(pg_engine, other, late, 6000)
+    with Session(pg_engine) as session, session.begin():
+        retrying = session.scalars(
+            select(DurableJob).where(DurableJob.subject_id == early_id)
+        ).one()
+        retrying.next_attempt_at = database_clock(session) + timedelta(minutes=10)
+    assert _dispatch(pg_engine) == 1
+    with Session(pg_engine) as session, session.begin():
+        assert _row(session, early_id).state == _row(session, late_id).state == "authorized"
+        assert _payment(session, _row(session, other_id)).amount_minor == 6000
+        retrying = session.scalars(
+            select(DurableJob).where(DurableJob.subject_id == early_id)
+        ).one()
+        retrying.next_attempt_at = database_clock(session)
+    assert _dispatch(pg_engine) == 2
+    with Session(pg_engine) as session:
+        assert _payment(session, _row(session, early_id)).amount_minor == 6000
+        assert _payment(session, _row(session, late_id)).amount_minor == 3000
+
+
+@pytest.mark.postgres
+def test_restricted_member_cannot_authorize_or_collect_post_effective_installment(
+    setup: Setup,
+    pg_engine: Engine,
+) -> None:
+    app = setup.client.app
+    assert isinstance(app, FastAPI)
+    if not any(getattr(route, "name", None) == "accept_wallet_mandate" for route in app.routes):
+        app.include_router(router, prefix="/api/v1")
+    owner, other = _members(setup, pg_engine)
+    cycle_id = _turn(setup, pg_engine, [owner, other])
+    with Session(pg_engine) as session, session.begin():
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner[1], amount_minor=14_000
+        )
+    mandate_id = _consent(pg_engine, owner, cycle_id)
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            assert blocker.get(FinanceWalletBalance, wallet_id, with_for_update=True) is not None
+            worker = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, pid)
+            with Session(pg_engine) as editor, editor.begin():
+                cycle = editor.get(ContributionCycle, cycle_id)
+                assert cycle is not None
+                effective = cycle.created_at - timedelta(seconds=1)
+                _publish_kyc_requirement(
+                    editor,
+                    setup,
+                    published_at=effective - timedelta(days=1),
+                    notice_effective_at=effective,
+                )
+        assert worker.result(timeout=10) == 1
+    path = f"/api/v1/client/grow/merry-go-round/cycles/{cycle_id}/wallet-collection/quote"
+    quote = setup.client.post(path, headers=owner[0], json={"maximum_minor": "1000"})
+    assert quote.status_code == 403 and quote.json()["error"]["code"] == "finance_member_restricted"
+    with Session(pg_engine) as session:
+        assert _row(session, mandate_id).reason_code == "member_restricted"
+        assert _balance(session, wallet_id).posted_minor == 14_000
+
+
+@pytest.mark.postgres
+def test_database_rejects_collection_funded_into_another_branch_escrow(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, other = _members(setup, pg_engine)
+    cycle_id = _turn(setup, pg_engine, [owner, other])
+    with Session(pg_engine) as session, session.begin():
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner[1], amount_minor=15_000
+        )
+        branch = Organization(
+            kind="branch",
+            name="Other synthetic escrow branch",
+            parent_id=setup.foundation_id,
+            parent_kind="foundation",
+        )
+        session.add(branch)
+        session.flush()
+        escrow = ensure_branch_escrow(
+            session, authority=SqlOrganizationAuthority(session), branch_organization_id=branch.id
+        )
+        another_escrow = escrow.id
+        wrong_account = escrow.ledger_account_id
+        cycle = session.get(ContributionCycle, cycle_id)
+        assert cycle is not None and cycle.escrow_account_id is not None
+        assert session.get(ContributionEscrowAccount, cycle.escrow_account_id) is not None
+    mandate_id = _consent(pg_engine, owner, cycle_id, 1000)
+    original_journal = contribution_posting.post_journal
+
+    def write_wrong_escrow(
+        session: Session,
+        *,
+        source_type: str,
+        source_id: UUID,
+        audit_record_id: UUID,
+        lines: tuple[JournalLine, ...],
+        posted_at: datetime | None = None,
+    ) -> UUID:
+        assert source_type == "finance.contribution.payment"
+        return original_journal(
+            session,
+            source_type=source_type,
+            source_id=source_id,
+            audit_record_id=audit_record_id,
+            lines=(lines[0], JournalLine(wrong_account, "credit", lines[1].amount_minor)),
+            posted_at=posted_at,
+        )
+
+    monkeypatch.setattr(contribution_posting, "post_journal", write_wrong_escrow)
+    with Session(pg_engine) as session, session.begin():
+        session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_redirect_mgr_escrow() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.escrow_account_id := '{another_escrow}'::uuid;
+                RETURN NEW;
+            END;
+            $$
+        """)
+        )
+        session.execute(
+            text("""
+            CREATE TRIGGER uvse_test_redirect_mgr_escrow BEFORE INSERT
+            ON uvse_finance_contribution_payment_allocation FOR EACH ROW
+            EXECUTE FUNCTION uvse_test_redirect_mgr_escrow()
+        """)
+        )
+    with pytest.raises(IntegrityError, match="lacks its exact posted payment"):
+        _dispatch(pg_engine)
+    with Session(pg_engine) as session:
+        assert _row(session, mandate_id).state == "authorized"
+        assert _balance(session, wallet_id).posted_minor == 15_000
 
 
 @pytest.mark.postgres

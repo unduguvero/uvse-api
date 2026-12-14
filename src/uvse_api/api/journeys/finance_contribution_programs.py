@@ -14,6 +14,9 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_mgr_installment_admission import (
+    require_mgr_installment_admission,
+)
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
@@ -36,6 +39,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.contribution_programs.service import (
     PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT,
+    WalletCollectionPayment,
     approve_contribution_payout,
     approve_contribution_refund,
     ensure_branch_escrow,
@@ -49,6 +53,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     require_open_personal_goal_withdrawal,
     require_ordinary_incomplete_goal_closeout,
 )
+from uvse_api.domains.finance.merry_go_round.collection import CollectionSkipped
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.rotation_terms import (
     advance_rotation_cadence,
@@ -60,6 +65,10 @@ from uvse_api.domains.finance.merry_go_round.service import (
     merry_go_round_cycle_roster,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -3515,7 +3524,15 @@ def pay_contribution(
         workflow = CompletionWorkflow(session, request)
 
         def run() -> CycleCommandView:
-            actor, _membership = _business_member(workflow, action="finance.contribution.read")
+            initial_actor = workflow.actor(Audience.CLIENT, business=True)
+            identity = session.get(
+                Identity, initial_actor.user_id, with_for_update=True, populate_existing=True
+            )
+            if identity is None or identity.status != "active":
+                raise JourneyError("authentication_required", 401)
+            actor, membership = _business_member(workflow, action="finance.contribution.read")
+            if actor != initial_actor:
+                raise JourneyError("authentication_required", 401)
             digest = sha256(idempotency_key.encode("utf-8")).digest()
             key = UUID(bytes=digest[:16])
             cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
@@ -3541,6 +3558,56 @@ def pay_contribution(
             )
             if wallet is None:
                 raise JourneyError("personal_wallet_unavailable", 409)
+
+            def current_mgr_member() -> MembershipSnapshot:
+                current_actor, current = _business_member(
+                    workflow, action="finance.contribution.read"
+                )
+                if (
+                    current_actor != actor
+                    or current.id != membership.id
+                    or current.group_id != program.scope_organization_id
+                    or workflow.organizations.membership(
+                        current.id, actor.user_id, now=_now(workflow), lock=True
+                    )
+                    != current
+                    or session.scalar(
+                        merry_go_round_cycle_roster(cycle_id).where(
+                            MerryGoRoundRecipient.membership_id == current.id,
+                            MerryGoRoundRecipient.identity_id == actor.user_id,
+                        )
+                    )
+                    is None
+                ):
+                    raise JourneyError("contribution_participation_unavailable", 404)
+                return current
+
+            admitted_installment_id: UUID | None = None
+
+            def admit_merry_go_round(payment: WalletCollectionPayment, amount: int) -> None:
+                nonlocal admitted_installment_id
+                authorize_wallet_debit(
+                    session,
+                    source=payment.wallet,
+                    environment=workflow.settings.environment,
+                    total_debit_minor=amount,
+                )
+                current = current_mgr_member()
+                try:
+                    require_mgr_installment_admission(
+                        session,
+                        enrollment_id=payment.snapshot.id,
+                        cycle_id=cycle_id,
+                        membership=current,
+                    )
+                except CollectionSkipped as error:
+                    raise JourneyError(f"finance_{error}", 403) from error
+                admitted_installment_id = payment.snapshot.id
+
+            merry_go_round = program.program_type == "merry_go_round"
+            if merry_go_round:
+                lock_wallet_debit_admission(session, wallet.id)
+                current_mgr_member()
             try:
                 allocation = post_contribution_payment(
                     session,
@@ -3552,9 +3619,14 @@ def pay_contribution(
                     idempotency_key=key,
                     request_id=workflow.request_id,
                     authority=workflow.organizations,
+                    admit_manual_merry_go_round=admit_merry_go_round if merry_go_round else None,
                 )
             except ValueError as error:
                 code = str(error)
+                if code.startswith("finance_debit_"):
+                    raise JourneyError(
+                        code, 503 if code.endswith("unavailable") else 409
+                    ) from error
                 if code in {
                     "merry_go_round_allocation_rounding_policy_unavailable",
                     "merry_go_round_allocation_member_unavailable",
@@ -3577,6 +3649,20 @@ def pay_contribution(
                 scope_id=program.scope_organization_id,
                 audit_id=payment_command.audit_record_id,
             )
+            if merry_go_round:
+                current = current_mgr_member()
+                if admitted_installment_id is not None:
+                    try:
+                        require_mgr_installment_admission(
+                            session,
+                            enrollment_id=admitted_installment_id,
+                            cycle_id=cycle_id,
+                            membership=current,
+                        )
+                    except CollectionSkipped as error:
+                        raise JourneyError(f"finance_{error}", 403) from error
+                    if _now(workflow) >= cycle.due_at:
+                        raise JourneyError("contribution_cycle_deadline_elapsed", 409)
             return CycleCommandView(
                 cycle_id=cycle.id,
                 state=cycle.state,

@@ -27,6 +27,13 @@ class MerryGoRoundWalletMandate(Base):
             ondelete="RESTRICT",
         ),
         Index("ix_uvse_mgr_wallet_mandate_owner", "cycle_id", "identity_id"),
+        Index(
+            "ix_uvse_mgr_wallet_mandate_priority",
+            "wallet_id",
+            "due_at",
+            "id",
+            postgresql_where="state = 'authorized'",
+        ),
         CheckConstraint("maximum_minor > 0 AND maximum_minor <= assigned_minor", name="amount"),
         CheckConstraint(
             "consent_version = 1 AND program_version > 0 AND security_version > 0 AND consent_digest ~ '^[a-f0-9]{64}$'",
@@ -40,7 +47,7 @@ class MerryGoRoundWalletMandate(Base):
             "AND resolved_at IS NOT NULL AND resolution_audit_id IS NOT NULL "
             "AND ((state = 'skipped' AND reason_code IS NOT NULL AND reason_code IN "
             "('window_closed','scope_changed','terms_changed','already_funded',"
-            "'wallet_unavailable','no_available_funds','debit_limit_unavailable')) OR "
+            "'wallet_unavailable','no_available_funds','debit_limit_unavailable','member_restricted')) OR "
             "(state <> 'skipped' AND reason_code IS NULL)))",
             name="resolution",
         ),

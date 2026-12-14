@@ -142,6 +142,7 @@ def claim_jobs(
     max_attempts: int = 10,
     job_type: str | None = None,
     order_by: tuple[ColumnElement[datetime] | ColumnElement[UUID], ...] = (),
+    eligible_when: ColumnElement[bool] | None = None,
 ) -> list[JobLease]:
     """Claim due jobs without waiting behind another worker's row locks."""
     require_transaction(session)
@@ -151,13 +152,14 @@ def claim_jobs(
     worker_id = identifier(worker_id, limit=96)
     if job_type is not None:
         job_type = identifier(job_type, limit=96)
-    elif order_by:
-        raise ValueError("Custom job ordering requires a specific job type")
+    elif order_by or eligible_when is not None:
+        raise ValueError("Custom job selection requires a specific job type")
     rows = session.scalars(
         select(DurableJob)
         .where(
             DurableJob.job_type == job_type if job_type is not None else true(),
             DurableJob.scheduled_at <= clock,
+            eligible_when if eligible_when is not None else true(),
             or_(
                 and_(DurableJob.status == "pending", DurableJob.next_attempt_at <= clock),
                 and_(DurableJob.status == "leased", DurableJob.leased_until <= clock),

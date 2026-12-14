@@ -85,7 +85,7 @@ def upgrade() -> None:
             "AND resolved_at IS NOT NULL AND resolution_audit_id IS NOT NULL "
             "AND ((state = 'skipped' AND reason_code IS NOT NULL AND reason_code IN "
             "('window_closed','scope_changed','terms_changed','already_funded',"
-            "'wallet_unavailable','no_available_funds','debit_limit_unavailable')) OR "
+            "'wallet_unavailable','no_available_funds','debit_limit_unavailable','member_restricted')) OR "
             "(state <> 'skipped' AND reason_code IS NULL)))",
             name="resolution",
         ),
@@ -97,6 +97,12 @@ def upgrade() -> None:
         ),
     )
     op.create_index("ix_uvse_mgr_wallet_mandate_owner", _MANDATE, ["cycle_id", "identity_id"])
+    op.create_index(
+        "ix_uvse_mgr_wallet_mandate_priority",
+        _MANDATE,
+        ["wallet_id", "due_at", "id"],
+        postgresql_where=sa.text("state = 'authorized'"),
+    )
     op.execute(
         f"""
         CREATE FUNCTION {_GUARD}() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -226,7 +232,9 @@ def upgrade() -> None:
                 JOIN uvse_audit_record audit ON audit.id = payment.audit_record_id
                 JOIN uvse_audit_record resolution ON resolution.id = NEW.resolution_audit_id
                 JOIN uvse_finance_journal_batch journal ON journal.id = installment.journal_batch_id
-                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = installment.escrow_account_id
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = installment.cycle_id
+                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = cycle.escrow_account_id
+                  AND escrow.id = installment.escrow_account_id
                 JOIN uvse_finance_wallet wallet ON wallet.id = installment.source_wallet_id
                 WHERE installment.id = NEW.allocation_id AND installment.cycle_id = NEW.cycle_id
                   AND installment.participation_id = NEW.participation_id

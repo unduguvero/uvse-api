@@ -277,13 +277,14 @@ def post_contribution_payment(
     request_id: UUID,
     authority: OrganizationAuthority | None = None,
     collect_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
+    admit_manual_merry_go_round: Callable[[WalletCollectionPayment, int], None] | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one member installment from their personal wallet to the cycle escrow."""
     require_transaction(session)
     if collect_from_mandate is None:
         if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
             raise ValueError("contribution_payment_amount_invalid")
-    elif amount_minor is not None:
+    elif amount_minor is not None or admit_manual_merry_go_round is not None:
         raise ValueError("contribution_payment_amount_invalid")
 
     lock_material = (
@@ -427,23 +428,25 @@ def post_contribution_payment(
         )
     net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
     automated = collect_from_mandate is not None
-    if collect_from_mandate is not None:
+    if collect_from_mandate is not None or admit_manual_merry_go_round is not None:
         if program.program_type != "merry_go_round":
             raise ValueError("contribution_payment_mandate_product_invalid")
-        amount_minor = collect_from_mandate(
-            WalletCollectionPayment(
-                program,
-                cycle,
-                participation,
-                cycle_participation,
-                escrow,
-                wallet,
-                min(
-                    cycle_participation.assigned_minor - net_paid,
-                    cycle.target_minor - cycle.collected_minor,
-                ),
-            )
+        context = WalletCollectionPayment(
+            program,
+            cycle,
+            participation,
+            cycle_participation,
+            escrow,
+            wallet,
+            min(
+                cycle_participation.assigned_minor - net_paid,
+                cycle.target_minor - cycle.collected_minor,
+            ),
         )
+        if collect_from_mandate is not None:
+            amount_minor = collect_from_mandate(context)
+        elif admit_manual_merry_go_round is not None and amount_minor is not None:
+            admit_manual_merry_go_round(context, amount_minor)
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
         if cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")
@@ -487,7 +490,9 @@ def post_contribution_payment(
         source_type="finance.contribution.payment",
         source_id=command.id,
         audit_record_id=audit.id,
-        posted_at=deadline_clock if automated else None,
+        posted_at=(
+            deadline_clock if automated or admit_manual_merry_go_round is not None else None
+        ),
         lines=(
             JournalLine(wallet.ledger_account_id, "debit", amount_minor),
             JournalLine(escrow.ledger_account_id, "credit", amount_minor),

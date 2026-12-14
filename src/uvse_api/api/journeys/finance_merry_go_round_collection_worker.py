@@ -9,18 +9,27 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys.finance_mgr_installment_admission import (
+    require_mgr_installment_admission,
+)
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import Settings, get_settings
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
 )
-from uvse_api.domains.finance.merry_go_round.collection import COLLECTION_JOB, execute_collection
+from uvse_api.domains.finance.merry_go_round.collection import (
+    COLLECTION_JOB,
+    database_clock,
+    execute_collection,
+    has_earlier_wallet_collection,
+)
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
+from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.jobs.models import DurableJob
@@ -60,12 +69,18 @@ def _collect(session: Session, lease: JobLease, *, environment: str) -> tuple[st
             audit_record_id=payment.audit_record_id,
         )
 
+    def admission(enrollment_id: UUID, cycle_id: UUID, membership: MembershipSnapshot) -> None:
+        require_mgr_installment_admission(
+            session, enrollment_id=enrollment_id, cycle_id=cycle_id, membership=membership
+        )
+
     return execute_collection(
         session,
         lease,
         environment=environment,
         authority=SqlOrganizationAuthority(session),
         lock_owner=lock_owner,
+        require_admission=admission,
         receipt=receipt,
     )
 
@@ -93,10 +108,13 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
             if not session.scalar(select(func.pg_try_advisory_xact_lock(_BATCH_LOCK))):
                 break
             session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            now = database_clock(session)
             leases = claim_jobs(
                 session,
                 worker_id="finance.mgr.wallet_collection",
                 job_type=COLLECTION_JOB,
+                now=now,
+                eligible_when=~has_earlier_wallet_collection(DurableJob.subject_id, now=now),
                 order_by=(due_at.asc().nulls_last(), DurableJob.subject_id.asc()),
                 limit=1,
                 lease_seconds=120,
@@ -118,11 +136,13 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
                     raise
                 retry_job(session, lease, error_code="temporary_unavailable")
             except (ValueError, RuntimeError) as error:
-                error_code: Literal["permanent_rejection", "handler_failed"] = (
-                    "permanent_rejection"
-                    if str(error) == "mgr_wallet_collection_job_invalid"
-                    else "handler_failed"
-                )
+                error_code: Literal[
+                    "permanent_rejection", "temporary_unavailable", "handler_failed"
+                ] = "handler_failed"
+                if str(error) == "mgr_wallet_collection_job_invalid":
+                    error_code = "permanent_rejection"
+                elif str(error) == "mgr_wallet_collection_earlier_mandate_pending":
+                    error_code = "temporary_unavailable"
                 retry_job(session, lease, error_code=error_code)
             processed += 1
     return processed

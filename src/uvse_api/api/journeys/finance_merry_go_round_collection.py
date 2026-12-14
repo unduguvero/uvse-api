@@ -11,12 +11,16 @@ from pydantic import Field
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_group_penalty_payments import GroupPenaltyPaymentRequest
+from uvse_api.api.journeys.finance_mgr_installment_admission import (
+    require_mgr_installment_admission,
+)
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.finance.contribution_programs.models import ContributionPaymentAllocation
 from uvse_api.domains.finance.merry_go_round.collection import (
     CONSENT_VERSION,
+    CollectionSkipped,
     CollectionUnavailable,
     MandateQuote,
     authorize_mandate,
@@ -27,6 +31,7 @@ from uvse_api.domains.finance.merry_go_round.collection import (
     window_opens,
 )
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
+from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.contracts import MembershipSnapshot
@@ -162,6 +167,20 @@ def _translate(error: CollectionUnavailable) -> JourneyError:
     return JourneyError(code, 404 if code == "mgr_wallet_mandate_unavailable" else 409)
 
 
+def _check_admission(
+    workflow: RequestWorkflow, quote: MandateQuote, membership: MembershipSnapshot
+) -> None:
+    try:
+        require_mgr_installment_admission(
+            workflow.session,
+            enrollment_id=quote.obligation_id,
+            cycle_id=quote.cycle_id,
+            membership=membership,
+        )
+    except CollectionSkipped as error:
+        raise JourneyError(f"finance_{error}", 403) from error
+
+
 @router.post("/quote", response_model=WalletMandateQuote)
 def quote_wallet_mandate(
     cycle_id: UUID,
@@ -183,6 +202,7 @@ def quote_wallet_mandate(
             )
         except CollectionUnavailable as error:
             raise _translate(error) from error
+        _check_admission(workflow, quote, _scope(workflow, actor))
         _scope(workflow, actor)
         return _quote(quote)
 
@@ -246,21 +266,37 @@ def accept_wallet_mandate(
                 ):
                     raise CollectionUnavailable("mgr_wallet_mandate_already_recorded")
                 return _view(workflow, existing)
-            quote = mandate_quote(
+            selected = mandate_quote(
                 workflow.session,
                 cycle_id=cycle_id,
                 membership=membership,
                 maximum_minor=int(body.maximum_minor),
                 security_version=_security_version(workflow, actor),
+            )
+            lock_wallet_debit_admission(workflow.session, selected.wallet_id)
+            quote = mandate_quote(
+                workflow.session,
+                cycle_id=cycle_id,
+                membership=reauthorize(),
+                maximum_minor=int(body.maximum_minor),
+                security_version=_security_version(workflow, actor),
                 lock=True,
             )
+            if quote != selected:
+                raise CollectionUnavailable("mgr_wallet_mandate_quote_changed")
+
+            def admit() -> MembershipSnapshot:
+                current = reauthorize()
+                _check_admission(workflow, quote, current)
+                return reauthorize()
+
             return _view(
                 workflow,
                 authorize_mandate(
                     workflow.session,
                     quote=quote,
                     consent_digest=body.consent_digest,
-                    reauthorize=reauthorize,
+                    reauthorize=admit,
                     request_id=workflow.request_id,
                 ),
             )
