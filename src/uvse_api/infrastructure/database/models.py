@@ -12,6 +12,10 @@ from uvse_api.domains.finance.contribution_programs.collective_goal_models impor
     CollectiveGoalPlan,
     CollectiveGoalPlanVote,
 )
+from uvse_api.domains.finance.contribution_programs.collective_installment_models import (
+    CollectiveGoalInstallment,
+    CollectiveGoalInstallmentDecision,
+)
 from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
     ContributionGoalContinuation,
 )
@@ -345,6 +349,8 @@ __all__ = [
     "ContributionCycleReminder",
     "CollectiveGoalPlan",
     "CollectiveGoalPlanVote",
+    "CollectiveGoalInstallment",
+    "CollectiveGoalInstallmentDecision",
     "ContributionGoalContinuation",
     "ContributionGoalException",
     "ContributionGoalTranche",
