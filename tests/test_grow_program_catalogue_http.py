@@ -1,17 +1,24 @@
 """Foundation and Branch owned Grow program catalogue publication."""
 
+import hashlib
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
+
+from uvse_api.domains.finance.programs.models import FinanceGrowProgram
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
 
 
 @pytest.mark.postgres
@@ -287,6 +294,9 @@ def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_me
         json=body,
     )
     assert created.status_code == 201, created.text
+    assert created.json()["eligibility_rules"] == {
+        "eligible_organization_ids": [str(setup.group_id)]
+    }
     program_id = created.json()["program_id"]
     published = setup.client.post(
         f"/api/v1/admin/grow/program-catalogue/{program_id}/publish",
@@ -294,6 +304,9 @@ def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_me
         json={"expected_version": 1},
     )
     assert published.status_code == 200, published.text
+    assert published.json()["eligibility_rules"] == {
+        "eligible_organization_ids": [str(setup.group_id)]
+    }
 
     group_member, _ = kyc_reviewer(
         pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
@@ -320,6 +333,11 @@ def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_me
     assert other_item["member_eligible"] is False
     assert other_item["member_eligibility_reason"] == "member_not_in_allowed_cohort"
     assert "eligibility_rules" not in group_item
+    history = setup.client.get(f"/api/v1/admin/grow/program-catalogue/{program_id}", headers=admin)
+    assert history.status_code == 200, history.text
+    assert history.json()["items"][0]["eligibility_rules"] == {
+        "eligible_organization_ids": [str(setup.group_id)]
+    }
     assert str(setup.group_id) not in str(other_item)
 
     denied = setup.client.post(
@@ -370,6 +388,16 @@ def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
     )
     assert submitted.status_code == 201, submitted.text
     proposal_id = submitted.json()["proposal_id"]
+    assert "eligibility_rules" not in submitted.json()
+
+    queue = setup.client.get(
+        f"/api/v1/admin/grow/program-catalogue/proposals?organization_id={setup.branch_id}",
+        headers=branch_admin,
+    )
+    assert queue.status_code == 200, queue.text
+    assert queue.json()["items"][0]["eligibility_rules"] == {
+        "eligible_organization_ids": [str(setup.group_id)]
+    }
 
     published = setup.client.post(
         f"/api/v1/admin/grow/program-catalogue/proposals/{proposal_id}/decision",
@@ -377,6 +405,9 @@ def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
         json={"expected_version": 1, "decision": "publish"},
     )
     assert published.status_code == 200, published.text
+    assert published.json()["eligibility_rules"] == {
+        "eligible_organization_ids": [str(setup.group_id)]
+    }
     program_id = published.json()["published_program_id"]
 
     from uvse_api.domains.finance.programs.models import (
@@ -493,6 +524,230 @@ def _set_member_group(
         assert membership is not None and membership.cbo_id == cbo_id
         membership.group_id = group_id
         membership.group_parent_id = cbo_id
+
+
+def _add_group_membership_as_selected(
+    pg_engine: Engine,
+    headers: dict[str, str],
+    *,
+    cbo_id: UUID,
+    group_id: UUID,
+) -> UUID:
+    original_membership_id = _membership_id_for(pg_engine, headers)
+    token = headers["Authorization"].removeprefix("Bearer ")
+    second_membership_id = UUID(int=(1 << 128) - 1)
+    with Session(pg_engine) as session, session.begin():
+        original = session.get(Membership, original_membership_id)
+        identity_session = session.scalar(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == hashlib.sha256(token.encode()).hexdigest()
+            )
+        )
+        assert original is not None and identity_session is not None
+        second = Membership(
+            id=second_membership_id,
+            user_id=original.user_id,
+            cbo_id=cbo_id,
+            cbo_kind="cbo",
+            group_id=group_id,
+            group_parent_id=cbo_id,
+            state="active",
+            starts_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        session.add(second)
+        session.flush()
+        identity_session.membership_id = second.id
+    return second_membership_id
+
+
+@pytest.mark.postgres
+def test_grow_catalogue_uses_the_session_selected_membership(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    body = {
+        "title": "Selected membership Grow cohort",
+        "objective": "Support members of one selected Group.",
+        "sponsor": "Foundation Grow team",
+        "scope_organization_id": str(setup.foundation_id),
+        "eligibility": "Active members of the selected Group.",
+        "eligibility_rules": {"eligible_organization_ids": [str(setup.group_id)]},
+        "capacity": None,
+        "enrollment_mode": "open",
+        "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly cohort sessions.",
+        "budget_minor": None,
+        "benefits": "Business mentoring.",
+        "terms": "Participation terms v1.",
+    }
+    created = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json=body,
+    )
+    assert created.status_code == 201, created.text
+    program_id = created.json()["program_id"]
+    published = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/{program_id}/publish",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1},
+    )
+    assert published.status_code == 200, published.text
+
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    _add_group_membership_as_selected(
+        pg_engine, member, cbo_id=setup.cbo_id, group_id=setup.group_id
+    )
+    catalogue = setup.client.get("/api/v1/client/grow/program-catalogue", headers=member)
+    assert catalogue.status_code == 200, catalogue.text
+    item = next(row for row in catalogue.json()["items"] if row["program_id"] == program_id)
+    assert item["member_eligible"] is True
+    assert item["member_eligibility_reason"] == "member_in_allowed_cohort"
+    assert "eligibility_rules" not in item
+
+
+@pytest.mark.postgres
+def test_grow_replays_are_bound_to_the_current_selected_membership(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    original_membership_id = _membership_id_for(pg_engine, member)
+    _admin, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=5)
+    catalogue = setup.client.get("/api/v1/client/grow/program-catalogue", headers=member)
+    assert catalogue.status_code == 200, catalogue.text
+    item = next(row for row in catalogue.json()["items"] if row["program_id"] == program_id)
+
+    enrollment_key = token_urlsafe(24)
+    enrolled = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**member, "Idempotency-Key": enrollment_key},
+    )
+    assert enrolled.status_code == 201, enrolled.text
+    assert enrolled.json()["membership_id"] == str(original_membership_id)
+
+    terms_key = token_urlsafe(24)
+    terms_body = {
+        "accepted": True,
+        "version_id": item["version_id"],
+        "terms_sha256": hashlib.sha256(item["terms"].encode()).hexdigest(),
+    }
+    accepted = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/terms/accept",
+        headers={**member, "Idempotency-Key": terms_key},
+        json=terms_body,
+    )
+    assert accepted.status_code == 201, accepted.text
+
+    now = datetime.now(UTC)
+    proposal_key = token_urlsafe(24)
+    proposal_body = {
+        "publisher_organization_id": str(setup.branch_id),
+        "title": "Membership-bound proposal",
+        "objective": "Test safe proposal replay for a selected membership.",
+        "sponsor": "Synthetic member committee",
+        "eligibility": "Current members of the proposing organization.",
+        "capacity": 10,
+        "enrollment_mode": "approval",
+        "enrollment_opens_at": (now + timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly sessions.",
+        "budget_minor": None,
+        "benefits": "Learning sessions.",
+        "terms": "Proposed participation terms.",
+    }
+    proposal = setup.client.post(
+        "/api/v1/client/grow/program-catalogue/proposals",
+        headers={**member, "Idempotency-Key": proposal_key},
+        json=proposal_body,
+    )
+    assert proposal.status_code == 201, proposal.text
+
+    _add_group_membership_as_selected(
+        pg_engine, member, cbo_id=setup.cbo_id, group_id=setup.group_id
+    )
+    enrollment_replay = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**member, "Idempotency-Key": enrollment_key},
+    )
+    assert enrollment_replay.status_code == 409, enrollment_replay.text
+    assert "enrollment_id" not in enrollment_replay.json()
+
+    terms_replay = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/terms/accept",
+        headers={**member, "Idempotency-Key": terms_key},
+        json=terms_body,
+    )
+    assert terms_replay.status_code == 409, terms_replay.text
+    assert "acceptance_id" not in terms_replay.json()
+
+    proposal_replay = setup.client.post(
+        "/api/v1/client/grow/program-catalogue/proposals",
+        headers={**member, "Idempotency-Key": proposal_key},
+        json=proposal_body,
+    )
+    assert proposal_replay.status_code == 404, proposal_replay.text
+    assert "proposal_id" not in proposal_replay.json()
+
+
+def test_grow_eligibility_fingerprint_bounds_large_cohort_payloads() -> None:
+    from uvse_api.api.journeys.finance_grow_program_catalogue import (
+        GrowProgramCatalogueContentRequest,
+        _grow_content_payload,
+    )
+    from uvse_api.infrastructure.safe_data import safe_json
+
+    now = datetime.now(UTC)
+    payload = {
+        "title": "Large but bounded Grow cohort",
+        "objective": "x" * 2000,
+        "sponsor": "s" * 160,
+        "eligibility": "e" * 2000,
+        "capacity": None,
+        "enrollment_mode": "open",
+        "enrollment_opens_at": now.isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=1)).isoformat(),
+        "schedule": "c" * 1000,
+        "budget_minor": None,
+        "benefits": "b" * 2000,
+        "terms": "t" * 4000,
+    }
+    organization_ids = [UUID(int=index + 1) for index in range(500)]
+    first = GrowProgramCatalogueContentRequest.model_validate(
+        {
+            **payload,
+            "eligibility_rules": {"eligible_organization_ids": organization_ids},
+        }
+    )
+    reversed_order = GrowProgramCatalogueContentRequest.model_validate(
+        {
+            **payload,
+            "eligibility_rules": {"eligible_organization_ids": list(reversed(organization_ids))},
+        }
+    )
+    request_payload = _grow_content_payload(first)
+    assert request_payload == _grow_content_payload(reversed_order)
+    assert len(json.dumps(request_payload, separators=(",", ":")).encode()) < 16384
+    sixty_four = GrowProgramCatalogueContentRequest.model_validate(
+        {
+            **payload,
+            "eligibility_rules": {"eligible_organization_ids": organization_ids[:64]},
+        }
+    )
+    safe_json(_grow_content_payload(sixty_four))
+
+    omitted = GrowProgramCatalogueContentRequest.model_validate(payload)
+    explicit_null = GrowProgramCatalogueContentRequest.model_validate(
+        {**payload, "eligibility_rules": None}
+    )
+    assert "eligibility_rules" not in _grow_content_payload(omitted)
+    assert _grow_content_payload(explicit_null)["eligibility_rules"] is None
 
 
 @pytest.mark.postgres
@@ -753,6 +1008,312 @@ def test_concurrent_open_grow_enrollment_cannot_exceed_capacity(
                 "WHERE program_id = :program_id AND state = 'enrolled'"
             ),
             {"program_id": UUID(program_id)},
+        )
+    assert count == 1
+
+
+@pytest.mark.postgres
+def test_concurrent_grow_publication_serializes_program_then_version_locks(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    created = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "title": "Concurrent publication candidate",
+            "objective": "Exercise serialized publication under PostgreSQL locks.",
+            "sponsor": "Synthetic Foundation team",
+            "scope_organization_id": str(setup.foundation_id),
+            "eligibility": "Current members of the Foundation community.",
+            "capacity": 20,
+            "enrollment_mode": "open",
+            "enrollment_opens_at": (now + timedelta(days=1)).isoformat(),
+            "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+            "schedule": "Monthly sessions.",
+            "budget_minor": None,
+            "benefits": "Learning sessions.",
+            "terms": "Concurrent publication test terms.",
+        },
+    )
+    assert created.status_code == 201, created.text
+    program_id = created.json()["program_id"]
+    url = f"/api/v1/admin/grow/program-catalogue/{program_id}/publish"
+
+    def publish() -> int:
+        response = setup.client.post(
+            url,
+            headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+            json={"expected_version": 1},
+        )
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda _index: publish(), range(2)))
+    assert sorted(statuses) == [200, 409]
+    with pg_engine.connect() as connection:
+        state = connection.scalar(
+            text(
+                "SELECT state FROM uvse_finance_grow_program_version "
+                "WHERE program_id = :program_id AND version = 1"
+            ),
+            {"program_id": program_id},
+        )
+    assert state == "published"
+
+
+@pytest.mark.postgres
+def test_grow_publication_rechecks_admin_assignment_after_program_lock_wait(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    created = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "title": "Expiring publisher assignment candidate",
+            "objective": "The Admin grant expires while publication is waiting.",
+            "sponsor": "Synthetic Foundation team",
+            "scope_organization_id": str(setup.foundation_id),
+            "eligibility": "Current members of the Foundation community.",
+            "capacity": 20,
+            "enrollment_mode": "open",
+            "enrollment_opens_at": (now + timedelta(days=1)).isoformat(),
+            "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+            "schedule": "Monthly sessions.",
+            "budget_minor": None,
+            "benefits": "Learning sessions.",
+            "terms": "Expiring assignment test terms.",
+        },
+    )
+    assert created.status_code == 201, created.text
+    program_id = created.json()["program_id"]
+    token = admin["Authorization"].removeprefix("Bearer ")
+    with Session(pg_engine) as session:
+        assignment_id = session.scalar(
+            select(IdentitySession.assignment_id).where(
+                IdentitySession.token_digest == hashlib.sha256(token.encode()).hexdigest()
+            )
+        )
+    assert assignment_id is not None
+
+    blocker = Session(pg_engine)
+    blocker.begin()
+    blocker.scalar(
+        select(FinanceGrowProgram)
+        .where(FinanceGrowProgram.id == UUID(program_id))
+        .with_for_update()
+    )
+    assignment = blocker.get(AdminAssignment, assignment_id)
+    assert assignment is not None
+    assignment.expires_at = blocker.scalar(
+        select(func.clock_timestamp() + text("interval '1 second'"))
+    )
+    url = f"/api/v1/admin/grow/program-catalogue/{program_id}/publish"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            setup.client.post,
+            url,
+            headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+            json={"expected_version": 1},
+        )
+        time.sleep(0.2)
+        assert not future.done()
+        time.sleep(1.1)
+        blocker.commit()
+        response = future.result(timeout=10)
+    blocker.close()
+    assert response.status_code == 403, response.text
+    with pg_engine.connect() as connection:
+        state = connection.scalar(
+            text(
+                "SELECT state FROM uvse_finance_grow_program_version "
+                "WHERE program_id = :program_id AND version = 1"
+            ),
+            {"program_id": program_id},
+        )
+    assert state == "draft"
+
+
+@pytest.mark.postgres
+def test_grow_admin_replay_rechecks_assignment_after_program_lock_wait(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    body = {
+        "title": "Replay assignment freshness candidate",
+        "objective": "Recheck publisher authority on stored response replay.",
+        "sponsor": "Synthetic Foundation team",
+        "scope_organization_id": str(setup.foundation_id),
+        "eligibility": "Current members of the Foundation community.",
+        "capacity": 20,
+        "enrollment_mode": "open",
+        "enrollment_opens_at": (now + timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly sessions.",
+        "budget_minor": None,
+        "benefits": "Learning sessions.",
+        "terms": "Replay assignment test terms.",
+    }
+    key = token_urlsafe(24)
+    headers = {**admin, "Idempotency-Key": key}
+    created = setup.client.post("/api/v1/admin/grow/program-catalogue", headers=headers, json=body)
+    assert created.status_code == 201, created.text
+    program_id = created.json()["program_id"]
+    token = admin["Authorization"].removeprefix("Bearer ")
+    with Session(pg_engine) as session:
+        assignment_id = session.scalar(
+            select(IdentitySession.assignment_id).where(
+                IdentitySession.token_digest == hashlib.sha256(token.encode()).hexdigest()
+            )
+        )
+    assert assignment_id is not None
+
+    blocker = Session(pg_engine)
+    blocker.begin()
+    blocker.scalar(
+        select(FinanceGrowProgram)
+        .where(FinanceGrowProgram.id == UUID(program_id))
+        .with_for_update()
+    )
+    assignment = blocker.get(AdminAssignment, assignment_id)
+    assert assignment is not None
+    assignment.expires_at = blocker.scalar(
+        select(func.clock_timestamp() + text("interval '1 second'"))
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            setup.client.post,
+            "/api/v1/admin/grow/program-catalogue",
+            headers=headers,
+            json=body,
+        )
+        time.sleep(0.2)
+        assert not future.done()
+        time.sleep(1.1)
+        blocker.commit()
+        response = future.result(timeout=10)
+    blocker.close()
+    assert response.status_code == 403, response.text
+    assert "program_id" not in response.json()
+    with pg_engine.connect() as connection:
+        count = connection.scalar(text("SELECT count(*) FROM uvse_finance_grow_program"))
+    assert count == 1
+
+
+@pytest.mark.postgres
+def test_grow_enrollment_rechecks_member_expiry_after_program_lock_wait(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _admin, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=5)
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    membership_id = _membership_id_for(pg_engine, member)
+    blocker = Session(pg_engine)
+    blocker.begin()
+    blocker.scalar(
+        select(FinanceGrowProgram)
+        .where(FinanceGrowProgram.id == UUID(program_id))
+        .with_for_update()
+    )
+    membership = blocker.get(Membership, membership_id)
+    assert membership is not None
+    membership.expires_at = blocker.scalar(
+        select(func.clock_timestamp() + text("interval '1 second'"))
+    )
+    url = f"/api/v1/client/grow/program-catalogue/{program_id}/enroll"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            setup.client.post,
+            url,
+            headers={**member, "Idempotency-Key": token_urlsafe(24)},
+        )
+        time.sleep(0.2)
+        assert not future.done()
+        time.sleep(1.1)
+        blocker.commit()
+        response = future.result(timeout=10)
+    blocker.close()
+    assert response.status_code == 403, response.text
+    with pg_engine.connect() as connection:
+        count = connection.scalar(
+            text(
+                "SELECT count(*) FROM uvse_finance_grow_program_enrollment "
+                "WHERE program_id = :program_id"
+            ),
+            {"program_id": program_id},
+        )
+    assert count == 0
+
+
+@pytest.mark.postgres
+def test_grow_enrollment_replay_rechecks_membership_after_idempotency_lock_wait(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _admin, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=5)
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    membership_id = _membership_id_for(pg_engine, member)
+    key = token_urlsafe(24)
+    url = f"/api/v1/client/grow/program-catalogue/{program_id}/enroll"
+    created = setup.client.post(url, headers={**member, "Idempotency-Key": key})
+    assert created.status_code == 201, created.text
+
+    with Session(pg_engine) as session:
+        membership = session.get(Membership, membership_id)
+        assert membership is not None
+        identity_id = membership.user_id
+    key_digest = hashlib.sha256(key.encode()).hexdigest()
+    lock_bytes = hashlib.sha256(
+        f"{identity_id}:finance.grow.program_enrollment.create:{key_digest}".encode()
+    ).digest()[:8]
+    lock_id = int.from_bytes(lock_bytes, signed=True)
+
+    blocker = Session(pg_engine)
+    blocker.begin()
+    blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_id})
+    membership = blocker.get(Membership, membership_id)
+    assert membership is not None
+    membership.expires_at = blocker.scalar(
+        select(func.clock_timestamp() + text("interval '1 second'"))
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            setup.client.post,
+            url,
+            headers={**member, "Idempotency-Key": key},
+        )
+        time.sleep(0.2)
+        assert not future.done()
+        time.sleep(1.1)
+        blocker.commit()
+        response = future.result(timeout=10)
+    blocker.close()
+    assert response.status_code == 403, response.text
+    assert "enrollment_id" not in response.json()
+    with pg_engine.connect() as connection:
+        count = connection.scalar(
+            text(
+                "SELECT count(*) FROM uvse_finance_grow_program_enrollment "
+                "WHERE program_id = :program_id"
+            ),
+            {"program_id": program_id},
         )
     assert count == 1
 
@@ -1222,6 +1783,9 @@ def test_grow_eligibility_migration_preserves_populated_legacy_null_rules(
             )
         )
         assert version is not None and version.eligibility_rules is None
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.check(config)
     assert migration_head() == "0104_grow_eligibility_rules"
 
     after = setup.client.get(catalogue_url, headers=member)
