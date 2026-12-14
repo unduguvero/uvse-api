@@ -216,6 +216,7 @@ def _statement_job(session: Session, batch_id: UUID, *, lock: bool = False) -> D
         DurableJob.job_type == PROVIDER_STATEMENT_JOB_TYPE,
         DurableJob.subject_type == "provider_statement_batch",
         DurableJob.subject_id == batch_id,
+        DurableJob.correlation_id == batch_id,
         DurableJob.dedupe_key == f"provider-statement:{batch_id}",
         DurableJob.scope_id.is_(None),
         DurableJob.generation.is_(None),
@@ -244,7 +245,7 @@ def _redrive_view(session: Session, job: DurableJob) -> ProviderStatementRedrive
         job_status=cast(JobStatus, job.status),
         redrive_available=(
             job.status == "dead_letter"
-            and job.lease_generation > 0
+            and 0 < job.attempts <= job.lease_generation
             and job.last_error_code in _REDRIVABLE_ERRORS
             and job.result_id is None
             and not has_result

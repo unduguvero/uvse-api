@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -18,6 +19,7 @@ from uvse_api.api.journeys.finance_provider_statement_worker import (
     dispatch_provider_statement_reconciliation_jobs,
 )
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementBatch,
@@ -25,12 +27,52 @@ from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementRun,
 )
 from uvse_api.domains.iam.grants.models import PlatformGrant
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
 from uvse_api.infrastructure.jobs.models import DurableJob
+from uvse_api.infrastructure.jobs.service import execute_job
 
 _STATEMENTS = "/api/v1/admin/finance/provider-statements"
 _CASES = "/api/v1/admin/finance/provider-statement-cases"
+
+
+def _second_operator(engine: Engine) -> dict[str, str]:
+    token = token_urlsafe(32)
+    with Session(engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        person = Identity(
+            email="statement-redrive-second@example.test", status="active", activated_at=now
+        )
+        session.add(person)
+        session.flush()
+        legal = get_legal_policy(session)
+        legal.record_consents(
+            person.id,
+            tuple(
+                AcceptedLegalReference(
+                    row.id, row.document_type, row.version, row.content_hash, True
+                )
+                for row in legal.current_documents()
+            ),
+            uuid4(),
+        )
+        grant = PlatformGrant(user_id=person.id, status="active", starts_at=now)
+        session.add(grant)
+        session.flush()
+        session.add(
+            IdentitySession(
+                user_id=person.id,
+                platform_grant_id=grant.id,
+                security_version=person.security_version,
+                token_digest=hashlib.sha256(token.encode()).hexdigest(),
+                audience="admin",
+                purpose="business",
+                created_at=now,
+                expires_at=now + timedelta(minutes=30),
+            )
+        )
+    return {"Authorization": f"Bearer {token}", "Idempotency-Key": token_urlsafe(24)}
 
 
 @pytest.mark.postgres
@@ -60,7 +102,10 @@ def test_provider_statement_redrive_is_audited_scoped_and_fenced(
     )
     assert setup.client.get(path, headers=scoped_admin).status_code == 403
 
-    def fail_before_matching(_session, _lease):
+    failed_leases = []
+
+    def fail_before_matching(_session, lease):
+        failed_leases.append(lease)
         if permanent:
             raise ValueError("synthetic invalid input")
         raise RuntimeError("synthetic temporary crash")
@@ -94,7 +139,26 @@ def test_provider_statement_redrive_is_audited_scoped_and_fenced(
         assert setup.client.post(path, headers=administrator, json=payload).status_code == 409
         assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 0
         return
-    conflicting = {**administrator, "Idempotency-Key": token_urlsafe(24)}
+    with Session(pg_engine) as session, session.begin():
+        job = session.scalars(select(DurableJob)).one()
+        job.attempts = 0
+    assert not setup.client.get(path, headers=administrator).json()["redrive_available"]
+    assert setup.client.post(path, headers=administrator, json=payload).status_code == 409
+    with Session(pg_engine) as session, session.begin():
+        job = session.scalars(select(DurableJob)).one()
+        job.attempts = 2
+    assert not setup.client.get(path, headers=administrator).json()["redrive_available"]
+    with Session(pg_engine) as session, session.begin():
+        job = session.scalars(select(DurableJob)).one()
+        job.attempts = 1
+        job.correlation_id = uuid4()
+    assert setup.client.get(path, headers=administrator).status_code == 404
+    with Session(pg_engine) as session, session.begin():
+        job = session.scalars(select(DurableJob)).one()
+        job.correlation_id = job.subject_id
+
+    conflicting = _second_operator(pg_engine)
+    _add_recent_totp_proof(pg_engine, conflicting)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(setup.client.post, path, headers=administrator, json=payload)
         second = pool.submit(setup.client.post, path, headers=conflicting, json=payload)
@@ -105,6 +169,8 @@ def test_provider_statement_redrive_is_audited_scoped_and_fenced(
     assert receipt["job_status"] == "pending" and receipt["attempt_count"] == 0
     assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
     assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 0
+    with Session(pg_engine) as session, session.begin():
+        assert not execute_job(session, failed_leases[0], fail_before_matching)
     assert setup.client.get(path, headers=administrator).json()["job_status"] == "completed"
     assert setup.client.post(path, headers=winning_headers, json=payload).json() == receipt
     with Session(pg_engine) as session:
@@ -122,10 +188,19 @@ def test_provider_statement_redrive_is_audited_scoped_and_fenced(
             "count": 1,
             "version": 1,
         }
+    with Session(pg_engine) as session, session.begin():
+        # A stale administrative snapshot cannot re-open a committed reconciliation.
+        job = session.scalars(select(DurableJob)).one()
+        job.status = "dead_letter"
+        job.completed_at = None
+        job.result_type = None
+        job.result_id = None
+        job.last_error_code = "handler_failed"
+    assert not setup.client.get(path, headers=administrator).json()["redrive_available"]
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("operation", ["import", "claim", "read"])
+@pytest.mark.parametrize("operation", ["import", "claim", "read", "redrive"])
 def test_platform_grant_revoked_while_reconciliation_request_is_waiting(
     setup: Setup, pg_engine: Engine, operation: str
 ) -> None:
@@ -150,13 +225,22 @@ def test_platform_grant_revoked_while_reconciliation_request_is_waiting(
         ],
     }
     finding = None
+    batch_id = None
     if operation != "import":
         imported = setup.client.post(_STATEMENTS, headers=setup.admin_headers, json=statement)
         assert imported.status_code == 201, imported.text
-        assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
-        cases = setup.client.get(_CASES, headers=setup.admin_headers)
-        assert cases.status_code == 200, cases.text
-        finding = cases.json()["items"][0]["finding"]["finding_id"]
+        if operation == "redrive":
+            batch_id = imported.json()["batch_id"]
+            with Session(pg_engine) as session, session.begin():
+                job = session.scalars(select(DurableJob)).one()
+                job.status = "dead_letter"
+                job.attempts = job.lease_generation = 1
+                job.last_error_code = "handler_failed"
+        else:
+            assert dispatch_provider_statement_reconciliation_jobs(pg_engine) == 1
+            cases = setup.client.get(_CASES, headers=setup.admin_headers)
+            assert cases.status_code == 200, cases.text
+            finding = cases.json()["items"][0]["finding"]["finding_id"]
 
     def request():
         if operation == "import":
@@ -166,6 +250,12 @@ def test_platform_grant_revoked_while_reconciliation_request_is_waiting(
                 f"{_CASES}/{finding}/actions",
                 headers=setup.admin_headers,
                 json={"action": "claim", "expected_version": 0},
+            )
+        if operation == "redrive":
+            return setup.client.post(
+                f"{_STATEMENTS}/{batch_id}/redrive",
+                headers=setup.admin_headers,
+                json={"expected_lease_generation": 1},
             )
         return setup.client.get(_CASES, headers=setup.admin_headers)
 
@@ -214,6 +304,8 @@ def test_platform_grant_revoked_while_reconciliation_request_is_waiting(
         assert session.scalar(select(func.count()).select_from(IdempotencyRecord)) == prior_imports
         assert session.scalar(select(func.count()).select_from(FinanceProviderStatementCase)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
+        if operation == "redrive":
+            assert session.scalars(select(DurableJob)).one().status == "dead_letter"
         assert (
             session.scalar(
                 select(func.count())
