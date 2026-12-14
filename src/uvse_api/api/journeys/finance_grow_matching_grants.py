@@ -19,6 +19,7 @@ from uvse_api.api.journeys.finance_grow_matching import (
     _actor,
     _claim,
     _digest,
+    _lock_matching_identities,
     _program,
 )
 from uvse_api.api.journeys.finance_grow_matching_budgets import (
@@ -56,9 +57,9 @@ from uvse_api.domains.finance.programs.models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
-from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.contracts import AssignmentSnapshot, ScopedRole
+from uvse_api.infrastructure.outbox.service import enqueue
 
 router = APIRouter(
     tags=["Grow matching grant payments"],
@@ -130,22 +131,7 @@ def _matching_authority(
     verification: GrowMatchingVerification,
 ) -> AssignmentSnapshot:
     interested = {claim.subject_id, verification.verified_by}
-    identities = {*interested, actor.user_id}
-    try:
-        locked = set(
-            workflow.session.scalars(
-                select(Identity.id)
-                .where(Identity.id.in_(identities))
-                .order_by(Identity.id)
-                .with_for_update(nowait=True)
-            )
-        )
-    except OperationalError as error:
-        if getattr(error.orig, "sqlstate", None) == "55P03":
-            raise JourneyError("grow_matching_grant_scope_busy", 409) from None
-        raise
-    if locked != identities:
-        raise JourneyError("grow_matching_grant_scope_unavailable", 409)
+    _lock_matching_identities(workflow.session, *interested, actor.user_id)
     sponsor = _require_sponsor(workflow, actor, program)
     if GroupDecisionConflicts(workflow.person_links, interested).interested(actor.user_id):
         raise JourneyError("grow_matching_grant_sponsor_independence_required", 403)
@@ -285,7 +271,7 @@ def _context(
     AssignmentSnapshot,
 ]:
     session = workflow.session
-    program = _program(session, program_id, write=True)
+    program = _program(session, program_id)
     assignment_id = session.scalar(
         select(IdentitySession.assignment_id).where(
             IdentitySession.id == actor.session_id,
@@ -615,6 +601,13 @@ def settle_matching_grant(
             session.add(posting)
             session.flush()
             _read_funded_balance(session, budget)
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_grow_matching_claim",
+                resource_id=claim.id,
+            )
             return _view(approval, posting, _catalogue_now(workflow))
 
         return command(request, session, settle)

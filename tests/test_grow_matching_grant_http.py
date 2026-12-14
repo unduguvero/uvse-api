@@ -24,6 +24,7 @@ from uvse_api.domains.finance.wallets.service import (
     ensure_personal_wallet,
 )
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
@@ -202,6 +203,17 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(GrowMatchingGrantSettlement)) == 1
         assert session.get_one(FinanceWalletBalance, member_wallet_id).posted_minor == 400
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(OutboxEvent)
+                .where(
+                    OutboxEvent.resource_id == UUID(evidence["claim_id"]),
+                    OutboxEvent.event_type == "finance.grow.matching.grant_paid",
+                )
+            )
+            == 1
+        )
         assert (
             session.scalar(
                 select(func.count())

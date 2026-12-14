@@ -350,6 +350,8 @@ def open_matching_budget(
                 raise JourneyError("grow_matching_sponsor_budget_exceeded", 409)
             existing = _budget(workflow, program_id, version_id)
             if existing is not None:
+                if _require_sponsor(workflow, actor, program) != grant:
+                    raise JourneyError("grow_matching_sponsor_authority_denied", 403)
                 if existing.ceiling_minor != body.ceiling_minor:
                     raise JourneyError("grow_matching_budget_terms_immutable", 409)
                 return _budget_view(session, existing)
@@ -522,6 +524,8 @@ def request_matching_budget_funding(
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             except ValueError as error:
                 raise _funding_error(error) from None
+            if _require_sponsor(workflow, actor, program) != grant:
+                raise JourneyError("grow_matching_sponsor_authority_denied", 403)
             return MatchingBudgetIntentView.model_validate(stored.body)
 
         return command(request, session, request_funding)
