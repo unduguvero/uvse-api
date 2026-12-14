@@ -20,6 +20,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
     ContributionRefund,
 )
+from uvse_api.domains.finance.contributions.group_governance_models import FinanceGroupPenaltyWaiver
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
     FinanceGroupPenaltyPayment,
@@ -104,6 +105,7 @@ def member_has_unsettled_program_penalty(
     enrollment = ContributionCycleParticipation
     assessment = FinanceGroupPenaltyAssessment
     payment = FinanceGroupPenaltyPayment
+    waiver = FinanceGroupPenaltyWaiver
     cycle = ContributionCycle
     participation = ContributionParticipation
     program = ContributionProgram
@@ -114,13 +116,16 @@ def member_has_unsettled_program_penalty(
         .join(program, program.id == cycle.program_id)
         .outerjoin(assessment, assessment.cycle_participation_id == enrollment.id)
         .outerjoin(payment, payment.assessment_id == assessment.cycle_participation_id)
+        .outerjoin(waiver, waiver.assessment_id == assessment.cycle_participation_id)
         .where(
             program.id == program_id,
             participation.program_id == program.id,
             participation.identity_id == member_id,
             or_(
                 and_(
-                    assessment.cycle_participation_id.is_not(None), payment.assessment_id.is_(None)
+                    assessment.cycle_participation_id.is_not(None),
+                    payment.assessment_id.is_(None),
+                    waiver.assessment_id.is_(None),
                 ),
                 and_(
                     assessment.cycle_participation_id.is_(None),

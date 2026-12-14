@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 133,
   "literal_call_site_count": 149,
-  "dynamic_call_site_count": 42,
+  "dynamic_call_site_count": 43,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -815,7 +815,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 224,
+          "line": 229,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -835,7 +835,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
           "function": "pay_group_penalty",
-          "line": 172,
+          "line": 176,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -2893,6 +2893,18 @@
       "scope_id": null,
       "outcome": "outcome",
       "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_group_penalty_waivers.py",
+      "function": "_record_audit",
+      "line": 330,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "decision.id",
+      "scope_id": "decision.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.contribution.mgr.{action}'"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
