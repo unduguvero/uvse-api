@@ -138,9 +138,19 @@ def upgrade() -> None:
 def _proof_functions() -> None:
     op.execute(
         f"""
+        CREATE FUNCTION uvse_group_mgr_penalty_policy_lock_key(group_ref uuid)
+        RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $$
+            SELECT hashtextextended('finance:mgr-penalty-policy:' || group_ref, 0)
+        $$;
+
         CREATE FUNCTION uvse_lock_group_mgr_penalty_policy(group_ref uuid)
         RETURNS void LANGUAGE sql AS $$
-            SELECT pg_advisory_xact_lock(hashtextextended('finance:mgr-penalty-policy:' || group_ref, 0))
+            SELECT pg_advisory_xact_lock(uvse_group_mgr_penalty_policy_lock_key(group_ref))
+        $$;
+
+        CREATE FUNCTION uvse_try_lock_group_mgr_penalty_policy(group_ref uuid)
+        RETURNS boolean LANGUAGE sql AS $$
+            SELECT pg_try_advisory_xact_lock(uvse_group_mgr_penalty_policy_lock_key(group_ref))
         $$;
 
         CREATE FUNCTION uvse_mgr_penalty_group_current(group_ref uuid)
@@ -257,7 +267,9 @@ def _proof_functions() -> None:
             proposal {_PROPOSAL};
         BEGIN
             SELECT * INTO STRICT proposal FROM {_PROPOSAL} WHERE id = NEW.proposal_id FOR UPDATE;
-            PERFORM uvse_lock_group_mgr_penalty_policy(proposal.group_id);
+            IF NOT uvse_try_lock_group_mgr_penalty_policy(proposal.group_id) THEN
+                RAISE EXCEPTION 'Group penalty policy is busy' USING ERRCODE = '55P03';
+            END IF;
             NEW.published_at := clock_timestamp();
             IF NEW.group_id <> proposal.group_id OR NEW.version - 1 <> proposal.from_version
                 OR proposal.from_version <> COALESCE((SELECT max(version) FROM {_POLICY} WHERE group_id = proposal.group_id), 1)
@@ -407,6 +419,8 @@ def downgrade() -> None:
         f"DROP FUNCTION uvse_mgr_penalty_policy_vote_current({_PROPOSAL}, {_VOTE}, timestamptz)"
     )
     op.execute("DROP FUNCTION uvse_mgr_penalty_group_current(uuid)")
+    op.execute("DROP FUNCTION uvse_try_lock_group_mgr_penalty_policy(uuid)")
     op.execute("DROP FUNCTION uvse_lock_group_mgr_penalty_policy(uuid)")
+    op.execute("DROP FUNCTION uvse_group_mgr_penalty_policy_lock_key(uuid)")
     for table in (_SNAPSHOT, _POLICY, _VOTE, _PROPOSAL):
         op.drop_table(table)

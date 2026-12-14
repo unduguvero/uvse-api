@@ -24,6 +24,7 @@ from test_signup_http import setup as setup
 from alembic import command
 from uvse_api.api.journeys import finance_group_penalty_policy
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import lock_enrollment_members
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -327,7 +328,7 @@ def test_penalty_publication_requires_reserved_distinct_group_seats_and_current_
 
 
 @pytest.mark.postgres
-def test_penalty_assessment_uses_rotation_seal_when_publication_waits_for_same_group(
+def test_penalty_assessment_keeps_sealed_rate_when_policy_write_retries(
     setup: Setup,
     pg_engine: Engine,
     group_waiver: GroupFixture,
@@ -341,19 +342,58 @@ def test_penalty_assessment_uses_rotation_seal_when_publication_waits_for_same_g
         )
         assert accepted.status_code == 200, accepted.text
 
+    ballot, headers = _ballot(terms, "treasurer"), _key(group.treasurer)
     with ThreadPoolExecutor(max_workers=1) as executor:
         with Session(pg_engine) as session, session.begin():
             program_id = _program(session, group).id
             first = _turn(session, group, program_id, rotation=1, position=1)
-            future = executor.submit(
+            competing = executor.submit(
                 setup.client.post,
-                f"{review}/approve",
-                json=_ballot(terms, "treasurer"),
-                headers=_key(group.treasurer),
+                f"{policy_path}/proposals",
+                json={"expected_version": 1, "amount_minor": 23_456},
+                headers=_key(group.proposer),
             )
-            holding_pid = session.execute(select(func.pg_backend_pid())).scalar_one()
-            _wait_for_lock(session, holding_pid, locktype="advisory")
-        published = future.result(timeout=10)
+            rejected = competing.result(timeout=10)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["error"]["code"] == "finance_group_penalty_policy_scope_busy"
+            attempted = executor.submit(
+                setup.client.post, f"{review}/approve", json=ballot, headers=headers
+            )
+            deferred = attempted.result(timeout=10)
+            assert deferred.status_code == 409, deferred.text
+            assert deferred.json()["error"]["code"] == "finance_group_penalty_policy_scope_busy"
+            assert (
+                session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyProposal))
+                == 1
+            )
+            assert (
+                session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVote)) == 2
+            )
+            assert (
+                session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVersion))
+                == 0
+            )
+            proposal_id = UUID(review.rsplit("/", maxsplit=1)[1])
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(AuditRecord)
+                    .where(
+                        AuditRecord.resource_type == "finance_group_penalty_policy_proposal",
+                        AuditRecord.scope_id == group.group_id,
+                    )
+                )
+                == 3
+            )
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(OutboxEvent)
+                    .where(OutboxEvent.resource_id == proposal_id)
+                )
+                == 3
+            )
+    published = setup.client.post(f"{review}/approve", json=ballot, headers=headers)
     assert published.status_code == 200, published.text
     assert published.json()["state"] == "published"
     with Session(pg_engine) as session, session.begin():
@@ -485,6 +525,84 @@ def test_waiting_rotation_seals_the_inflight_publication_after_it_commits(
         assert group_penalty_for_cycle(
             session, cycle_id=turn.cycle_id, group_id=group.group_id
         ) == (2, 12_345)
+
+
+@pytest.mark.postgres
+def test_policy_retry_releases_member_locks_for_next_program_in_scheduler_batch(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    policy_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = group_waiver
+    review, terms = _propose(setup, policy_path, group.proposer)
+    endpoint = f"{review}/approve"
+    for actor, seat in ((group.replacement_one, "chairperson"), (group.beneficiary, "secretary")):
+        accepted = setup.client.post(endpoint, json=_ballot(terms, seat), headers=_key(actor))
+        assert accepted.status_code == 200, accepted.text
+    ballot, headers = _ballot(terms, "treasurer"), _key(group.treasurer)
+
+    first_rotation_sealed = Event()
+    start_next_program = Event()
+    proceed_with_policy = Event()
+    publisher: Queue[int] = Queue()
+    original = finance_group_penalty_policy._require_policy_write_lock
+
+    def coordinate_policy(session: Session, group_id: UUID) -> None:
+        if not proceed_with_policy.is_set():
+            publisher.put(session.execute(select(func.pg_backend_pid())).scalar_one())
+            assert proceed_with_policy.wait(timeout=15)
+        original(session, group_id)
+
+    def prepare_batch() -> tuple[TurnFixture, TurnFixture]:
+        with Session(pg_engine) as session, session.begin():
+            first = _turn(session, group, _program(session, group).id, rotation=1, position=1)
+            first_rotation_sealed.set()
+            assert start_next_program.wait(timeout=15)
+            next_program = _program(session, group).id
+            # Recurrence locks the roster and queued candidates before admitting a new rotation.
+            members = (group.observer, group.replacement_two, group.treasurer)
+            lock_enrollment_members(
+                session,
+                membership_ids=[member[2] for member in members],
+                identity_ids=[member[1] for member in members],
+            )
+            second = _turn(session, group, next_program, rotation=1, position=1)
+            return first, second
+
+    monkeypatch.setattr(
+        finance_group_penalty_policy, "_require_policy_write_lock", coordinate_policy
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        batch = executor.submit(prepare_batch)
+        try:
+            assert first_rotation_sealed.wait(timeout=10)
+            attempted = executor.submit(setup.client.post, endpoint, json=ballot, headers=headers)
+            publisher_pid = publisher.get(timeout=10)
+            start_next_program.set()
+            with Session(pg_engine) as observer:
+                _wait_for_lock(observer, publisher_pid)
+        finally:
+            start_next_program.set()
+            proceed_with_policy.set()
+        deferred = attempted.result(timeout=10)
+        turns = batch.result(timeout=10)
+    assert deferred.status_code == 409, deferred.text
+    assert deferred.json()["error"]["code"] == "finance_group_penalty_policy_scope_busy"
+
+    published = setup.client.post(endpoint, json=ballot, headers=headers)
+    assert published.status_code == 200, published.text
+    assert published.json()["state"] == "published"
+    with Session(pg_engine) as session:
+        for turn in turns:
+            assert group_penalty_for_cycle(
+                session, cycle_id=turn.cycle_id, group_id=group.group_id
+            ) == (1, 10_000)
+        assert session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVote)) == 3
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVersion)) == 1
+        )
 
 
 @pytest.mark.postgres

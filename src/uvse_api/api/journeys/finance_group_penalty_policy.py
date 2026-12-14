@@ -29,7 +29,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
 from uvse_api.domains.finance.contributions.group_penalty_policy import (
     group_penalty_policy,
-    lock_group_penalty_policy,
+    try_lock_group_penalty_policy,
 )
 from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
     FinanceGroupPenaltyPolicyProposal as Proposal,
@@ -233,6 +233,12 @@ def _write_authority(
 def _require_sandbox(workflow: RequestWorkflow) -> None:
     if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
         raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+
+
+def _require_policy_write_lock(session: Session, group_id: UUID) -> None:
+    # Recurrence can hold the Group lock while acquiring people for its next program.
+    if not try_lock_group_penalty_policy(session, group_id):
+        raise JourneyError("finance_group_penalty_policy_scope_busy", 409)
 
 
 def _read[T](
@@ -445,7 +451,7 @@ def propose_group_penalty_policy(
         _recheck(workflow, context)
 
         def persist(session: Session) -> StoredResult:
-            lock_group_penalty_policy(session, group_id)
+            _require_policy_write_lock(session, group_id)
             _recheck(workflow, context)
             version, amount = group_penalty_policy(session, group_id)
             if body.expected_version != version or body.amount_minor == amount:
@@ -540,7 +546,7 @@ def approve_group_penalty_policy(
             raise JourneyError("finance_group_penalty_policy_terms_changed", 409)
 
         def persist(current: Session) -> StoredResult:
-            lock_group_penalty_policy(current, group_id)
+            _require_policy_write_lock(current, group_id)
             now = _recheck(workflow, context)
             version, _ = group_penalty_policy(current, group_id)
             if proposal.from_version != version:

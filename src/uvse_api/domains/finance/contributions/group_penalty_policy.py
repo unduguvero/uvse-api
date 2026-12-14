@@ -12,9 +12,12 @@ from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
 from uvse_api.domains.finance.contributions.service import DEFAULT_LATE_PENALTY_MINOR
 
 
-def lock_group_penalty_policy(session: Session, group_id: UUID) -> None:
-    session.execute(
-        text("SELECT uvse_lock_group_mgr_penalty_policy(:group_id)"), {"group_id": group_id}
+def try_lock_group_penalty_policy(session: Session, group_id: UUID) -> bool:
+    return (
+        session.scalar(
+            text("SELECT uvse_try_lock_group_mgr_penalty_policy(:group_id)"), {"group_id": group_id}
+        )
+        is True
     )
 
 
