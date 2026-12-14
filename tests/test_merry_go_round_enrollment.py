@@ -448,7 +448,7 @@ def test_enrollment_seals_only_into_next_rotation_with_durable_consent(
     assert statement["remaining_minor"] == str(_AMOUNT_MINOR - paid_minor)
 
     with (
-        pytest.raises(RuntimeError, match="enrollment history must be retained"),
+        pytest.raises(RuntimeError, match="MGR installment admission history prevents downgrade"),
         pg_engine.begin() as connection,
     ):
         config = migration_config()

@@ -10813,23 +10813,23 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             assert (
                 recipient_balance is not None and recipient_balance.posted_minor == expected_payout
             )
-        from conftest import migration_config
-        from sqlalchemy.exc import DBAPIError
+        from conftest import migration_config, migration_head
 
         from alembic import command
 
-        if assigned_minor % 4:
-            with pytest.raises(DBAPIError, match="cannot downgrade posted MGR rounded allocations"):
-                with pg_engine.begin() as connection:
-                    config = migration_config()
-                    config.attributes["connection"] = connection
-                    command.downgrade(config, "0102_mgr_rotation_enrollment")
-        else:
-            with pg_engine.begin() as connection:
-                config = migration_config()
-                config.attributes["connection"] = connection
-                command.downgrade(config, "0102_mgr_rotation_enrollment")
-                command.upgrade(config, "head")
+        with (
+            pytest.raises(
+                RuntimeError, match="Group penalty policy decisions and sealed rotations"
+            ),
+            pg_engine.begin() as connection,
+        ):
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0102_mgr_rotation_enrollment")
+        with pg_engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+                migration_head()
+            )
         assert (
             dispatch_merry_go_round_payout_jobs(
                 pg_engine, setup.crypto, worker_id="test.merry-go-round-replay"
@@ -14700,7 +14700,7 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
 
     with pytest.raises(
         RuntimeError,
-        match="Merry-go-round recipient order protection cannot be safely downgraded",
+        match="MGR installment admission history prevents downgrade",
     ):
         with pg_engine.begin() as connection:
             config = migration_config()

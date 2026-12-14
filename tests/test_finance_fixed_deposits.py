@@ -334,16 +334,8 @@ def test_wallet_movements_revalidate_after_a_postgresql_wallet_lock_wait(
         )
         assert funded.status_code == 201, funded.text
 
-    expiry: datetime | None = None
-    with Session(pg_engine) as session, session.begin():
+    with Session(pg_engine) as session:
         before = session.execute(select(func.count()).select_from(FinanceJournalBatch)).scalar_one()
-        if expire_membership:
-            now = session.scalar(select(func.clock_timestamp()))
-            assert now is not None
-            expiry = now + timedelta(seconds=3)
-            membership = session.get(Membership, membership_id)
-            assert membership is not None
-            membership.expires_at = expiry
 
     path, body = operations[movement]
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -360,30 +352,30 @@ def test_wallet_movements_revalidate_after_a_postgresql_wallet_lock_wait(
                 deadline = monotonic() + 8
                 while not observer.scalar(
                     text(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                        "WHERE datname = current_database() "
-                        "AND :blocker = ANY(pg_blocking_pids(pid)))"
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE NOT granted AND :blocker = ANY(pg_blocking_pids(pid)))"
                     ),
                     {"blocker": blocker_pid},
                 ):
                     assert not future.done() and monotonic() < deadline, "wallet wait not observed"
                     sleep(0.02)
-                if expiry is None:
-                    with Session(pg_engine) as policy_session, policy_session.begin():
-                        published_at = policy_session.execute(
-                            select(func.clock_timestamp())
-                        ).scalar_one()
-                        effective_at = published_at + timedelta(milliseconds=40)
+                with Session(pg_engine) as policy_session, policy_session.begin():
+                    published_at = policy_session.execute(
+                        select(func.clock_timestamp())
+                    ).scalar_one()
+                    effective_at = published_at + timedelta(milliseconds=40)
+                    if expire_membership:
+                        policy_session.execute(text("SET LOCAL lock_timeout = '2s'"))
+                        membership = policy_session.get(Membership, membership_id)
+                        assert membership is not None
+                        membership.expires_at = effective_at
+                    else:
                         _publish_kyc_requirement(
                             policy_session,
                             setup,
                             published_at=published_at,
                             notice_effective_at=effective_at,
                         )
-                else:
-                    observed = observer.scalar(select(func.clock_timestamp()))
-                    assert observed is not None and observed < expiry
-                    effective_at = expiry
                 while True:
                     observed = observer.scalar(select(func.clock_timestamp()))
                     assert observed is not None

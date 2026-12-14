@@ -567,9 +567,10 @@ def test_payment_credits_exact_group_general_funds_once_and_denies_other_member(
             FinanceDebitLimitPolicy(
                 version=1,
                 time_zone="Africa/Nairobi",
-                member_transaction_minor=10_000,
-                member_daily_minor=10_000,
-                member_monthly_minor=10_000,
+                member_transaction_minor=25_000,
+                # This member already posted 25,000 of MGR principal today.
+                member_daily_minor=35_000,
+                member_monthly_minor=35_000,
                 organization_transaction_minor=300_000,
                 organization_daily_minor=300_000,
                 organization_monthly_minor=300_000,

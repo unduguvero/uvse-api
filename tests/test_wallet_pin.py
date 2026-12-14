@@ -797,21 +797,25 @@ def test_pin_database_constraints_reject_inconsistent_security_state(
 def test_pin_replacement_proof_expiry_during_effects_rolls_back(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    from sqlalchemy import text
-
     from uvse_api.domains.iam.mfa.models import MfaSessionProof
     from uvse_api.domains.iam.wallet_pin import service as module
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
-    original = module.enqueue
-    reached = []
+    original_enqueue = module.enqueue
+    original_clock = module._clock
+    effects_written = False
+    replacement_event = "wallet_pin.changed" if operation == "change" else "wallet_pin.reset"
 
-    def delay(session, **kwargs):
-        result = original(session, **kwargs)
-        if kwargs["event_type"] in {"wallet_pin.changed", "wallet_pin.reset"}:
-            reached.append(True)
-            session.execute(text("SELECT pg_sleep(2)"))
+    def enqueue(session, **kwargs):
+        nonlocal effects_written
+        result = original_enqueue(session, **kwargs)
+        if kwargs["event_type"] == replacement_event:
+            effects_written = True
         return result
+
+    def clock(session):
+        current = original_clock(session)
+        return max(current, expires_at) if effects_written else current
 
     with Session(pg_engine) as session, session.begin():
         pending, protector, secret = setup_subject(session)
@@ -822,15 +826,14 @@ def test_pin_replacement_proof_expiry_during_effects_rolls_back(
         assert mfa.prove(actor, code=pyotp.TOTP(secret).now(), request_id=uuid4())
         proof = session.get(MfaSessionProof, actor.session_id)
         assert proof
-        proof.verified_at = session.execute(
-            select(func.clock_timestamp())
-        ).scalar_one() - timedelta(seconds=298.5)
+        expires_at = proof.verified_at + timedelta(seconds=300)
         row = session.get(WalletPin, actor.user_id)
         identity = session.get(Identity, actor.user_id)
         assert row and identity
         old_hash, old_sv = row.password_hash, identity.security_version
         with monkeypatch.context() as patch:
-            patch.setattr(module, "enqueue", delay)
+            patch.setattr(module, "enqueue", enqueue)
+            patch.setattr(module, "_clock", clock)
             with pytest.raises(PermissionError, match="wallet_pin_security_required"):
                 if operation == "change":
                     service.change(
@@ -848,7 +851,7 @@ def test_pin_replacement_proof_expiry_during_effects_rolls_back(
                         confirmation="908172",
                         request_id=uuid4(),
                     )
-        assert reached == [True]
+        assert effects_written
         assert (
             row.password_hash == old_hash
             and row.revision == 1
