@@ -168,6 +168,7 @@ from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementRun,
     FinanceReconciliationFinding,
 )
+from uvse_api.domains.finance.requests.dispute_models import FinanceTransferDispute
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinanceDepositCallbackReceipt,
@@ -389,6 +390,7 @@ __all__ = [
     "FinanceQuoteAllocation",
     "FinanceRequest",
     "FinanceRequestAllocation",
+    "FinanceTransferDispute",
     "FinanceApprovalDecision",
     "FinanceDepositCallbackReceipt",
     "FinanceDepositIntent",

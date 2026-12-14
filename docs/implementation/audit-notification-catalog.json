@@ -3381,6 +3381,24 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.dispute_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
+          "function": "create",
+          "line": 147,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
     }
   ],
   "dynamic_call_sites": [

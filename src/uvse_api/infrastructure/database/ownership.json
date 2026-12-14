@@ -135,6 +135,7 @@
     "uvse_finance_quote_allocation",
     "uvse_finance_request",
     "uvse_finance_request_allocation",
+    "uvse_finance_transfer_dispute",
     "uvse_finance_approval_decision",
     "uvse_finance_deposit_intent",
     "uvse_finance_deposit_callback_receipt",

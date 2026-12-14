@@ -90,6 +90,9 @@ from uvse_api.api.journeys.finance_requests import router as finance_requests_ro
 from uvse_api.api.journeys.finance_restrictions import router as finance_restrictions_router
 from uvse_api.api.journeys.finance_reversals import router as finance_reversals_router
 from uvse_api.api.journeys.finance_share_capital import router as finance_share_capital_router
+from uvse_api.api.journeys.finance_transfer_disputes import (
+    router as finance_transfer_disputes_router,
+)
 from uvse_api.api.journeys.finance_wallet_limits import router as finance_wallet_limits_router
 from uvse_api.api.journeys.finance_welfare_contributions import (
     router as finance_welfare_contributions_router,
@@ -129,6 +132,7 @@ api_router.include_router(finance_collective_goal_plans_router)
 api_router.include_router(finance_collective_goal_installments_router)
 api_router.include_router(finance_collective_goal_settlements_router)
 api_router.include_router(finance_requests_router)
+api_router.include_router(finance_transfer_disputes_router)
 api_router.include_router(finance_provider_statements_router)
 api_router.include_router(finance_provider_cases_router)
 api_router.include_router(finance_personal_savings_router)
