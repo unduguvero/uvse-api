@@ -272,6 +272,12 @@ local development database after applying migrations:
 uv run alembic check
 ```
 
+The API and Alembic accept `DATABASE_URL` or HCode's
+`UVSE_RUNTIME_DATABASE_URL`. When both are set, `DATABASE_URL` takes precedence,
+including when it is empty or invalid. Check `/health/ready` for database and
+Redis connectivity and `/health/live` for process liveness. Check schema
+migration state and worker operation separately before promoting a deployment.
+
 ## Architecture and scaffolding
 
 Use the [domain architecture](docs/architecture/domains.md),
