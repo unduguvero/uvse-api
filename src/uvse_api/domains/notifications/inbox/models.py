@@ -73,7 +73,7 @@ class NotificationInboxItem(Base):
             "'community.membership.suspended','community.membership.reactivated',"
             "'community.group_transfer.requested','community.group_transfer.approved',"
             "'community.group_transfer.rejected',"
-            "'finance.policy.changed','finance.wallet.frozen')",
+            "'finance.policy.changed','finance.wallet.frozen','finance.savings.fixed_deposit_matured')",
             name="notice_kind",
         ),
         CheckConstraint("read_at IS NULL OR read_at >= created_at", name="read_time"),
