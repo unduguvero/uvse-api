@@ -376,10 +376,13 @@ def _wait_for_workers(blocker: Session, *, count: int, fragment: str = "") -> No
         blocker.execute(text("SELECT pg_stat_clear_snapshot()"))
         waiting = blocker.execute(
             text(
-                "SELECT count(*) FROM pg_stat_activity "
-                "WHERE datname = current_database() "
-                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) "
-                "AND strpos(query, :fragment) > 0"
+                "WITH RECURSIVE waiting(pid) AS ("
+                "  SELECT pg_backend_pid() UNION "
+                "  SELECT activity.pid FROM pg_stat_activity activity JOIN waiting parent "
+                "    ON parent.pid = ANY(pg_blocking_pids(activity.pid)) "
+                "  WHERE activity.datname = current_database()"
+                ") SELECT count(*) FROM waiting JOIN pg_stat_activity USING (pid) "
+                "WHERE waiting.pid <> pg_backend_pid() AND strpos(query, :fragment) > 0"
             ),
             {"fragment": fragment},
         ).scalar_one()
