@@ -341,7 +341,19 @@ class ContributionEscrowAccount(Base):
         ForeignKeyConstraint(
             ["ledger_account_id"], ["uvse_finance_account.id"], ondelete="RESTRICT"
         ),
-        UniqueConstraint("branch_organization_id", name="uq_uvse_contribution_escrow_branch"),
+        ForeignKeyConstraint(
+            ["goal_program_id"],
+            ["uvse_finance_contribution_program.id"],
+            name="fk_uvse_contribution_escrow_goal",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_uvse_contribution_escrow_branch_pool",
+            "branch_organization_id",
+            unique=True,
+            postgresql_where="goal_program_id IS NULL",
+        ),
+        UniqueConstraint("goal_program_id", name="uq_uvse_contribution_escrow_goal"),
         UniqueConstraint("ledger_account_id", name="uq_uvse_contribution_escrow_ledger"),
     )
 
@@ -351,6 +363,7 @@ class ContributionEscrowAccount(Base):
         String(16), default="branch", server_default="branch"
     )
     ledger_account_id: Mapped[UUID]
+    goal_program_id: Mapped[UUID | None]
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

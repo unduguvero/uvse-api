@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionEscrowAccount,
     ContributionPaymentCommand,
     ContributionProgram,
 )
@@ -139,15 +140,23 @@ def _remaining_wallet_debit_limits(
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
-    merry_go_round_payment = (
+    governed_contribution_payment = (
         select(ContributionPaymentCommand.id)
         .join(ContributionCycle, ContributionCycle.id == ContributionPaymentCommand.cycle_id)
         .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
+        .outerjoin(
+            ContributionEscrowAccount,
+            ContributionEscrowAccount.id == ContributionCycle.escrow_account_id,
+        )
         .where(
             ContributionPaymentCommand.id == batch.source_id,
             ContributionPaymentCommand.state == "posted",
             ContributionPaymentCommand.journal_batch_id == batch.id,
-            ContributionProgram.program_type == "merry_go_round",
+            or_(
+                ContributionProgram.program_type == "merry_go_round",
+                (ContributionProgram.program_type == "organization_goal")
+                & (ContributionEscrowAccount.goal_program_id == ContributionProgram.id),
+            ),
         )
         .correlate(batch)
         .exists()
@@ -166,7 +175,8 @@ def _remaining_wallet_debit_limits(
                         SHARE_CAPITAL_PURCHASE_SOURCE,
                     )
                 ),
-                (batch.source_type == "finance.contribution.payment") & merry_go_round_payment,
+                (batch.source_type == "finance.contribution.payment")
+                & governed_contribution_payment,
             ),
             batch.posted_at >= month,
         )

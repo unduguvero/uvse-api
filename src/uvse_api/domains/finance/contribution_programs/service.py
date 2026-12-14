@@ -76,6 +76,7 @@ from uvse_api.infrastructure.outbox.service import enqueue
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
 PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
+COLLECTIVE_DISBURSEMENT_REQUIRED = "finance_collective_goal_dedicated_disbursement_required"
 
 
 def has_personal_goal_capacity(session: Session, *, owner_id: UUID, limit: int) -> bool:
@@ -231,7 +232,10 @@ def ensure_branch_escrow(
             currency="KES",
             state="active",
         )
-        .on_conflict_do_nothing(index_elements=[ContributionEscrowAccount.branch_organization_id])
+        .on_conflict_do_nothing(
+            index_elements=[ContributionEscrowAccount.branch_organization_id],
+            index_where=ContributionEscrowAccount.goal_program_id.is_(None),
+        )
         .returning(ContributionEscrowAccount.id)
     )
     if escrow_id is not None:
@@ -239,7 +243,10 @@ def ensure_branch_escrow(
     else:
         escrow = session.scalar(
             select(ContributionEscrowAccount)
-            .where(ContributionEscrowAccount.branch_organization_id == branch.organization_id)
+            .where(
+                ContributionEscrowAccount.branch_organization_id == branch.organization_id,
+                ContributionEscrowAccount.goal_program_id.is_(None),
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -250,6 +257,42 @@ def ensure_branch_escrow(
         or escrow.currency != "KES"
     ):
         raise ValueError("contribution_escrow_provisioning_conflict")
+    session.flush()
+    return escrow
+
+
+def ensure_collective_goal_escrow(
+    session: Session, *, authority: OrganizationAuthority, program: ContributionProgram
+) -> ContributionEscrowAccount:
+    """Create the liability account while approving a new Group or CBO goal."""
+    require_transaction(session)
+    scope = authority.scope(program.scope_organization_id, lock=True)
+    if (
+        program.program_type != "organization_goal"
+        or program.state != "proposed"
+        or program.owner_type != "organization"
+        or program.owner_organization_id != program.scope_organization_id
+        or scope is None
+        or scope.kind not in {OrganizationKind.GROUP, OrganizationKind.CBO}
+        or len(scope.ancestry) < 3
+    ):
+        raise ValueError("finance_collective_goal_custody_unavailable")
+    account_id = ensure_account(
+        session,
+        code=f"finance:contribution:escrow:goal:{program.id}",
+        name=f"Collective goal {program.id} funding liability",
+        account_type="liability",
+        normal_side="credit",
+    )
+    escrow = ContributionEscrowAccount(
+        goal_program_id=program.id,
+        branch_organization_id=scope.ancestry[-2],
+        branch_organization_kind="branch",
+        ledger_account_id=account_id,
+        currency="KES",
+        state="active",
+    )
+    session.add(escrow)
     session.flush()
     return escrow
 
@@ -281,17 +324,25 @@ def post_contribution_payment(
     collect_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
     admit_manual_merry_go_round: Callable[[WalletCollectionPayment, int], None] | None = None,
     recover_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
+    admit_collective_goal: Callable[[WalletCollectionPayment, int], tuple[UUID | None, datetime]]
+    | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one member installment from their personal wallet to the cycle escrow."""
     require_transaction(session)
     recovering = recover_from_mandate is not None
-    if recovering and collect_from_mandate is not None:
+    if (recovering and collect_from_mandate is not None) or (
+        admit_collective_goal is not None and admit_manual_merry_go_round is not None
+    ):
         raise ValueError("contribution_payment_authority_invalid")
     automation = recover_from_mandate or collect_from_mandate
     if automation is None:
         if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
             raise ValueError("contribution_payment_amount_invalid")
-    elif amount_minor is not None or admit_manual_merry_go_round is not None:
+    elif (
+        amount_minor is not None
+        or admit_manual_merry_go_round is not None
+        or admit_collective_goal is not None
+    ):
         raise ValueError("contribution_payment_amount_invalid")
 
     lock_material = (
@@ -419,6 +470,12 @@ def post_contribution_payment(
     )
     if escrow is None or wallet is None:
         raise PermissionError("contribution_payment_account_unavailable")
+    collective = program.program_type == "organization_goal"
+    if collective:
+        if escrow.goal_program_id != program.id or admit_collective_goal is None:
+            raise ValueError("finance_collective_goal_custody_unavailable")
+    elif escrow.goal_program_id is not None or admit_collective_goal is not None:
+        raise ValueError("contribution_payment_account_unavailable")
 
     paid_minor = session.scalar(
         select(func.coalesce(func.sum(ContributionPaymentAllocation.amount_minor), 0)).where(
@@ -439,8 +496,11 @@ def post_contribution_payment(
         )
     net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
     automated = automation is not None
-    if automated or admit_manual_merry_go_round is not None:
-        if program.program_type != "merry_go_round":
+    governed = automated or admit_manual_merry_go_round is not None or collective
+    limit_policy_id = None
+    admitted_at = None
+    if governed:
+        if not collective and program.program_type != "merry_go_round":
             raise ValueError("contribution_payment_mandate_product_invalid")
         context = WalletCollectionPayment(
             program,
@@ -458,6 +518,8 @@ def post_contribution_payment(
             amount_minor = automation(context)
         elif admit_manual_merry_go_round is not None and amount_minor is not None:
             admit_manual_merry_go_round(context, amount_minor)
+        elif admit_collective_goal is not None and amount_minor is not None:
+            limit_policy_id, admitted_at = admit_collective_goal(context, amount_minor)
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
         if not recovering and cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")
@@ -475,6 +537,11 @@ def post_contribution_payment(
         purpose = "merry_go_round_wallet_recovery"
     elif automated:
         purpose = "merry_go_round_wallet_collection"
+    elif collective:
+        purpose = "collective_goal_funding"
+    audit_details: dict[str, str | int | bool | None] = {"purpose": purpose}
+    if limit_policy_id is not None:
+        audit_details["debit_limit_policy_id"] = str(limit_policy_id)
     audit = append_audit(
         session,
         actor_type="system" if automated else "user",
@@ -485,7 +552,7 @@ def post_contribution_payment(
         scope_id=program.scope_organization_id,
         request_id=request_id,
         outcome="success",
-        details={"purpose": purpose},
+        details=audit_details,
     )
     command = ContributionPaymentCommand(
         cycle_id=cycle.id,
@@ -506,9 +573,7 @@ def post_contribution_payment(
         source_type="finance.contribution.payment",
         source_id=command.id,
         audit_record_id=audit.id,
-        posted_at=(
-            deadline_clock if automated or admit_manual_merry_go_round is not None else None
-        ),
+        posted_at=admitted_at or (deadline_clock if governed else None),
         lines=(
             JournalLine(wallet.ledger_account_id, "debit", amount_minor),
             JournalLine(escrow.ledger_account_id, "credit", amount_minor),
@@ -1486,6 +1551,11 @@ def reconcile_contribution_cycle(
     escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
     if escrow is None or escrow.state != "active":
         raise ValueError("contribution_escrow_unavailable")
+    dedicated = escrow.goal_program_id is not None
+    if dedicated and (
+        escrow.goal_program_id != program.id or program.program_type != "organization_goal"
+    ):
+        raise ValueError("contribution_cycle_journal_mismatch")
     payments = list(
         session.scalars(
             select(ContributionPaymentAllocation)
@@ -1528,6 +1598,14 @@ def reconcile_contribution_cycle(
             .with_for_update(read=True)
         )
     )
+    if dedicated and (
+        payout is not None
+        or goal_withdrawals
+        or any(
+            row.escrow_account_id != escrow.id or row.program_id != program.id for row in payments
+        )
+    ):
+        raise ValueError("contribution_cycle_journal_mismatch")
     if program.program_type == "personal_goal":
         goal_net_collected = sum(row.amount_minor for row in payments)
         goal_net_collected -= sum(row.amount_minor for row in refunds if row.state == "posted")
@@ -1979,6 +2057,8 @@ def request_contribution_payout(
     )
     if cycle is None or program is None:
         raise ValueError("contribution_cycle_not_releasable")
+    if program.program_type == "organization_goal":
+        raise ValueError(COLLECTIVE_DISBURSEMENT_REQUIRED)
     existing = session.scalar(
         select(ContributionPayout).where(ContributionPayout.cycle_id == cycle.id)
     )
@@ -2203,6 +2283,8 @@ def approve_contribution_payout(
         previous = payout.owner_approved_by
     if not authorize(approver_id, approval_side, requested_scope_id):
         raise PermissionError("contribution_payout_access_denied")
+    if program.program_type == "organization_goal":
+        raise ValueError(COLLECTIVE_DISBURSEMENT_REQUIRED)
     if payout.state == "posted":
         if previous == approver_id:
             return payout
@@ -2598,6 +2680,7 @@ def approve_contribution_refund(
         or refund.state not in {"pending_approval", "approved", "posted"}
         or (refund.state != "posted" and cycle.state != "refund_pending")
         or refund.destination_wallet_id != payment.source_wallet_id
+        or payment.escrow_account_id != cycle.escrow_account_id
         or (
             refund.state != "posted"
             and refund.amount_minor != payment.amount_minor - payment.refunded_minor
