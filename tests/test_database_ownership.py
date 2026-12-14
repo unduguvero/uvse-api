@@ -168,6 +168,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_fixed_deposit_rollover",
             "uvse_finance_collective_goal_plan",
             "uvse_finance_collective_goal_plan_vote",
+            "uvse_finance_collective_installment",
+            "uvse_finance_collective_installment_decision",
             "uvse_finance_goal_withdrawal_quota",
             "uvse_finance_goal_continuation",
             "uvse_finance_goal_tranche",
