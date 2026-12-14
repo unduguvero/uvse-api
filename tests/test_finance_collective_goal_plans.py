@@ -89,12 +89,17 @@ def _case(
     *,
     kind: str,
     organization_beneficiary: bool = False,
+    email_domain: str = "example.test",
 ) -> Case:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     reviewer_role = "group_leader" if kind == "group" else "cbo_admin"
     organization_id = setup.group_id if kind == "group" else setup.cbo_id
     reviewer, assignment_id = kyc_reviewer(
-        pg_engine, role=reviewer_role, organization_id=organization_id, kind=kind
+        pg_engine,
+        role=reviewer_role,
+        organization_id=organization_id,
+        kind=kind,
+        email=f"collective-plan-reviewer@{email_domain}",
     )
     wrong_reviewer, _ = kyc_reviewer(
         pg_engine,
@@ -112,7 +117,7 @@ def _case(
             # Group member cannot substitute for a CBO seat.
             group_id = setup.group_id if name in {"secretary", "outsider"} else None
         member = _seed_contribution_client_member(
-            setup, pg_engine, group_id=group_id, email=f"plan-{name}@example.test"
+            setup, pg_engine, group_id=group_id, email=f"plan-{name}@{email_domain}"
         )
         _add_recent_totp_proof(pg_engine, member[0])
         members.append(member)

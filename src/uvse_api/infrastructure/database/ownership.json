@@ -148,6 +148,7 @@
     "uvse_finance_collective_goal_plan_vote",
     "uvse_finance_collective_installment",
     "uvse_finance_collective_installment_decision",
+    "uvse_finance_collective_installment_settlement",
     "uvse_finance_goal_continuation",
     "uvse_finance_goal_tranche",
     "uvse_finance_goal_exception",

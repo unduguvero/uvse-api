@@ -1,13 +1,14 @@
 """Scope, reserve and independently review nonspendable collective installments."""
 
 import hashlib
+from datetime import datetime
 from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictInt, StringConstraints, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -28,6 +29,9 @@ from uvse_api.domains.finance.contribution_programs.collective_goal_models impor
 from uvse_api.domains.finance.contribution_programs.collective_installment_models import (
     CollectiveGoalInstallment,
     CollectiveGoalInstallmentDecision,
+)
+from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
+    CollectiveGoalInstallmentSettlement,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience
@@ -88,6 +92,8 @@ class InstallmentDetails(InstallmentReceipt):
     purpose: str
     beneficiary_identity_id: UUID | None
     beneficiary_organization_id: UUID | None
+    settled_at: datetime | None
+    journal_batch_id: UUID | None
 
 
 class InstallmentQueue(Contract):
@@ -98,6 +104,7 @@ class InstallmentQueue(Contract):
     budget_minor: str
     reserved_minor: str
     available_minor: str
+    settled_minor: str
 
 
 def _row(
@@ -141,6 +148,7 @@ def _details(
     row: CollectiveGoalInstallment,
     plan: CollectiveGoalPlan,
     decision: CollectiveGoalInstallmentDecision | None,
+    settlement: CollectiveGoalInstallmentSettlement | None,
     *,
     latest: bool = True,
 ) -> InstallmentDetails:
@@ -153,6 +161,8 @@ def _details(
         purpose=row.purpose,
         beneficiary_identity_id=plan.beneficiary_identity_id,
         beneficiary_organization_id=plan.beneficiary_organization_id,
+        settled_at=settlement.posted_at if settlement is not None else None,
+        journal_batch_id=settlement.journal_batch_id if settlement is not None else None,
     )
 
 
@@ -360,9 +370,11 @@ def list_collective_goal_installments(
             latest = current_plan(session, goal.id)
             assert latest is not None
             item, decision = CollectiveGoalInstallment, CollectiveGoalInstallmentDecision
+            settlement = CollectiveGoalInstallmentSettlement
             query = (
-                select(item, decision)
+                select(item, decision, settlement)
                 .outerjoin(decision, decision.installment_id == item.id)
+                .outerjoin(settlement, settlement.installment_id == item.id)
                 .where(item.goal_id == goal.id, item.plan_id == plan.id)
                 .order_by(item.id)
                 .limit(limit + 1)
@@ -371,6 +383,11 @@ def list_collective_goal_installments(
                 query = query.where(item.id > after)
             rows = session.execute(query).all()
             reserved = budget_reserved(session, latest)
+            settled = session.scalar(
+                select(func.coalesce(func.sum(settlement.amount_minor), 0))
+                .join(item, item.id == settlement.installment_id)
+                .where(item.goal_id == goal.id)
+            )
             if workflow.actor(Audience.ADMIN, business=True) != actor:
                 raise JourneyError("finance_collective_installment_scope_denied", 403)
             _admin_scope(workflow, actor, scope.organization_id)
@@ -378,8 +395,8 @@ def list_collective_goal_installments(
                 raise JourneyError("finance_collective_installment_scope_denied", 403)
             return InstallmentQueue(
                 items=[
-                    _details(row, plan, review, latest=latest.id == plan.id)
-                    for row, review in rows[:limit]
+                    _details(row, plan, review, posted, latest=latest.id == plan.id)
+                    for row, review, posted in rows[:limit]
                 ],
                 next_after=rows[limit - 1][0].id if len(rows) > limit else None,
                 budget_plan_id=latest.id,
@@ -387,6 +404,7 @@ def list_collective_goal_installments(
                 budget_minor=str(latest.budget_minor),
                 reserved_minor=str(reserved),
                 available_minor=str(max(0, latest.budget_minor - reserved)),
+                settled_minor=str(settled),
             )
 
         return command(request, session, read)
@@ -424,13 +442,16 @@ def read_own_collective_goal_installment(
             ):
                 raise JourneyError("finance_collective_installment_unavailable", 404)
             decision = session.get(CollectiveGoalInstallmentDecision, row.id)
+            posted = session.get(CollectiveGoalInstallmentSettlement, row.id)
             latest = current_plan(session, goal_id)
             if (
                 workflow.actor(Audience.CLIENT, business=True) != actor
                 or _selected_member_scope(workflow, actor, _clock(session), lock=True) != member
             ):
                 raise JourneyError("finance_collective_installment_scope_denied", 403)
-            return _details(row, plan, decision, latest=latest is not None and latest.id == plan.id)
+            return _details(
+                row, plan, decision, posted, latest=latest is not None and latest.id == plan.id
+            )
 
         return command(request, session, read)
 

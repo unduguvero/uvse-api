@@ -114,6 +114,8 @@ class ProgramProposal(Contract):
     category: Annotated[str, Field(min_length=1, max_length=48)] = "general"
     target_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
     due_at: datetime
+    beneficiary_identity_id: UUID | None = None
+    beneficiary_membership_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_funding_terms(self) -> Self:
@@ -121,6 +123,13 @@ class ProgramProposal(Contract):
             raise ValueError("merry-go-round proposals require rotation funding")
         if self.program_type == "merry_go_round" and self.recurrence is None:
             raise ValueError("merry-go-round proposals require a recurrence cadence")
+        if self.beneficiary_identity_id is not None or self.beneficiary_membership_id is not None:
+            if (
+                self.program_type != "organization_goal"
+                or self.beneficiary_identity_id is None
+                or self.beneficiary_membership_id is None
+            ):
+                raise ValueError("A collective member beneficiary requires an exact membership")
         return self
 
 
@@ -2970,6 +2979,33 @@ def propose_program(
             beneficiary_type = "organization"
             beneficiary_identity_id = None
             beneficiary_organization_id = scope.organization_id
+            if (
+                body.beneficiary_identity_id is not None
+                and body.beneficiary_membership_id is not None
+            ):
+                if workflow.settings.environment != "test" and not is_local_sandbox(
+                    workflow.settings
+                ):
+                    raise JourneyError("finance_collective_goal_sandbox_unavailable", 503)
+                now = _now(workflow)
+                beneficiary = workflow.organizations.membership(
+                    body.beneficiary_membership_id, body.beneficiary_identity_id, now=now, lock=True
+                )
+                identity = workflow.session.get(
+                    Identity, body.beneficiary_identity_id, populate_existing=True
+                )
+                if (
+                    beneficiary is None
+                    or beneficiary.scope != scope
+                    or identity is None
+                    or identity.status != "active"
+                    or identity.activated_at is None
+                    or identity.activated_at > now
+                ):
+                    raise JourneyError("finance_collective_goal_beneficiary_unavailable", 409)
+                beneficiary_type = "member"
+                beneficiary_identity_id = body.beneficiary_identity_id
+                beneficiary_organization_id = None
         program = ContributionProgram(
             owner_type=owner_type,
             owner_identity_id=owner_identity_id,
@@ -3061,7 +3097,12 @@ def propose_program(
                     principal_id=actor.user_id,
                     operation="finance.contribution.program.propose",
                     key=idempotency_key,
-                    payload=body.model_dump(mode="json"),
+                    payload=body.model_dump(
+                        mode="json",
+                        exclude={"beneficiary_identity_id", "beneficiary_membership_id"}
+                        if body.beneficiary_identity_id is None
+                        else None,
+                    ),
                     command=lambda _current: StoredResult(201, persist().model_dump(mode="json")),
                 )
             except IdempotencyConflict:

@@ -565,6 +565,15 @@ def upgrade() -> None:
                     AND cmd.payer_identity_id = payment.payer_identity_id
                     AND cmd.payer_identity_id = w.identity_id;
                 counter_direction := 'debit';
+            ELSIF EXISTS (
+                SELECT 1 FROM uvse_finance_journal_batch
+                WHERE id = NEW.journal_batch_id AND source_type = 'finance.collective_installment.posted'
+            ) THEN
+                IF to_regprocedure('uvse_require_collective_installment_journal(uuid)') IS NULL THEN
+                    RAISE EXCEPTION 'Unsupported collective custody journal' USING ERRCODE = '23514';
+                END IF;
+                PERFORM uvse_require_collective_installment_journal(NEW.journal_batch_id);
+                RETURN NEW;
             ELSE
                 SELECT w.ledger_account_id INTO source_wallet_account
                   FROM uvse_finance_journal_batch j

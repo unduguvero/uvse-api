@@ -1,0 +1,492 @@
+"""Approved Group and CBO installments settle once from exact dedicated funds."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from hmac import digest
+from uuid import UUID, uuid4
+
+import pytest
+from alembic.script import ScriptDirectory
+from conftest import migration_config
+from fastapi.testclient import TestClient
+from httpx2 import Response
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+from test_finance_collective_goal_installments import (
+    _admin,
+    _approve_business_plan,
+    _body,
+    _decision,
+    _propose,
+    _request_path,
+    _review_body,
+)
+from test_finance_collective_goal_plans import Case, _case, _key, _wait_for_workers
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
+from test_signup_http import setup as setup
+
+from alembic import command
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
+    COLLECTIVE_INSTALLMENT_JOURNAL,
+    CollectiveGoalInstallmentSettlement,
+)
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionEscrowAccount,
+    ContributionPaymentAllocation,
+    ContributionRefund,
+)
+from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+_PIN = "123456"
+
+
+@dataclass(frozen=True, slots=True)
+class FundedGoal:
+    case: Case
+    cycle_id: UUID
+    participation_id: UUID
+    payer_wallet_id: UUID
+    beneficiary_wallet_id: UUID
+
+
+def _funded_goal(
+    setup: Setup,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    kind: str,
+) -> FundedGoal:
+    case = _case(setup, engine, monkeypatch, kind=kind, email_domain="example.com")
+    proposer, payer_id, _ = case.proposer
+    _, beneficiary_id, beneficiary_membership_id = case.beneficiary
+    with Session(engine) as session, session.begin():
+        pin_material = b"uvse.wallet-pin.v1\0" + payer_id.bytes + b"\0" + _PIN.encode()
+        pin_hash = digest(b"p" * 64, pin_material, "sha256").hex()
+        session.add(
+            WalletPin(
+                user_id=payer_id,
+                password_hash=hash_password(pin_hash),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        payer_wallet = _fund_synthetic_personal_wallet(
+            session, identity_id=payer_id, amount_minor=100_000
+        )
+        beneficiary_wallet = _fund_synthetic_personal_wallet(
+            session, identity_id=beneficiary_id, amount_minor=100
+        )
+    body = {
+        "scope_organization_id": str(case.organization_id),
+        "program_type": "organization_goal",
+        "title": "Exact installment beneficiary",
+        "target_minor": "100000",
+        "due_at": (datetime.now(UTC) + timedelta(days=14)).isoformat(),
+        "beneficiary_identity_id": str(beneficiary_id),
+        "beneficiary_membership_id": str(beneficiary_membership_id),
+    }
+    path = "/api/v1/client/grow/contribution-programs"
+    denied = setup.client.post(
+        path,
+        headers=_key(proposer),
+        json={**body, "beneficiary_identity_id": str(case.outsider[1])},
+    )
+    assert denied.status_code == 409, denied.text
+    denied = setup.client.post(
+        path,
+        headers=_key(proposer),
+        json={
+            **body,
+            "beneficiary_identity_id": str(case.outsider[1]),
+            "beneficiary_membership_id": str(case.outsider[2]),
+        },
+    )
+    assert denied.status_code == 409, denied.text
+    proposed = setup.client.post(path, headers=_key(proposer), json=body)
+    assert proposed.status_code == 201, proposed.text
+    goal_id = UUID(proposed.json()["program_id"])
+    approved = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{goal_id}/approve",
+        headers=_key(case.reviewer),
+    )
+    assert approved.status_code == 200, approved.text
+    data = approved.json()
+    funded = FundedGoal(
+        replace(case, goal_id=goal_id),
+        UUID(data["cycle_id"]),
+        UUID(data["participation_id"]),
+        payer_wallet,
+        beneficiary_wallet,
+    )
+    _fund(setup, funded, 50_000)
+    return funded
+
+
+def _fund(setup: Setup, funded: FundedGoal, amount: int) -> None:
+    payment = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{funded.cycle_id}/payments",
+        headers=_key(funded.case.proposer[0]),
+        json={
+            "participation_id": str(funded.participation_id),
+            "amount_minor": str(amount),
+            "wallet_pin": _PIN,
+        },
+    )
+    assert payment.status_code == 201, payment.text
+
+
+def _installment(
+    setup: Setup, funded: FundedGoal, plan: dict[str, object], amount: int
+) -> tuple[str, dict[str, object], str, dict[str, object]]:
+    path = _request_path(funded.case, plan)
+    request = setup.client.post(
+        path, headers=_key(funded.case.proposer[0]), json=_body(plan, amount)
+    )
+    assert request.status_code == 201, request.text
+    receipt: dict[str, object] = request.json()
+    decision = _decision(path, receipt)
+    return (
+        decision.replace("/decision", "/settlement"),
+        {
+            "expected_version": 2,
+            "terms_digest": receipt["terms_digest"],
+            "cycle_id": str(funded.cycle_id),
+        },
+        decision,
+        _review_body(receipt),
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("kind", ["group", "cbo"])
+def test_exact_approved_installments_settle_once_and_reconcile(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind=kind)
+    case = funded.case
+    plan = _propose(setup, case)
+    _approve_business_plan(setup, case, plan)
+    _add_recent_totp_proof(pg_engine, case.reviewer)
+    _add_recent_totp_proof(pg_engine, case.wrong_reviewer)
+    paths = [_installment(setup, funded, plan, 30_000) for _ in range(2)]
+    first_path, first_body, _, _ = paths[0]
+    before_approval = setup.client.post(first_path, headers=_key(case.reviewer), json=first_body)
+    assert before_approval.status_code == 409, before_approval.text
+    assert (
+        before_approval.json()["error"]["code"]
+        == "finance_collective_installment_approval_required"
+    )
+    for _, _, decision, review in paths:
+        approved = setup.client.post(decision, headers=_key(case.reviewer), json=review)
+        assert approved.status_code == 200, approved.text
+
+    denied = setup.client.post(first_path, headers=_key(case.wrong_reviewer), json=first_body)
+    assert denied.status_code == 404, denied.text
+    unbound, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader" if kind == "group" else "cbo_admin",
+        organization_id=case.organization_id,
+        kind=kind,
+    )
+    _add_recent_totp_proof(pg_engine, unbound)
+    denied = setup.client.post(first_path, headers=_key(unbound), json=first_body)
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == (
+        "finance_collective_installment_execution_authority_required"
+    )
+    stale = setup.client.post(
+        first_path, headers=_key(case.reviewer), json={**first_body, "terms_digest": "0" * 64}
+    )
+    assert stale.status_code == 409
+    stale_cycle = setup.client.post(
+        first_path, headers=_key(case.reviewer), json={**first_body, "cycle_id": str(uuid4())}
+    )
+    assert stale_cycle.status_code == 409
+
+    keys = [_key(case.reviewer), _key(case.reviewer)]
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        closing(TestClient(setup.client.app, client=("198.51.100.22", 50000))) as peer,
+    ):
+        with Session(pg_engine) as blocker, blocker.begin():
+            blocker.execute(
+                text(
+                    "SELECT id FROM uvse_finance_contribution_program WHERE id = :goal FOR UPDATE"
+                ),
+                {"goal": case.goal_id},
+            )
+            futures = [
+                executor.submit(client.post, path, headers=key, json=body)
+                for client, key, (path, body, _, _) in zip(
+                    (setup.client, peer), keys, paths, strict=True
+                )
+            ]
+            _wait_for_workers(blocker, count=2)
+        results = [future.result(timeout=10) for future in futures]
+    assert sorted(result.status_code for result in results) == [200, 409], [r.text for r in results]
+    assert next(result for result in results if result.status_code == 409).json()["error"][
+        "code"
+    ] == ("finance_collective_installment_insufficient_custody")
+
+    # Funding a later installment leaves its approved amount and recipient unchanged.
+    _fund(setup, funded, 20_000)
+    for key, (path, body, _, _) in zip(keys, paths, strict=True):
+        result = setup.client.post(path, headers=key, json=body)
+        assert result.status_code == 200, result.text
+        assert result.json()["state"] == "posted"
+        assert setup.client.post(path, headers=key, json=body).json() == result.json()
+        assert (
+            setup.client.post(path, headers=_key(case.reviewer), json=body).json() == result.json()
+        )
+        conflict = setup.client.post(path, headers=key, json={**body, "cycle_id": str(uuid4())})
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "idempotency_payload_conflict"
+    queue = setup.client.get(_admin(_request_path(case, plan)), headers=case.reviewer)
+    assert queue.status_code == 200, queue.text
+    assert queue.json()["settled_minor"] == "60000"
+    assert all(item["journal_batch_id"] and item["settled_at"] for item in queue.json()["items"])
+    reconciled = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{funded.cycle_id}/reconcile",
+        params={"organization_id": str(case.organization_id)},
+        headers=_key(case.reviewer),
+    )
+    assert reconciled.status_code == 200, reconciled.text
+    assert reconciled.json()["ledger_balance_minor"] == "10000"
+
+    refund = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{funded.cycle_id}/refunds",
+        headers=_key(case.reviewer),
+    )
+    assert refund.status_code == 409, refund.text
+    assert refund.json()["error"]["code"] == "finance_collective_goal_residual_settlement_required"
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get_one(ContributionCycle, funded.cycle_id)
+        escrow = session.get_one(ContributionEscrowAccount, cycle.escrow_account_id)
+        wallet = session.get_one(FinanceWallet, funded.beneficiary_wallet_id)
+        assert session.get_one(FinanceWalletBalance, wallet.id).posted_minor == 60_100
+        assert session.get_one(FinanceWalletBalance, funded.payer_wallet_id).posted_minor == 30_000
+        assert cycle.collected_minor == 70_000
+        assert (
+            reconcile_contribution_cycle(
+                session, cycle_id=cycle.id, authority=SqlOrganizationAuthority(session)
+            )
+            == 10_000
+        )
+        assert session.scalar(select(func.count()).select_from(ContributionRefund)) == 0
+        receipts = list(session.scalars(select(CollectiveGoalInstallmentSettlement)))
+        assert len(receipts) == 2
+        for posted in receipts:
+            batch = session.get_one(FinanceJournalBatch, posted.journal_batch_id)
+            assert (batch.audit_record_id, batch.source_type) == (
+                posted.audit_record_id,
+                COLLECTIVE_INSTALLMENT_JOURNAL,
+            )
+            entries = {
+                (entry.account_id, entry.direction, entry.amount_minor)
+                for entry in session.scalars(
+                    select(FinanceJournalEntry).where(
+                        FinanceJournalEntry.journal_batch_id == batch.id
+                    )
+                )
+            }
+            assert entries == {
+                (escrow.ledger_account_id, "debit", 30_000),
+                (wallet.ledger_account_id, "credit", 30_000),
+            }
+            audit = session.get_one(AuditRecord, posted.audit_record_id)
+            assert audit.scope_id == case.organization_id and audit.details["state"] == "posted"
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(OutboxEvent)
+                    .where(OutboxEvent.audit_record_id == audit.id)
+                )
+                == 1
+            )
+
+
+def _approve(
+    setup: Setup, engine: Engine, funded: FundedGoal, *, amount: int = 30_000
+) -> tuple[str, dict[str, object]]:
+    case = funded.case
+    plan = _propose(setup, case)
+    _approve_business_plan(setup, case, plan)
+    _add_recent_totp_proof(engine, case.reviewer)
+    path, body, decision, review = _installment(setup, funded, plan, amount)
+    approved = setup.client.post(decision, headers=_key(case.reviewer), json=review)
+    assert approved.status_code == 200, approved.text
+    return path, body
+
+
+@pytest.mark.postgres
+def test_pending_payer_refund_wins_and_destination_and_session_are_revalidated(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    path, body = _approve(setup, pg_engine, funded)
+    reviewer = funded.case.reviewer
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get_one(FinanceWallet, funded.beneficiary_wallet_id)
+        wallet.state = "frozen"
+    frozen = setup.client.post(path, headers=_key(reviewer), json=body)
+    assert frozen.status_code == 409 and frozen.json()["error"]["code"] == (
+        "finance_collective_installment_beneficiary_wallet_required"
+    )
+    with Session(pg_engine) as session, session.begin():
+        session.get_one(FinanceWallet, funded.beneficiary_wallet_id).state = "active"
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        closing(TestClient(setup.client.app, client=("198.51.100.22", 50001))) as peer,
+    ):
+        with Session(pg_engine) as blocker, blocker.begin():
+            blocker.execute(
+                text(
+                    "SELECT id FROM uvse_finance_contribution_program WHERE id = :goal FOR UPDATE"
+                ),
+                {"goal": funded.case.goal_id},
+            )
+            first = executor.submit(
+                setup.client.post,
+                f"/api/v1/admin/grow/contribution-cycles/{funded.cycle_id}/refunds",
+                headers=_key(reviewer),
+            )
+            _wait_for_workers(blocker, count=1)
+            second = executor.submit(peer.post, path, headers=_key(reviewer), json=body)
+            _wait_for_workers(blocker, count=2)
+        refund, held = first.result(timeout=10), second.result(timeout=10)
+    assert refund.status_code == 200, refund.text
+    assert held.status_code == 409 and held.json()["error"]["code"] == (
+        "finance_collective_installment_cycle_unavailable"
+    )
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            session.scalar(select(func.count()).select_from(CollectiveGoalInstallmentSettlement))
+            == 0
+        )
+        admin_session = session.scalars(
+            select(IdentitySession).where(
+                IdentitySession.assignment_id.is_not(None), IdentitySession.revoked_at.is_(None)
+            )
+        ).all()
+        for row in admin_session:
+            row.revoked_at = datetime.now(UTC)
+    assert setup.client.post(path, headers=_key(reviewer), json=body).status_code == 401
+
+
+def _forged_installment(engine: Engine, funded: FundedGoal) -> None:
+    with Session(engine) as session, session.begin():
+        cycle = session.get_one(ContributionCycle, funded.cycle_id)
+        escrow = session.get_one(ContributionEscrowAccount, cycle.escrow_account_id)
+        wallet = session.get_one(FinanceWallet, funded.beneficiary_wallet_id)
+        synthetic = uuid4()
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.collective_installment.posted",
+            resource_type="finance_collective_installment",
+            resource_id=synthetic,
+            request_id=uuid4(),
+            scope_id=funded.case.organization_id,
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type=COLLECTIVE_INSTALLMENT_JOURNAL,
+            source_id=synthetic,
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(escrow.ledger_account_id, "debit", 1),
+                JournalLine(wallet.ledger_account_id, "credit", 1),
+            ),
+        )
+
+
+@pytest.mark.postgres
+def test_typed_debit_rejected_without_0129_or_exact_settlement(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    with pytest.raises(DBAPIError, match="requires an exact approved settlement"):
+        _forged_installment(pg_engine, funded)
+    config = migration_config()
+    revision = ScriptDirectory.from_config(config).get_revision("0129_collective_installment_post")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, revision.down_revision)
+    try:
+        with pytest.raises(DBAPIError, match="Unsupported collective custody journal"):
+            _forged_installment(pg_engine, funded)
+    finally:
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+    with Session(pg_engine) as session:
+        assert (
+            session.get_one(FinanceWalletBalance, funded.beneficiary_wallet_id).posted_minor == 100
+        )
+
+
+@pytest.mark.postgres
+def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    path, body = _approve(setup, pg_engine, funded)
+    result: Response = setup.client.post(path, headers=_key(funded.case.reviewer), json=body)
+    assert result.status_code == 200, result.text
+    with (
+        pytest.raises(DBAPIError, match="case-specific settlement"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        payment = session.scalars(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.cycle_id == funded.cycle_id
+            )
+        ).one()
+        session.add(
+            ContributionRefund(
+                payment_allocation_id=payment.id,
+                destination_wallet_id=payment.source_wallet_id,
+                amount_minor=payment.amount_minor,
+                state="pending_approval",
+            )
+        )
+        session.flush()
+    with (
+        pytest.raises(DBAPIError, match="settlement is immutable"),
+        pg_engine.begin() as connection,
+    ):
+        connection.execute(text("DELETE FROM uvse_finance_collective_installment_settlement"))
+    with (
+        pytest.raises(RuntimeError, match="settlement history must be retained"),
+        pg_engine.begin() as connection,
+    ):
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "-1")

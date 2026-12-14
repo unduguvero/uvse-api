@@ -102,6 +102,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
         return error_response(request, JourneyError("access_denied", 403))
     except ValueError as error:
         known = {
+            "finance_collective_goal_residual_settlement_required": 409,
             "legal_unavailable": 503,
             "legal_outdated": 409,
             "consent_required": 422,

@@ -6,6 +6,12 @@
 
 This runbook describes safe response using current UVSE-owned APIs and data. Never repair balances by editing projections or journal rows, replay a provider request by resending it, or inspect a customer's full phone/identity value in logs. Use the immutable audit, request, provider-event, journal, inbox and delivery records as evidence. Escalate uncertain money states; preserve holds until reconciliation resolves them.
 
+### Collective goal installments in the local sandbox
+
+The selected Group Leader or CBO Admin who approved an installment can settle it with a fresh authenticator proof, the exact installment terms digest and the current funded cycle. The settlement checks the approved three-office business plan, the independent financial approval and the selected member beneficiary's current wallet. The receipt identifies one balanced journal. The scoped installment list shows the settled amount across the goal, and reconciliation reports the remaining cycle balance separately from gross collections.
+
+If a payer refund was requested first, keep the installment unposted and use the existing refund workflow. If an installment has already posted, the ordinary full payer refund command returns `finance_collective_goal_residual_settlement_required`. Keep the remaining balance in its dedicated liability for case-specific review. Automatic distribution of that residual requires separate approved rules.
+
 ## Identity and wallet identifiers
 
 The 20 November production-goal update makes wallet account numbers and scoped recipient resolution prerequisites to completing onboarding and Send workflows. Each wallet account number must be server-generated, globally unique, immutable and backfilled without changing wallet IDs, balances, holds, or journal history. Completed profiles receive one server-generated globally unique username formed by transliterating first and last names, removing separators, and keeping only lowercase ASCII letters and digits; collision suffixes contain 2–5 random lowercase alphanumeric characters. The username remains stable after a name edit. See the [UVSE identifier and recipient lookup acceptance](https://github.com/unduguvero/uvse/blob/main/docs/readiness/identity-wallet-identifiers-recipient-lookup-2026-11-20.md).

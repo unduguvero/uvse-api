@@ -13,6 +13,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
+    COLLECTIVE_INSTALLMENT_JOURNAL,
+    CollectiveGoalInstallmentSettlement,
+)
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -1585,6 +1589,33 @@ def reconcile_contribution_cycle(
         escrow.goal_program_id != program.id or program.program_type != "organization_goal"
     ):
         raise ValueError("contribution_cycle_journal_mismatch")
+    installments = (
+        list(
+            session.scalars(
+                select(CollectiveGoalInstallmentSettlement).where(
+                    CollectiveGoalInstallmentSettlement.cycle_id == cycle.id
+                )
+            )
+        )
+        if dedicated
+        else []
+    )
+    for installment in installments:
+        if installment.escrow_account_id != escrow.id:
+            raise ValueError("contribution_cycle_journal_mismatch")
+        require_exact_journal(
+            session,
+            batch_id=installment.journal_batch_id,
+            source_type=COLLECTIVE_INSTALLMENT_JOURNAL,
+            source_id=installment.installment_id,
+            audit_id=installment.audit_record_id,
+            lines=(
+                JournalLine(escrow.ledger_account_id, "debit", installment.amount_minor),
+                JournalLine(
+                    installment.beneficiary_ledger_account_id, "credit", installment.amount_minor
+                ),
+            ),
+        )
     payments = list(
         session.scalars(
             select(ContributionPaymentAllocation)
@@ -1668,6 +1699,7 @@ def reconcile_contribution_cycle(
         if row.state == "posted" and row.journal_batch_id is not None
     )
     batches.update(row.journal_batch_id for row in goal_withdrawals)
+    batches.update(row.journal_batch_id for row in installments)
     batches.update(row.journal_batch_id for row in obligation_allocations)
     batches.update(inverse_journals)
     if (
@@ -1700,7 +1732,7 @@ def reconcile_contribution_cycle(
             FinanceJournalEntry.journal_batch_id.in_(batches),
         )
     )
-    expected_minor = cycle.collected_minor
+    expected_minor = cycle.collected_minor - sum(row.amount_minor for row in installments)
     if program.program_type != "personal_goal":
         expected_minor -= sum(row.amount_minor for row in refunds if row.state == "posted")
     if program.program_type == "merry_go_round":
@@ -2570,6 +2602,16 @@ def request_contribution_refunds(
     )
     if cycle is None or program is None:
         raise ValueError("contribution_cycle_unavailable")
+    if (
+        program.program_type == "organization_goal"
+        and session.scalar(
+            select(CollectiveGoalInstallmentSettlement.installment_id)
+            .where(CollectiveGoalInstallmentSettlement.cycle_id == cycle.id)
+            .limit(1)
+        )
+        is not None
+    ):
+        raise ValueError("finance_collective_goal_residual_settlement_required")
     if program.program_type == "personal_goal":
         withdrawal_id = session.scalar(
             select(ContributionGoalWithdrawal.id)

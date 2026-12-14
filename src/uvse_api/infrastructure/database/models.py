@@ -16,6 +16,9 @@ from uvse_api.domains.finance.contribution_programs.collective_installment_model
     CollectiveGoalInstallment,
     CollectiveGoalInstallmentDecision,
 )
+from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
+    CollectiveGoalInstallmentSettlement,
+)
 from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
     ContributionGoalContinuation,
 )
@@ -372,6 +375,7 @@ __all__ = [
     "CollectiveGoalPlanVote",
     "CollectiveGoalInstallment",
     "CollectiveGoalInstallmentDecision",
+    "CollectiveGoalInstallmentSettlement",
     "ContributionGoalContinuation",
     "ContributionGoalException",
     "ContributionGoalTranche",
