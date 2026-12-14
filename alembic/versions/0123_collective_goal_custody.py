@@ -245,6 +245,43 @@ def upgrade() -> None:
         $$;
     """)
     op.execute("""
+        CREATE FUNCTION uvse_collective_refund_approval_current(
+            refund_id uuid, approval_side text, checked_at timestamptz
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT uvse_collective_refund_approval_matches(refund_id, approval_side)
+               AND EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_refund refund
+                JOIN uvse_finance_contribution_payment_allocation payment ON payment.id = refund.payment_allocation_id
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = payment.cycle_id
+                JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                JOIN uvse_finance_contribution_escrow custody ON custody.id = cycle.escrow_account_id
+                JOIN uvse_organization owner_scope ON owner_scope.id = program.owner_organization_id
+                JOIN uvse_organization parent ON parent.id = owner_scope.parent_id
+                JOIN uvse_organization branch_scope ON branch_scope.id = custody.branch_organization_id
+                JOIN uvse_organization foundation ON foundation.id = branch_scope.parent_id
+                JOIN uvse_admin_assignment grant_row ON grant_row.id =
+                    CASE WHEN approval_side = 'branch_custodian' THEN refund.branch_approval_assignment_id
+                         ELSE refund.owner_approval_assignment_id END
+                JOIN uvse_identity identity ON identity.id = grant_row.user_id
+                WHERE refund.id = refund_id AND program.program_type = 'organization_goal'
+                  AND identity.status = 'active' AND grant_row.state = 'active'
+                  AND grant_row.starts_at <= checked_at
+                  AND (grant_row.expires_at IS NULL OR grant_row.expires_at > checked_at)
+                  AND owner_scope.state = 'active' AND parent.state = 'active'
+                  AND branch_scope.state = 'active' AND foundation.state = 'active'
+                  AND branch_scope.id = CASE WHEN owner_scope.kind = 'group'
+                                             THEN parent.parent_id ELSE owner_scope.parent_id END
+                  AND (
+                      (approval_side = 'branch_custodian' AND grant_row.role = 'branch_admin'
+                         AND grant_row.organization_id = branch_scope.id)
+                      OR (approval_side = 'owner_admin' AND grant_row.organization_id = owner_scope.id
+                          AND ((owner_scope.kind = 'group' AND grant_row.role = 'group_leader')
+                               OR (owner_scope.kind = 'cbo' AND grant_row.role = 'cbo_admin')))
+                  )
+            )
+        $$;
+    """)
+    op.execute("""
         CREATE FUNCTION uvse_collective_custody_refund_guard() RETURNS trigger AS $$
         DECLARE
             owner_org uuid;
@@ -265,6 +302,9 @@ def upgrade() -> None:
                         RAISE EXCEPTION 'Collective refund history is immutable' USING ERRCODE = '23514';
                     END IF;
                     RETURN NEW;
+                END IF;
+                IF TG_OP = 'DELETE' THEN
+                    RAISE EXCEPTION 'Collective refund request is retained' USING ERRCODE = '23514';
                 END IF;
                 IF TG_OP = 'UPDATE' AND ROW(OLD.payment_allocation_id, OLD.destination_wallet_id, OLD.amount_minor)
                     IS DISTINCT FROM ROW(NEW.payment_allocation_id, NEW.destination_wallet_id, NEW.amount_minor)
@@ -299,14 +339,18 @@ def upgrade() -> None:
                OR (recorded.owner_approval_audit_id IS NOT NULL AND
                    NOT uvse_collective_refund_approval_matches(NEW.id, 'owner_admin'))
                OR (TG_OP = 'INSERT' AND
-                   ((recorded.branch_approval_assignment_id IS NOT NULL AND recorded.branch_approval_audit_id IS NULL)
-                    OR (recorded.owner_approval_assignment_id IS NOT NULL AND recorded.owner_approval_audit_id IS NULL)))
+                   (((recorded.branch_approved_by IS NOT NULL OR recorded.branch_approval_assignment_id IS NOT NULL)
+                     AND recorded.branch_approval_audit_id IS NULL)
+                    OR ((recorded.owner_approved_by IS NOT NULL OR recorded.owner_approval_assignment_id IS NOT NULL)
+                        AND recorded.owner_approval_audit_id IS NULL)))
                OR (TG_OP = 'UPDATE' AND
                    ((recorded.branch_approval_audit_id IS NULL AND
                      (OLD.branch_approval_audit_id IS NOT NULL OR
+                      recorded.branch_approved_by IS DISTINCT FROM OLD.branch_approved_by OR
                       recorded.branch_approval_assignment_id IS DISTINCT FROM OLD.branch_approval_assignment_id))
                      OR (recorded.owner_approval_audit_id IS NULL AND
                          (OLD.owner_approval_audit_id IS NOT NULL OR
+                          recorded.owner_approved_by IS DISTINCT FROM OLD.owner_approved_by OR
                           recorded.owner_approval_assignment_id IS DISTINCT FROM OLD.owner_approval_assignment_id))))
                OR (recorded.state = 'posted' AND
                    (recorded.branch_approval_audit_id IS NULL OR recorded.owner_approval_audit_id IS NULL))
@@ -319,6 +363,24 @@ def upgrade() -> None:
             END IF;
             IF NEW.posted_at IS NULL THEN
                 RAISE EXCEPTION 'Collective refund settlement time is missing' USING ERRCODE = '23514';
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM uvse_finance_journal_batch batch
+                JOIN uvse_audit_record branch_audit ON branch_audit.id = NEW.branch_approval_audit_id
+                JOIN uvse_audit_record owner_audit ON owner_audit.id = NEW.owner_approval_audit_id
+                WHERE batch.id = NEW.journal_batch_id
+                  AND batch.source_id = NEW.id AND batch.source_type = 'finance.contribution.refund'
+                  AND (
+                      (batch.audit_record_id = branch_audit.id
+                       AND branch_audit.action = 'finance.contribution.refund_posted'
+                       AND owner_audit.action = 'finance.contribution.refund_approved')
+                      OR (batch.audit_record_id = owner_audit.id
+                          AND owner_audit.action = 'finance.contribution.refund_posted'
+                          AND branch_audit.action = 'finance.contribution.refund_approved')
+                  )
+            ) THEN
+                RAISE EXCEPTION 'Collective refund journal requires its two exact approval audits'
+                    USING ERRCODE = '23514';
             END IF;
             checked_at := clock_timestamp();
             IF NOT EXISTS (
@@ -567,9 +629,13 @@ def upgrade() -> None:
         "EXECUTE FUNCTION uvse_collective_custody_journal_guard()"
     )
     op.execute(
-        f"CREATE CONSTRAINT TRIGGER collective_custody_refund AFTER INSERT OR UPDATE OR DELETE ON {_REFUND} "
+        f"CREATE CONSTRAINT TRIGGER collective_custody_refund AFTER INSERT OR UPDATE ON {_REFUND} "
         "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
         "EXECUTE FUNCTION uvse_collective_custody_refund_guard()"
+    )
+    op.execute(
+        f"CREATE TRIGGER collective_custody_retain_refund BEFORE DELETE ON {_REFUND} "
+        "FOR EACH ROW EXECUTE FUNCTION uvse_collective_custody_refund_guard()"
     )
     for role, table in (("command_evidence", _COMMAND), ("allocation_evidence", _ALLOCATION)):
         op.execute(
@@ -595,6 +661,7 @@ def downgrade() -> None:
             END IF;
         END $$;
     """)
+    op.execute(f"DROP TRIGGER collective_custody_retain_refund ON {_REFUND}")
     for name, table in (
         ("refund_counter", _ALLOCATION),
         ("refund", _REFUND),
@@ -610,6 +677,7 @@ def downgrade() -> None:
     op.execute(f"DROP TRIGGER collective_custody_command_evidence ON {_COMMAND}")
     op.execute(f"DROP TRIGGER collective_custody_allocation_evidence ON {_ALLOCATION}")
     op.execute("DROP FUNCTION uvse_collective_custody_evidence_guard()")
+    op.execute("DROP FUNCTION uvse_collective_refund_approval_current(uuid, text, timestamptz)")
     op.execute("DROP FUNCTION uvse_collective_refund_approval_matches(uuid, text)")
     op.execute("DROP FUNCTION uvse_collective_refund_approval_digest(uuid, text, uuid, uuid)")
     for side in ("branch", "owner"):

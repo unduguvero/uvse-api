@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, SecretStr, field_validator, model_validator
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -4234,22 +4234,85 @@ def approve_refund(
 
         def run() -> ApprovalView:
             actor = workflow.actor(Audience.ADMIN, business=True)
-            try:
+            authorize = _release_authorizer(workflow, actor)
+            current_grant = _collective_refund_grant(workflow, actor)
+
+            def approve() -> ApprovalView:
                 refund = approve_contribution_refund(
                     session,
                     refund_id=refund_id,
                     approver_id=actor.user_id,
                     approval_side=approval_side,
                     authority=workflow.organizations,
-                    authorize=_release_authorizer(workflow, actor),
+                    authorize=authorize,
                     same_human=lambda other_id: _same_verified_person(
                         workflow, actor.user_id, other_id
                     ),
                     request_id=workflow.request_id,
                     timezone_name=get_settings().finance_calendar_timezone,
-                    collective_grant=_collective_refund_grant(workflow, actor),
+                    collective_grant=current_grant,
                     lock_collective_actors=workflow.person_links.lock_identities,
                 )
+                return ApprovalView(record_id=refund.id, state=refund.state)
+
+            collective_scope_id = session.scalar(
+                select(
+                    ContributionEscrowAccount.branch_organization_id
+                    if approval_side == "branch_custodian"
+                    else ContributionProgram.scope_organization_id
+                )
+                .select_from(ContributionRefund)
+                .join(
+                    ContributionPaymentAllocation,
+                    ContributionPaymentAllocation.id == ContributionRefund.payment_allocation_id,
+                )
+                .join(
+                    ContributionCycle,
+                    ContributionCycle.id == ContributionPaymentAllocation.cycle_id,
+                )
+                .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
+                .join(
+                    ContributionEscrowAccount,
+                    ContributionEscrowAccount.id == ContributionCycle.escrow_account_id,
+                )
+                .where(
+                    ContributionRefund.id == refund_id,
+                    ContributionProgram.program_type == "organization_goal",
+                )
+            )
+            try:
+                if collective_scope_id is None:
+                    return approve()
+                assignment_id = session.scalar(
+                    select(IdentitySession.assignment_id).where(
+                        IdentitySession.id == actor.session_id,
+                        IdentitySession.user_id == actor.user_id,
+                    )
+                )
+                if assignment_id is None:
+                    raise JourneyError("contribution_refund_access_denied", 403)
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.collective_refund.approve",
+                    key=idempotency_key,
+                    payload={
+                        "action": "approve",
+                        "refund_id": str(refund_id),
+                        "scope_id": str(collective_scope_id),
+                        "assignment_id": str(assignment_id),
+                        "side": approval_side,
+                    },
+                    command=lambda _session: StoredResult(200, approve().model_dump(mode="json")),
+                )
+                if not authorize(actor.user_id, approval_side, collective_scope_id) or (
+                    current_grant(actor.user_id, approval_side, collective_scope_id, None)
+                    != assignment_id
+                ):
+                    raise JourneyError("contribution_refund_access_denied", 403)
+                return ApprovalView.model_validate(result.body)
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
             except ValueError as error:
                 if str(error) in {
                     "finance_collective_refund_prior_approval_stale",
@@ -4257,7 +4320,6 @@ def approve_refund(
                 }:
                     raise JourneyError(str(error), 409) from error
                 raise
-            return ApprovalView(record_id=refund.id, state=refund.state)
 
         return command(request, session, run)
 
@@ -4314,9 +4376,35 @@ def list_admin_contribution_releases(
                         .limit(limit)
                     )
                 )
+                checked_at = _now(workflow)
+                collective = ContributionProgram.program_type == "organization_goal"
+                branch_approved = case(
+                    (
+                        collective,
+                        func.uvse_collective_refund_approval_current(
+                            ContributionRefund.id, "branch_custodian", checked_at
+                        ),
+                    ),
+                    else_=ContributionRefund.branch_approved_by.is_not(None),
+                )
+                owner_approved = case(
+                    (
+                        collective,
+                        func.uvse_collective_refund_approval_current(
+                            ContributionRefund.id, "owner_admin", checked_at
+                        ),
+                    ),
+                    else_=ContributionRefund.owner_approved_by.is_not(None),
+                )
                 refund_rows = list(
                     session.execute(
-                        select(ContributionRefund, ContributionCycle, ContributionProgram)
+                        select(
+                            ContributionRefund,
+                            ContributionCycle,
+                            ContributionProgram,
+                            branch_approved,
+                            owner_approved,
+                        )
                         .join(
                             ContributionPaymentAllocation,
                             ContributionPaymentAllocation.id
@@ -4333,10 +4421,10 @@ def list_admin_contribution_releases(
                         .where(
                             ContributionProgram.scope_organization_id.in_(scope_ids),
                             ContributionRefund.state.in_(("pending_approval", "approved")),
-                            (
-                                ContributionRefund.branch_approved_by.is_(None)
+                            ~(
+                                branch_approved
                                 if approval_side == "branch_custodian"
-                                else ContributionRefund.owner_approved_by.is_(None)
+                                else owner_approved
                             ),
                         )
                         .order_by(ContributionRefund.created_at.desc(), ContributionRefund.id)
@@ -4387,11 +4475,11 @@ def list_admin_contribution_releases(
                         amount_minor=str(refund.amount_minor),
                         currency="KES",
                         state=refund.state,
-                        branch_approved=refund.branch_approved_by is not None,
-                        owner_approved=refund.owner_approved_by is not None,
+                        branch_approved=has_branch_approval,
+                        owner_approved=has_owner_approval,
                         created_at=refund.created_at,
                     )
-                    for refund, cycle, program in refund_rows
+                    for refund, cycle, program, has_branch_approval, has_owner_approval in refund_rows
                 )
             items.sort(key=lambda item: (item.created_at, item.release_id), reverse=True)
             return ReleaseQueuePage(

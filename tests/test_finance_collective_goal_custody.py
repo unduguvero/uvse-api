@@ -1,18 +1,20 @@
 """Sandbox collective goal funding and historical custody boundaries."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from hmac import digest
 from secrets import token_urlsafe
+from typing import cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from alembic.script import ScriptDirectory
 from conftest import downgrade_migration_step, migration_config
-from sqlalchemy import Engine, func, select, text, update
+from sqlalchemy import Engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_collective_goal_plans import _wait_for_workers
@@ -29,6 +31,7 @@ from alembic import command
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.contribution_programs import service as contribution_service
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
@@ -643,7 +646,7 @@ def _record_legacy_pool_payment(
 @pytest.mark.postgres
 @pytest.mark.parametrize("legacy", [True, False])
 def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
-    setup: Setup, pg_engine: Engine, legacy: bool
+    setup: Setup, pg_engine: Engine, legacy: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     member = _member(setup, pg_engine, kind="group")
     goal = _propose(setup, member, "Community lighting equipment")
@@ -666,6 +669,22 @@ def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
                     {"id": cycle},
                 )
                 == 3_000
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO uvse_finance_contribution_refund"
+                    " (id, payment_allocation_id, destination_wallet_id, amount_minor, "
+                    "state, owner_approved_by) "
+                    "SELECT :refund, id, source_wallet_id, amount_minor, 'approved', :actor "
+                    "FROM uvse_finance_contribution_payment_allocation WHERE cycle_id = :cycle"
+                ),
+                {"refund": uuid4(), "actor": member.reviewer_id, "cycle": cycle},
+            )
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_contribution_cycle SET state = 'refund_pending' WHERE id = :id"
+                ),
+                {"id": cycle},
             )
             command.upgrade(config, "head")
         assert _approve(setup, member, goal) == (cycle, participant)
@@ -696,12 +715,15 @@ def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
     [refund] = request.json()
     base = f"/api/v1/admin/grow/contribution-refunds/{refund['record_id']}/approve"
     if legacy:
-        with Session(pg_engine) as session, session.begin():
-            # The retained pre-custody record knew only the approver's identity.
-            unproven = session.get(ContributionRefund, UUID(refund["record_id"]))
-            assert unproven is not None
-            unproven.owner_approved_by = member.reviewer_id
-            unproven.state = "approved"
+        queue = setup.client.get(
+            "/api/v1/admin/grow/contribution-releases",
+            params={"organization_id": str(setup.group_id)},
+            headers=member.reviewer,
+        )
+        assert queue.status_code == 200, queue.text
+        [pending] = queue.json()["items"]
+        assert pending["release_id"] == refund["record_id"]
+        assert pending["owner_approved"] is False
         missing_grant = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
         assert missing_grant.status_code == 409, missing_grant.text
         assert (
@@ -710,6 +732,22 @@ def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
         )
     approved = setup.client.post(f"{base}/owner_admin", headers=_key(member.reviewer))
     assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
+    if legacy:
+
+        def incorrect_settlement_audit(session: Session, **fields: object) -> AuditRecord:
+            if fields["action"] == "finance.contribution.refund_posted":
+                fields["action"] = "finance.contribution.refund_approved"
+            return cast(Callable[..., AuditRecord], append_audit)(session, **fields)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(contribution_service, "append_audit", incorrect_settlement_audit)
+            invalid = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
+        assert invalid.status_code == 503, invalid.text
+        with Session(pg_engine) as session, session.begin():
+            retained = session.get(ContributionRefund, UUID(refund["record_id"]))
+            assert retained is not None and retained.branch_approval_audit_id is None
+            assert retained.state == "approved" and retained.journal_batch_id is None
+            assert reconcile_contribution_cycle(session, cycle_id=cycle) == 3_000
     posted = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
     assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
     retried = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
@@ -736,7 +774,7 @@ def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
 
 
 def _funded_refund_request(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, *, owner_key: str | None = None
 ) -> tuple[GoalMember, UUID, str, dict[str, str]]:
     member = _member(setup, pg_engine, kind="group")
     _add_recent_totp_proof(pg_engine, member.client)
@@ -750,7 +788,10 @@ def _funded_refund_request(
     assert request.status_code == 200, request.text
     [refund] = request.json()
     base = f"/api/v1/admin/grow/contribution-refunds/{refund['record_id']}/approve"
-    approved = setup.client.post(f"{base}/owner_admin", headers=_key(member.reviewer))
+    approved = setup.client.post(
+        f"{base}/owner_admin",
+        headers={**member.reviewer, "Idempotency-Key": owner_key or token_urlsafe(24)},
+    )
     assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
     branch, _ = kyc_reviewer(
         pg_engine,
@@ -828,6 +869,26 @@ def test_collective_refund_approval_audit_cannot_be_reused_for_another_valid_gra
         assert refund.owner_approved_by == member.reviewer_id
         original_audit_id = refund.owner_approval_audit_id
         assert original_audit_id is not None
+        with pytest.raises(DBAPIError, match="Collective refund request is retained"):
+            with session.begin_nested():
+                session.execute(
+                    delete(ContributionRefund).where(ContributionRefund.id == refund.id)
+                )
+        with pytest.raises(DBAPIError, match="Collective refund approval audit does not match"):
+            with session.begin_nested():
+                branch_actor = session.scalar(
+                    select(AdminAssignment.user_id).where(
+                        AdminAssignment.organization_id == setup.branch_id,
+                        AdminAssignment.role == "branch_admin",
+                    )
+                )
+                assert branch_actor is not None
+                session.execute(
+                    update(ContributionRefund)
+                    .where(ContributionRefund.id == refund.id)
+                    .values(branch_approved_by=branch_actor)
+                )
+                session.execute(text("SET CONSTRAINTS collective_custody_refund IMMEDIATE"))
         with pytest.raises(DBAPIError, match="Collective refund approval audit does not match"):
             with session.begin_nested():
                 session.execute(
@@ -855,6 +916,77 @@ def test_collective_refund_approval_audit_cannot_be_reused_for_another_valid_gra
         assert refund.owner_approval_audit_id == original_audit_id
         assert refund.branch_approval_audit_id not in {None, original_audit_id}
         assert reconcile_contribution_cycle(session, cycle_id=cycle) == 0
+
+
+@pytest.mark.postgres
+def test_collective_refund_queue_recovers_stale_grant_but_old_key_cannot_reapprove(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    old_key = token_urlsafe(24)
+    member, cycle, base, branch = _funded_refund_request(setup, pg_engine, owner_key=old_key)
+    old_headers = {**member.reviewer, "Idempotency-Key": old_key}
+    replayed = setup.client.post(f"{base}/owner_admin", headers=old_headers)
+    assert replayed.status_code == 200 and replayed.json()["state"] == "approved", replayed.text
+    queue_path = "/api/v1/admin/grow/contribution-releases"
+    owner_scope = {"organization_id": str(setup.group_id), "limit": 1}
+    already_reviewed = setup.client.get(queue_path, params=owner_scope, headers=member.reviewer)
+    assert already_reviewed.status_code == 200 and already_reviewed.json()["items"] == []
+    branch_scope = {"organization_id": str(setup.branch_id), "limit": 1}
+    before_regrant = setup.client.get(queue_path, params=branch_scope, headers=branch)
+    assert before_regrant.status_code == 200, before_regrant.text
+    assert before_regrant.json()["items"][0]["owner_approved"] is True
+    with Session(pg_engine) as session, session.begin():
+        original = session.scalars(
+            select(AdminAssignment).where(AdminAssignment.user_id == member.reviewer_id)
+        ).one()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        original.revoked_at = now
+        original.state = "revoked"
+        session.flush()
+        replacement = AdminAssignment(
+            user_id=member.reviewer_id,
+            role="group_leader",
+            organization_id=setup.group_id,
+            scope_kind="group",
+            state="active",
+            starts_at=now,
+        )
+        session.add(replacement)
+        session.flush()
+        token_hash = sha256(member.reviewer["Authorization"].partition(" ")[2].encode()).hexdigest()
+        signed_in = session.scalars(
+            select(IdentitySession).where(IdentitySession.token_digest == token_hash)
+        ).one()
+        signed_in.assignment_id = replacement.id
+        replacement_id = replacement.id
+
+    reappeared = setup.client.get(queue_path, params=owner_scope, headers=member.reviewer)
+    assert reappeared.status_code == 200, reappeared.text
+    [pending] = reappeared.json()["items"]
+    assert pending["cycle_id"] == str(cycle) and pending["owner_approved"] is False
+    branch_pending = setup.client.get(queue_path, params=branch_scope, headers=branch)
+    assert branch_pending.status_code == 200, branch_pending.text
+    assert branch_pending.json()["items"][0]["owner_approved"] is False
+    stale_key = setup.client.post(f"{base}/owner_admin", headers=old_headers)
+    assert stale_key.status_code == 409, stale_key.text
+    assert stale_key.json()["error"]["code"] == "idempotency_payload_conflict"
+    with Session(pg_engine) as session:
+        assert (
+            session.scalars(select(ContributionRefund)).one().owner_approval_assignment_id
+            != replacement_id
+        )
+
+    fresh_headers = _key(member.reviewer)
+    new_approval = setup.client.post(f"{base}/owner_admin", headers=fresh_headers)
+    assert new_approval.status_code == 200 and new_approval.json()["state"] == "approved"
+    posted = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
+    assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
+    original_effect = setup.client.post(f"{base}/owner_admin", headers=fresh_headers)
+    assert original_effect.status_code == 200 and original_effect.json() == new_approval.json()
+    with Session(pg_engine) as session, session.begin():
+        assert reconcile_contribution_cycle(session, cycle_id=cycle) == 0
+        new_record = session.scalars(select(ContributionRefund)).one()
+        assert new_record.owner_approval_assignment_id == replacement_id
 
 
 @pytest.mark.postgres
