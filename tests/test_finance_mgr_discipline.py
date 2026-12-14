@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,7 +19,7 @@ from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_mgr_recovery_attempt import _dispatch, _grant, _synthetic_committed_grace
 from test_merry_go_round_wallet_collection import _wait_for_backend_lock
-from test_signup_http import Setup, kyc_reviewer
+from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
 from alembic import command
@@ -44,12 +45,15 @@ from uvse_api.domains.finance.contribution_programs.service import ensure_branch
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.discipline import (
+    discipline_votes,
     pending_discipline_case,
     rotation_discipline_exclusions,
 )
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
+    MerryGoRoundDisciplineDecision,
     MerryGoRoundDisciplineNotice,
+    MerryGoRoundDisciplineVote,
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rotation_strikes
@@ -57,9 +61,10 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
 )
 from uvse_api.domains.finance.merry_go_round.rotation_terms_models import MerryGoRoundTermsNotice
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import Membership, Organization
+from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -827,6 +832,262 @@ def test_notice_immutability_deadline_refusal_and_evidence_downgrade_guard(
     assert revision is not None and isinstance(revision.down_revision, str)
     with (
         pytest.raises(RuntimeError, match="discipline evidence prevents downgrade"),
+        pg_engine.begin() as connection,
+    ):
+        config.attributes["connection"] = connection
+        command.downgrade(config, revision.down_revision)
+
+
+@pytest.mark.postgres
+def test_stale_discipline_ballots_allow_one_current_independent_replacement(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    discipline_case: DisciplineFixture,
+) -> None:
+    case = discipline_case
+    group = group_waiver
+    member_path = f"/api/v1/client/finance/mgr/discipline/{case.case_id}"
+    admin_path = f"/api/v1/admin/finance/mgr/discipline/{case.case_id}"
+    group_queue = f"/api/v1/client/finance/groups/{group.group_id}/mgr-discipline"
+    cbo_queue = f"/api/v1/admin/finance/cbos/{setup.cbo_id}/mgr-discipline"
+    admin, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
+    _add_recent_totp_proof(pg_engine, admin)
+    _add_recent_totp_proof(pg_engine, group.observer[0])
+    second_substitute = _seed_contribution_client_member(
+        setup, pg_engine, group_id=group.group_id, email="second-discipline-substitute@example.test"
+    )
+    _add_recent_totp_proof(pg_engine, second_substitute[0])
+    assert run_mgr_discipline_notices(pg_engine, environment="test") == (1, 1)
+    response = setup.client.post(
+        f"{member_path}/response",
+        headers=_key(group.beneficiary),
+        json={"statement": "Please consider my response."},
+    )
+    assert response.status_code == 200, response.text
+
+    def vote(
+        member: tuple[dict[str, str], UUID, UUID], office: str, *, client: TestClient = setup.client
+    ):
+        return client.post(
+            f"{member_path}/group-review/vote",
+            headers=_key(member),
+            json={"office": office, "approve": True},
+        )
+
+    for voter, office in (
+        (group.proposer, "chairperson"),
+        (group.replacement_one, "secretary"),
+        (group.treasurer, "treasurer"),
+    ):
+        accepted = vote(voter, office)
+        assert accepted.status_code == 200, accepted.text
+    assert setup.client.get(admin_path, headers=admin).status_code == 200
+    assert vote(second_substitute, "secretary").status_code == 409
+    assert (
+        setup.client.get(f"{member_path}/group-review", headers=second_substitute[0]).status_code
+        == 404
+    )
+    with Session(pg_engine) as session:
+        original = {
+            ballot.office: ballot.audit_id for ballot in discipline_votes(session, case.case_id)
+        }
+    # Reapply the revision with legacy root ballots already retained.
+    config = migration_config()
+    revision = ScriptDirectory.from_config(config).get_revision("0125_mgr_ballot_supersession")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, revision.down_revision)
+        assert set(
+            connection.scalars(
+                text("SELECT audit_id FROM uvse_finance_mgr_discipline_vote WHERE case_id = :case"),
+                {"case": case.case_id},
+            )
+        ) == set(original.values())
+        command.upgrade(config, "head")
+    assert setup.client.get(admin_path, headers=admin).status_code == 200
+
+    # Database writes also reject displacement of a still-valid ballot.
+    with pytest.raises(IntegrityError, match="current Group ballot proof missing"):
+        with Session(pg_engine) as session, session.begin():
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=second_substitute[1],
+                action="finance.contribution.mgr.discipline.group_approved",
+                resource_type="finance_mgr_discipline_case",
+                resource_id=case.case_id,
+                scope_id=group.group_id,
+                request_id=uuid4(),
+                outcome="success",
+            )
+            incumbent = session.get(MerryGoRoundDisciplineVote, original["secretary"])
+            assert incumbent is not None
+            session.add(
+                MerryGoRoundDisciplineVote(
+                    case_id=case.case_id,
+                    office="secretary",
+                    appointment_id=incumbent.appointment_id,
+                    voter_id=second_substitute[1],
+                    membership_id=second_substitute[2],
+                    person_key=second_substitute[1],
+                    approved=True,
+                    audit_id=audit.id,
+                    supersedes_audit_id=incumbent.audit_id,
+                )
+            )
+            session.flush()
+
+    with Session(pg_engine) as session, session.begin():
+        old_chair = session.scalars(
+            select(ExecutiveAppointment).where(
+                ExecutiveAppointment.member_user_id == group.proposer[1],
+                ExecutiveAppointment.organization_id == group.group_id,
+                ExecutiveAppointment.state == "active",
+            )
+        ).one()
+        old_chair.state = "revoked"
+        old_chair.revoked_at = datetime.now(UTC)
+        old_chair.version += 1
+
+    # An empty office stays empty until a current executive appointment exists.
+    assert vote(group.observer, "chairperson").status_code == 404
+    denied = setup.client.post(
+        f"{admin_path}/decision",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"confirm": True},
+    )
+    assert denied.status_code == 409, denied.text
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    with Session(pg_engine) as session, session.begin():
+        session.add(
+            ExecutiveAppointment(
+                membership_id=group.observer[2],
+                member_user_id=group.observer[1],
+                organization_id=group.group_id,
+                organization_kind="group",
+                office="chairperson",
+                state="active",
+                appointed_by=group.treasurer[1],
+                appointed_at=datetime.now(UTC),
+            )
+        )
+
+    queue = setup.client.get(group_queue, headers=group.observer[0])
+    assert [item["case_id"] for item in queue.json()["items"]] == [str(case.case_id)]
+    detail = setup.client.get(f"{member_path}/group-review", headers=group.observer[0])
+    assert detail.status_code == 200 and detail.json()["eligible_offices"] == ["chairperson"]
+    accepted = vote(group.observer, "chairperson")
+    assert accepted.status_code == 200 and accepted.json()["state"] == "cbo_review", accepted.text
+    assert setup.client.get(admin_path, headers=admin).status_code == 200
+
+    # Change the original substitute's verified-person proof while their request
+    # is waiting on the case row.
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.scalar(
+                select(MerryGoRoundDisciplineCase.id)
+                .where(MerryGoRoundDisciplineCase.id == case.case_id)
+                .with_for_update(key_share=True)
+            )
+            stale_request = executor.submit(vote, group.replacement_one, "secretary")
+            _wait_for_backend_lock(pg_engine, pid)
+            verified = VerifiedPerson(verification_method="manual_photo_id")
+            blocker.add(verified)
+            blocker.flush()
+            blocker.add_all(
+                IdentityPersonBinding(person_id=verified.id, identity_id=member[1])
+                for member in (group.beneficiary, group.replacement_one)
+            )
+        assert stale_request.result(timeout=10).status_code == 404
+
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    assert setup.client.get(cbo_queue, headers=admin).json()["items"] == []
+    assert vote(group.replacement_one, "secretary").status_code == 404
+    for member in (group.replacement_two, second_substitute):
+        queue = setup.client.get(group_queue, headers=member[0])
+        assert [item["case_id"] for item in queue.json()["items"]] == [str(case.case_id)]
+    lock_key = 94_207_181
+    with Session(pg_engine) as session, session.begin():
+        session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_mgr_ballot_replacement_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.action = 'finance.contribution.mgr.discipline.group_approved'
+                   AND NEW.actor_id = '{group.replacement_two[1]}'::uuid THEN
+                    PERFORM pg_advisory_xact_lock({lock_key});
+                END IF;
+                RETURN NEW;
+            END
+            $$;
+            CREATE TRIGGER uvse_test_mgr_ballot_replacement_wait BEFORE INSERT ON uvse_audit_record
+            FOR EACH ROW EXECUTE FUNCTION uvse_test_mgr_ballot_replacement_wait();
+        """)
+        )
+
+    # The CBO request and second substitute use independent HTTP peer budgets and wait
+    # on the case row held by the first replacement rather than a shared rate-limit row.
+    first_peer = TestClient(setup.client.app, client=("127.0.0.12", 4321))
+    second_peer = TestClient(setup.client.app, client=("127.0.0.13", 4321))
+    review_peer = TestClient(setup.client.app, client=("127.0.0.14", 4321))
+    with ThreadPoolExecutor(max_workers=3) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            gate_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            first = executor.submit(vote, group.replacement_two, "secretary", client=first_peer)
+            replacement_pid = _wait_for_backend_lock(pg_engine, gate_pid)
+            review = executor.submit(
+                review_peer.post,
+                f"{admin_path}/decision",
+                headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+                json={"confirm": True},
+            )
+            _wait_for_backend_lock(pg_engine, replacement_pid)
+            second = executor.submit(vote, second_substitute, "secretary", client=second_peer)
+        first_result = first.result(timeout=10)
+        second_result = second.result(timeout=10)
+        decision = review.result(timeout=10)
+    assert first_result.status_code == 200, first_result.text
+    assert second_result.status_code == 409, second_result.text
+    assert decision.status_code == 200 and decision.json()["state"] == "confirmed", decision.text
+
+    with Session(pg_engine) as session:
+        ballots = session.scalars(
+            select(MerryGoRoundDisciplineVote).where(
+                MerryGoRoundDisciplineVote.case_id == case.case_id,
+            )
+        ).all()
+        assert len(ballots) == 5
+        assert {ballot.audit_id for ballot in ballots if ballot.supersedes_audit_id is None} == set(
+            original.values()
+        )
+        assert {
+            ballot.supersedes_audit_id
+            for ballot in ballots
+            if ballot.supersedes_audit_id is not None
+        } == {
+            original["chairperson"],
+            original["secretary"],
+        }
+        current = {
+            ballot.office: ballot.voter_id for ballot in discipline_votes(session, case.case_id)
+        }
+        assert current == {
+            "chairperson": group.observer[1],
+            "secretary": group.replacement_two[1],
+            "treasurer": group.treasurer[1],
+        }
+        assert session.get(MerryGoRoundDisciplineDecision, case.case_id) is not None
+        assert _journals(session) == case.journal_count
+    with pytest.raises(IntegrityError, match="immutable"):
+        with Session(pg_engine) as session, session.begin():
+            retained = session.get(MerryGoRoundDisciplineVote, original["chairperson"])
+            assert retained is not None
+            retained.approved = False
+    with (
+        pytest.raises(RuntimeError, match="superseded ballot history prevents downgrade"),
         pg_engine.begin() as connection,
     ):
         config.attributes["connection"] = connection

@@ -35,10 +35,6 @@ _OPEN = """
 _GROUP = """
         AND case_row.group_id = :org_id AND login.membership_id = :scope_record_id
         AND uvse_finance_group_member_current(login.membership_id, account.id, case_row.group_id, checked.at)
-        AND NOT EXISTS (
-            SELECT 1 FROM uvse_finance_mgr_discipline_vote ballot WHERE ballot.case_id = case_row.id
-                AND uvse_finance_group_same_person(ballot.voter_id, account.id)
-        )
         AND 3 = (
             SELECT count(*) FROM uvse_executive_appointment seat
             WHERE seat.organization_id = case_row.group_id AND seat.organization_kind = 'group'
@@ -57,10 +53,7 @@ _GROUP = """
                     OR (uvse_finance_group_same_person(seat.member_user_id, case_row.member_id)
                         AND NOT uvse_finance_group_has_other_seat(account.id, case_row.group_id, seat.id, checked.at))
                 )
-                AND NOT EXISTS (
-                    SELECT 1 FROM uvse_finance_mgr_discipline_vote ballot
-                    WHERE ballot.case_id = case_row.id AND ballot.office = seat.office
-                )
+                AND uvse_mgr_discipline_office_open(case_row, seat.office, account.id, checked.at)
         )
 """
 
@@ -75,13 +68,13 @@ _CBO = """
                 AND assignment.starts_at <= checked.at
                 AND (assignment.expires_at IS NULL OR assignment.expires_at > checked.at)
         )
+        AND uvse_mgr_discipline_reviewer_independent(case_row, account.id)
         AND 3 = (
-            SELECT count(*) FROM uvse_finance_mgr_discipline_vote ballot
+            SELECT count(*) FROM uvse_mgr_discipline_current_votes(case_row.id) ballot
             WHERE ballot.case_id = case_row.id AND ballot.approved
                 AND uvse_mgr_discipline_vote_current(case_row, ballot, checked.at)
-                AND NOT uvse_finance_group_same_person(ballot.voter_id, account.id)
                 AND NOT EXISTS (
-                    SELECT 1 FROM uvse_finance_mgr_discipline_vote peer
+                    SELECT 1 FROM uvse_mgr_discipline_current_votes(case_row.id) peer
                     WHERE peer.case_id = case_row.id AND peer.office <> ballot.office
                         AND uvse_finance_group_same_person(peer.voter_id, ballot.voter_id)
                 )

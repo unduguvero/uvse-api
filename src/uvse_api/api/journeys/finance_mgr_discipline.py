@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import combinations
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -27,7 +26,9 @@ from uvse_api.domains.finance.contributions.group_governance import GroupDecisio
 from uvse_api.domains.finance.merry_go_round.discipline import (
     current_discipline_vote,
     discipline_grace,
+    discipline_office_open,
     discipline_votes,
+    independent_discipline_reviewer,
     try_lock_discipline_roster,
 )
 from uvse_api.domains.finance.merry_go_round.discipline_models import DISCIPLINE_RESOURCE
@@ -184,10 +185,10 @@ def _check_authority(context: _Context, *, write: bool) -> _Authority:
             organization_id=case.cbo_id,
             tenant_id=assignment.scope.foundation_id,
         )
-        if (
-            not workflow.authorizer.authorize(actor, "finance.contribution.manage", resource)
-            or conflicts.interested(actor.user_id)
-            or any(conflicts.same_person(actor.user_id, vote.voter_id) for vote in context.votes)
+        if not workflow.authorizer.authorize(
+            actor, "finance.contribution.manage", resource
+        ) or not independent_discipline_reviewer(
+            session, case_id=case.id, reviewer_id=actor.user_id
         ):
             raise _unavailable()
         return _Authority(now, assignment.id, {})
@@ -337,16 +338,20 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
     decision = session.get(Decision, case.id)
     deadline = discipline_grace(session, notice.observed_at)
     votes = discipline_votes(session, case.id)
-    approved = [
-        ExecutiveOffice(vote.office)
+    qualifying = [
+        vote
         for vote in votes
         if vote.approved and current_discipline_vote(session, vote, authority.checked_at)
     ]
     conflicts = GroupDecisionConflicts(context.workflow.person_links, (case.member_id,))
-    independent = not any(
-        conflicts.same_person(first.voter_id, second.voter_id)
-        for first, second in combinations(votes, 2)
-    )
+    approved = [
+        ExecutiveOffice(vote.office)
+        for vote in qualifying
+        if not any(
+            peer.office != vote.office and conflicts.same_person(peer.voter_id, vote.voter_id)
+            for peer in qualifying
+        )
+    ]
     state: DisciplineState
     if decision is not None:
         state = "confirmed" if decision.confirmed else "cbo_refused"
@@ -356,16 +361,10 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
         state = "awaiting_notice"
     elif response is None and authority.checked_at < deadline:
         state = "response_window"
-    elif len(approved) < 3 or not independent:
+    elif len(approved) < 3:
         state = "group_review"
     else:
         state = "cbo_review"
-    occupied = {ExecutiveOffice(vote.office) for vote in votes}
-    can_vote = (
-        state == "group_review"
-        and authority.eligible_seats
-        and not any(conflicts.same_person(vote.voter_id, context.actor.user_id) for vote in votes)
-    )
     return DisciplineView(
         case_id=case.id,
         program_id=case.program_id,
@@ -378,7 +377,16 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
         response=response.statement if response is not None else None,
         approved_offices=approved,
         eligible_offices=[
-            office for office in authority.eligible_seats if can_vote and office not in occupied
+            office
+            for office in authority.eligible_seats
+            if state == "group_review"
+            and discipline_office_open(
+                session,
+                case_id=case.id,
+                office=office.value,
+                voter_id=context.actor.user_id,
+                now=authority.checked_at,
+            )
         ],
     )
 
@@ -550,6 +558,7 @@ def submit_mgr_discipline_vote(
                 raise _unavailable()
             if body.office not in view.eligible_offices:
                 raise JourneyError("mgr_discipline_vote_unavailable", 409)
+            prior = next((ballot for ballot in context.votes if ballot.office == body.office), None)
             event = "group_approved" if body.approve else "group_refused"
             context.workflow.session.add(
                 Vote(
@@ -560,6 +569,7 @@ def submit_mgr_discipline_vote(
                     membership_id=authority.scope_record_id,
                     person_key=context.workflow.person_links.person_key(context.actor.user_id),
                     approved=body.approve,
+                    supersedes_audit_id=prior.audit_id if prior is not None else None,
                     audit_id=_record(
                         context, event, {"rotation_number": context.case.rotation_number}
                     ),

@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
@@ -25,10 +25,16 @@ def discipline_grace(session: Session, observed_at: datetime | None) -> datetime
 
 
 def discipline_votes(session: Session, case_id: UUID) -> tuple[MerryGoRoundDisciplineVote, ...]:
+    successor = aliased(MerryGoRoundDisciplineVote)
     return tuple(
         session.scalars(
             select(MerryGoRoundDisciplineVote)
-            .where(MerryGoRoundDisciplineVote.case_id == case_id)
+            .where(
+                MerryGoRoundDisciplineVote.case_id == case_id,
+                ~select(successor.audit_id)
+                .where(successor.supersedes_audit_id == MerryGoRoundDisciplineVote.audit_id)
+                .exists(),
+            )
             .order_by(MerryGoRoundDisciplineVote.office)
         )
     )
@@ -43,10 +49,38 @@ def current_discipline_vote(
         SELECT uvse_mgr_discipline_vote_current(case_row, ballot, :now)
         FROM uvse_finance_mgr_discipline_case case_row
         JOIN uvse_finance_mgr_discipline_vote ballot ON ballot.case_id = case_row.id
-        WHERE case_row.id = :case_id AND ballot.office = :office
+        WHERE case_row.id = :case_id AND ballot.audit_id = :audit_id
     """),
-            {"case_id": vote.case_id, "office": vote.office, "now": now},
+            {"case_id": vote.case_id, "audit_id": vote.audit_id, "now": now},
         )
+    )
+
+
+def discipline_office_open(
+    session: Session, *, case_id: UUID, office: str, voter_id: UUID, now: datetime
+) -> bool:
+    return (
+        session.scalar(
+            text("""
+        SELECT uvse_mgr_discipline_office_open(case_row, :office, :voter_id, :now)
+        FROM uvse_finance_mgr_discipline_case case_row WHERE case_row.id = :case_id
+    """),
+            {"case_id": case_id, "office": office, "voter_id": voter_id, "now": now},
+        )
+        is True
+    )
+
+
+def independent_discipline_reviewer(session: Session, *, case_id: UUID, reviewer_id: UUID) -> bool:
+    return (
+        session.scalar(
+            text("""
+        SELECT uvse_mgr_discipline_reviewer_independent(case_row, :reviewer_id)
+        FROM uvse_finance_mgr_discipline_case case_row WHERE case_row.id = :case_id
+    """),
+            {"case_id": case_id, "reviewer_id": reviewer_id},
+        )
+        is True
     )
 
 

@@ -117,17 +117,35 @@ class MerryGoRoundDisciplineVote(Base):
             name="fk_mgr_discipline_voter_member",
             ondelete="RESTRICT",
         ),
-        UniqueConstraint("case_id", "voter_id", name="uq_mgr_discipline_voter"),
-        UniqueConstraint("case_id", "person_key", name="uq_mgr_discipline_person"),
-        UniqueConstraint("audit_id", name="uq_mgr_discipline_vote_audit"),
+        UniqueConstraint("case_id", "office", "audit_id", name="uq_mgr_discipline_ballot_office"),
+        UniqueConstraint("supersedes_audit_id", name="uq_mgr_discipline_ballot_successor"),
+        ForeignKeyConstraint(
+            ["case_id", "office", "supersedes_audit_id"],
+            [
+                "uvse_finance_mgr_discipline_vote.case_id",
+                "uvse_finance_mgr_discipline_vote.office",
+                "uvse_finance_mgr_discipline_vote.audit_id",
+            ],
+            name="fk_mgr_discipline_superseded_ballot",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "supersedes_audit_id IS DISTINCT FROM audit_id", name="not_self_superseded"
+        ),
+        Index(
+            "uq_mgr_discipline_first_ballot",
+            "case_id",
+            "office",
+            unique=True,
+            postgresql_where=text("supersedes_audit_id IS NULL"),
+        ),
         CheckConstraint("office IN ('chairperson','secretary','treasurer')", name="office"),
     )
 
     case_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_finance_mgr_discipline_notice.case_id", ondelete="RESTRICT"),
-        primary_key=True,
     )
-    office: Mapped[str] = mapped_column(String(24), primary_key=True)
+    office: Mapped[str] = mapped_column(String(24))
     appointment_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_executive_appointment.id", ondelete="RESTRICT")
     )
@@ -138,7 +156,10 @@ class MerryGoRoundDisciplineVote(Base):
     voted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("clock_timestamp()")
     )
-    audit_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"))
+    audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), primary_key=True
+    )
+    supersedes_audit_id: Mapped[UUID | None]
 
 
 class MerryGoRoundDisciplineDecision(Base):
