@@ -129,6 +129,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_grow_contribution_mandate",
         "uvse_finance_grow_contribution_obligation",
         "uvse_finance_grow_contribution_schedule",
+        "uvse_finance_grow_savings_custody",
+        "uvse_finance_grow_savings_funding",
         "uvse_finance_grow_program",
         "uvse_finance_grow_program_enrollment",
         "uvse_finance_grow_program_proposal",
@@ -252,6 +254,8 @@ def test_empty_grow_catalogue_migration_downgrades_and_reupgrades(pg_engine: Eng
         assert not inspect(connection).has_table("uvse_finance_grow_contribution_mandate")
         assert not inspect(connection).has_table("uvse_finance_grow_contribution_obligation")
         assert not inspect(connection).has_table("uvse_finance_grow_contribution_schedule")
+        assert not inspect(connection).has_table("uvse_finance_grow_savings_custody")
+        assert not inspect(connection).has_table("uvse_finance_grow_savings_funding")
         assert not inspect(connection).has_table("uvse_finance_grow_program_proposal")
         assert not inspect(connection).has_table("uvse_finance_grow_program_terms_acceptance")
         assert not inspect(connection).has_table("uvse_finance_grow_program_version")

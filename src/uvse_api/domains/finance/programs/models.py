@@ -24,7 +24,10 @@ CASE
     WHEN recurring_contribution IS NULL THEN true
     WHEN jsonb_typeof(recurring_contribution) = 'object'
          AND recurring_contribution ?& ARRAY['amount_minor','frequency','first_due_at','installments']
-         AND recurring_contribution - ARRAY['amount_minor','frequency','first_due_at','installments'] = '{}'::jsonb
+         AND recurring_contribution - ARRAY[
+             'amount_minor','frequency','first_due_at','installments',
+             'purpose','collection_window_seconds','savings_limit_minor'
+         ] = '{}'::jsonb
          AND jsonb_typeof(recurring_contribution -> 'amount_minor') = 'string'
          AND recurring_contribution ->> 'amount_minor' ~ '^[1-9][0-9]{0,18}$'
          AND jsonb_typeof(recurring_contribution -> 'installments') = 'number'
@@ -37,6 +40,22 @@ CASE
          AND (recurring_contribution ->> 'amount_minor')::numeric *
              (recurring_contribution ->> 'installments')::numeric <= 9223372036854775807
          AND (recurring_contribution ->> 'first_due_at')::timestamptz >= enrollment_opens_at
+         AND CASE
+             WHEN NOT recurring_contribution ?| ARRAY['purpose','collection_window_seconds','savings_limit_minor']
+             THEN true
+             WHEN recurring_contribution ?& ARRAY['purpose','collection_window_seconds','savings_limit_minor']
+                  AND recurring_contribution ->> 'purpose' = 'program_savings'
+                  AND jsonb_typeof(recurring_contribution -> 'collection_window_seconds') = 'number'
+                  AND recurring_contribution ->> 'collection_window_seconds' ~ '^[1-9][0-9]{0,6}$'
+                  AND jsonb_typeof(recurring_contribution -> 'savings_limit_minor') = 'string'
+                  AND recurring_contribution ->> 'savings_limit_minor' ~ '^[1-9][0-9]{0,18}$'
+             THEN (recurring_contribution ->> 'collection_window_seconds')::integer <=
+                      CASE WHEN recurring_contribution ->> 'frequency' = 'weekly' THEN 604800 ELSE 2419200 END
+                  AND (recurring_contribution ->> 'savings_limit_minor')::numeric BETWEEN
+                      (recurring_contribution ->> 'amount_minor')::numeric *
+                      (recurring_contribution ->> 'installments')::numeric AND 9223372036854775807
+             ELSE false
+         END
     ELSE false
 END
 """

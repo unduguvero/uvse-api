@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from hmac import compare_digest
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request, Response
@@ -37,6 +37,11 @@ from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgramTermsAcceptance,
     FinanceGrowProgramVersion,
 )
+from uvse_api.domains.finance.programs.savings_funding import (
+    GrowFundingOutcome,
+    grow_savings_account,
+)
+from uvse_api.domains.finance.programs.savings_funding_models import FinanceGrowSavingsFunding
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
@@ -76,12 +81,21 @@ class GrowContributionMandateView(Contract):
     revoked_at: datetime | None
 
 
+class GrowContributionFundingView(Contract):
+    outcome: GrowFundingOutcome
+    decided_at: datetime
+    journal_batch_id: UUID | None
+
+
 class GrowContributionObligationView(Contract):
     obligation_id: UUID
     installment: int
     amount_minor: str
     due_at: datetime
     recorded_at: datetime
+    funding: GrowContributionFundingView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GrowContributionObligationPage(Contract):
@@ -230,6 +244,8 @@ def _grant(
         body.terms_sha256, grow_program_terms_digest(version.terms, terms)
     ):
         raise JourneyError("grow_program_contribution_terms_unavailable", 409)
+    if terms.purpose == "program_savings" and grow_savings_account(session, program_id) is None:
+        raise JourneyError("grow_program_savings_custody_unavailable", 409)
     acceptance = session.scalar(
         select(FinanceGrowProgramTermsAcceptance).where(
             FinanceGrowProgramTermsAcceptance.enrollment_id == enrollment.id,
@@ -432,14 +448,14 @@ def read_grow_contribution_obligations(
             actor = _owner(workflow)
             _owned_mandate(workflow, actor, program_id, mandate_id)
             obligation = FinanceGrowContributionObligation
-            rows = list(
-                session.scalars(
-                    select(obligation)
-                    .where(obligation.mandate_id == mandate_id, obligation.installment > after)
-                    .order_by(obligation.installment)
-                    .limit(limit + 1)
-                )
-            )
+            funding = FinanceGrowSavingsFunding
+            rows = session.execute(
+                select(obligation, funding)
+                .outerjoin(funding, funding.obligation_id == obligation.id)
+                .where(obligation.mandate_id == mandate_id, obligation.installment > after)
+                .order_by(obligation.installment)
+                .limit(limit + 1)
+            ).all()
             workflow.session_view(actor)
             return GrowContributionObligationPage(
                 items=[
@@ -449,10 +465,17 @@ def read_grow_contribution_obligations(
                         amount_minor=str(row.amount_minor),
                         due_at=row.due_at,
                         recorded_at=row.recorded_at,
+                        funding=GrowContributionFundingView(
+                            outcome=cast(GrowFundingOutcome, result.outcome),
+                            decided_at=result.decided_at,
+                            journal_batch_id=result.journal_batch_id,
+                        )
+                        if result is not None
+                        else None,
                     )
-                    for row in rows[:limit]
+                    for row, result in rows[:limit]
                 ],
-                next_after=rows[limit - 1].installment if len(rows) > limit else None,
+                next_after=rows[limit - 1][0].installment if len(rows) > limit else None,
             )
 
         return command(request, session, read)

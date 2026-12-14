@@ -84,6 +84,9 @@ class GrowProgramRecurringContribution:
     frequency: Literal["weekly", "monthly"]
     first_due_at: datetime
     installments: int
+    purpose: Literal["program_savings"] | None = None
+    collection_window_seconds: int | None = None
+    savings_limit_minor: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -95,10 +98,36 @@ class GrowProgramRecurringContribution:
             or self.first_due_at.utcoffset() is None
         ):
             raise ValueError("grow_program_recurring_terms_invalid")
+        if self.purpose is None:
+            if self.collection_window_seconds is not None or self.savings_limit_minor is not None:
+                raise ValueError("grow_program_savings_terms_invalid")
+        elif (
+            self.purpose != "program_savings"
+            or type(self.collection_window_seconds) is not int
+            or not 1
+            <= self.collection_window_seconds
+            <= (7 if self.frequency == "weekly" else 28) * 86_400
+            or type(self.savings_limit_minor) is not int
+            or not self.amount_minor * self.installments
+            <= self.savings_limit_minor
+            <= MAX_MINOR_UNITS
+        ):
+            raise ValueError("grow_program_savings_terms_invalid")
 
     def require_supported_schedule(self) -> None:
         """Validate the full range when accepting or scheduling a new commitment."""
-        self.due_at(self.installments)
+        if self.purpose == "program_savings":
+            self.collection_ends_at(self.installments)
+        else:
+            self.due_at(self.installments)
+
+    def collection_ends_at(self, installment: int) -> datetime:
+        if self.collection_window_seconds is None:
+            raise ValueError("grow_program_savings_terms_invalid")
+        try:
+            return self.due_at(installment) + timedelta(seconds=self.collection_window_seconds)
+        except OverflowError:
+            raise ValueError("grow_program_recurring_window_out_of_range") from None
 
     def due_at(self, installment: int) -> datetime:
         """Anchor every installment to the same first due date in UTC."""
@@ -135,23 +164,30 @@ class GrowProgramRecurringContribution:
         return installment if installment <= self.installments else None
 
     def storage(self) -> dict[str, str | int]:
-        return {
+        fields: dict[str, str | int] = {
             "amount_minor": str(self.amount_minor),
             "frequency": self.frequency,
             "first_due_at": self.first_due_at.astimezone(UTC).isoformat(),
             "installments": self.installments,
         }
+        if self.purpose is not None:
+            assert (
+                self.collection_window_seconds is not None and self.savings_limit_minor is not None
+            )
+            fields.update(
+                purpose=self.purpose,
+                collection_window_seconds=self.collection_window_seconds,
+                savings_limit_minor=str(self.savings_limit_minor),
+            )
+        return fields
 
 
 def grow_program_recurring_from_storage(value: object) -> GrowProgramRecurringContribution | None:
     if value is None:
         return None
-    if not isinstance(value, dict) or value.keys() != {
-        "amount_minor",
-        "frequency",
-        "first_due_at",
-        "installments",
-    }:
+    legacy = {"amount_minor", "frequency", "first_due_at", "installments"}
+    savings = legacy | {"purpose", "collection_window_seconds", "savings_limit_minor"}
+    if not isinstance(value, dict) or (value.keys() != legacy and value.keys() != savings):
         raise ValueError("grow_program_recurring_terms_invalid")
     amount, first_due, frequency, count = (
         value["amount_minor"],
@@ -166,12 +202,24 @@ def grow_program_recurring_from_storage(value: object) -> GrowProgramRecurringCo
         or type(count) is not int
     ):
         raise ValueError("grow_program_recurring_terms_invalid")
+    purpose, window, cap = (
+        value.get("purpose"),
+        value.get("collection_window_seconds"),
+        value.get("savings_limit_minor"),
+    )
+    if value.keys() == savings and (
+        purpose != "program_savings" or type(window) is not int or not isinstance(cap, str)
+    ):
+        raise ValueError("grow_program_savings_terms_invalid")
     try:
         terms = GrowProgramRecurringContribution(
             int(amount),
             cast(Literal["weekly", "monthly"], frequency),
             datetime.fromisoformat(first_due),
             count,
+            cast(Literal["program_savings"] | None, purpose),
+            cast(int | None, window),
+            int(cap) if isinstance(cap, str) else None,
         )
     except ValueError:
         raise ValueError("grow_program_recurring_terms_invalid") from None
@@ -186,16 +234,23 @@ def grow_program_terms_digest(
     """Keep historical text-only acceptance digests and bind structured terms when present."""
     if contribution is None:
         return sha256(terms.encode("utf-8")).hexdigest()
-    canonical = "\0".join(
-        (
-            "uvse.grow.program-terms.v2",
-            str(contribution.amount_minor),
-            contribution.frequency,
-            contribution.first_due_at.astimezone(UTC).isoformat(),
-            str(contribution.installments),
+    plan = (
+        str(contribution.amount_minor),
+        contribution.frequency,
+        contribution.first_due_at.astimezone(UTC).isoformat(),
+        str(contribution.installments),
+    )
+    fields: tuple[str, ...] = ("uvse.grow.program-terms.v2", *plan, terms)
+    if contribution.purpose is not None:
+        fields = (
+            "uvse.grow.program-terms.v3",
+            *plan,
+            contribution.purpose,
+            str(contribution.collection_window_seconds),
+            str(contribution.savings_limit_minor),
             terms,
         )
-    )
+    canonical = "\0".join(fields)
     return sha256(canonical.encode("utf-8")).hexdigest()
 
 

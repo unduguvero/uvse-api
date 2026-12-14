@@ -81,10 +81,25 @@ class GrowProgramRecurringContributionView(Contract):
     frequency: Literal["weekly", "monthly"]
     first_due_at: AwareDatetime
     installments: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)]
+    purpose: Literal["program_savings"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    collection_window_seconds: Annotated[StrictInt, Field(ge=1, le=28 * 86_400)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    savings_limit_minor: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,18}$")] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
+    )
 
     def terms(self) -> GrowProgramRecurringContribution:
         return GrowProgramRecurringContribution(
-            int(self.amount_minor), self.frequency, self.first_due_at, self.installments
+            int(self.amount_minor),
+            self.frequency,
+            self.first_due_at,
+            self.installments,
+            self.purpose,
+            self.collection_window_seconds,
+            int(self.savings_limit_minor) if self.savings_limit_minor is not None else None,
         )
 
 

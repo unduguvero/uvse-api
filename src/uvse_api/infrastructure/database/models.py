@@ -140,6 +140,10 @@ from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgramTermsAcceptance,
     FinanceGrowProgramVersion,
 )
+from uvse_api.domains.finance.programs.savings_funding_models import (
+    FinanceGrowSavingsCustody,
+    FinanceGrowSavingsFunding,
+)
 from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderStatementBatch,
     FinanceProviderStatementCase,
@@ -336,6 +340,8 @@ __all__ = [
     "FinanceGrowProgramProposal",
     "FinanceGrowProgramTermsAcceptance",
     "FinanceGrowProgramVersion",
+    "FinanceGrowSavingsCustody",
+    "FinanceGrowSavingsFunding",
     "FinanceEligibilityPolicy",
     "FinanceEligibilityMemberSnapshot",
     "FinanceActivationFee",

@@ -17,7 +17,11 @@ from test_finance_fixed_deposits import _publish_kyc_requirement
 from test_finance_lending_api import _add_recent_totp_proof
 from test_grow_program_catalogue_http import _published_grow_program
 from test_merry_go_round_wallet_collection import _wait_for_backend_lock
-from test_signup_http import Setup, _seed_contribution_client_member
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_grow_contribution_mandates, finance_requests
@@ -39,6 +43,7 @@ from uvse_api.domains.finance.programs.contribution_schedule_models import (
     FinanceGrowContributionSchedule,
 )
 from uvse_api.domains.finance.programs.models import FinanceGrowProgram, FinanceGrowProgramVersion
+from uvse_api.domains.finance.programs.savings_funding import provision_grow_savings_custody
 from uvse_api.domains.finance.programs.service import (
     create_grow_program_revision,
     publish_grow_program_version,
@@ -67,6 +72,10 @@ class _ScheduledGrant:
     def catalogue_path(self) -> str:
         return f"/api/v1/client/grow/program-catalogue/{self.program_id}"
 
+    @property
+    def wallet_id(self) -> UUID:
+        return UUID(str(self.signed["wallet_id"]))
+
 
 def _scheduled_grant(
     setup: Setup,
@@ -75,6 +84,8 @@ def _scheduled_grant(
     label: str,
     due: datetime,
     installments: int = 2,
+    savings: dict[str, str | int] | None = None,
+    seed_wallet_minor: int = 0,
 ) -> _ScheduledGrant:
     member, identity_id, _ = _seed_contribution_client_member(
         setup, engine, email=f"recurring-obligation-{label}@example.test"
@@ -93,6 +104,13 @@ def _scheduled_grant(
             )
         )
         wallet_id = ensure_personal_wallet(session, identity_id=identity_id).id
+        if seed_wallet_minor:
+            assert (
+                _fund_synthetic_personal_wallet(
+                    session, identity_id=identity_id, amount_minor=seed_wallet_minor
+                )
+                == wallet_id
+            )
     _, program_id = _published_grow_program(
         setup,
         engine,
@@ -103,6 +121,7 @@ def _scheduled_grant(
             "frequency": "monthly",
             "first_due_at": due.isoformat(),
             "installments": installments,
+            **(savings or {}),
         },
     )
     _add_recent_totp_proof(engine, member)
@@ -123,6 +142,16 @@ def _scheduled_grant(
         "wallet_id": str(wallet_id),
         "wallet_pin": "123456",
     }
+    if savings is not None:
+        missing = setup.client.post(
+            f"{base}/contribution-mandates", headers=_key(member), json=signed
+        )
+        assert missing.status_code == 409
+        assert missing.json()["error"]["code"] == "grow_program_savings_custody_unavailable"
+        with Session(engine) as session, session.begin():
+            provision_grow_savings_custody(
+                session, program_id=UUID(program_id), environment="test", request_id=uuid4()
+            )
     granted = setup.client.post(f"{base}/contribution-mandates", headers=_key(member), json=signed)
     assert granted.status_code == 201, granted.text
     authorized_at = datetime.fromisoformat(granted.json()["authorized_at"])

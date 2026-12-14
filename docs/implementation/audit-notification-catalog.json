@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 146,
-  "literal_call_site_count": 162,
+  "literal_action_count": 148,
+  "literal_call_site_count": 164,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1415,6 +1415,46 @@
         "tests/test_grow_program_catalogue_http.py::test_cbo_member_proposes_grow_program_for_ancestor_branch_catalogue"
       ],
       "recipient_channel_policy": "Transactional outbox and audit evidence are recorded; the approved package does not define a proposal notification recipient or delivery channel."
+    },
+    {
+      "action": "finance.grow.program_savings_custody_provisioned",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/programs/savings_funding.py",
+          "function": "provision_grow_savings_custody",
+          "line": 114,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_savings_custody'",
+          "resource_id": "program_id",
+          "scope_id": "program_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_program_savings_funding.py::test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_shared_caps"
+      ],
+      "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
+      "action": "finance.grow.program_savings_funding_decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/programs/savings_funding.py",
+          "function": "record_grow_savings_outcome",
+          "line": 176,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_obligation'",
+          "resource_id": "obligation.id",
+          "scope_id": "mandate.program_id",
+          "outcome": "'success' if outcome == 'posted' else 'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_program_savings_funding.py::test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_shared_caps"
+      ],
+      "recipient_channel_policy": "client_owner_in_app_receipt_after_success"
     },
     {
       "action": "finance.grow.program_terms.accepted",
@@ -3203,7 +3243,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
       "function": "_record_effect",
-      "line": 150,
+      "line": 164,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",

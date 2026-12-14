@@ -16,6 +16,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+from uvse_api.domains.finance.programs.savings_funding_models import GROW_SAVINGS_FUNDING_SOURCE
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
 from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
@@ -177,6 +178,7 @@ def _remaining_wallet_debit_limits(
                     (
                         PERSONAL_SAVINGS_FUNDING_SOURCE,
                         FIXED_DEPOSIT_FUNDING_SOURCE,
+                        GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,
                     )
                 ),

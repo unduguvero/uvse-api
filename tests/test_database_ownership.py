@@ -86,6 +86,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_grow_contribution_mandate",
             "uvse_finance_grow_contribution_obligation",
             "uvse_finance_grow_contribution_schedule",
+            "uvse_finance_grow_savings_custody",
+            "uvse_finance_grow_savings_funding",
             "uvse_finance_grow_program",
             "uvse_finance_grow_program_enrollment",
             "uvse_finance_grow_program_proposal",
