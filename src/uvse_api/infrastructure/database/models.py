@@ -75,6 +75,13 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
+from uvse_api.domains.finance.merry_go_round.discipline_models import (
+    MerryGoRoundDisciplineCase,
+    MerryGoRoundDisciplineDecision,
+    MerryGoRoundDisciplineNotice,
+    MerryGoRoundDisciplineResponse,
+    MerryGoRoundDisciplineVote,
+)
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -349,6 +356,11 @@ __all__ = [
     "ContributionPayout",
     "ContributionRefund",
     "MerryGoRoundObligationAllocation",
+    "MerryGoRoundDisciplineCase",
+    "MerryGoRoundDisciplineDecision",
+    "MerryGoRoundDisciplineNotice",
+    "MerryGoRoundDisciplineResponse",
+    "MerryGoRoundDisciplineVote",
     "MerryGoRoundRecoveryAttempt",
     "MerryGoRoundRecoveryMandate",
     "MerryGoRoundRecoveryNotice",

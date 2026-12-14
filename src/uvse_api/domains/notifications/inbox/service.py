@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from uvse_api.domains.audit.contracts import audit_matches_resource, get_audit_reference
 from uvse_api.domains.iam.contracts import AuthenticatedActor
 from uvse_api.domains.notifications.contracts import (
+    MGR_DISCIPLINE_NOTICE_KIND,
     MGR_RECOVERY_NOTICE_KIND,
     NOTIFICATION_COPY,
     NotificationEvent,
@@ -43,6 +44,15 @@ def _owner_filter(actor: AuthenticatedActor) -> tuple[ColumnElement[bool], ...]:
     return (
         NotificationInboxItem.recipient_id == actor.user_id,
         NotificationInboxItem.audience == actor.audience.value,
+        or_(
+            NotificationInboxItem.notice_kind != MGR_DISCIPLINE_NOTICE_KIND,
+            func.uvse_mgr_discipline_notice_visible(
+                NotificationInboxItem.id,
+                actor.user_id,
+                actor.session_id,
+                actor.credential_generation,
+            ),
+        ),
         or_(
             NotificationInboxItem.notice_kind != MGR_RECOVERY_NOTICE_KIND,
             func.uvse_mgr_recovery_notice_visible(
@@ -108,7 +118,7 @@ class NotificationInboxService:
                 dedupe_key=dedupe_key,
                 **(
                     {"created_at": func.clock_timestamp()}
-                    if event.notice_kind == MGR_RECOVERY_NOTICE_KIND
+                    if event.notice_kind in {MGR_RECOVERY_NOTICE_KIND, MGR_DISCIPLINE_NOTICE_KIND}
                     else {}
                 ),
             )

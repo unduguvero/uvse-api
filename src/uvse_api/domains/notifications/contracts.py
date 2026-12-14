@@ -49,6 +49,7 @@ class NotificationEvent:
 
 
 MGR_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.recovery_notice"
+MGR_DISCIPLINE_NOTICE_KIND = "finance.contribution.mgr.discipline_notice"
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
@@ -96,6 +97,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "organization",
         "Group transfer declined",
         "Your membership remains in the source Group.",
+        "action_required",
+    ),
+    MGR_DISCIPLINE_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Merry-go-round participation review",
+        "Your Group may review your future merry-go-round participation after you respond or seven calendar days after this notice becomes available. Review the case in Grow.",
         "action_required",
     ),
     MGR_RECOVERY_NOTICE_KIND: NotificationCopy(
