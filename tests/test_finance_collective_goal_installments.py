@@ -220,10 +220,14 @@ def test_collective_installments_reserve_and_review_exact_evidence_with_no_custo
     assert result.status_code == 200, result.text
     assert result.json()["state"] == "financially_approved"
     assert result.json()["reservation_version"] == 2
-    assert (
-        setup.client.post(decision_path, headers=approval_key, json=review_body).json()
-        == result.json()
-    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        replays = [
+            executor.submit(
+                setup.client.post, decision_path, headers=approval_key, json=review_body
+            )
+            for _ in range(2)
+        ]
+        assert all(replay.result(timeout=10).json() == result.json() for replay in replays)
     denied_receipt = setup.client.get(
         f"{path}/{receipt['installment_id']}",
         headers=case.outsider[0],
