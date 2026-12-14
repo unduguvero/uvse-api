@@ -11641,6 +11641,21 @@ def test_member_direct_share_purchase_posts_full_approved_capital_allocation(
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=100_000)
 
+    test_settings = application.get_settings()
+    for environment in ("production", "staging"):
+        hosted_settings = test_settings.model_copy(
+            update={"environment": environment, "database_url": "postgresql+psycopg://db/uvse"},
+        )
+        with monkeypatch.context() as hosted:
+            hosted.setattr(application, "get_settings", lambda: hosted_settings)
+            blocked = setup.client.post(
+                "/api/v1/client/finance/share-capital/purchases",
+                headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+                json={"units": 1, "wallet_pin": "123456"},
+            )
+        assert blocked.status_code == 503, blocked.text
+        assert blocked.json()["error"]["code"] == "finance_share_capital_sandbox_unavailable"
+
     key = token_urlsafe(24)
     response = setup.client.post(
         "/api/v1/client/finance/share-capital/purchases",
@@ -11802,18 +11817,23 @@ def test_member_direct_share_purchase_posts_full_approved_capital_allocation(
 
 
 @pytest.mark.postgres
-def test_concurrent_share_capital_purchases_cannot_overdraw_member_wallet(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("publish_limit", [False, True], ids=["balance", "shared-limit"])
+def test_concurrent_share_capital_purchases_respect_wallet_admission(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, publish_limit: bool
 ) -> None:
     import hmac
     from concurrent.futures import ThreadPoolExecutor
 
     from uvse_api.api.journeys import finance_requests
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+    from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
     from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.iam.credentials.passwords import hash_password
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
+    from uvse_api.infrastructure.outbox.models import OutboxEvent
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     headers, member_id, _membership_id = _seed_contribution_client_member(
@@ -11871,24 +11891,103 @@ def test_concurrent_share_capital_purchases_cannot_overdraw_member_wallet(
         )
         wallet = ensure_personal_wallet(session, identity_id=member_id)
         wallet_id = wallet.id
+    initial_minor = 100_000 if publish_limit else 50_000
+    policy_id: UUID | None = None
     with Session(pg_engine) as session, session.begin():
-        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=50_000)
+        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=initial_minor)
+        if publish_limit:
+            audit_id = session.execute(
+                select(AuditRecord.id).where(
+                    AuditRecord.action == "finance.test.wallet_funded",
+                    AuditRecord.resource_id == wallet_id,
+                )
+            ).scalar_one()
+            policy = FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=50_000,
+                member_daily_minor=50_001,
+                member_monthly_minor=100_000,
+                organization_transaction_minor=100_000,
+                organization_daily_minor=100_000,
+                organization_monthly_minor=100_000,
+                created_audit_id=audit_id,
+            )
+            session.add(policy)
+            session.flush()
+            policy.published_at = session.execute(select(func.clock_timestamp())).scalar_one()
+            policy.published_audit_id = audit_id
+            policy_id = policy.id
 
-    def purchase(key: str):
+    def purchase(key: str, units: int = 1):
         return setup.client.post(
             "/api/v1/client/finance/share-capital/purchases",
             headers={**headers, "Idempotency-Key": key},
-            json={"units": 1, "wallet_pin": "123456"},
+            json={"units": units, "wallet_pin": "123456"},
+        )
+
+    if publish_limit:
+        sandbox_settings = application.get_settings().model_copy(
+            update={
+                "environment": "staging",
+                "database_url": "postgresql+psycopg://postgres:5432/uvse_finance_sandbox",
+            }
+        )
+        monkeypatch.setattr(application, "get_settings", lambda: sandbox_settings)
+        above_transaction = purchase(token_urlsafe(24), units=2)
+        assert above_transaction.status_code == 409, above_transaction.text
+        assert (
+            above_transaction.json()["error"]["code"] == "finance_debit_transaction_limit_exceeded"
         )
 
     keys = token_urlsafe(24), token_urlsafe(24)
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(purchase, keys))
-    assert sorted(response.status_code for response in responses) == [201, 422]
+    expected_denial = 409 if publish_limit else 422
+    assert sorted(response.status_code for response in responses) == [201, expected_denial]
+    denied = next(response for response in responses if response.status_code == expected_denial)
+    assert denied.json()["error"]["code"] == (
+        "finance_debit_daily_limit_exceeded"
+        if publish_limit
+        else "finance_insufficient_available_funds"
+    )
+    if publish_limit:
+        success_index = next(
+            index for index, response in enumerate(responses) if response.is_success
+        )
+        replay = purchase(keys[success_index])
+        assert replay.status_code == 201, replay.text
+        assert replay.json() == responses[success_index].json()
+
+        inside_limit = setup.client.post(
+            "/api/v1/client/finance/personal-savings/funding",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"amount_minor": 1, "wallet_pin": "123456"},
+        )
+        assert inside_limit.status_code == 201, inside_limit.text
+        above_limit = setup.client.post(
+            "/api/v1/client/finance/personal-savings/funding",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"amount_minor": 1, "wallet_pin": "123456"},
+        )
+        assert above_limit.status_code == 409, above_limit.text
+        assert above_limit.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
     with Session(pg_engine) as session:
         balance = session.get(FinanceWalletBalance, wallet_id)
-        assert balance is not None and balance.posted_minor == 0
-        assert session.scalar(text("SELECT count(*) FROM uvse_finance_share_capital_purchase")) == 1
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (
+            initial_minor - 50_000 - int(publish_limit),
+            0,
+        )
+        posted = session.execute(select(FinanceShareCapitalPurchase)).scalar_one()
+        journal = session.get(FinanceJournalBatch, posted.journal_batch_id)
+        assert journal is not None and journal.posted_at == posted.created_at
+        audit = session.get(AuditRecord, posted.created_audit_id)
+        assert audit is not None and audit.details["source_wallet_id"] == str(wallet_id)
+        assert audit.details.get("debit_limit_policy_id") == (str(policy_id) if policy_id else None)
+        event = session.execute(
+            select(OutboxEvent).where(OutboxEvent.event_type == audit.action)
+        ).scalar_one()
+        assert (event.audit_record_id, event.resource_id) == (audit.id, posted.id)
 
 
 @pytest.mark.postgres
@@ -11930,8 +12029,9 @@ def test_share_capital_aggregate_reports_exact_scopes_without_double_counting(
                 session,
                 membership=membership,
                 branch_organization_id=setup.branch_id,
-                source_wallet=wallet,
+                source_wallet_id=wallet.id,
                 units=1,
+                environment="test",
                 actor_identity_id=member_id,
                 request_id=uuid4(),
             )
@@ -12134,8 +12234,9 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
             session,
             membership=old_membership,
             branch_organization_id=old_branch_id,
-            source_wallet=wallet,
+            source_wallet_id=wallet.id,
             units=1,
+            environment="test",
             actor_identity_id=member_id,
             request_id=uuid4(),
         )
@@ -12143,8 +12244,9 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
             session,
             membership=moved_membership,
             branch_organization_id=moved_branch_id,
-            source_wallet=wallet,
+            source_wallet_id=wallet.id,
             units=2,
+            environment="test",
             actor_identity_id=member_id,
             request_id=uuid4(),
         )

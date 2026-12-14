@@ -18,6 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from uvse_api.infrastructure.database.base import Base
 
 SHARE_UNIT_PRICE_MINOR = 50_000
+SHARE_CAPITAL_PURCHASE_SOURCE = "finance.share_capital.direct_purchase"
 
 
 class FinanceShareCapitalPurchase(Base):

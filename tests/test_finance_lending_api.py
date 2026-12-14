@@ -489,8 +489,9 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
             session,
             membership=membership,
             branch_organization_id=setup.branch_id,
-            source_wallet=ensure_personal_wallet(session, identity_id=borrower_id),
+            source_wallet_id=ensure_personal_wallet(session, identity_id=borrower_id).id,
             units=2,
+            environment="test",
             actor_identity_id=borrower_id,
             request_id=uuid4(),
         )

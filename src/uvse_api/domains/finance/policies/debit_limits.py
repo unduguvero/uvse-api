@@ -13,6 +13,7 @@ from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
 from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
+from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.infrastructure.database.transactions import require_transaction
@@ -113,17 +114,25 @@ def authorize_wallet_debit(
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
-    savings_usage = (
+    direct_journal_usage = (
         select(entry.amount_minor, batch.posted_at.label("settled_at"), false().label("reserved"))
         .join(batch, batch.id == entry.journal_batch_id)
         .where(
             entry.account_id == source.ledger_account_id,
             entry.direction == "debit",
-            batch.source_type.in_((PERSONAL_SAVINGS_FUNDING_SOURCE, FIXED_DEPOSIT_FUNDING_SOURCE)),
+            batch.source_type.in_(
+                (
+                    PERSONAL_SAVINGS_FUNDING_SOURCE,
+                    FIXED_DEPOSIT_FUNDING_SOURCE,
+                    SHARE_CAPITAL_PURCHASE_SOURCE,
+                )
+            ),
             batch.posted_at >= month,
         )
     )
-    usage = request_usage.union_all(subscription_usage, penalty_usage, savings_usage).subquery()
+    usage = request_usage.union_all(
+        subscription_usage, penalty_usage, direct_journal_usage
+    ).subquery()
     daily_used, monthly_used = session.execute(
         select(
             func.coalesce(

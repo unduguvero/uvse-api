@@ -1,6 +1,7 @@
 """Ledger-backed, member-attributed direct share purchases."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import case, func, select
@@ -14,7 +15,12 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.share_capital.models import (
+    SHARE_CAPITAL_PURCHASE_SOURCE,
     SHARE_UNIT_PRICE_MINOR,
     FinanceShareCapitalPurchase,
 )
@@ -286,30 +292,53 @@ def purchase_share_capital(
     *,
     membership: MembershipSnapshot,
     branch_organization_id: UUID,
-    source_wallet: FinanceWallet,
+    source_wallet_id: UUID,
     units: int,
+    environment: str,
     actor_identity_id: UUID,
     request_id: UUID,
 ) -> FinanceShareCapitalPurchase:
     """Debit a member's own wallet and credit 100% to Branch share capital."""
     require_transaction(session)
+    if environment not in {"staging", "test"}:
+        raise ValueError("finance_share_capital_sandbox_unavailable")
     if (
         type(units) is not int
         or units < 1
         or units * SHARE_UNIT_PRICE_MINOR > MAX_MINOR_UNITS
         or membership.user_id != actor_identity_id
-        or source_wallet.identity_id != actor_identity_id
-        or source_wallet.purpose != "personal"
-        or source_wallet.organization_id is not None
-        or source_wallet.state != "active"
-        or source_wallet.currency != "KES"
         or membership.scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
         or membership.cbo_id not in membership.scope.ancestry
         or branch_organization_id not in membership.scope.ancestry
     ):
         raise ValueError("finance_share_capital_purchase_invalid")
 
+    lock_wallet_debit_admission(session, source_wallet_id)
+    source_wallet = session.scalar(
+        select(FinanceWallet)
+        .where(
+            FinanceWallet.id == source_wallet_id,
+            FinanceWallet.identity_id == actor_identity_id,
+            FinanceWallet.organization_id.is_(None),
+            FinanceWallet.purpose == "personal",
+            FinanceWallet.state == "active",
+            FinanceWallet.currency == "KES",
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if source_wallet is None:
+        raise ValueError("finance_wallet_unavailable")
+
     amount_minor = units * SHARE_UNIT_PRICE_MINOR
+    admitted_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    limit_policy_id = authorize_wallet_debit(
+        session,
+        source=source_wallet,
+        total_debit_minor=amount_minor,
+        environment=environment,
+        admitted_at=admitted_at,
+    )
     purchase_id = uuid4()
     account_id = ensure_account(
         session,
@@ -333,13 +362,20 @@ def purchase_share_capital(
             "units": units,
             "unit_price_minor": SHARE_UNIT_PRICE_MINOR,
             "amount_minor": amount_minor,
+            "source_wallet_id": str(source_wallet.id),
+            **(
+                {"debit_limit_policy_id": str(limit_policy_id)}
+                if limit_policy_id is not None
+                else {}
+            ),
         },
     )
     journal_batch_id = post_journal(
         session,
-        source_type="finance.share_capital.direct_purchase",
+        source_type=SHARE_CAPITAL_PURCHASE_SOURCE,
         source_id=purchase_id,
         audit_record_id=audit.id,
+        posted_at=admitted_at,
         lines=(
             JournalLine(source_wallet.ledger_account_id, "debit", amount_minor),
             JournalLine(account_id, "credit", amount_minor),
@@ -356,6 +392,7 @@ def purchase_share_capital(
         amount_minor=amount_minor,
         journal_batch_id=journal_batch_id,
         created_audit_id=audit.id,
+        created_at=admitted_at,
     )
     session.add(purchase)
     session.flush()
