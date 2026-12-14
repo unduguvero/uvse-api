@@ -156,6 +156,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_fixed_deposit",
             "uvse_finance_fixed_deposit_rollover",
             "uvse_finance_goal_withdrawal_quota",
+            "uvse_finance_goal_continuation",
             "uvse_finance_goal_exception",
             "uvse_finance_goal_withdrawal",
             "uvse_verified_person",

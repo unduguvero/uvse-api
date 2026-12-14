@@ -8,6 +8,9 @@ from uvse_api.domains.finance.activation.models import (
     FinanceActivationFeePayment,
     FinanceActivationFeeRecovery,
 )
+from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
+    ContributionGoalContinuation,
+)
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -317,6 +320,7 @@ __all__ = [
     "ContributionCycle",
     "ContributionCycleParticipation",
     "ContributionCycleReminder",
+    "ContributionGoalContinuation",
     "ContributionGoalException",
     "ContributionGoalWithdrawal",
     "ContributionGoalWithdrawalQuota",
