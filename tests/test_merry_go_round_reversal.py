@@ -505,7 +505,8 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
             session.execute(
                 text(
                     "TRUNCATE uvse_finance_contribution_payment_allocation, "
-                    "uvse_finance_contribution_refund, uvse_finance_mgr_wallet_mandate"
+                    "uvse_finance_contribution_refund, uvse_finance_mgr_wallet_mandate, "
+                    "uvse_finance_mgr_recovery_attempt"
                 )
             )
 

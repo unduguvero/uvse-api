@@ -481,7 +481,7 @@ def _install_wallet_priority() -> None:
                   AND wallet.purpose = 'personal' AND wallet.state = 'active' AND wallet.currency = 'KES'
                   AND account.state = 'active' AND account.currency = 'KES'
                   AND account.account_type = 'liability' AND account.normal_side = 'credit'
-                  AND account.code = 'wallet:identity:' || wallet.identity_id || ':personal'
+                  AND account.code = concat('wallet:identity:', wallet.identity_id, ':', 'personal')
                   AND balance.posted_minor > balance.held_minor
                   AND (
                       NOT require_policy OR EXISTS (
