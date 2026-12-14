@@ -95,6 +95,7 @@ def list_audit(
                         (
                             DISCIPLINE_RESOURCE,
                             "finance_grow_matching_claim",
+                            "finance_organization_savings_member_contribution",
                             "finance_welfare_fund",
                             "finance_welfare_contribution",
                             "finance_welfare_fund_proposal",

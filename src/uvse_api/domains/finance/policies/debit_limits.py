@@ -20,6 +20,9 @@ from uvse_api.domains.finance.programs.savings_funding_models import GROW_SAVING
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
 from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
+from uvse_api.domains.finance.savings.organization_funding_models import (
+    ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
+)
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -178,6 +181,7 @@ def _remaining_wallet_debit_limits(
                 batch.source_type.in_(
                     (
                         PERSONAL_SAVINGS_FUNDING_SOURCE,
+                        ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
                         FIXED_DEPOSIT_FUNDING_SOURCE,
                         GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,

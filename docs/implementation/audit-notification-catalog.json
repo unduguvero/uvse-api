@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 153,
-  "literal_call_site_count": 169,
+  "literal_action_count": 154,
+  "literal_call_site_count": 170,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1906,6 +1906,26 @@
         "tests/test_finance_fixed_deposit_rollover.py::test_unavailable_rollover_credits_original_wallet_without_a_child"
       ],
       "recipient_channel_policy": "The authenticated owner authorizes the term under recent MFA and Wallet PIN. The transaction saves audit evidence and a reference outbox event. The scoped owner reads the durable result."
+    },
+    {
+      "action": "finance.savings.organization.member_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_funding.py",
+          "function": "persist",
+          "line": 219,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_organization_savings_member_contribution'",
+          "resource_id": "contribution_id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_member_funding.py::test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_receipt"
+      ],
+      "recipient_channel_policy": "The exact Client payer receives their private contribution receipt. The full contribution belongs to the Group or CBO and appears in its statement without payer identity. General audit reads exclude the payer-bound receipt. No message or provider operation is triggered."
     },
     {
       "action": "finance.share_capital.direct_purchase_posted",
