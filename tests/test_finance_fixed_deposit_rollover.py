@@ -1,0 +1,360 @@
+"""Sandbox fixed-deposit renewal and the original-wallet safety path."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta, timezone
+from hmac import digest
+from queue import Queue
+from secrets import token_urlsafe
+from time import monotonic, sleep
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select, text, update
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+from test_finance_fixed_deposits import _publish_kyc_requirement
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
+from test_signup_http import setup as setup
+
+from uvse_api.api.journeys import application, finance_fixed_deposit_worker, finance_requests
+from uvse_api.api.journeys.finance_fixed_deposit_worker import dispatch_fixed_deposit_maturities
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
+from uvse_api.domains.finance.savings import fixed_deposit_rollover
+from uvse_api.domains.finance.savings.fixed_deposit_models import (
+    FinanceFixedDeposit,
+    FinanceFixedDepositRollover,
+)
+from uvse_api.domains.finance.savings.fixed_deposit_policy import (
+    FixedDepositRolloverOffer,
+    quote_sandbox_fixed_deposit,
+)
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.models import Membership
+from uvse_api.infrastructure.jobs.models import DurableJob
+from uvse_api.infrastructure.jobs.service import JobLease
+from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+_PATH = "/api/v1/client/finance/fixed-deposits"
+
+
+@dataclass(frozen=True)
+class MemberDeposit:
+    token: dict[str, str]
+    identity_id: UUID
+    membership_id: UUID
+    wallet_id: UUID
+    deposit_id: UUID
+
+    @property
+    def path(self) -> str:
+        return f"{_PATH}/{self.deposit_id}/rollover"
+
+
+def _opened_deposit(setup: Setup, pg_engine: Engine) -> MemberDeposit:
+    headers, owner, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="fixed-deposit-renewal@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + owner.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=owner,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner, amount_minor=150_000
+        )
+    _add_recent_totp_proof(pg_engine, headers)
+    opened = setup.client.post(
+        f"{_PATH}/funding",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "principal_minor": 100_000,
+            "terms_digest": quote_sandbox_fixed_deposit(100_000).terms_digest,
+            "wallet_pin": "123456",
+        },
+    )
+    assert opened.status_code == 201, opened.text
+    return MemberDeposit(
+        headers, owner, membership_id, wallet_id, UUID(opened.json()["deposit_id"])
+    )
+
+
+def _offer(setup: Setup, deposit: MemberDeposit) -> dict[str, str | bool]:
+    response = setup.client.get(deposit.path, headers=deposit.token)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["state"] == "available"
+    assert preview["next_terms"]["principal_minor"] == "100493"
+    assert preview["next_terms"]["maturity_amount_minor"] == "100989"
+    return {
+        "offer_digest": preview["offer_digest"],
+        "accept_terms": True,
+        "wallet_pin": "123456",
+    }
+
+
+def _key(deposit: MemberDeposit) -> dict[str, str]:
+    return {**deposit.token, "Idempotency-Key": token_urlsafe(24)}
+
+
+def test_rollover_digest_binds_term_expiry_and_every_disclosed_next_term() -> None:
+    quote = quote_sandbox_fixed_deposit(100_493)
+    now = datetime.now(UTC)
+    offer = FixedDepositRolloverOffer(uuid4(), now, quote)
+    assert (
+        replace(offer, expires_at=now.astimezone(timezone(timedelta(hours=3)))).digest
+        == offer.digest
+    )
+    assert replace(offer, deposit_id=uuid4()).digest != offer.digest
+    assert replace(offer, expires_at=now + timedelta(microseconds=1)).digest != offer.digest
+    assert replace(offer, quote=replace(quote, policy_version=2)).digest != offer.digest
+
+
+@pytest.mark.postgres
+def test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    deposit = _opened_deposit(setup, pg_engine)
+    stranger, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="other-fixed-deposit-renewal@example.test"
+    )
+    body = _offer(setup, deposit)
+    assert setup.client.get(deposit.path, headers=stranger).status_code == 404
+    assert setup.client.get(deposit.path, headers=setup.admin_headers).status_code == 401
+    for invalid in (False, 1, "true"):
+        denied = setup.client.post(
+            f"{deposit.path}/authorize",
+            headers=_key(deposit),
+            json={**body, "accept_terms": invalid},
+        )
+        assert denied.status_code == 422, denied.text
+    changed = setup.client.post(
+        f"{deposit.path}/authorize",
+        headers=_key(deposit),
+        json={**body, "offer_digest": "0" * 64},
+    )
+    assert changed.status_code == 409, changed.text
+    headers = _key(deposit)
+    consent = setup.client.post(f"{deposit.path}/authorize", headers=headers, json=body)
+    assert consent.status_code == 200, consent.text
+    assert consent.json()["state"] == "authorized"
+    assert (
+        setup.client.post(f"{deposit.path}/authorize", headers=headers, json=body).json()
+        == consent.json()
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        source = session.get(FinanceFixedDeposit, deposit.deposit_id)
+        assert source is not None
+        due = source.matures_at
+        wallet = session.get(FinanceWallet, deposit.wallet_id)
+        assert wallet is not None
+        wallet.state = "frozen"
+        with pytest.raises(DBAPIError, match="Fixed-deposit rollover evidence is immutable"):
+            with session.begin_nested():
+                session.execute(
+                    update(FinanceFixedDepositRollover)
+                    .where(FinanceFixedDepositRollover.deposit_id == deposit.deposit_id)
+                    .values(principal_minor=1)
+                )
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 1
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get(FinanceWallet, deposit.wallet_id)
+        assert wallet is not None
+        wallet.state = "active"
+        source = session.get(FinanceFixedDeposit, deposit.deposit_id)
+        assert source is not None and source.maturity_journal_id is None
+        pending = session.get(FinanceFixedDepositRollover, deposit.deposit_id)
+        assert pending is not None and pending.outcome is None
+        job = session.scalars(
+            select(DurableJob).where(DurableJob.subject_id == deposit.deposit_id)
+        ).one()
+        assert job.last_error_code == "dependency_unavailable"
+        retry_at = job.next_attempt_at
+
+    def dispatch(_: int) -> int:
+        return dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=retry_at)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert sorted(executor.map(dispatch, range(2))) == [0, 1]
+    assert dispatch(0) == 0
+    result = setup.client.get(deposit.path, headers=deposit.token)
+    assert result.status_code == 200, result.text
+    assert result.json()["state"] == "rolled_over"
+    assert result.json()["offer_digest"] == body["offer_digest"]
+    child_id = UUID(result.json()["renewed_deposit_id"])
+    with Session(pg_engine) as session:
+        source = session.get(FinanceFixedDeposit, deposit.deposit_id)
+        child = session.get(FinanceFixedDeposit, child_id)
+        assert source is not None and source.maturity_journal_id is not None and child is not None
+        assert child.owner_identity_id == source.owner_identity_id
+        assert child.source_wallet_id == source.source_wallet_id
+        assert child.funding_journal_id == source.maturity_journal_id
+        assert child.principal_minor == 100_493 and child.interest_minor == 496
+        assert child.funded_at == retry_at and child.matures_at == retry_at + timedelta(days=90)
+        next_due = child.matures_at
+        wallet = session.get(FinanceWallet, deposit.wallet_id)
+        balance = session.get(FinanceWalletBalance, deposit.wallet_id)
+        assert wallet is not None and balance is not None and balance.posted_minor == 50_000
+        lines = session.scalars(
+            select(FinanceJournalEntry).where(
+                FinanceJournalEntry.journal_batch_id == child.funding_journal_id
+            )
+        ).all()
+        assert len(lines) == 3
+        assert wallet.ledger_account_id not in {line.account_id for line in lines}
+        assert {(line.direction, line.amount_minor) for line in lines} == {
+            ("credit", 100_493),
+            ("debit", 100_000),
+            ("debit", 493),
+        }
+        assert session.scalar(select(func.count()).select_from(FinanceFixedDeposit)) == 2
+        audit_actions = set(
+            session.scalars(
+                select(AuditRecord.action)
+                .join(OutboxEvent, OutboxEvent.audit_record_id == AuditRecord.id)
+                .where(AuditRecord.resource_id == source.id, OutboxEvent.resource_id == source.id)
+            )
+        )
+        assert audit_actions == {
+            "finance.savings.fixed_deposit_rollover_authorized",
+            "finance.savings.fixed_deposit_rollover_applied",
+        }
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=next_due) == 1
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=next_due) == 0
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, deposit.wallet_id)
+        assert balance is not None and balance.posted_minor == 150_989
+        assert session.scalar(select(func.count()).select_from(FinanceFixedDeposit)) == 2
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "case", ["revoked", "terms_changed", "eligibility_restricted", "scope_changed"]
+)
+def test_unavailable_rollover_credits_original_wallet_without_a_child(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    deposit = _opened_deposit(setup, pg_engine)
+    body = _offer(setup, deposit)
+    consent = setup.client.post(f"{deposit.path}/authorize", headers=_key(deposit), json=body)
+    assert consent.status_code == 200, consent.text
+    with Session(pg_engine) as session, session.begin():
+        source = session.get(FinanceFixedDeposit, deposit.deposit_id)
+        assert source is not None
+        due = source.matures_at
+        if case == "eligibility_restricted":
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
+            _publish_kyc_requirement(
+                session,
+                setup,
+                published_at=now - timedelta(days=2),
+                notice_effective_at=now - timedelta(days=1),
+            )
+        elif case == "scope_changed":
+            membership = session.get(Membership, deposit.membership_id)
+            assert membership is not None
+            membership.expires_at = due - timedelta(seconds=1)
+    if case == "revoked":
+        revoke_body = {"offer_digest": body["offer_digest"], "wallet_pin": "123456"}
+        headers = _key(deposit)
+        revoked = setup.client.post(f"{deposit.path}/revoke", headers=headers, json=revoke_body)
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["state"] == "revoked"
+        assert (
+            setup.client.post(f"{deposit.path}/revoke", headers=headers, json=revoke_body).json()
+            == revoked.json()
+        )
+    elif case == "terms_changed":
+        original = fixed_deposit_rollover.quote_sandbox_fixed_deposit
+        monkeypatch.setattr(
+            fixed_deposit_rollover,
+            "quote_sandbox_fixed_deposit",
+            lambda amount: replace(original(amount), policy_version=2),
+        )
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 1
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 0
+    with Session(pg_engine) as session:
+        rollover = session.get(FinanceFixedDepositRollover, deposit.deposit_id)
+        assert rollover is not None and rollover.renewed_deposit_id is None
+        assert rollover.outcome == ("revoked" if case == "revoked" else "wallet")
+        assert rollover.reason == (None if case == "revoked" else case)
+        balance = session.get(FinanceWalletBalance, deposit.wallet_id)
+        assert balance is not None and balance.posted_minor == 150_493
+        assert session.scalar(select(func.count()).select_from(FinanceFixedDeposit)) == 1
+
+
+@pytest.mark.postgres
+def test_rollover_worker_observes_revocation_committed_under_term_lock(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    deposit = _opened_deposit(setup, pg_engine)
+    body = _offer(setup, deposit)
+    consent = setup.client.post(f"{deposit.path}/authorize", headers=_key(deposit), json=body)
+    assert consent.status_code == 200, consent.text
+    backend: Queue[int] = Queue()
+    original = finance_fixed_deposit_worker._settle_job
+
+    def monitor(
+        session: Session, lease: JobLease, *, now: datetime | None, environment: str
+    ) -> tuple[str, UUID]:
+        backend.put(session.execute(select(func.pg_backend_pid())).scalar_one())
+        return original(session, lease, now=now, environment=environment)
+
+    monkeypatch.setattr(finance_fixed_deposit_worker, "_settle_job", monitor)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                select(Identity.id).where(Identity.id == deposit.identity_id).with_for_update()
+            )
+            term = session.scalar(
+                select(FinanceFixedDeposit)
+                .where(FinanceFixedDeposit.id == deposit.deposit_id)
+                .with_for_update()
+            )
+            assert term is not None
+            future = executor.submit(
+                dispatch_fixed_deposit_maturities,
+                pg_engine,
+                environment="test",
+                now=term.matures_at,
+            )
+            pid = backend.get(timeout=5)
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                if session.scalar(
+                    text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:worker))"),
+                    {"worker": pid},
+                ):
+                    break
+                sleep(0.02)
+            else:
+                pytest.fail("maturity did not wait for the member's revocation transaction")
+            fixed_deposit_rollover.revoke_rollover(
+                session, deposit=term, offer_digest=str(body["offer_digest"]), request_id=uuid4()
+            )
+        assert future.result(timeout=10) == 1
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, deposit.wallet_id)
+        assert balance is not None and balance.posted_minor == 150_493
+        assert session.scalar(select(func.count()).select_from(FinanceFixedDeposit)) == 1

@@ -17,14 +17,55 @@ from uvse_api.domains.finance.savings.fixed_deposit_models import (
     FIXED_DEPOSIT_FUNDING_SOURCE,
     FIXED_DEPOSIT_MATURITY_SOURCE,
     FinanceFixedDeposit,
+    FinanceFixedDepositRollover,
 )
-from uvse_api.domains.finance.savings.fixed_deposit_policy import quote_sandbox_fixed_deposit
+from uvse_api.domains.finance.savings.fixed_deposit_policy import (
+    FixedDepositQuote,
+    quote_sandbox_fixed_deposit,
+)
+from uvse_api.domains.finance.savings.fixed_deposit_rollover import (
+    RolloverReason,
+    evaluate_rollover,
+    resolve_rollover,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.jobs.service import enqueue_job
 
 FIXED_DEPOSIT_MATURITY_JOB = "finance.savings.fixed_deposit.maturity"
+
+
+def _new_deposit_liability(session: Session, deposit_id: UUID) -> UUID:
+    return ensure_account(
+        session,
+        code=f"finance:fixed_deposit:{deposit_id}",
+        name="Member fixed-deposit principal",
+        account_type="liability",
+        normal_side="credit",
+    )
+
+
+def _record_funded_term(
+    session: Session,
+    deposit: FinanceFixedDeposit,
+    *,
+    scope_id: UUID,
+    request_id: UUID,
+) -> None:
+    session.add(deposit)
+    session.flush()
+    enqueue_job(
+        session,
+        job_type=FIXED_DEPOSIT_MATURITY_JOB,
+        dedupe_key=f"fixed-deposit-maturity:{deposit.id}",
+        subject_type="finance_fixed_deposit",
+        subject_id=deposit.id,
+        scope_id=scope_id,
+        correlation_id=request_id,
+        scheduled_at=deposit.matures_at,
+    )
 
 
 def fund_fixed_deposit(
@@ -49,13 +90,7 @@ def fund_fixed_deposit(
         raise ValueError("finance_wallet_unavailable")
 
     deposit_id = uuid4()
-    liability = ensure_account(
-        session,
-        code=f"finance:fixed_deposit:{deposit_id}",
-        name="Member fixed-deposit principal",
-        account_type="liability",
-        normal_side="credit",
-    )
+    liability = _new_deposit_liability(session, deposit_id)
     funded_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     funded_at = funded_at.astimezone(UTC)
     limit_policy_id = authorize_wallet_debit(
@@ -114,17 +149,8 @@ def fund_fixed_deposit(
         funded_at=funded_at,
         matures_at=funded_at + timedelta(days=quote.term_days),
     )
-    session.add(deposit)
-    session.flush()
-    enqueue_job(
-        session,
-        job_type=FIXED_DEPOSIT_MATURITY_JOB,
-        dedupe_key=f"fixed-deposit-maturity:{deposit.id}",
-        subject_type="finance_fixed_deposit",
-        subject_id=deposit.id,
-        scope_id=membership.scope.organization_id,
-        correlation_id=request_id,
-        scheduled_at=deposit.matures_at,
+    _record_funded_term(
+        session, deposit, scope_id=membership.scope.organization_id, request_id=request_id
     )
     return deposit
 
@@ -144,15 +170,23 @@ def settle_fixed_deposit_maturity(
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("finance_fixed_deposit_clock_invalid")
 
-    deposit = session.scalar(
-        select(FinanceFixedDeposit)
-        .where(
-            FinanceFixedDeposit.id == deposit_id,
-            FinanceFixedDeposit.matures_at <= now,
-            FinanceFixedDeposit.matured_at.is_(None),
-        )
-        .with_for_update(skip_locked=True)
+    due = select(FinanceFixedDeposit).where(
+        FinanceFixedDeposit.id == deposit_id,
+        FinanceFixedDeposit.matures_at <= now,
+        FinanceFixedDeposit.matured_at.is_(None),
+    )
+    owner_id = session.scalar(due.with_only_columns(FinanceFixedDeposit.owner_identity_id))
+    if owner_id is None:
+        return None
+    # Authorize/revoke take identity before term. Use the same order before wallet admission.
+    identity = session.scalar(
+        select(Identity)
+        .where(Identity.id == owner_id)
+        .with_for_update(read=True)
         .execution_options(populate_existing=True)
+    )
+    deposit = session.scalar(
+        due.with_for_update(skip_locked=True).execution_options(populate_existing=True)
     )
     if deposit is None:
         return None
@@ -193,6 +227,25 @@ def settle_fixed_deposit_maturity(
     if entries != [(deposit.funding_journal_id, "credit", deposit.principal_minor)]:
         raise ValueError("finance_fixed_deposit_reconciliation_required")
 
+    rollover = session.get(FinanceFixedDepositRollover, deposit.id, populate_existing=True)
+    pending_rollover = rollover if rollover is not None and rollover.outcome is None else None
+    renewal_quote: FixedDepositQuote | None = None
+    fallback_reason: RolloverReason | None = None
+    if pending_rollover is not None:
+        if identity is None:
+            fallback_reason = "scope_changed"
+        else:
+            renewal_quote, fallback_reason = evaluate_rollover(
+                session, deposit=deposit, rollover=pending_rollover, identity=identity, now=now
+            )
+    target_account_id = wallet.ledger_account_id
+    renewed_id: UUID | None = None
+    if renewal_quote is not None:
+        renewed_id = uuid4()
+        target_account_id = _new_deposit_liability(session, renewed_id)
+
+    clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    now = max(clock, now)
     amount = deposit.principal_minor + deposit.interest_minor
     audit = append_audit(
         session,
@@ -200,13 +253,18 @@ def settle_fixed_deposit_maturity(
         action="finance.savings.fixed_deposit_matured",
         resource_type="finance_fixed_deposit",
         resource_id=deposit.id,
+        scope_id=(
+            pending_rollover.organization_id
+            if pending_rollover is not None and renewed_id is not None
+            else None
+        ),
         request_id=request_id,
         outcome="success",
         details={"amount_minor": amount, "version": deposit.policy_version},
     )
     lines = [
         JournalLine(account.id, "debit", deposit.principal_minor),
-        JournalLine(wallet.ledger_account_id, "credit", amount),
+        JournalLine(target_account_id, "credit", amount),
     ]
     if deposit.interest_minor > 0:
         interest_expense = ensure_account(
@@ -217,7 +275,7 @@ def settle_fixed_deposit_maturity(
             normal_side="debit",
         )
         lines.append(JournalLine(interest_expense, "debit", deposit.interest_minor))
-    deposit.maturity_journal_id = post_journal(
+    maturity_journal_id = post_journal(
         session,
         source_type=FIXED_DEPOSIT_MATURITY_SOURCE,
         source_id=deposit.id,
@@ -225,6 +283,50 @@ def settle_fixed_deposit_maturity(
         posted_at=now,
         lines=tuple(lines),
     )
+    deposit.maturity_journal_id = maturity_journal_id
     deposit.matured_at = now
     session.flush()
+    if pending_rollover is None:
+        return deposit
+    if renewed_id is None or renewal_quote is None:
+        if fallback_reason is None:
+            raise RuntimeError("finance_fixed_deposit_rollover_resolution_missing")
+        resolve_rollover(
+            session,
+            rollover=pending_rollover,
+            now=now,
+            outcome="wallet",
+            reason=fallback_reason,
+            request_id=request_id,
+        )
+        return deposit
+
+    renewed = FinanceFixedDeposit(
+        id=renewed_id,
+        owner_identity_id=deposit.owner_identity_id,
+        membership_id=deposit.membership_id,
+        source_wallet_id=deposit.source_wallet_id,
+        liability_account_id=target_account_id,
+        funding_journal_id=maturity_journal_id,
+        currency=renewal_quote.currency,
+        principal_minor=renewal_quote.principal_minor,
+        interest_minor=renewal_quote.interest_minor,
+        policy_version=renewal_quote.policy_version,
+        term_days=renewal_quote.term_days,
+        annual_rate_basis_points=renewal_quote.annual_rate_basis_points,
+        terms_digest=renewal_quote.terms_digest,
+        funded_at=now,
+        matures_at=now + timedelta(days=renewal_quote.term_days),
+    )
+    _record_funded_term(
+        session, renewed, scope_id=pending_rollover.organization_id, request_id=request_id
+    )
+    resolve_rollover(
+        session,
+        rollover=pending_rollover,
+        now=now,
+        outcome="rolled_over",
+        renewed_deposit_id=renewed.id,
+        request_id=request_id,
+    )
     return deposit

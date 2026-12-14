@@ -2,7 +2,9 @@
 
 import json
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
+from uuid import UUID
 
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 
@@ -53,3 +55,25 @@ def quote_sandbox_fixed_deposit(principal_minor: int) -> FixedDepositQuote:
         early_withdrawal_allowed=False,
         maturity_destination="source_wallet",
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FixedDepositRolloverOffer:
+    """Disclose a single new sandbox term using all of the old term's proceeds."""
+
+    deposit_id: UUID
+    expires_at: datetime
+    quote: FixedDepositQuote
+
+    @property
+    def digest(self) -> str:
+        canonical = json.dumps(
+            (
+                "uvse-fixed-deposit-rollover-v1",
+                str(self.deposit_id),
+                self.expires_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                self.quote.terms_digest,
+            ),
+            separators=(",", ":"),
+        )
+        return sha256(canonical.encode()).hexdigest()
