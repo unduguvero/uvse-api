@@ -178,6 +178,17 @@ def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
     )
 
 
+def _mgr_enrollment_suspended(
+    session: Session, program: ContributionProgram, *, enabled: bool
+) -> bool:
+    if enabled or program.program_type != "merry_go_round":
+        return False
+    # Enrollment may have committed between the batch snapshot and the program lock.
+    return not session.scalar(
+        select(_mgr_enrollment_admitted(False)).where(ContributionProgram.id == program.id)
+    )
+
+
 def _preparation_candidates(
     session: Session, *, now: datetime, limit: int, mgr_enrollment_enabled: bool
 ) -> list[ContributionProgram]:
@@ -266,6 +277,8 @@ def prepare_recurring_cycles(
         session, now=now, limit=limit, mgr_enrollment_enabled=mgr_enrollment_enabled
     ):
         if program.state != "active" or program.recurrence not in {"weekly", "monthly"}:
+            continue
+        if _mgr_enrollment_suspended(session, program, enabled=mgr_enrollment_enabled):
             continue
         previous = session.scalar(
             select(ContributionCycle)
@@ -599,6 +612,8 @@ def activate_scheduled_cycles(
             .execution_options(populate_existing=True)
         )
         if program is None or cycle is None or program.state != "active":
+            continue
+        if _mgr_enrollment_suspended(session, program, enabled=mgr_enrollment_enabled):
             continue
         merry_go_round = program.program_type == "merry_go_round"
         round_row = (
