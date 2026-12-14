@@ -506,7 +506,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2140,
+          "line": 2148,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -657,7 +657,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_personal_goal_withdrawal",
-          "line": 703,
+          "line": 704,
           "actor_type": "'user'",
           "actor_id": "member_identity_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -695,7 +695,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
           "function": "persist",
-          "line": 450,
+          "line": 453,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_merry_go_round_round'",
@@ -713,7 +713,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 899,
+          "line": 900,
           "actor_type": "'user'",
           "actor_id": "participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -775,7 +775,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 150,
+          "line": 181,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -795,7 +795,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
           "function": "pay_group_penalty",
-          "line": 147,
+          "line": 165,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -957,7 +957,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 404,
+          "line": 405,
           "actor_type": "'user'",
           "actor_id": "payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -977,7 +977,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_record_merry_go_round_payout_hold",
-          "line": 128,
+          "line": 129,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -998,7 +998,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "auto_post_merry_go_round_payout",
-          "line": 1601,
+          "line": 1609,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'contribution_cycle'",
@@ -1018,7 +1018,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 1753,
+          "line": 1761,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1092,7 +1092,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2169,
+          "line": 2177,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -2836,7 +2836,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
-      "line": 1337,
+      "line": 1340,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_program'",
@@ -2992,7 +2992,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_payout",
-      "line": 1988,
+      "line": 1996,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -3004,7 +3004,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_refund",
-      "line": 2327,
+      "line": 2335,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
