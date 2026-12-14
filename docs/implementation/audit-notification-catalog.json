@@ -506,7 +506,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_collective_goal_settlements.py",
           "function": "persist",
-          "line": 226,
+          "line": 261,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_collective_installment'",
