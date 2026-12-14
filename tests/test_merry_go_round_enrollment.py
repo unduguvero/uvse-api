@@ -8,7 +8,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import migration_config
+from conftest import downgrade_migration_step, migration_config
 from sqlalchemy import Engine, func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -454,6 +454,11 @@ def test_enrollment_seals_only_into_next_rotation_with_durable_consent(
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0101_investment_catalogue")
+    with (
+        pytest.raises(RuntimeError, match="enrollment history must be retained"),
+        pg_engine.begin() as connection,
+    ):
+        downgrade_migration_step(connection, "0102_mgr_rotation_enrollment")
     with Session(pg_engine) as session:
         retained = session.get(MerryGoRoundEnrollment, enrollment_id)
         assert retained is not None and retained.state == "applied"

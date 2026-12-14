@@ -10813,7 +10813,8 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             assert (
                 recipient_balance is not None and recipient_balance.posted_minor == expected_payout
             )
-        from conftest import migration_config, migration_head
+        from conftest import downgrade_migration_step, migration_config, migration_head
+        from sqlalchemy.exc import DBAPIError
 
         from alembic import command
 
@@ -10830,6 +10831,17 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
                 migration_head()
             )
+        if assigned_minor % 4:
+            with (
+                pytest.raises(DBAPIError, match="cannot downgrade posted MGR rounded allocations"),
+                pg_engine.begin() as connection,
+            ):
+                downgrade_migration_step(connection, "0103_mgr_cent_rounding")
+        else:
+            with pg_engine.connect() as connection:
+                with connection.begin() as transaction:
+                    downgrade_migration_step(connection, "0103_mgr_cent_rounding")
+                    transaction.rollback()
         assert (
             dispatch_merry_go_round_payout_jobs(
                 pg_engine, setup.crypto, worker_id="test.merry-go-round-replay"
@@ -14694,7 +14706,7 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
             )
             session.flush()
 
-    from conftest import migration_config
+    from conftest import downgrade_migration_step, migration_config
 
     from alembic import command
 
@@ -14706,6 +14718,14 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0067_fin_activation_fee")
+    with (
+        pytest.raises(
+            RuntimeError,
+            match="Merry-go-round recipient order protection cannot be safely downgraded",
+        ),
+        pg_engine.begin() as connection,
+    ):
+        downgrade_migration_step(connection, "0068_mgr_order_immutability")
 
     replay = setup.client.post(approval_url, headers=approval_headers, json=approval_body)
     assert replay.status_code == 200, replay.text
