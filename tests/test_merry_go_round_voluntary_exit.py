@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
 from test_merry_go_round_enrollment import _key, _seed_rotation
 from test_signup_http import (
     Setup,
@@ -32,14 +33,85 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import post_contribution_payment
+from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
     MerryGoRoundVoluntaryExit,
 )
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import AdminAssignment, Membership
+from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+type Member = tuple[dict[str, str], UUID, UUID]
+
+
+def _waive_exit_penalty(
+    setup: Setup,
+    engine: Engine,
+    *,
+    group_leader_assignment: UUID,
+    beneficiary_id: UUID,
+    proposer: Member,
+    substitute: Member,
+) -> None:
+    secretary, treasurer = (
+        _seed_contribution_client_member(
+            setup, engine, group_id=setup.group_id, email=f"mgr-exit-{office}@example.com"
+        )
+        for office in ("secretary", "treasurer")
+    )
+    for headers, _, _ in (proposer, substitute, secretary, treasurer):
+        _add_recent_totp_proof(engine, headers)
+    with Session(engine) as session, session.begin():
+        group_leader = session.get(AdminAssignment, group_leader_assignment)
+        assert group_leader is not None
+        for office, (_, actor_id, membership_id) in zip(
+            ("chairperson", "secretary", "treasurer"), (proposer, secretary, treasurer), strict=True
+        ):
+            session.add(
+                ExecutiveAppointment(
+                    membership_id=membership_id,
+                    member_user_id=actor_id,
+                    organization_id=setup.group_id,
+                    organization_kind="group",
+                    office=office,
+                    state="active",
+                    appointed_by=group_leader.user_id,
+                )
+            )
+        assessment = session.scalars(
+            select(FinanceGroupPenaltyAssessment).where(
+                FinanceGroupPenaltyAssessment.group_id == setup.group_id,
+                FinanceGroupPenaltyAssessment.member_id == beneficiary_id,
+            )
+        ).one()
+        assessment_id = assessment.cycle_participation_id
+        amount_minor = assessment.amount_minor
+
+    path = f"/api/v1/client/finance/groups/{setup.group_id}/penalty-waivers"
+    case = setup.client.post(
+        path,
+        headers=_key(proposer[0]),
+        json={
+            "assessment_id": str(assessment_id),
+            "expected_amount_minor": amount_minor,
+            "reason": "Synthetic exception approved before the member leaves the rotation",
+        },
+    )
+    assert case.status_code == 201, case.text
+    for office, (headers, _, _) in (
+        ("chairperson", substitute),
+        ("secretary", secretary),
+        ("treasurer", treasurer),
+    ):
+        decision = setup.client.post(
+            f"{path}/{case.json()['case_id']}/approve",
+            headers=_key(headers),
+            json={"office": office, "approve": True, "terms_digest": case.json()["terms_digest"]},
+        )
+        assert decision.status_code == 200, decision.text
+    assert decision.json()["state"] == "waived"
 
 
 def _fund_and_settle_turn(
@@ -103,9 +175,10 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
         )
         for index in range(roster_size)
     ]
-    outsider, outsider_identity_id, outsider_membership_id = _seed_contribution_client_member(
+    outsider_member = _seed_contribution_client_member(
         setup, pg_engine, group_id=setup.group_id, email="mgr-exit-outsider@example.com"
     )
+    outsider, outsider_identity_id, outsider_membership_id = outsider_member
     departing, departing_identity_id, departing_membership_id = members[0]
     with Session(pg_engine) as session, session.begin():
         assignment = session.get(AdminAssignment, assignment_id)
@@ -183,7 +256,14 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
             denied = setup.client.post(exit_path, headers=_key(departing), json=body)
             assert denied.status_code == 409, denied.text
             assert denied.json()["error"]["code"] == "merry_go_round_exit_unsettled_penalty"
-        return
+        _waive_exit_penalty(
+            setup,
+            pg_engine,
+            group_leader_assignment=assignment_id,
+            beneficiary_id=departing_identity_id,
+            proposer=outsider_member,
+            substitute=members[1],
+        )
 
     exit_headers = _key(departing)
     accepted = setup.client.post(exit_path, headers=exit_headers, json=body)

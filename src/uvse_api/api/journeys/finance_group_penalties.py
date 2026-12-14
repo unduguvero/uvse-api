@@ -20,10 +20,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
     ContributionRefund,
 )
-from uvse_api.domains.finance.contributions.group_governance_models import FinanceGroupPenaltyWaiver
+from uvse_api.domains.finance.contributions.group_governance_models import (
+    FinanceGroupPenaltyResolution,
+)
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
-    FinanceGroupPenaltyPayment,
 )
 from uvse_api.domains.finance.contributions.service import calculate_late_penalty_minor
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
@@ -104,8 +105,7 @@ def member_has_unsettled_program_penalty(
     """Include an overdue obligation even if its assessment job has not run."""
     enrollment = ContributionCycleParticipation
     assessment = FinanceGroupPenaltyAssessment
-    payment = FinanceGroupPenaltyPayment
-    waiver = FinanceGroupPenaltyWaiver
+    resolution = FinanceGroupPenaltyResolution
     cycle = ContributionCycle
     participation = ContributionParticipation
     program = ContributionProgram
@@ -115,8 +115,7 @@ def member_has_unsettled_program_penalty(
         .join(cycle, cycle.id == enrollment.cycle_id)
         .join(program, program.id == cycle.program_id)
         .outerjoin(assessment, assessment.cycle_participation_id == enrollment.id)
-        .outerjoin(payment, payment.assessment_id == assessment.cycle_participation_id)
-        .outerjoin(waiver, waiver.assessment_id == assessment.cycle_participation_id)
+        .outerjoin(resolution, resolution.assessment_id == assessment.cycle_participation_id)
         .where(
             program.id == program_id,
             participation.program_id == program.id,
@@ -124,8 +123,7 @@ def member_has_unsettled_program_penalty(
             or_(
                 and_(
                     assessment.cycle_participation_id.is_not(None),
-                    payment.assessment_id.is_(None),
-                    waiver.assessment_id.is_(None),
+                    resolution.assessment_id.is_(None),
                 ),
                 and_(
                     assessment.cycle_participation_id.is_(None),

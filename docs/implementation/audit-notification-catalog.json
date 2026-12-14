@@ -815,7 +815,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 229,
+          "line": 227,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
