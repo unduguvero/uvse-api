@@ -132,6 +132,19 @@ def current_rotation_cursor(session: Session, program_id: UUID) -> RotationCurso
                 )
             )
         )
+        group_id = session.execute(
+            select(ContributionProgram.scope_organization_id).where(
+                ContributionProgram.id == program_id
+            )
+        ).scalar_one()
+        excluded = rotation_discipline_exclusions(
+            session, group_id=group_id, program_id=program_id, rotation_number=number
+        )
+        expected = {
+            (membership_id, identity_id)
+            for membership_id, identity_id in expected
+            if identity_id not in excluded
+        }
         if not expected or {(row.membership_id, row.identity_id) for row in roster} != expected:
             raise RuntimeError("merry_go_round_rotation_sequence_incomplete")
     scheduled = set(

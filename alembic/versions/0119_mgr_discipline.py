@@ -180,6 +180,45 @@ def upgrade() -> None:
 
 def _threshold() -> None:
     op.execute(f"""
+        CREATE FUNCTION uvse_mgr_discipline_later_rotation_opened(
+            program_ref uuid, rotation integer, earned_at timestamptz
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_merry_go_round_round turn
+                JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.id = turn.recipient_id
+                    AND recipient.program_id = turn.program_id
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = turn.cycle_id
+                JOIN {_PROGRAM} program ON program.id = turn.program_id AND cycle.program_id = program.id
+                LEFT JOIN LATERAL (
+                    SELECT min(audit.occurred_at) AS first_opened
+                    FROM uvse_audit_record audit
+                    WHERE audit.scope_id = program.scope_organization_id AND audit.outcome = 'success'
+                        AND (
+                            (audit.action = 'finance.contribution.cycle_started' AND audit.actor_type = 'system'
+                             AND audit.resource_type = 'finance_contribution_cycle' AND audit.resource_id = cycle.id
+                             AND audit.details->>'state' = 'active')
+                            OR
+                            (audit.action = 'finance.contribution.merry_go_round_approved' AND audit.actor_type = 'user'
+                             AND audit.resource_type = 'finance_merry_go_round_round' AND audit.resource_id = turn.id
+                             AND audit.details->>'state' = 'collecting')
+                        )
+                ) activation ON true
+                WHERE turn.program_id = program_ref AND recipient.rotation_number > rotation
+                    AND (
+                        activation.first_opened <= earned_at
+                        OR EXISTS (
+                            SELECT 1 FROM uvse_finance_contribution_payment_allocation posted
+                            WHERE posted.program_id = program.id AND posted.cycle_id = cycle.id
+                                AND posted.created_at <= earned_at
+                        )
+                        OR (
+                            activation.first_opened IS NULL AND cycle.created_at <= earned_at
+                            AND cycle.starts_at <= earned_at AND turn.state IN ('collecting','release_pending','completed')
+                        )
+                    )
+            )
+        $$;
+
         CREATE FUNCTION uvse_mgr_discipline_threshold(program_ref uuid, member_ref uuid, rotation integer)
         RETURNS TABLE (group_id uuid, cbo_id uuid, membership_id uuid, ids uuid[]) LANGUAGE sql VOLATILE AS $$
             SELECT source.group_id, org.parent_id, source.membership_id,
@@ -194,7 +233,9 @@ def _threshold() -> None:
             ) source
             JOIN uvse_organization org ON org.id = source.group_id AND org.kind = 'group'
             GROUP BY source.group_id, org.parent_id, source.membership_id
-            HAVING count(*) = 3
+            HAVING count(*) = 3 AND NOT uvse_mgr_discipline_later_rotation_opened(
+                program_ref, rotation, max(source.attempted_at)
+            )
         $$;
 
         CREATE FUNCTION uvse_guard_mgr_discipline_threshold() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -219,30 +260,20 @@ def _threshold() -> None:
         BEGIN
             -- Recovery already owns the program row. Capture without additional authority
             -- locks so it never waits behind a case review or another roster.
-            IF NEW.rotation_number = (
-                SELECT max(recipient.rotation_number)
-                FROM uvse_finance_merry_go_round_round turn
-                JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.id = turn.recipient_id
-                    AND recipient.program_id = turn.program_id
-                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = turn.cycle_id
-                WHERE turn.program_id = NEW.program_id AND turn.state IN ('collecting','release_pending','completed')
-                    AND cycle.starts_at <= clock_timestamp()
-            ) THEN
-                INSERT INTO {_CASE} (program_id, group_id, cbo_id, membership_id, member_id, rotation_number,
-                                     strike_one_id, strike_two_id, strike_three_id)
-                SELECT NEW.program_id, proof.group_id, proof.cbo_id, proof.membership_id,
-                       NEW.member_id, NEW.rotation_number, proof.ids[1], proof.ids[2], proof.ids[3]
-                FROM uvse_mgr_discipline_threshold(NEW.program_id, NEW.member_id, NEW.rotation_number) proof
-                ON CONFLICT (program_id, member_id, rotation_number) DO NOTHING;
-            END IF;
+            INSERT INTO {_CASE} (program_id, group_id, cbo_id, membership_id, member_id, rotation_number,
+                                 strike_one_id, strike_two_id, strike_three_id)
+            SELECT NEW.program_id, proof.group_id, proof.cbo_id, proof.membership_id,
+                   NEW.member_id, NEW.rotation_number, proof.ids[1], proof.ids[2], proof.ids[3]
+            FROM uvse_mgr_discipline_threshold(NEW.program_id, NEW.member_id, NEW.rotation_number) proof
+            ON CONFLICT (program_id, member_id, rotation_number) DO NOTHING;
             RETURN NEW;
         END
         $$;
         CREATE TRIGGER trg_mgr_discipline_capture AFTER INSERT ON {_ATTEMPT}
             FOR EACH ROW EXECUTE FUNCTION uvse_capture_mgr_discipline_threshold();
 
-        -- 0117 can precede this revision on a populated disposable database. Preserve
-        -- thresholds even if the time of the third strike is before the migration.
+        -- Recover thresholds earned before a later rotation opened. The later
+        -- rotation's present state cannot tell when its reset actually occurred.
         INSERT INTO {_CASE} (program_id, group_id, cbo_id, membership_id, member_id, rotation_number,
                              strike_one_id, strike_two_id, strike_three_id)
         SELECT attempt.program_id, proof.group_id, proof.cbo_id, proof.membership_id,
@@ -250,15 +281,7 @@ def _threshold() -> None:
         FROM (
             SELECT DISTINCT program_id, member_id, rotation_number FROM {_ATTEMPT}
         ) attempt
-        JOIN LATERAL uvse_mgr_discipline_threshold(attempt.program_id, attempt.member_id, attempt.rotation_number) proof ON true
-        WHERE NOT EXISTS (
-            SELECT 1 FROM uvse_finance_merry_go_round_round turn
-            JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.id = turn.recipient_id
-                AND recipient.program_id = turn.program_id
-            JOIN uvse_finance_contribution_cycle cycle ON cycle.id = turn.cycle_id
-            WHERE turn.program_id = attempt.program_id AND recipient.rotation_number > attempt.rotation_number
-                AND turn.state IN ('collecting','release_pending','completed') AND cycle.starts_at <= clock_timestamp()
-        );
+        JOIN LATERAL uvse_mgr_discipline_threshold(attempt.program_id, attempt.member_id, attempt.rotation_number) proof ON true;
     """)
 
 
@@ -629,6 +652,7 @@ def downgrade() -> None:
         "uvse_capture_mgr_discipline_threshold()",
         "uvse_guard_mgr_discipline_threshold()",
         "uvse_mgr_discipline_threshold(uuid, uuid, integer)",
+        "uvse_mgr_discipline_later_rotation_opened(uuid, integer, timestamptz)",
     ):
         op.execute(f"DROP FUNCTION {name} CASCADE")
     for table in (_DECISION, _VOTE, _RESPONSE, _NOTICE, _CASE):

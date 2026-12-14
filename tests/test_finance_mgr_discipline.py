@@ -25,6 +25,7 @@ from test_signup_http import setup as setup
 from alembic import command
 from uvse_api.api.journeys.finance_contribution_recurrence import prepare_recurring_cycles
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import current_rotation_cursor
 from uvse_api.api.journeys.finance_mgr_discipline import router
 from uvse_api.api.journeys.finance_mgr_discipline_worker import (
     observe_discipline_notice,
@@ -51,7 +52,7 @@ from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
     MerryGoRoundDisciplineNotice,
 )
-from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rotation_strikes
 from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
@@ -72,6 +73,24 @@ class DisciplineFixture:
 
 def _journals(session: Session) -> int:
     return session.execute(select(func.count()).select_from(FinanceJournalBatch)).scalar_one()
+
+
+def _seed_second_roster(session: Session, program_id: UUID, group: GroupFixture) -> None:
+    for position, member in enumerate(
+        (group.replacement_two, group.beneficiary, group.observer), 1
+    ):
+        session.add(
+            MerryGoRoundRecipient(
+                program_id=program_id,
+                rotation_number=2,
+                position=position,
+                membership_id=member[2],
+                identity_id=member[1],
+                approved_by=group.proposer[1],
+                approved_at=datetime.now(UTC),
+            )
+        )
+    session.flush()
 
 
 @pytest.fixture
@@ -173,6 +192,23 @@ def discipline_case(
                 assert len(recorded) == int(position == 3)
             _close_turn(session, turn)
     if populate_before_upgrade:
+        with Session(pg_engine) as session, session.begin():
+            _seed_second_roster(session, program_id, group)
+            later = _turn(session, group, program_id, rotation=2, position=1, cycle_number=4)
+            append_audit(
+                session,
+                actor_type="system",
+                action="finance.contribution.cycle_started",
+                resource_type="finance_contribution_cycle",
+                resource_id=later.cycle_id,
+                scope_id=group.group_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"state": "active"},
+            )
+            assert (
+                current_rotation_strikes(session, program_id=program_id, member_id=subject[1]) == 0
+            )
         config = migration_config()
         with pg_engine.begin() as connection:
             config.attributes["connection"] = connection
@@ -410,19 +446,7 @@ def test_private_response_and_unanimous_independent_future_exclusion(
 
     decision_headers = {**admin, "Idempotency-Key": token_urlsafe(24)}
     with Session(pg_engine) as session, session.begin():
-        for position, member in enumerate((group.replacement_two, subject, group.observer), 1):
-            session.add(
-                MerryGoRoundRecipient(
-                    program_id=case.program_id,
-                    rotation_number=2,
-                    position=position,
-                    membership_id=member[2],
-                    identity_id=member[1],
-                    approved_by=group.proposer[1],
-                    approved_at=datetime.now(UTC),
-                )
-            )
-        session.flush()
+        _seed_second_roster(session, case.program_id, group)
         for position in (1, 2, 3):
             turn = _turn(
                 session,
@@ -587,6 +611,38 @@ def test_private_response_and_unanimous_independent_future_exclusion(
             )
         )
         assert old_obligations == 6
+        cursor = current_rotation_cursor(session, case.program_id)
+        assert cursor.number == 3 and cursor.next_recipient is not None
+        remaining_recipient = cursor.next_recipient.id
+        for current_cycle_number in (7, 8):
+            first = session.scalars(
+                select(MerryGoRoundRound).where(
+                    MerryGoRoundRound.program_id == case.program_id,
+                    MerryGoRoundRound.round_number == current_cycle_number,
+                )
+            ).one()
+            cycle = session.get(ContributionCycle, first.cycle_id)
+            assert cycle is not None and cycle.due_at is not None
+            assert first.state == "scheduled"
+            if current_cycle_number == 8:
+                assert first.recipient_id == remaining_recipient
+            # Advance the synthetic vested turn to terminal for the real preparation worker.
+            first.state = "completed"
+            first.completed_at = datetime.now(UTC)
+            cycle.state = "completed"
+            session.flush()
+            assert (
+                prepare_recurring_cycles(
+                    session,
+                    protector=setup.crypto,
+                    now=cycle.due_at + timedelta(seconds=1),
+                    mgr_enrollment_enabled=True,
+                )
+                == 1
+            )
+        final = current_rotation_cursor(session, case.program_id)
+        assert final.number == 4
+        assert {recipient.identity_id for recipient in final.roster} == next_members
         assert not pending_discipline_case(
             session, program_id=case.program_id, member_id=case.member_id
         )
