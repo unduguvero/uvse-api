@@ -10314,6 +10314,65 @@ def test_group_executive_can_propose_a_rotation_scheme(
         )
         assert active_cycle is not None and active_cycle.state == "active"
         assert active_round is not None and active_round.state == "collecting"
+        assert (
+            prepare_recurring_cycles(
+                session, protector=setup.crypto, now=next_cycle_starts_at, limit=10
+            )
+            == 1
+        )
+        missed_cycle = session.scalars(
+            select(ContributionCycle).where(
+                ContributionCycle.program_id == active_cycle.program_id,
+                ContributionCycle.cycle_number == 3,
+            )
+        ).one()
+        missed_round = session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == missed_cycle.id)
+        ).one()
+        missed_cycle_id = missed_cycle.id
+        missed_due = missed_cycle.due_at
+        missed_recipient_id = missed_round.recipient_id
+        missed_program_id = missed_cycle.program_id
+
+    schedule_missed = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{missed_cycle_id}/schedule",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert schedule_missed.status_code == 200, schedule_missed.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(session, protector=setup.crypto, now=missed_due, limit=10)
+            == 1
+        )
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        program = session.get(ContributionProgram, missed_program_id)
+        assert missed is not None and missed.state == "expired" and missed.collected_minor == 0
+        assert program is not None and program.state == "paused"
+        paused_version = program.version
+
+    restart_missed = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{missed_program_id}/restart",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_program_version": paused_version},
+    )
+    assert restart_missed.status_code == 200, restart_missed.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            prepare_recurring_cycles(session, protector=setup.crypto, now=missed_due, limit=10) == 1
+        )
+        retried_round = session.scalars(
+            select(MerryGoRoundRound).where(
+                MerryGoRoundRound.program_id == missed_program_id,
+                MerryGoRoundRound.round_number == 4,
+            )
+        ).one()
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        previous = session.get(ContributionCycle, next_cycle_id)
+        assert retried_round.recipient_id == missed_recipient_id
+        assert retried_round.state == "scheduled"
+        assert missed is not None and missed.state == "expired"
+        assert previous is not None and previous.state == "active"
 
 
 @pytest.mark.postgres

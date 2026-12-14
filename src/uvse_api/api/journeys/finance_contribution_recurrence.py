@@ -23,6 +23,7 @@ from uvse_api.domains.finance.merry_go_round.order import (
     generate_merry_go_round_order,
     membership_order_digest,
 )
+from uvse_api.domains.finance.merry_go_round.service import is_unfunded_missed_turn
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -38,6 +39,7 @@ _MGR_PRIOR_ROUND_STATES = {
     "release_pending": ("release_pending",),
     "completed": ("completed",),
     "cancelled": ("cancelled",),
+    "expired": ("cancelled",),
 }
 
 
@@ -191,6 +193,7 @@ def _preparation_candidates(
                     and_(
                         ContributionProgram.program_type == "merry_go_round",
                         mgr_can_advance,
+                        or_(latest.state != "expired", latest.collected_minor == 0),
                     ),
                     and_(
                         ContributionProgram.program_type != "merry_go_round",
@@ -242,6 +245,10 @@ def prepare_recurring_cycles(
             )
             if previous_round is None or previous_round.state not in _MGR_PRIOR_ROUND_STATES.get(
                 previous.state, ()
+            ):
+                continue
+            if previous.state == "expired" and not is_unfunded_missed_turn(
+                session, cycle=previous, round_row=previous_round
             ):
                 continue
         elif previous.state not in {"completed", "cancelled"}:

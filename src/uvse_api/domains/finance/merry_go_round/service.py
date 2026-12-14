@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionPaymentAllocation,
     ContributionPayout,
     ContributionProgram,
 )
@@ -166,6 +167,21 @@ def require_current_turn_for_refund(session: Session, *, cycle: ContributionCycl
     )
     if later_cycle is not None:
         raise ValueError("merry_go_round_superseded_settlement_required")
+
+
+def is_unfunded_missed_turn(
+    session: Session, *, cycle: ContributionCycle, round_row: MerryGoRoundRound
+) -> bool:
+    if cycle.state != "expired" or cycle.collected_minor != 0 or round_row.state != "cancelled":
+        return False
+    return (
+        session.scalar(
+            select(ContributionPaymentAllocation.id)
+            .where(ContributionPaymentAllocation.cycle_id == cycle.id)
+            .limit(1)
+        )
+        is None
+    )
 
 
 def complete_payout_round(

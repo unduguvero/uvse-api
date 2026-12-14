@@ -43,6 +43,7 @@ from uvse_api.domains.finance.merry_go_round.order import (
 )
 from uvse_api.domains.finance.merry_go_round.service import (
     has_unsettled_turns,
+    is_unfunded_missed_turn,
     latest_rotation_is_complete,
 )
 from uvse_api.domains.iam.contracts import Audience
@@ -1248,7 +1249,11 @@ def _merry_go_round_lifecycle(
                     .with_for_update()
                     .execution_options(populate_existing=True)
                 )
-                if latest_cycle is None or latest_cycle.state not in {"completed", "cancelled"}:
+                if latest_cycle is None or latest_cycle.state not in {
+                    "completed",
+                    "cancelled",
+                    "expired",
+                }:
                     raise JourneyError("merry_go_round_cycle_not_terminal", 409)
                 latest_round = session.scalar(
                     select(MerryGoRoundRound)
@@ -1258,6 +1263,10 @@ def _merry_go_round_lifecycle(
                 )
                 if latest_round is None or latest_round.state not in {"completed", "cancelled"}:
                     raise JourneyError("merry_go_round_round_not_terminal", 409)
+                if latest_cycle.state == "expired" and not is_unfunded_missed_turn(
+                    session, cycle=latest_cycle, round_row=latest_round
+                ):
+                    raise JourneyError("merry_go_round_settlement_pending", 409)
                 if action == "stop" and has_unsettled_turns(session, program_id=program.id):
                     raise JourneyError("merry_go_round_settlement_pending", 409)
                 if latest_round.state == "completed" and not latest_rotation_is_complete(
