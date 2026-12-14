@@ -506,7 +506,9 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
                 text(
                     "TRUNCATE uvse_finance_contribution_payment_allocation, "
                     "uvse_finance_contribution_refund, uvse_finance_mgr_wallet_mandate, "
-                    "uvse_finance_mgr_recovery_attempt"
+                    "uvse_finance_mgr_recovery_attempt, uvse_finance_mgr_discipline_case, "
+                    "uvse_finance_mgr_discipline_notice, uvse_finance_mgr_discipline_response, "
+                    "uvse_finance_mgr_discipline_vote, uvse_finance_mgr_discipline_decision"
                 )
             )
 
