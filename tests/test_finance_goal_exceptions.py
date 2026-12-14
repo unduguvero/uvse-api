@@ -11,6 +11,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.script import ScriptDirectory
 from conftest import migration_config
 from sqlalchemy import Engine, delete, func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
@@ -251,6 +252,35 @@ def test_emergency_withdrawal_and_incomplete_closure_preserve_ordinary_allowance
         json={"terms_digest": "0" * 64, "decision": "approve"},
     )
     assert wrong_digest.status_code == 409
+    with Session(pg_engine) as session, session.begin():
+        case = session.get(ContributionGoalException, UUID(request["case_id"]))
+        assert case is not None
+        reviewer = _session_record(session, goal.branch).user_id
+        with (
+            pytest.raises(
+                DBAPIError, match="Goal exception receipt must match exact decision and ledger"
+            ),
+            session.begin_nested(),
+        ):
+            proof = append_audit(
+                session,
+                actor_type="user",
+                actor_id=reviewer,
+                action="finance.contribution.goal_exception_approved",
+                resource_type="contribution_goal_exception",
+                resource_id=case.id,
+                scope_id=setup.branch_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"terms_sha256": f"sha256:{case.terms_digest}"},
+            )
+            case.state = "approved"
+            case.decided_by = reviewer
+            case.assignment_id = goal.branch_assignment
+            case.decided_at = session.execute(select(func.clock_timestamp())).scalar_one()
+            case.decision_audit_id = proof.id
+            session.flush()
+            session.execute(text("SET CONSTRAINTS uvse_goal_exception_decision_receipt IMMEDIATE"))
     partial = _decide(setup, goal, request)
     assert partial["state"] == "approved" and partial["withdrawal_id"] is not None
 
@@ -467,7 +497,7 @@ def test_goal_exception_concurrent_approval_and_exact_stale_terms(
 ) -> None:
     _ordinary(setup, goal)
     request = _propose(setup, pg_engine, goal, kind="withdrawal", amount=2_000)
-    next_year = datetime(datetime.now(UTC).year + 1, 1, 2, tzinfo=UTC)
+    next_year = datetime(request["calendar_year"] + 1, 1, 2, tzinfo=UTC)
     path = f"{_ADMIN}/{request['case_id']}/decision"
     body = {"terms_digest": request["terms_digest"], "decision": "approve"}
     with monkeypatch.context() as simulated_clock:
@@ -612,10 +642,13 @@ def test_goal_exception_migration_upgrades_existing_ordinary_history_and_preserv
     setup: Setup, pg_engine: Engine, goal: Goal
 ) -> None:
     _ordinary(setup, goal)
+    config = migration_config()
+    revision = ScriptDirectory.from_config(config).get_revision("0111_goal_withdrawal_exception")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    predecessor = revision.down_revision
     with pg_engine.begin() as connection:
-        config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "-1")
+        command.downgrade(config, predecessor)
         assert not inspect(connection).has_table("uvse_finance_goal_exception")
         count = connection.execute(
             text("SELECT count(*) FROM uvse_finance_goal_withdrawal")
@@ -636,9 +669,8 @@ def test_goal_exception_migration_upgrades_existing_ordinary_history_and_preserv
         pytest.raises(RuntimeError, match="Goal exception history must be retained"),
         pg_engine.begin() as connection,
     ):
-        config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "-1")
+        command.downgrade(config, predecessor)
 
 
 @pytest.mark.postgres
