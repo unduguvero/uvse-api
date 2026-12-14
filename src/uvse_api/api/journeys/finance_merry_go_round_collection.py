@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
@@ -39,8 +39,11 @@ router = APIRouter(
 Amount = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
 
 
-class WalletMandateRequest(GroupPenaltyPaymentRequest):
+class WalletMandateQuoteRequest(Contract):
     maximum_minor: Amount
+
+
+class WalletMandateRequest(GroupPenaltyPaymentRequest, WalletMandateQuoteRequest):
     consent_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
@@ -151,10 +154,10 @@ def _translate(error: CollectionUnavailable) -> JourneyError:
     return JourneyError(code, 404 if code == "mgr_wallet_mandate_unavailable" else 409)
 
 
-@router.get("/quote", response_model=WalletMandateQuote)
+@router.post("/quote", response_model=WalletMandateQuote)
 def quote_wallet_mandate(
     cycle_id: UUID,
-    maximum_minor: Annotated[str, Query(pattern=r"^[1-9][0-9]{0,14}$")],
+    body: WalletMandateQuoteRequest,
     request: Request,
     response: Response,
 ) -> WalletMandateQuote | JSONResponse:
@@ -167,7 +170,7 @@ def quote_wallet_mandate(
                 workflow.session,
                 cycle_id=cycle_id,
                 membership=_scope(workflow, actor),
-                maximum_minor=int(maximum_minor),
+                maximum_minor=int(body.maximum_minor),
                 security_version=_security_version(workflow, actor),
             )
         except CollectionUnavailable as error:

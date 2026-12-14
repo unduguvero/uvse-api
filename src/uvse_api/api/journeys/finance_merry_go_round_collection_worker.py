@@ -4,7 +4,7 @@ import argparse
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -92,6 +92,7 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
         with Session(engine) as session, session.begin():
             if not session.scalar(select(func.pg_try_advisory_xact_lock(_BATCH_LOCK))):
                 break
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
             leases = claim_jobs(
                 session,
                 worker_id="finance.mgr.wallet_collection",

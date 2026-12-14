@@ -290,7 +290,7 @@ def test_owner_requires_exact_quote_step_up_pin_and_can_revoke(
     eligibility = setup.client.get("/api/v1/client/finance/eligibility", headers=owner[0])
     assert eligibility.status_code == 200 and eligibility.json()["restricted"] is True
     path = f"/api/v1/client/grow/merry-go-round/cycles/{cycle_id}/wallet-collection"
-    quote = setup.client.get(f"{path}/quote", headers=owner[0], params={"maximum_minor": "1000"})
+    quote = setup.client.post(f"{path}/quote", headers=owner[0], json={"maximum_minor": "1000"})
     assert quote.status_code == 200, quote.text
     offered = quote.json()
     assert offered["source"] == "personal_wallet" and offered["currency"] == "KES"
