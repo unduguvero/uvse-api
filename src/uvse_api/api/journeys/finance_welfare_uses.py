@@ -103,9 +103,15 @@ def _review_authority(
     *,
     lock: bool,
 ) -> tuple[UseSide, UUID]:
-    if not workflow.mfa.require_recent(actor):
-        raise JourneyError("mfa_recent_proof_required", 403)
+    group = None
     if lock:
+        group = workflow.organizations.scope(proposal.group_id, lock=True)
+        if group is None or group.ancestry[:3] != (
+            proposal.group_id,
+            proposal.cbo_id,
+            proposal.branch_id,
+        ):
+            raise JourneyError("finance_welfare_review_scope_denied", 403)
         selected_id = workflow.session_view(actor).assignment_id
     else:
         selected_id = workflow.session.scalar(
@@ -138,20 +144,24 @@ def _review_authority(
         side = "branch"
     else:
         raise JourneyError("finance_welfare_review_scope_denied", 403)
-    if lock and (
-        not workflow.authorizer.authorize(
-            actor,
-            "finance.contribution.manage",
-            ResourceScope(
-                "organization",
-                resource_id=scope.organization_id,
-                organization_id=scope.organization_id,
-                tenant_id=scope.foundation_id,
-            ),
-        )
-        or not workflow.mfa.require_recent(actor)
-    ):
-        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    if lock:
+        if (
+            group is None
+            or scope.foundation_id != group.foundation_id
+            or not workflow.authorizer.authorize(
+                actor,
+                "finance.contribution.manage",
+                ResourceScope(
+                    "organization",
+                    resource_id=scope.organization_id,
+                    organization_id=scope.organization_id,
+                    tenant_id=scope.foundation_id,
+                ),
+            )
+        ):
+            raise JourneyError("finance_welfare_review_scope_denied", 403)
+        if not workflow.mfa.require_recent(actor):
+            raise JourneyError("mfa_recent_proof_required", 403)
     return side, current.id
 
 
@@ -367,8 +377,18 @@ def read_welfare_use(
             if record is None or record.fund_id != proposal.id:
                 raise JourneyError("finance_welfare_use_not_found", 404)
             if actor.user_id == record.requester_id:
-                _group_leader(workflow, actor, group_id)
+                leader = _group_leader(workflow, actor, group_id)
+                if leader.scope.ancestry[1:3] != (proposal.cbo_id, proposal.branch_id):
+                    raise JourneyError("finance_welfare_scope_denied", 403)
             else:
+                workflow.person_links.lock_identities(
+                    (
+                        actor.user_id,
+                        record.requester_id,
+                        proposal.beneficiary_id,
+                        proposal.proposer_id,
+                    )
+                )
                 _review_authority(workflow, actor, proposal, lock=True)
                 if GroupDecisionConflicts(
                     workflow.person_links,
@@ -404,8 +424,6 @@ def decide_welfare_use(
             record = session.get(WelfareUseCase, case_id)
             if record is None or record.fund_id != proposal.id:
                 raise JourneyError("finance_welfare_use_not_found", 404)
-            if record.case_sha256 != body.case_sha256:
-                raise JourneyError("finance_welfare_use_revision_conflict", 409)
             choices = _decisions(session, record.id)
             side, assignment_id = authority
             interested = {record.requester_id, proposal.beneficiary_id, proposal.proposer_id}
@@ -420,6 +438,8 @@ def decide_welfare_use(
                 raise JourneyError("finance_welfare_review_independence_required", 403)
             if _review_authority(workflow, actor, proposal, lock=True) != authority:
                 raise JourneyError("finance_welfare_review_scope_denied", 403)
+            if record.case_sha256 != body.case_sha256:
+                raise JourneyError("finance_welfare_use_revision_conflict", 409)
             now = _now(session)
             existing = next((choice for choice in choices if choice.side == side), None)
             if existing is not None:

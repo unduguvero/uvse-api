@@ -2045,7 +2045,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "operate",
-          "line": 465,
+          "line": 485,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2066,7 +2066,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "persist",
-          "line": 306,
+          "line": 316,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",

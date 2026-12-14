@@ -12,6 +12,7 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
+from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
@@ -20,8 +21,9 @@ from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.welfare.custody import close_expired_welfare_funds
 from uvse_api.domains.finance.welfare.models import WelfareFund
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
-from uvse_api.domains.organizations.models import AdminAssignment
+from uvse_api.domains.organizations.models import AdminAssignment, Organization
 
 
 def _admin(engine: Engine, role: str, organization: UUID, kind: str) -> tuple[dict[str, str], UUID]:
@@ -227,6 +229,42 @@ def test_welfare_reservation_serializes_and_linked_reviewers_cannot_fill_both_ro
     rejected = setup.client.put(decision, json=approve, headers=branch)
     assert rejected.status_code == 403, rejected.text
     assert rejected.json()["error"]["code"] == "finance_welfare_review_independence_required"
+
+
+@pytest.mark.postgres
+def test_welfare_retry_waits_for_fund_before_identity_and_rechecks_active_hierarchy(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    cbo, cbo_grant = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+    branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    path, fund_id, _, _ = _open(setup, pg_engine, leader, target=1000)
+    _credit(pg_engine, fund_id, 1000)
+    created = setup.client.post(
+        f"{path}/use-cases",
+        json=_body(800),
+        headers={**leader, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert created.status_code == 201, created.text
+    case = created.json()
+    case_path = f"{path}/use-cases/{case['case_id']}"
+    decision = f"{case_path}/decision"
+    approve = {"case_sha256": case["case_sha256"], "decision": "approved"}
+    assert setup.client.put(decision, json=approve, headers=cbo).status_code == 200
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with Session(pg_engine) as session, session.begin():
+            session.get_one(WelfareFund, fund_id, with_for_update=True)
+            blocker = session.execute(select(func.pg_backend_pid())).scalar_one()
+            pending = pool.submit(setup.client.put, decision, json=approve, headers=cbo)
+            _wait_for_backend_lock(pg_engine, blocker)
+            cbo_id = session.get_one(AdminAssignment, cbo_grant).user_id
+            session.get_one(Identity, cbo_id, with_for_update={"nowait": True})
+        assert pending.result(timeout=10).status_code == 200
+    assert setup.client.put(decision, json=approve, headers=branch).status_code == 200
+    with Session(pg_engine) as session, session.begin():
+        session.get_one(Organization, setup.group_id).state = "inactive"
+    assert setup.client.get(case_path, headers=branch).status_code == 403
+    assert setup.client.put(decision, json=approve, headers=branch).status_code == 403
 
 
 @pytest.mark.postgres
