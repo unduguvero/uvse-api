@@ -1,11 +1,13 @@
 """Scoped sandbox investment discovery and immutable disclosure provenance."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, select, text, update
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_signup_http import Setup, _seed_contribution_client_member
@@ -37,6 +39,34 @@ def _opportunity(
     return row
 
 
+def _review_digest(
+    opportunity: FinanceInvestmentOpportunity, disclosure: FinanceInvestmentVersion
+) -> str:
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    microsecond = timedelta(microseconds=1)
+    fields = (
+        "uvse-investment-review-v1",
+        str(opportunity.scope_organization_id),
+        opportunity.scope_kind,
+        str(opportunity.id),
+        str(disclosure.id),
+        str(disclosure.version),
+        str((disclosure.effective_at - epoch) // microsecond),
+        str((disclosure.expires_at - epoch) // microsecond),
+        disclosure.title,
+        disclosure.sponsor_name,
+        disclosure.provider_name,
+        disclosure.provider_reference,
+        disclosure.provider_authorization_reference,
+        disclosure.disclosure_reference,
+        disclosure.terms_sha256,
+        disclosure.risk_sha256,
+    )
+    encoded = (field.encode("utf-8") for field in fields)
+    payload = b"".join(str(len(field)).encode("ascii") + b":" + field for field in encoded)
+    return f"h{sha256(payload).hexdigest()[:63]}"
+
+
 def _reviewed_disclosure(
     session: Session,
     opportunity: FinanceInvestmentOpportunity,
@@ -50,9 +80,25 @@ def _reviewed_disclosure(
     version_id, approval_id, provider_id = uuid4(), uuid4(), uuid4()
     terms = "Synthetic terms for testing disclosure display."
     risk = "Synthetic risk disclosure. Funds may be lost."
-    terms_sha256 = sha256(terms.encode()).hexdigest()
-    risk_sha256 = sha256(risk.encode()).hexdigest()
-    content_hash = sha256((terms_sha256 + risk_sha256).encode()).hexdigest()
+    version = FinanceInvestmentVersion(
+        id=version_id,
+        opportunity_id=opportunity.id,
+        version=version_number,
+        title=f"Synthetic opportunity {opportunity.id.int} · Mfano",
+        sponsor_name="Synthetic sponsor",
+        provider_name="Synthetic issuer",
+        provider_reference="synthetic-issuer",
+        provider_authorization_reference="synthetic-provider-review-record",
+        disclosure_reference="synthetic-disclosure-record",
+        terms=terms,
+        terms_sha256=sha256(terms.encode()).hexdigest(),
+        risk_disclosure=risk,
+        risk_sha256=sha256(risk.encode()).hexdigest(),
+        effective_at=effective_at,
+        expires_at=expires_at,
+        approval_audit_id=approval_id,
+        provider_audit_id=provider_id,
+    )
     session.add_all(
         [
             AuditRecord(
@@ -69,7 +115,7 @@ def _reviewed_disclosure(
                 details={
                     "version": version_number,
                     "reason_code": "synthetic-disclosure-record",
-                    "source_content_hash": f"h{content_hash[:63]}",
+                    "source_content_hash": _review_digest(opportunity, version),
                 },
             ),
             AuditRecord(
@@ -92,25 +138,6 @@ def _reviewed_disclosure(
         ]
     )
     session.flush()
-    version = FinanceInvestmentVersion(
-        id=version_id,
-        opportunity_id=opportunity.id,
-        version=version_number,
-        title=f"Synthetic opportunity {opportunity.id.int}",
-        sponsor_name="Synthetic sponsor",
-        provider_name="Synthetic issuer",
-        provider_reference="synthetic-issuer",
-        provider_authorization_reference="synthetic-provider-review-record",
-        disclosure_reference="synthetic-disclosure-record",
-        terms=terms,
-        terms_sha256=terms_sha256,
-        risk_disclosure=risk,
-        risk_sha256=risk_sha256,
-        effective_at=effective_at,
-        expires_at=expires_at,
-        approval_audit_id=approval_id,
-        provider_audit_id=provider_id,
-    )
     session.add(version)
     return version
 
@@ -264,6 +291,49 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
 
 
 @pytest.mark.postgres
+def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    headers, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="investment-expiry-lock@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        expiry = now + timedelta(seconds=5)
+        opportunity = _opportunity(session, 1, setup.branch_id, "branch")
+        _reviewed_disclosure(
+            session, opportunity, 1, effective_at=now - timedelta(days=1), expires_at=expiry
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            assert blocker.get(Organization, setup.branch_id, with_for_update=True) is not None
+            blocker_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            pending = executor.submit(setup.client.get, _CATALOGUE, headers=headers)
+            with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+                deadline = monotonic() + 8
+                while not observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND :blocker = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"blocker": blocker_pid},
+                ):
+                    assert not pending.done() and monotonic() < deadline, "scope wait not observed"
+                    sleep(0.02)
+                before_expiry = select(func.clock_timestamp() < expiry)
+                assert observer.scalar(before_expiry)
+                while observer.scalar(before_expiry):
+                    assert monotonic() < deadline
+                    sleep(0.02)
+        response = pending.result(timeout=10)
+    assert response.status_code == 200, response.text
+    assert response.json()["items"] == []
+
+
+@pytest.mark.postgres
 def test_investment_disclosure_requires_bound_review_evidence_and_retains_history(
     setup: Setup, pg_engine: Engine
 ) -> None:
@@ -273,6 +343,7 @@ def test_investment_disclosure_requires_bound_review_evidence_and_retains_histor
     later = now + timedelta(days=1)
     with Session(pg_engine) as session, session.begin():
         opportunity = _opportunity(session, 1, setup.branch_id, "branch")
+        other_opportunity = _opportunity(session, 2, setup.branch_id, "branch")
         with pytest.raises(DBAPIError, match="Investment disclosure requires matching review"):
             with session.begin_nested():
                 _reviewed_disclosure(
@@ -310,6 +381,21 @@ def test_investment_disclosure_requires_bound_review_evidence_and_retains_histor
                 substituted.terms = "Synthetic terms different from the reviewed terms."
                 substituted.terms_sha256 = sha256(substituted.terms.encode()).hexdigest()
                 session.flush()
+        for field, replacement in (
+            ("title", "Different title"),
+            ("sponsor_name", "Different sponsor"),
+            ("provider_name", "Different issuer"),
+            ("effective_at", now + timedelta(hours=1)),
+            ("expires_at", later + timedelta(hours=1)),
+            ("opportunity_id", other_opportunity.id),
+        ):
+            with pytest.raises(DBAPIError, match="Investment disclosure requires matching review"):
+                with session.begin_nested():
+                    modified = _reviewed_disclosure(
+                        session, opportunity, 1, effective_at=now, expires_at=later
+                    )
+                    setattr(modified, field, replacement)
+                    session.flush()
         reviewed = _reviewed_disclosure(session, opportunity, 1, effective_at=now, expires_at=later)
         session.flush()
         reviewed_id = reviewed.id

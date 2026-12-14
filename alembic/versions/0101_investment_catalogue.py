@@ -134,10 +134,30 @@ def upgrade() -> None:
                   AND approval.scope_id = opportunity.scope_organization_id
                   AND approval.details ->> 'version' = NEW.version::text
                   AND approval.details ->> 'reason_code' = NEW.disclosure_reference
+                  -- Length-prefix each UTF-8 field and represent UTC dates as epoch microseconds.
                   AND approval.details ->> 'source_content_hash' = (
-                      'h' || left(encode(
-                          sha256(convert_to(NEW.terms_sha256 || NEW.risk_sha256, 'UTF8')), 'hex'
-                      ), 63)
+                      SELECT 'h' || left(encode(sha256(convert_to(string_agg(
+                          octet_length(convert_to(value, 'UTF8'))::text || ':' || value,
+                          '' ORDER BY position
+                      ), 'UTF8')), 'hex'), 63)
+                      FROM unnest(ARRAY[
+                          'uvse-investment-review-v1',
+                          opportunity.scope_organization_id::text,
+                          opportunity.scope_kind,
+                          opportunity.id::text,
+                          NEW.id::text,
+                          NEW.version::text,
+                          ((extract(epoch FROM NEW.effective_at) * 1000000)::bigint)::text,
+                          ((extract(epoch FROM NEW.expires_at) * 1000000)::bigint)::text,
+                          NEW.title,
+                          NEW.sponsor_name,
+                          NEW.provider_name,
+                          NEW.provider_reference,
+                          NEW.provider_authorization_reference,
+                          NEW.disclosure_reference,
+                          NEW.terms_sha256,
+                          NEW.risk_sha256
+                      ]) WITH ORDINALITY AS material(value, position)
                   )
                   AND approval.occurred_at <= NEW.effective_at
                   AND provider.actor_type = 'operator'

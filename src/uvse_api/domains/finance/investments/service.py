@@ -1,9 +1,8 @@
 """Discover approved investment disclosures in the member's own scope."""
 
-from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased
 
 from uvse_api.domains.finance.investments.models import (
@@ -17,10 +16,11 @@ def read_investment_catalogue(
     *,
     foundation_id: UUID,
     branch_id: UUID,
-    now: datetime,
     limit: int,
     after: UUID | None = None,
 ) -> list[tuple[FinanceInvestmentOpportunity, FinanceInvestmentVersion]]:
+    # Use the SELECT's own clock, after the caller has acquired membership and policy locks.
+    now = func.statement_timestamp()
     version = FinanceInvestmentVersion
     opportunity = FinanceInvestmentOpportunity
     later_version = aliased(version)

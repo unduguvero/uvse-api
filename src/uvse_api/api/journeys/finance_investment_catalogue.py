@@ -74,7 +74,6 @@ def list_client_investment_opportunities(
                 session,
                 foundation_id=eligibility.membership.scope.foundation_id,
                 branch_id=eligibility.branch_organization_id,
-                now=now,
                 limit=limit + 1,
                 after=after,
             )
