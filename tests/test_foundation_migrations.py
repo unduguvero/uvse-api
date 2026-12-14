@@ -237,6 +237,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
 @pytest.mark.postgres
 def test_empty_grow_catalogue_migration_downgrades_and_reupgrades(pg_engine: Engine) -> None:
     with pg_engine.begin() as connection:
+        connection.exec_driver_sql("TRUNCATE uvse_finance_grow_contribution_schedule")
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0079_finance_cbo_subscriptions")

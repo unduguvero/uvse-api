@@ -294,6 +294,14 @@ def test_legacy_unsupported_schedules_are_retained_without_starving_due_work(
     _wait_until_due(pg_engine, ordinary.due)
     assert schedule_grow_contribution_obligations(pg_engine, environment="test", limit=1) == 1
     assert schedule_grow_contribution_obligations(pg_engine, environment="test", limit=1) == 0
+    with (
+        pytest.raises(
+            DBAPIError, match="Unsupported Grow schedule evidence is immutable"
+        ) as blocked,
+        pg_engine.begin() as connection,
+    ):
+        connection.exec_driver_sql("TRUNCATE uvse_finance_grow_contribution_schedule")
+    assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
     with Session(pg_engine) as session:
         (obligation,) = session.scalars(select(FinanceGrowContributionObligation)).all()
         assert obligation.mandate_id == ordinary.mandate_id

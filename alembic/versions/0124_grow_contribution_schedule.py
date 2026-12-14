@@ -42,7 +42,15 @@ def upgrade() -> None:
         """
         CREATE FUNCTION uvse_guard_grow_unsupported_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.unsupported_audit_id IS NOT NULL THEN
+            IF TG_OP = 'TRUNCATE' THEN
+                IF EXISTS (
+                    SELECT 1 FROM uvse_finance_grow_contribution_schedule
+                    WHERE unsupported_audit_id IS NOT NULL
+                ) THEN
+                    RAISE EXCEPTION 'Unsupported Grow schedule evidence is immutable' USING ERRCODE = '23514';
+                END IF;
+                RETURN NULL;
+            ELSIF TG_OP IN ('UPDATE', 'DELETE') AND OLD.unsupported_audit_id IS NOT NULL THEN
                 RAISE EXCEPTION 'Unsupported Grow schedule evidence is immutable' USING ERRCODE = '23514';
             ELSIF TG_OP = 'DELETE' THEN
                 RETURN OLD;
@@ -63,6 +71,9 @@ def upgrade() -> None:
         $$;
         CREATE TRIGGER uvse_guard_grow_unsupported_schedule BEFORE INSERT OR UPDATE OR DELETE
         ON uvse_finance_grow_contribution_schedule FOR EACH ROW
+        EXECUTE FUNCTION uvse_guard_grow_unsupported_schedule();
+        CREATE TRIGGER uvse_retain_grow_unsupported_schedule BEFORE TRUNCATE
+        ON uvse_finance_grow_contribution_schedule FOR EACH STATEMENT
         EXECUTE FUNCTION uvse_guard_grow_unsupported_schedule();
         """
     )

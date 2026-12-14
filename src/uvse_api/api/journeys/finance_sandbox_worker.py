@@ -14,6 +14,7 @@ from uvse_api.core.config import Settings, get_settings
 _COMMANDS = (
     "uvse-expire-finance-requests",
     "uvse-schedule-contribution-cycles",
+    "uvse-schedule-grow-contribution-obligations",
     "uvse-schedule-cbo-subscriptions",
     "uvse-dispatch-contribution-reminders",
     "uvse-refund-ended-activation-fees",
