@@ -1,0 +1,305 @@
+"""Bind one revocable predeadline MGR collection to an exact wallet installment."""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+
+from alembic import op
+
+revision: str = "0113_mgr_wallet_collection"
+down_revision: str | None = "0109_fixed_maturity_notice"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_MANDATE = "uvse_finance_mgr_wallet_mandate"
+_PAYMENT = "uvse_finance_contribution_payment_command"
+_GUARD = "uvse_mgr_wallet_mandate_evidence"
+_PAYMENT_GUARD = "uvse_mgr_wallet_collection_payment_evidence"
+
+
+def upgrade() -> None:
+    op.create_table(
+        _MANDATE,
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("group_id", sa.Uuid(), nullable=False),
+        sa.Column("program_id", sa.Uuid(), nullable=False),
+        sa.Column("cycle_id", sa.Uuid(), nullable=False),
+        sa.Column("participation_id", sa.Uuid(), nullable=False),
+        sa.Column("identity_id", sa.Uuid(), nullable=False),
+        sa.Column("membership_id", sa.Uuid(), nullable=False),
+        sa.Column("wallet_id", sa.Uuid(), nullable=False),
+        sa.Column("consent_version", sa.Integer(), nullable=False),
+        sa.Column("program_version", sa.Integer(), nullable=False),
+        sa.Column("security_version", sa.Integer(), nullable=False),
+        sa.Column("consent_digest", sa.String(64), nullable=False),
+        sa.Column("assigned_minor", sa.BigInteger(), nullable=False),
+        sa.Column("maximum_minor", sa.BigInteger(), nullable=False),
+        sa.Column("starts_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("due_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("authorized_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("authorization_audit_id", sa.Uuid(), nullable=False),
+        sa.Column("state", sa.String(12), nullable=False),
+        sa.Column("resolved_at", sa.DateTime(timezone=True)),
+        sa.Column("resolution_audit_id", sa.Uuid()),
+        sa.Column("reason_code", sa.String(32)),
+        sa.Column("allocation_id", sa.Uuid()),
+        sa.Column("debit_limit_policy_id", sa.Uuid()),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("authorization_audit_id"),
+        sa.UniqueConstraint("resolution_audit_id"),
+        sa.UniqueConstraint("allocation_id"),
+        sa.ForeignKeyConstraint(
+            ["membership_id", "identity_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            name="fk_mgr_wallet_mandate_membership",
+            ondelete="RESTRICT",
+        ),
+        *[
+            sa.ForeignKeyConstraint([column], [f"{table}.id"], ondelete="RESTRICT")
+            for column, table in (
+                ("id", "uvse_finance_contribution_cycle_participation"),
+                ("group_id", "uvse_organization"),
+                ("program_id", "uvse_finance_contribution_program"),
+                ("cycle_id", "uvse_finance_contribution_cycle"),
+                ("participation_id", "uvse_finance_contribution_participation"),
+                ("wallet_id", "uvse_finance_wallet"),
+                ("authorization_audit_id", "uvse_audit_record"),
+                ("resolution_audit_id", "uvse_audit_record"),
+                ("allocation_id", "uvse_finance_contribution_payment_allocation"),
+                ("debit_limit_policy_id", "uvse_finance_debit_limit_policy"),
+            )
+        ],
+        sa.CheckConstraint("maximum_minor > 0 AND maximum_minor <= assigned_minor", name="amount"),
+        sa.CheckConstraint(
+            "consent_version = 1 AND program_version > 0 AND security_version > 0 "
+            "AND consent_digest ~ '^[a-f0-9]{64}$'",
+            name="terms",
+        ),
+        sa.CheckConstraint("starts_at < due_at AND authorized_at < due_at", name="window"),
+        sa.CheckConstraint(
+            "(state = 'authorized' AND resolved_at IS NULL AND resolution_audit_id IS NULL "
+            "AND reason_code IS NULL) OR "
+            "(state IN ('collected','revoked','skipped') AND resolved_at >= authorized_at "
+            "AND resolved_at IS NOT NULL AND resolution_audit_id IS NOT NULL "
+            "AND ((state = 'skipped' AND reason_code IS NOT NULL AND reason_code IN "
+            "('window_closed','scope_changed','terms_changed','already_funded',"
+            "'wallet_unavailable','no_available_funds','debit_limit_unavailable')) OR "
+            "(state <> 'skipped' AND reason_code IS NULL)))",
+            name="resolution",
+        ),
+        sa.CheckConstraint(
+            "(state = 'collected' AND allocation_id IS NOT NULL AND resolved_at < due_at "
+            "AND resolved_at >= greatest(starts_at, due_at - interval '6 hours')) OR "
+            "(state <> 'collected' AND allocation_id IS NULL AND debit_limit_policy_id IS NULL)",
+            name="collection",
+        ),
+    )
+    op.create_index("ix_uvse_mgr_wallet_mandate_owner", _MANDATE, ["cycle_id", "identity_id"])
+    op.execute(
+        f"""
+        CREATE FUNCTION {_GUARD}() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE checked_at timestamptz := clock_timestamp();
+        BEGIN
+            IF TG_OP IN ('DELETE','TRUNCATE') THEN
+                RAISE EXCEPTION 'MGR wallet mandate history is immutable' USING ERRCODE = '23514';
+            END IF;
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.state <> 'authorized' OR NEW.authorized_at > checked_at OR NOT EXISTS (
+                    SELECT 1 FROM uvse_audit_record audit
+                    WHERE audit.id = NEW.authorization_audit_id AND audit.actor_type = 'user'
+                      AND audit.actor_id = NEW.identity_id AND audit.outcome = 'success'
+                      AND audit.action = 'finance.contribution.mgr.wallet_mandate_authorized'
+                      AND audit.resource_type = 'merry_go_round_wallet_mandate'
+                      AND audit.resource_id = NEW.id AND audit.scope_id = NEW.group_id
+                      AND audit.details->>'terms_sha256' = 'sha256:' || NEW.consent_digest
+                      AND audit.details->>'source_wallet_id' = NEW.wallet_id::text
+                      AND audit.details->>'amount_minor' = NEW.maximum_minor::text
+                      AND audit.details->>'version' = NEW.consent_version::text
+                ) THEN
+                    RAISE EXCEPTION 'MGR wallet mandate lacks consent evidence' USING ERRCODE = '23514';
+                END IF;
+            ELSE
+                IF OLD.state <> 'authorized' OR NEW.state = 'authorized'
+                   OR ROW(OLD.id, OLD.group_id, OLD.program_id, OLD.cycle_id, OLD.participation_id,
+                          OLD.identity_id, OLD.membership_id, OLD.wallet_id, OLD.consent_version,
+                          OLD.program_version, OLD.security_version, OLD.consent_digest,
+                          OLD.assigned_minor, OLD.maximum_minor, OLD.starts_at, OLD.due_at,
+                          OLD.authorized_at, OLD.authorization_audit_id)
+                   IS DISTINCT FROM
+                      ROW(NEW.id, NEW.group_id, NEW.program_id, NEW.cycle_id, NEW.participation_id,
+                          NEW.identity_id, NEW.membership_id, NEW.wallet_id, NEW.consent_version,
+                          NEW.program_version, NEW.security_version, NEW.consent_digest,
+                          NEW.assigned_minor, NEW.maximum_minor, NEW.starts_at, NEW.due_at,
+                          NEW.authorized_at, NEW.authorization_audit_id)
+                   OR NEW.resolved_at > checked_at THEN
+                    RAISE EXCEPTION 'MGR wallet mandate history is immutable' USING ERRCODE = '23514';
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM uvse_audit_record audit
+                    LEFT JOIN uvse_durable_job job ON job.id = audit.request_id
+                    WHERE audit.id = NEW.resolution_audit_id AND audit.outcome = 'success'
+                      AND audit.resource_type = 'merry_go_round_wallet_mandate'
+                      AND audit.resource_id = NEW.id AND audit.scope_id = NEW.group_id
+                      AND (
+                          (NEW.state = 'revoked' AND audit.actor_type = 'user'
+                           AND audit.actor_id = NEW.identity_id
+                           AND audit.action = 'finance.contribution.mgr.wallet_mandate_revoked'
+                           AND audit.details->>'terms_sha256' = 'sha256:' || NEW.consent_digest)
+                          OR
+                          (NEW.state IN ('collected','skipped') AND audit.actor_type = 'system'
+                           AND audit.actor_id IS NULL
+                           AND audit.action = 'finance.contribution.mgr.wallet_collection_resolved'
+                           AND audit.details->>'state' = NEW.state
+                           AND audit.details->>'reason_code' IS NOT DISTINCT FROM NEW.reason_code
+                           AND job.job_type = 'finance.mgr.wallet_collection'
+                           AND job.subject_type = 'merry_go_round_wallet_mandate'
+                           AND job.subject_id = NEW.id AND job.scope_id = NEW.group_id
+                           AND job.generation = NEW.consent_version
+                           AND job.status = 'leased' AND job.leased_until > checked_at)
+                      )
+                ) THEN
+                    RAISE EXCEPTION 'MGR wallet mandate lacks resolution evidence'
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
+            IF NEW.state IN ('authorized','collected') AND (
+                checked_at >= NEW.due_at OR NOT EXISTS (
+                    SELECT 1
+                    FROM uvse_finance_contribution_cycle_participation snapshot
+                    JOIN uvse_finance_contribution_participation member
+                      ON member.id = snapshot.participation_id
+                    JOIN uvse_finance_contribution_cycle cycle ON cycle.id = snapshot.cycle_id
+                    JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                    JOIN uvse_finance_merry_go_round_round round ON round.cycle_id = cycle.id
+                    JOIN uvse_finance_merry_go_round_recipient scheduled ON scheduled.id = round.recipient_id
+                    JOIN uvse_finance_merry_go_round_recipient roster
+                      ON roster.program_id = program.id
+                     AND roster.rotation_number = scheduled.rotation_number
+                     AND roster.membership_id = NEW.membership_id AND roster.identity_id = NEW.identity_id
+                    JOIN uvse_membership membership ON membership.id = roster.membership_id
+                    JOIN uvse_identity identity ON identity.id = membership.user_id
+                    JOIN uvse_finance_wallet wallet ON wallet.id = NEW.wallet_id
+                    WHERE snapshot.id = NEW.id AND snapshot.state = 'enrolled'
+                      AND snapshot.assigned_minor = NEW.assigned_minor
+                      AND member.id = NEW.participation_id AND member.program_id = program.id
+                      AND member.identity_id = NEW.identity_id AND member.target_type = 'member'
+                      AND member.state = 'approved' AND cycle.id = NEW.cycle_id
+                      AND cycle.state = 'active' AND cycle.starts_at = NEW.starts_at
+                      AND cycle.escrow_account_id IS NOT NULL
+                      AND cycle.starts_at <= checked_at AND cycle.due_at = NEW.due_at
+                      AND cycle.program_version = NEW.program_version
+                      AND round.program_id = program.id AND round.state = 'collecting'
+                      AND program.id = NEW.program_id AND program.version = NEW.program_version
+                      AND program.scope_organization_id = NEW.group_id
+                      AND program.state = 'active' AND program.program_type = 'merry_go_round'
+                      AND membership.group_id = NEW.group_id AND membership.state = 'active'
+                      AND membership.starts_at <= checked_at
+                      AND (membership.expires_at IS NULL OR membership.expires_at > checked_at)
+                      AND identity.id = NEW.identity_id AND identity.status = 'active'
+                      AND identity.security_version = NEW.security_version
+                      AND wallet.identity_id = NEW.identity_id AND wallet.organization_id IS NULL
+                      AND wallet.currency = 'KES' AND wallet.state = 'active' AND wallet.purpose = 'personal'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM uvse_finance_merry_go_round_exit exit
+                          WHERE exit.recipient_id = roster.id
+                      )
+                )
+            ) THEN
+                RAISE EXCEPTION 'MGR wallet mandate scope or window has changed' USING ERRCODE = '23514';
+            END IF;
+            IF NEW.state = 'collected' AND NOT EXISTS (
+                SELECT 1
+                FROM uvse_finance_contribution_payment_allocation installment
+                JOIN uvse_finance_contribution_payment_command payment ON payment.id = installment.payment_command_id
+                JOIN uvse_audit_record audit ON audit.id = payment.audit_record_id
+                JOIN uvse_audit_record resolution ON resolution.id = NEW.resolution_audit_id
+                JOIN uvse_finance_journal_batch journal ON journal.id = installment.journal_batch_id
+                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = installment.escrow_account_id
+                JOIN uvse_finance_wallet wallet ON wallet.id = installment.source_wallet_id
+                WHERE installment.id = NEW.allocation_id AND installment.cycle_id = NEW.cycle_id
+                  AND installment.participation_id = NEW.participation_id
+                  AND installment.program_id = NEW.program_id
+                  AND installment.payer_identity_id = NEW.identity_id
+                  AND installment.source_wallet_id = NEW.wallet_id
+                  AND installment.amount_minor <= NEW.maximum_minor
+                  AND installment.amount_minor = payment.amount_minor
+                  AND installment.amount_minor::text = resolution.details->>'amount_minor'
+                  AND NEW.debit_limit_policy_id::text IS NOT DISTINCT FROM resolution.details->>'debit_limit_policy_id'
+                  AND payment.idempotency_key = NEW.id AND payment.state = 'posted'
+                  AND payment.cycle_id = NEW.cycle_id AND payment.participation_id = NEW.participation_id
+                  AND payment.payer_identity_id = NEW.identity_id AND payment.source_wallet_id = NEW.wallet_id
+                  AND audit.actor_type = 'system' AND audit.actor_id IS NULL AND audit.outcome = 'success'
+                  AND audit.action = 'finance.contribution.payment_posted'
+                  AND audit.resource_type = 'contribution_cycle' AND audit.resource_id = NEW.cycle_id
+                  AND audit.scope_id = NEW.group_id AND audit.request_id = resolution.request_id
+                  AND audit.details->>'purpose' = 'merry_go_round_wallet_collection'
+                  AND journal.id = payment.journal_batch_id AND journal.audit_record_id = audit.id
+                  AND journal.source_type = 'finance.contribution.payment' AND journal.source_id = payment.id
+                  AND journal.posted_at >= greatest(NEW.starts_at, NEW.due_at - interval '6 hours', NEW.authorized_at)
+                  AND journal.posted_at <= NEW.resolved_at
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = journal.id) = 2
+                  AND EXISTS (
+                      SELECT 1 FROM uvse_finance_journal_entry
+                      WHERE journal_batch_id = journal.id AND account_id = wallet.ledger_account_id
+                        AND direction = 'debit' AND amount_minor = installment.amount_minor
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM uvse_finance_journal_entry
+                      WHERE journal_batch_id = journal.id AND account_id = escrow.ledger_account_id
+                        AND direction = 'credit' AND amount_minor = installment.amount_minor
+                  )
+            ) THEN
+                RAISE EXCEPTION 'MGR wallet mandate lacks its exact posted payment' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+        """
+    )
+    op.execute(
+        f"CREATE TRIGGER {_GUARD} BEFORE INSERT OR UPDATE OR DELETE ON {_MANDATE} "
+        f"FOR EACH ROW EXECUTE FUNCTION {_GUARD}()"
+    )
+    op.execute(
+        f"CREATE TRIGGER {_GUARD}_truncate BEFORE TRUNCATE ON {_MANDATE} "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {_GUARD}()"
+    )
+    op.execute(
+        f"""
+        CREATE FUNCTION {_PAYMENT_GUARD}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM uvse_audit_record audit
+                WHERE audit.id = NEW.audit_record_id AND audit.actor_type = 'system'
+                  AND audit.details->>'purpose' = 'merry_go_round_wallet_collection'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM {_MANDATE} mandate
+                JOIN uvse_finance_contribution_payment_allocation allocation
+                  ON allocation.id = mandate.allocation_id
+                WHERE mandate.id = NEW.idempotency_key AND mandate.state = 'collected'
+                  AND allocation.payment_command_id = NEW.id
+            ) THEN
+                RAISE EXCEPTION 'Automatic MGR payment lacks consumed authorization'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NULL;
+        END;
+        $$
+        """
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER {_PAYMENT_GUARD} AFTER INSERT OR UPDATE ON {_PAYMENT} "
+        f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {_PAYMENT_GUARD}()"
+    )
+
+
+def downgrade() -> None:
+    op.execute(f"LOCK TABLE {_MANDATE} IN ACCESS EXCLUSIVE MODE")
+    if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_MANDATE})")):
+        raise RuntimeError("MGR wallet mandate history prevents downgrade")
+    op.execute(f"DROP TRIGGER {_PAYMENT_GUARD} ON {_PAYMENT}")
+    op.execute(f"DROP FUNCTION {_PAYMENT_GUARD}()")
+    op.execute(f"DROP TRIGGER {_GUARD}_truncate ON {_MANDATE}")
+    op.execute(f"DROP TRIGGER {_GUARD} ON {_MANDATE}")
+    op.execute(f"DROP FUNCTION {_GUARD}()")
+    op.drop_table(_MANDATE)

@@ -7,8 +7,10 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import case, false, func, or_, select, text
 from sqlalchemy.orm import Session
 
+from uvse_api.domains.finance.contribution_programs.models import ContributionPaymentAllocation
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
@@ -77,15 +79,13 @@ def _boundaries(now: datetime, timezone: ZoneInfo) -> tuple[datetime, datetime]:
     return today, month
 
 
-def authorize_wallet_debit(
+def _remaining_wallet_debit_limits(
     session: Session,
     *,
     source: FinanceWallet,
-    total_debit_minor: int,
     environment: str,
-    admitted_at: datetime | None = None,
-) -> UUID | None:
-    """Requires source serialization through commit. Counts holds and posted debits once."""
+    admitted_at: datetime | None,
+) -> tuple[UUID, tuple[int, int, int]] | None:
     require_transaction(session)
     if environment == "production":
         raise ValueError("finance_debit_limit_policy_unavailable")
@@ -103,9 +103,6 @@ def authorize_wallet_debit(
         transaction = policy.organization_transaction_minor
         daily = policy.organization_daily_minor
         monthly = policy.organization_monthly_minor
-    if total_debit_minor > transaction:
-        raise ValueError("finance_debit_transaction_limit_exceeded")
-
     now: datetime = admitted_at or session.execute(select(func.clock_timestamp())).scalar_one()
     today, month = _boundaries(now, ZoneInfo(policy.time_zone))
     request_reserved = FinanceRequest.state.in_(_RESERVED_STATES)
@@ -139,18 +136,34 @@ def authorize_wallet_debit(
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
+    collected_from_mandate = (
+        select(MerryGoRoundWalletMandate.id)
+        .join(
+            ContributionPaymentAllocation,
+            ContributionPaymentAllocation.id == MerryGoRoundWalletMandate.allocation_id,
+        )
+        .where(
+            MerryGoRoundWalletMandate.state == "collected",
+            ContributionPaymentAllocation.journal_batch_id == batch.id,
+        )
+        .correlate(batch)
+        .exists()
+    )
     direct_journal_usage = (
         select(entry.amount_minor, batch.posted_at.label("settled_at"), false().label("reserved"))
         .join(batch, batch.id == entry.journal_batch_id)
         .where(
             entry.account_id == source.ledger_account_id,
             entry.direction == "debit",
-            batch.source_type.in_(
-                (
-                    PERSONAL_SAVINGS_FUNDING_SOURCE,
-                    FIXED_DEPOSIT_FUNDING_SOURCE,
-                    SHARE_CAPITAL_PURCHASE_SOURCE,
-                )
+            or_(
+                batch.source_type.in_(
+                    (
+                        PERSONAL_SAVINGS_FUNDING_SOURCE,
+                        FIXED_DEPOSIT_FUNDING_SOURCE,
+                        SHARE_CAPITAL_PURCHASE_SOURCE,
+                    )
+                ),
+                (batch.source_type == "finance.contribution.payment") & collected_from_mandate,
             ),
             batch.posted_at >= month,
         )
@@ -173,8 +186,45 @@ def authorize_wallet_debit(
         )
     ).one()
 
-    if daily_used + total_debit_minor > daily:
+    return policy.id, (transaction, daily - int(daily_used), monthly - int(monthly_used))
+
+
+def authorize_wallet_debit(
+    session: Session,
+    *,
+    source: FinanceWallet,
+    total_debit_minor: int,
+    environment: str,
+    admitted_at: datetime | None = None,
+) -> UUID | None:
+    """Requires source serialization through commit. Counts holds and posted debits once."""
+    current = _remaining_wallet_debit_limits(
+        session, source=source, environment=environment, admitted_at=admitted_at
+    )
+    if current is None:
+        return None
+    policy_id, (transaction, daily, monthly) = current
+    if total_debit_minor > transaction:
+        raise ValueError("finance_debit_transaction_limit_exceeded")
+    if total_debit_minor > daily:
         raise ValueError("finance_debit_daily_limit_exceeded")
-    if monthly_used + total_debit_minor > monthly:
+    if total_debit_minor > monthly:
         raise ValueError("finance_debit_monthly_limit_exceeded")
-    return policy.id
+    return policy_id
+
+
+def wallet_debit_capacity(
+    session: Session,
+    *,
+    source: FinanceWallet,
+    maximum_minor: int,
+    environment: str,
+) -> tuple[UUID | None, int]:
+    """Return the amount permitted up to the caller's cap under the serialized source."""
+    current = _remaining_wallet_debit_limits(
+        session, source=source, environment=environment, admitted_at=None
+    )
+    if current is None:
+        return None, maximum_minor
+    policy_id, limits = current
+    return policy_id, max(0, min(maximum_minor, *limits))

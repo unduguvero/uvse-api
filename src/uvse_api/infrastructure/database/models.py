@@ -64,6 +64,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -337,4 +338,5 @@ __all__ = [
     "MerryGoRoundTermsProposal",
     "MerryGoRoundTermsVote",
     "MerryGoRoundVoluntaryExit",
+    "MerryGoRoundWalletMandate",
 ]

@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid4
@@ -251,6 +252,19 @@ def ensure_branch_escrow(
     return escrow
 
 
+@dataclass(frozen=True, slots=True)
+class WalletCollectionPayment:
+    """Payment inputs locked by the shared posting operation."""
+
+    program: ContributionProgram
+    cycle: ContributionCycle
+    participation: ContributionParticipation
+    snapshot: ContributionCycleParticipation
+    escrow: ContributionEscrowAccount
+    wallet: FinanceWallet
+    remaining_minor: int
+
+
 def post_contribution_payment(
     session: Session,
     *,
@@ -258,14 +272,18 @@ def post_contribution_payment(
     source_wallet_id: UUID,
     participation_id: UUID,
     cycle_id: UUID,
-    amount_minor: int,
+    amount_minor: int | None,
     idempotency_key: UUID,
     request_id: UUID,
     authority: OrganizationAuthority | None = None,
+    collect_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one member installment from their personal wallet to the cycle escrow."""
     require_transaction(session)
-    if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
+    if collect_from_mandate is None:
+        if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
+            raise ValueError("contribution_payment_amount_invalid")
+    elif amount_minor is not None:
         raise ValueError("contribution_payment_amount_invalid")
 
     lock_material = (
@@ -287,7 +305,8 @@ def post_contribution_payment(
             )
         )
         if (
-            allocation is None
+            collect_from_mandate is not None
+            or allocation is None
             or existing.cycle_id != cycle_id
             or existing.source_wallet_id != source_wallet_id
             or existing.participation_id != participation_id
@@ -406,7 +425,31 @@ def post_contribution_payment(
             )
             or 0
         )
-    next_participant_total = max(0, int(paid_minor or 0) - withdrawn_minor) + amount_minor
+    net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
+    automated = collect_from_mandate is not None
+    if collect_from_mandate is not None:
+        if program.program_type != "merry_go_round":
+            raise ValueError("contribution_payment_mandate_product_invalid")
+        amount_minor = collect_from_mandate(
+            WalletCollectionPayment(
+                program,
+                cycle,
+                participation,
+                cycle_participation,
+                escrow,
+                wallet,
+                min(
+                    cycle_participation.assigned_minor - net_paid,
+                    cycle.target_minor - cycle.collected_minor,
+                ),
+            )
+        )
+        deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        if cycle.due_at <= deadline_clock:
+            raise ValueError("contribution_cycle_deadline_elapsed")
+    if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
+        raise ValueError("contribution_payment_amount_invalid")
+    next_participant_total = net_paid + amount_minor
     if next_participant_total > cycle_participation.assigned_minor:
         raise ValueError("contribution_payment_assignment_exceeded")
     if cycle.collected_minor + amount_minor > cycle.target_minor:
@@ -414,15 +457,17 @@ def post_contribution_payment(
 
     audit = append_audit(
         session,
-        actor_type="user",
-        actor_id=payer_identity_id,
+        actor_type="system" if automated else "user",
+        actor_id=None if automated else payer_identity_id,
         action="finance.contribution.payment_posted",
         resource_type="contribution_cycle",
         resource_id=cycle.id,
         scope_id=program.scope_organization_id,
         request_id=request_id,
         outcome="success",
-        details={"purpose": "contribution_payment"},
+        details={
+            "purpose": "merry_go_round_wallet_collection" if automated else "contribution_payment"
+        },
     )
     command = ContributionPaymentCommand(
         cycle_id=cycle.id,
@@ -442,6 +487,7 @@ def post_contribution_payment(
         source_type="finance.contribution.payment",
         source_id=command.id,
         audit_record_id=audit.id,
+        posted_at=deadline_clock if automated else None,
         lines=(
             JournalLine(wallet.ledger_account_id, "debit", amount_minor),
             JournalLine(escrow.ledger_account_id, "credit", amount_minor),
@@ -476,6 +522,7 @@ def post_contribution_payment(
             amount_minor=cycle_participation.assigned_minor,
             request_id=request_id,
             authority=authority,
+            automated=automated,
         )
     if program.program_type == "merry_go_round" and cycle.collected_minor >= cycle.target_minor:
         enqueue_job(
@@ -862,6 +909,7 @@ def _allocate_merry_go_round_obligation(
     amount_minor: int,
     request_id: UUID,
     authority: OrganizationAuthority | None,
+    automated: bool = False,
 ) -> MerryGoRoundObligationAllocation:
     """Move one fully funded MGR obligation to its three immutable destinations."""
     if program.program_type != "merry_go_round":
@@ -977,8 +1025,8 @@ def _allocate_merry_go_round_obligation(
     allocation_id = uuid4()
     audit = append_audit(
         session,
-        actor_type="user",
-        actor_id=participation.identity_id,
+        actor_type="system" if automated else "user",
+        actor_id=None if automated else participation.identity_id,
         action="finance.contribution.merry_go_round_obligation_allocated",
         resource_type="contribution_cycle",
         resource_id=cycle.id,

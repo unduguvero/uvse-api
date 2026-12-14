@@ -142,6 +142,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_mgr_terms_outcome",
             "uvse_finance_mgr_terms_proposal",
             "uvse_finance_mgr_terms_vote",
+            "uvse_finance_mgr_wallet_mandate",
             "uvse_finance_merry_go_round_round",
             "uvse_finance_merry_go_round_exit",
             "uvse_finance_reconciliation_finding",

@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, true
+from sqlalchemy import ColumnElement, and_, func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -141,6 +141,7 @@ def claim_jobs(
     lease_seconds: int = 60,
     max_attempts: int = 10,
     job_type: str | None = None,
+    order_by: tuple[ColumnElement[datetime] | ColumnElement[UUID], ...] = (),
 ) -> list[JobLease]:
     """Claim due jobs without waiting behind another worker's row locks."""
     require_transaction(session)
@@ -150,6 +151,8 @@ def claim_jobs(
     worker_id = identifier(worker_id, limit=96)
     if job_type is not None:
         job_type = identifier(job_type, limit=96)
+    elif order_by:
+        raise ValueError("Custom job ordering requires a specific job type")
     rows = session.scalars(
         select(DurableJob)
         .where(
@@ -160,7 +163,7 @@ def claim_jobs(
                 and_(DurableJob.status == "leased", DurableJob.leased_until <= clock),
             ),
         )
-        .order_by(DurableJob.priority.desc(), DurableJob.next_attempt_at, DurableJob.id)
+        .order_by(*order_by, DurableJob.priority.desc(), DurableJob.next_attempt_at, DurableJob.id)
         .limit(limit)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)

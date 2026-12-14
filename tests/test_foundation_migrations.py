@@ -184,6 +184,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_mgr_terms_outcome",
         "uvse_finance_mgr_terms_proposal",
         "uvse_finance_mgr_terms_vote",
+        "uvse_finance_mgr_wallet_mandate",
         "uvse_finance_merry_go_round_round",
         "uvse_finance_merry_go_round_exit",
         "uvse_verified_person",
