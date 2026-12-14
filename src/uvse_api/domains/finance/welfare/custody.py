@@ -1,15 +1,13 @@
 """Dedicated welfare liabilities and deadline closure without release of funds."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Engine, case, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
-from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 
 
@@ -17,37 +15,42 @@ def welfare_fund_ledger_code(proposal_id: UUID) -> str:
     return f"finance:welfare:fund:{proposal_id}"
 
 
+@dataclass(frozen=True, slots=True)
+class WelfareCustodyAmounts:
+    funded_minor: int
+    balance_minor: int
+
+
+def welfare_fund_amounts(session: Session, fund: WelfareFund) -> WelfareCustodyAmounts:
+    row = session.execute(
+        text("SELECT funded_minor, balance_minor FROM uvse_welfare_custody_amounts(:fund)"),
+        {"fund": fund.proposal_id},
+    ).one_or_none()
+    if row is None:
+        raise ValueError("finance_welfare_custody_reconciliation_required")
+    return WelfareCustodyAmounts(int(row.funded_minor), int(row.balance_minor))
+
+
 def welfare_fund_balance(session: Session, fund: WelfareFund) -> int:
-    account = session.get(FinanceAccount, fund.ledger_account_id, populate_existing=True)
-    wallet_id = session.scalar(
-        select(FinanceWallet.id).where(FinanceWallet.ledger_account_id == fund.ledger_account_id)
-    )
-    if (
-        account is None
-        or account.code != welfare_fund_ledger_code(fund.proposal_id)
-        or account.account_type != "liability"
-        or account.normal_side != "credit"
-        or account.currency != "KES"
-        or wallet_id is not None
-    ):
+    return welfare_fund_amounts(session, fund).balance_minor
+
+
+def welfare_use_capacity(
+    session: Session,
+    fund: WelfareFund,
+    kind: str,
+    *,
+    exclude_case_id: UUID | None,
+) -> tuple[int, int]:
+    row = session.execute(
+        text(
+            "SELECT funded_minor, available_minor FROM uvse_welfare_use_capacity(:fund, :kind, :excluded)"
+        ),
+        {"fund": fund.proposal_id, "kind": kind, "excluded": exclude_case_id},
+    ).one_or_none()
+    if row is None:
         raise ValueError("finance_welfare_custody_reconciliation_required")
-    entry = FinanceJournalEntry
-    total = session.execute(
-        select(
-            func.coalesce(
-                func.sum(
-                    case(
-                        (entry.direction == "credit", entry.amount_minor),
-                        else_=-entry.amount_minor,
-                    )
-                ),
-                0,
-            )
-        ).where(entry.account_id == account.id)
-    ).scalar_one()
-    if not 0 <= total <= MAX_MINOR_UNITS:
-        raise ValueError("finance_welfare_custody_reconciliation_required")
-    return int(total)
+    return int(row.funded_minor), int(row.available_minor)
 
 
 def close_expired_welfare_funds(engine: Engine, *, environment: str, limit: int = 25) -> int:

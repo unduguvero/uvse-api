@@ -176,6 +176,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_welfare_fund_proposal",
             "uvse_finance_welfare_fund",
             "uvse_finance_welfare_contribution",
+            "uvse_finance_welfare_settlement",
             "uvse_finance_welfare_residual_terms",
             "uvse_finance_welfare_use_case",
             "uvse_finance_welfare_use_decision",

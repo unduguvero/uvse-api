@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 152,
-  "literal_call_site_count": 168,
+  "literal_action_count": 153,
+  "literal_call_site_count": 169,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2105,7 +2105,7 @@
         {
           "source": "src/uvse_api/domains/finance/welfare/custody.py",
           "function": "close_expired_welfare_funds",
-          "line": 68,
+          "line": 71,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_welfare_fund'",
@@ -2125,7 +2125,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_contributions.py",
           "function": "persist",
-          "line": 329,
+          "line": 333,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_contribution'",
@@ -2145,7 +2145,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "operate",
-          "line": 422,
+          "line": 426,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund'",
@@ -2165,7 +2165,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 263,
+          "line": 265,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",
@@ -2185,7 +2185,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "operate",
-          "line": 485,
+          "line": 504,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2206,7 +2206,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "persist",
-          "line": 316,
+          "line": 323,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2220,6 +2220,27 @@
         "tests/test_finance_welfare_uses.py::test_welfare_closed_balance_requires_disclosed_residual_case_and_both_decisions"
       ],
       "recipient_channel_policy": "Exact Group Leader creates a private case against the restricted liability. The audit binds the case and assignment and is excluded from general staff audit reads. No notification or money movement is triggered."
+    },
+    {
+      "action": "finance.welfare.use.settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_settlements.py",
+          "function": "persist",
+          "line": 223,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record.id",
+          "scope_id": "proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_settlements.py::test_posted_welfare_amount_counts_once_and_target_stays_met",
+        "tests/test_finance_welfare_settlements.py::test_lapsed_ordinary_case_cannot_spend_disclosed_closed_residual"
+      ],
+      "recipient_channel_policy": "The exact approving Branch Admin receives an uncached settlement receipt. The same transaction stores the case-bound audit, balanced wallet journal and internal outbox event. The case remains excluded from generic audit reads. No provider or email is called."
     },
     {
       "action": "finance.withdrawal.dispatch_started",

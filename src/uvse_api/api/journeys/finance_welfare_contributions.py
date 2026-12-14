@@ -31,7 +31,7 @@ from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
     lock_debit_limit_policy_admission,
 )
-from uvse_api.domains.finance.welfare.custody import welfare_fund_balance
+from uvse_api.domains.finance.welfare.custody import welfare_fund_amounts, welfare_fund_balance
 from uvse_api.domains.finance.welfare.funding_models import (
     WELFARE_FUNDING_SOURCE,
     WelfareContribution,
@@ -58,6 +58,8 @@ class WelfareContributionDisclosure(Contract):
     fund_id: UUID
     currency: Literal["KES"] = "KES"
     target_minor: str
+    recognized_funding_minor: str
+    target_met: bool
     restricted_balance_minor: str
     closes_at: datetime
     state: Literal["open", "closed"]
@@ -239,7 +241,7 @@ def read_welfare_contribution_disclosure(
             proposal, fund = _scoped_fund(session, membership, fund_id, lock=False)
             digest, disposition = _disclosure(session, proposal)
             try:
-                balance = welfare_fund_balance(session, fund)
+                amounts = welfare_fund_amounts(session, fund)
             except ValueError:
                 raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
             current = _selected_member_scope(workflow, actor, _now(session))
@@ -248,7 +250,9 @@ def read_welfare_contribution_disclosure(
             return WelfareContributionDisclosure(
                 fund_id=fund_id,
                 target_minor=str(proposal.target_minor),
-                restricted_balance_minor=str(balance),
+                recognized_funding_minor=str(amounts.funded_minor),
+                target_met=amounts.funded_minor >= proposal.target_minor,
+                restricted_balance_minor=str(amounts.balance_minor),
                 closes_at=proposal.closes_at,
                 state="closed"
                 if fund.closed_at is not None or _now(session) >= proposal.closes_at

@@ -18,7 +18,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.service import ensure_account
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.welfare.custody import welfare_fund_balance, welfare_fund_ledger_code
+from uvse_api.domains.finance.welfare.custody import welfare_fund_amounts, welfare_fund_ledger_code
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.finance.welfare.use_models import WelfareResidualTerms
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
@@ -83,6 +83,8 @@ class WelfareFundView(Contract):
     state: Literal["open", "closed"]
     currency: Literal["KES"] = "KES"
     target_minor: str
+    recognized_funding_minor: str
+    target_met: bool
     restricted_balance_minor: str
     closes_at: AwareDatetime
     closed_at: AwareDatetime | None
@@ -365,7 +367,7 @@ def _fund_view(
     session: Session, proposal: WelfareFundProposal, fund: WelfareFund
 ) -> WelfareFundView:
     try:
-        balance = welfare_fund_balance(session, fund)
+        amounts = welfare_fund_amounts(session, fund)
     except ValueError:
         raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
     return WelfareFundView(
@@ -374,7 +376,9 @@ def _fund_view(
         terms_sha256=proposal.terms_sha256,
         state="closed" if fund.closed_at is not None else "open",
         target_minor=str(proposal.target_minor),
-        restricted_balance_minor=str(balance),
+        recognized_funding_minor=str(amounts.funded_minor),
+        target_met=amounts.funded_minor >= proposal.target_minor,
+        restricted_balance_minor=str(amounts.balance_minor),
         closes_at=proposal.closes_at,
         closed_at=fund.closed_at,
     )

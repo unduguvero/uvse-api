@@ -220,6 +220,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_welfare_fund_proposal",
         "uvse_finance_welfare_fund",
         "uvse_finance_welfare_contribution",
+        "uvse_finance_welfare_settlement",
         "uvse_finance_welfare_residual_terms",
         "uvse_finance_welfare_use_case",
         "uvse_finance_welfare_use_decision",

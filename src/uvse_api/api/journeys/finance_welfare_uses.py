@@ -26,8 +26,9 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.welfare.custody import welfare_fund_balance
+from uvse_api.domains.finance.welfare.custody import welfare_use_capacity
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
+from uvse_api.domains.finance.welfare.settlement_models import WelfareSettlement
 from uvse_api.domains.finance.welfare.use_models import (
     WelfareResidualTerms,
     WelfareUseCase,
@@ -42,15 +43,19 @@ from uvse_api.infrastructure.idempotency.service import (
     execute_once,
 )
 
+WELFARE_USES_PATH = (
+    "/admin/finance/groups/{group_id}/welfare-fund-proposals/{proposal_id}/fund/use-cases"
+)
+
 router = APIRouter(
-    prefix="/admin/finance/groups/{group_id}/welfare-fund-proposals/{proposal_id}/fund/use-cases",
+    prefix=WELFARE_USES_PATH,
     tags=["Welfare fund decisions"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
 )
 
 type UseKind = Literal["payout", "residual_beneficiary"]
 type UseSide = Literal["cbo", "branch"]
-type UseStatus = Literal["pending", "approved", "declined", "expired"]
+type UseStatus = Literal["pending", "approved", "declined", "expired", "posted"]
 
 
 class WelfareUseRequest(Contract):
@@ -81,6 +86,8 @@ class WelfareUseView(WelfareUseRequest):
     cbo_decision: Literal["approved", "declined"] | None
     branch_decision: Literal["approved", "declined"] | None
     requested_at: datetime
+    settled_at: datetime | None = None
+    journal_batch_id: UUID | None = None
 
 
 def _proposal_and_fund(
@@ -189,6 +196,8 @@ def _detail(
     proposal: WelfareFundProposal,
     choices: list[WelfareUseDecision],
     now: datetime,
+    *,
+    settlement: WelfareSettlement | None = None,
 ) -> WelfareUseView:
     decisions: dict[str, Literal["approved", "declined"]] = {
         choice.side: cast(Literal["approved", "declined"], choice.decision) for choice in choices
@@ -202,10 +211,12 @@ def _detail(
         evidence_id=record.evidence_id,
         evidence_sha256=record.evidence_sha256,
         case_sha256=record.case_sha256,
-        state=_status(record, proposal, choices, now),
+        state="posted" if settlement is not None else _status(record, proposal, choices, now),
         cbo_decision=decisions.get("cbo"),
         branch_decision=decisions.get("branch"),
         requested_at=record.requested_at,
+        settled_at=settlement.posted_at if settlement else None,
+        journal_batch_id=settlement.journal_batch_id if settlement else None,
     )
 
 
@@ -219,32 +230,28 @@ def _check_funds(
     prior_case_id: UUID | None = None,
 ) -> None:
     now = _now(session)
-    try:
-        balance = welfare_fund_balance(session, fund)
-    except ValueError:
-        raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
     if kind == "payout":
         if fund.closed_at is not None or now >= proposal.closes_at:
             raise JourneyError("finance_welfare_fund_closed", 409)
-        if balance < proposal.target_minor and not proposal.allow_partial_before_target:
-            raise JourneyError("finance_welfare_partial_not_disclosed", 409)
-    elif fund.closed_at is None or session.get(WelfareResidualTerms, proposal.id) is None:
-        raise JourneyError("finance_welfare_residual_use_not_disclosed", 409)
-    declined = (
-        select(WelfareUseDecision.id)
-        .where(
-            WelfareUseDecision.case_id == WelfareUseCase.id,
-            WelfareUseDecision.decision == "declined",
-        )
-        .exists()
-    )
-    reserved_cases = select(WelfareUseCase.amount_minor).where(
-        WelfareUseCase.fund_id == fund.proposal_id, WelfareUseCase.kind == kind, ~declined
-    )
-    if prior_case_id is not None:
-        reserved_cases = reserved_cases.where(WelfareUseCase.id != prior_case_id)
-    reserved = sum(session.scalars(reserved_cases))
-    if balance - reserved < amount:
+    else:
+        residual = session.get(WelfareResidualTerms, proposal.id)
+        if (
+            fund.closed_at is None
+            or residual is None
+            or residual.disposition != "pay_verified_beneficiary"
+        ):
+            raise JourneyError("finance_welfare_residual_use_not_disclosed", 409)
+    try:
+        funded, available = welfare_use_capacity(session, fund, kind, exclude_case_id=prior_case_id)
+    except ValueError:
+        raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
+    if (
+        kind == "payout"
+        and funded < proposal.target_minor
+        and not proposal.allow_partial_before_target
+    ):
+        raise JourneyError("finance_welfare_partial_not_disclosed", 409)
+    if available < amount:
         raise JourneyError("finance_welfare_unencumbered_balance_required", 409)
 
 
@@ -395,7 +402,13 @@ def read_welfare_use(
                     (record.requester_id, proposal.beneficiary_id, proposal.proposer_id),
                 ).interested(actor.user_id):
                     raise JourneyError("finance_welfare_review_independence_required", 403)
-            return _detail(record, proposal, _decisions(session, record.id), _now(session))
+            return _detail(
+                record,
+                proposal,
+                _decisions(session, record.id),
+                _now(session),
+                settlement=session.get(WelfareSettlement, record.id),
+            )
 
         return command(request, session, operate)
 
@@ -449,7 +462,13 @@ def decide_welfare_use(
                     or existing.decision != body.decision
                 ):
                     raise JourneyError("finance_welfare_review_already_recorded", 409)
-                return _detail(record, proposal, choices, now)
+                return _detail(
+                    record,
+                    proposal,
+                    choices,
+                    now,
+                    settlement=session.get(WelfareSettlement, record.id),
+                )
             if _status(record, proposal, choices, now) != "pending":
                 raise JourneyError("finance_welfare_use_unavailable", 409)
             if body.decision == "approved":

@@ -190,6 +190,7 @@ from uvse_api.domains.finance.wallets.models import (
 )
 from uvse_api.domains.finance.welfare.funding_models import WelfareContribution
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
+from uvse_api.domains.finance.welfare.settlement_models import WelfareSettlement
 from uvse_api.domains.finance.welfare.use_models import (
     WelfareResidualTerms,
     WelfareUseCase,
@@ -304,6 +305,7 @@ __all__ = [
     "WelfareFundProposal",
     "WelfareFund",
     "WelfareContribution",
+    "WelfareSettlement",
     "WelfareResidualTerms",
     "WelfareUseCase",
     "WelfareUseDecision",
