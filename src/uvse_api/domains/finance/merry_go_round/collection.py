@@ -27,6 +27,9 @@ from uvse_api.domains.finance.contribution_programs.service import (
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
+from uvse_api.domains.finance.merry_go_round.recovery_priority import (
+    has_eligible_overdue_wallet_recovery,
+)
 from uvse_api.domains.finance.merry_go_round.service import merry_go_round_cycle_applies_to_member
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.debit_limits import (
@@ -513,6 +516,16 @@ def _collectible_amount(
         raise CollectionSkipped("no_available_funds")
     if allowed <= 0:
         raise CollectionSkipped("debit_limit_unavailable")
+    if session.scalar(
+        select(
+            has_eligible_overdue_wallet_recovery(
+                mandate.wallet_id,
+                now=database_clock(session),
+                require_debit_policy=environment == "staging",
+            )
+        )
+    ):
+        raise RuntimeError("mgr_wallet_collection_overdue_recovery_pending")
     return policy_id, allowed
 
 

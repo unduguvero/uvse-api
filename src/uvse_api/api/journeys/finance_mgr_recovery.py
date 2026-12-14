@@ -31,6 +31,10 @@ from uvse_api.domains.finance.merry_go_round.recovery import (
     recovery_notice_intact,
     recovery_obligation_matches,
     recovery_terms,
+    recovery_turn_active,
+)
+from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
+    MerryGoRoundRecoveryAttempt,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MANDATE_RESOURCE,
@@ -101,6 +105,16 @@ class RecoveryMandateView(RecoveryQuoteView):
     mandate_id: UUID
     authorized_at: datetime
     revoked_at: datetime | None
+    consumed_at: datetime | None = None
+
+
+class RecoveryAttemptView(Contract):
+    attempted_at: datetime
+    submitted_minor: str
+    eligible_minor: str
+    applied_minor: str
+    remaining_minor: str
+    reason: str
 
 
 class RecoveryReviewView(Contract):
@@ -113,6 +127,8 @@ class RecoveryReviewView(Contract):
     eligible_at: datetime | None
     outstanding_minor: str | None
     mandate: RecoveryMandateView | None
+    attempt: RecoveryAttemptView | None
+    unavailable_reason: Literal["attempt_consumed", "turn_not_collecting"] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +221,21 @@ def _request[T](
     return execute(request, run)
 
 
+def _terminal_attempt(context: RecoveryContext) -> MerryGoRoundRecoveryAttempt | None:
+    return context.workflow.session.get(
+        MerryGoRoundRecoveryAttempt, context.notice.obligation_id, populate_existing=True
+    )
+
+
+def _require_available_turn(context: RecoveryContext) -> None:
+    if _terminal_attempt(context) is not None:
+        raise JourneyError("mgr_recovery_attempt_consumed", 409)
+    if not recovery_turn_active(context.workflow.session, context.notice):
+        raise JourneyError("mgr_recovery_turn_not_collecting", 409)
+
+
 def _quote(context: RecoveryContext, body: RecoveryQuoteRequest) -> RecoveryTerms:
+    _require_available_turn(context)
     if context.visibility is None:
         raise JourneyError("mgr_recovery_notice_pending", 409)
     session = context.workflow.session
@@ -218,6 +248,7 @@ def _quote(context: RecoveryContext, body: RecoveryQuoteRequest) -> RecoveryTerm
     if not lock_recovery_wallet_account(session, wallet):
         raise JourneyError("finance_wallet_unavailable", 409)
     now = _require_current(context)
+    _require_available_turn(context)
     obligation = read_recovery_obligation(session, context.notice.obligation_id)
     if obligation is None or now >= body.expires_at:
         raise JourneyError("mgr_recovery_terms_changed", 409)
@@ -253,7 +284,10 @@ def _quote_view(terms: RecoveryTerms) -> RecoveryQuoteView:
 
 
 def _mandate_view(
-    context: RecoveryContext, mandate: MerryGoRoundRecoveryMandate
+    context: RecoveryContext,
+    mandate: MerryGoRoundRecoveryMandate,
+    *,
+    consumed_at: datetime | None = None,
 ) -> RecoveryMandateView:
     return RecoveryMandateView(
         mandate_id=mandate.id,
@@ -272,6 +306,7 @@ def _mandate_view(
         terms_digest=mandate.terms_digest,
         authorized_at=mandate.authorized_at,
         revoked_at=mandate.revoked_at,
+        consumed_at=consumed_at,
     )
 
 
@@ -344,16 +379,40 @@ def _review(context: RecoveryContext) -> RecoveryReviewView:
     session = context.workflow.session
     notice = context.notice
     obligation = read_recovery_obligation(session, notice.obligation_id)
-    mandate = session.scalar(
-        select(MerryGoRoundRecoveryMandate)
-        .where(
-            MerryGoRoundRecoveryMandate.obligation_id == notice.obligation_id,
-            MerryGoRoundRecoveryMandate.revoked_at.is_(None),
-            MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
+    attempted = _terminal_attempt(context)
+    if attempted is not None:
+        mandate = session.get(MerryGoRoundRecoveryMandate, attempted.mandate_id)
+    else:
+        mandate = session.scalar(
+            select(MerryGoRoundRecoveryMandate)
+            .where(
+                MerryGoRoundRecoveryMandate.obligation_id == notice.obligation_id,
+                MerryGoRoundRecoveryMandate.revoked_at.is_(None),
+                MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
+            )
+            .order_by(MerryGoRoundRecoveryMandate.authorized_at.desc())
+            .limit(1)
         )
-        .order_by(MerryGoRoundRecoveryMandate.authorized_at.desc())
-        .limit(1)
+    outstanding = (
+        str(obligation.outstanding_minor)
+        if obligation is not None and recovery_obligation_matches(notice, obligation)
+        else None
     )
+    outcome = None
+    unavailable: Literal["attempt_consumed", "turn_not_collecting"] | None = None
+    if attempted is not None:
+        outstanding = str(attempted.remaining_minor)
+        unavailable = "attempt_consumed"
+        outcome = RecoveryAttemptView(
+            attempted_at=attempted.attempted_at,
+            submitted_minor=str(attempted.submitted_minor),
+            eligible_minor=str(attempted.eligible_minor),
+            applied_minor=str(attempted.applied_minor),
+            remaining_minor=str(attempted.remaining_minor),
+            reason=attempted.reason,
+        )
+    elif not recovery_turn_active(session, notice):
+        unavailable = "turn_not_collecting"
     return RecoveryReviewView(
         obligation_id=notice.obligation_id,
         inbox_id=notice.inbox_id,
@@ -362,12 +421,16 @@ def _review(context: RecoveryContext) -> RecoveryReviewView:
         participation_id=notice.participation_id,
         due_at=notice.due_at,
         eligible_at=context.visibility.observed_at + RECOVERY_WAIT if context.visibility else None,
-        outstanding_minor=(
-            str(obligation.outstanding_minor)
-            if obligation is not None and recovery_obligation_matches(notice, obligation)
+        outstanding_minor=outstanding,
+        mandate=(
+            _mandate_view(
+                context, mandate, consumed_at=attempted.attempted_at if attempted else None
+            )
+            if mandate
             else None
         ),
-        mandate=_mandate_view(context, mandate) if mandate else None,
+        attempt=outcome,
+        unavailable_reason=unavailable,
     )
 
 
@@ -488,6 +551,8 @@ def revoke_mgr_recovery(
         def persist(current: Session) -> StoredResult:
             _require_recent_mfa(context)
             now = _require_current(context)
+            if _terminal_attempt(context) is not None:
+                raise JourneyError("mgr_recovery_attempt_consumed", 409)
             if mandate.revoked_at is None:
                 mandate.revocation_audit_id = _audit(context, mandate, "revoked")
                 mandate.revoked_at = now

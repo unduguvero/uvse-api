@@ -445,7 +445,11 @@ def _post_settlement(
     if payout is not None:
         if payout.state == "posted" or payout.journal_batch_id is not None or payout.posted_at:
             raise ValueError("payout_already_issued")
-        if payout.state != "rejected":
+        if payout.state != "rejected" and (
+            payout.state != "held_for_review"
+            or payout.recovery_hold_audit_id is None
+            or payout.destination_wallet_id is not None
+        ):
             raise ValueError("existing_payout_review")
     require_current_turn_for_refund(session, cycle=cycle)
     round_row = session.scalar(
@@ -554,6 +558,8 @@ def _post_settlement(
     if turn.program.state == "active":
         turn.program.state = "paused"
         turn.program.version += 1
+    if payout is not None and payout.state == "held_for_review":
+        payout.state = "rejected"
     row.state = "posted"
     row.blocker = None
     row.posted_at = posted_at
@@ -564,7 +570,7 @@ def _post_settlement(
         session.execute(
             text(
                 "SET CONSTRAINTS mgr_reversal_settlement_guard, "
-                "mgr_allocation_reversal_guard IMMEDIATE"
+                "mgr_allocation_reversal_guard, mgr_recovery_payout_rejection_guard IMMEDIATE"
             )
         )
     except IntegrityError as failure:
@@ -572,12 +578,14 @@ def _post_settlement(
         if not isinstance(original, CheckViolation) or original.diag.constraint_name not in {
             "mgr_reversal_settlement_guard",
             "mgr_allocation_reversal_guard",
+            "mgr_recovery_payout_rejection_guard",
         }:
             raise
         raise ValueError("settlement_proof_failed") from None
     session.execute(
         text(
-            "SET CONSTRAINTS mgr_reversal_settlement_guard, mgr_allocation_reversal_guard DEFERRED"
+            "SET CONSTRAINTS mgr_reversal_settlement_guard, mgr_allocation_reversal_guard, "
+            "mgr_recovery_payout_rejection_guard DEFERRED"
         )
     )
 

@@ -625,7 +625,8 @@ class ContributionPayout(Base):
             name="settlement",
         ),
         CheckConstraint(
-            "destination_wallet_id IS NOT NULL OR state = 'held_for_review'",
+            "destination_wallet_id IS NOT NULL OR state = 'held_for_review' OR "
+            "(state = 'rejected' AND recovery_hold_audit_id IS NOT NULL)",
             name="destination_wallet_hold",
         ),
         ForeignKeyConstraint(
@@ -660,6 +661,9 @@ class ContributionPayout(Base):
     )
     owner_approved_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    recovery_hold_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )
     journal_batch_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

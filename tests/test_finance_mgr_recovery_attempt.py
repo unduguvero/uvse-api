@@ -14,17 +14,22 @@ from test_finance_group_penalty_waivers import GroupFixture, Member, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_recovery import RecoveryFixture, _authorize
 from test_finance_mgr_recovery import recovery_case as recovery_case
-from test_merry_go_round_wallet_collection import _wait_for_backend_lock
-from test_signup_http import Setup, _fund_synthetic_personal_wallet
+from test_merry_go_round_reversal import _unattributed_debit
+from test_merry_go_round_wallet_collection import _consent, _publish_cap, _wait_for_backend_lock
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+from uvse_api.api.journeys.finance_merry_go_round_collection_worker import (
+    dispatch_wallet_collection_jobs,
+)
 from uvse_api.api.journeys.finance_mgr_recovery_notice_worker import run_mgr_recovery_notices
 from uvse_api.api.journeys.finance_mgr_wallet_recovery_worker import (
     _enqueue_due,
     dispatch_mgr_wallet_recovery,
 )
 from uvse_api.core.config import Settings
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -34,6 +39,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
+    ContributionRefund,
     MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.contribution_programs.service import (
@@ -45,6 +51,8 @@ from uvse_api.domains.finance.contribution_programs.service import (
 )
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.recovery import recovery_clock
 from uvse_api.domains.finance.merry_go_round.recovery_attempt import (
@@ -55,7 +63,8 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import MerryGoRoundRecoveryNotice
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.policies.debit_limits import lock_debit_limit_policy_publication
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
@@ -173,7 +182,21 @@ def test_recovery_grace_and_invalid_mandate_do_not_count_as_attempts(
             current_rotation_strikes(session, program_id=case.program_id, member_id=case.actor[1])
             == 0
         )
-    _grant(setup, member=case.actor, obligation_id=case.obligation_id, maximum_minor=1000)
+    quote_data = {
+        "maximum_minor": 1000,
+        "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+    }
+    offer = setup.client.post(f"{case.path}/quote", json=quote_data, headers=case.actor[0])
+    assert offer.status_code == 200, offer.text
+    signed = {
+        **quote_data,
+        "wallet_pin": "123456",
+        "accept_terms": True,
+        "terms_digest": offer.json()["terms_digest"],
+    }
+    key = _key(case.actor)
+    grant = setup.client.post(f"{case.path}/mandate", json=signed, headers=key)
+    assert grant.status_code == 201, grant.text
     with Session(pg_engine) as session, session.begin():
         program = session.get(ContributionProgram, case.program_id)
         assert program is not None
@@ -181,6 +204,29 @@ def test_recovery_grace_and_invalid_mandate_do_not_count_as_attempts(
     assert _dispatch(pg_engine) == 0
     with Session(pg_engine) as session:
         assert session.get(MerryGoRoundRecoveryAttempt, case.obligation_id) is None
+
+    with Session(pg_engine) as session, session.begin():
+        program = session.get(ContributionProgram, case.program_id)
+        assert program is not None
+        program.state = "active"
+    assert _dispatch(pg_engine) == 1
+    assert (
+        setup.client.post(f"{case.path}/mandate", json=signed, headers=key).json() == grant.json()
+    )
+    fresh = setup.client.post(f"{case.path}/mandate", json=signed, headers=_key(case.actor))
+    assert (
+        fresh.status_code == 409
+        and fresh.json()["error"]["code"] == "mgr_recovery_attempt_consumed"
+    )
+    quote = setup.client.post(f"{case.path}/quote", json=quote_data, headers=case.actor[0])
+    assert (
+        quote.status_code == 409
+        and quote.json()["error"]["code"] == "mgr_recovery_attempt_consumed"
+    )
+    summary = setup.client.get(case.path, headers=case.actor[0]).json()
+    assert summary["mandate"]["mandate_id"] == grant.json()["mandate_id"]
+    assert summary["mandate"]["consumed_at"] == summary["attempt"]["attempted_at"]
+    assert summary["outstanding_minor"] == summary["attempt"]["remaining_minor"] == "49000"
 
 
 @pytest.mark.postgres
@@ -223,6 +269,9 @@ def test_verified_zero_unheld_funds_counts_one_strike_for_two_workers(
             current_rotation_strikes(session, program_id=case.program_id, member_id=case.actor[1])
             == 1
         )
+    summary = setup.client.get(case.path, headers=case.actor[0]).json()
+    assert summary["outstanding_minor"] == summary["attempt"]["remaining_minor"] == "50000"
+    assert summary["attempt"]["applied_minor"] == "0" and summary["mandate"]["consumed_at"]
     with pytest.raises(IntegrityError, match="history is immutable"):
         with Session(pg_engine) as session, session.begin():
             _attempt(session, case.obligation_id).reason = "wallet_frozen"
@@ -364,7 +413,26 @@ def test_partial_recovery_uses_old_active_cycle_and_resets_current_rotation_coun
         cycle.state = "completed"
         other_old = _turn(session, group_waiver, case.program_id, rotation=1, position=2)
         _close_turn(session, other_old)
-        _turn(session, group_waiver, case.program_id, rotation=2, position=1)
+        newest = _turn(session, group_waiver, case.program_id, rotation=2, position=1)
+        append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.cycle_started",
+            resource_type="finance_contribution_cycle",
+            resource_id=newest.cycle_id,
+            scope_id=group_waiver.group_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "active"},
+        )
+        assert (
+            current_rotation_strikes(session, program_id=case.program_id, member_id=case.actor[1])
+            == 0
+        )
+        opened = session.get(MerryGoRoundRound, newest.round_id)
+        opened_cycle = session.get(ContributionCycle, newest.cycle_id)
+        assert opened is not None and opened_cycle is not None
+        opened.state = opened_cycle.state = "cancelled"
         assert (
             current_rotation_strikes(session, program_id=case.program_id, member_id=case.actor[1])
             == 0
@@ -432,15 +500,18 @@ def test_older_recovery_retry_keeps_precedence_for_the_same_wallet(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("recipient_recovered", [False, True])
+@pytest.mark.parametrize(
+    "scenario", ["other_member", "forged_ordinary", "reversible", "balance_blocked", "older_rights"]
+)
 def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
     setup: Setup,
     pg_engine: Engine,
     recovery_case: RecoveryFixture,
     group_waiver: GroupFixture,
-    recipient_recovered: bool,
+    scenario: str,
 ) -> None:
     case = recovery_case
+    recipient_recovered = scenario not in {"other_member", "forged_ordinary"}
     with Session(pg_engine) as session, session.begin():
         target_cycle_id = (
             _turn(session, group_waiver, case.program_id, rotation=1, position=2).cycle_id
@@ -512,6 +583,27 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
             12_500,
         )
         authority = SqlOrganizationAuthority(session)
+        if scenario == "forged_ordinary":
+            original = session.get(FinanceWallet, observer_wallet)
+            assert original is not None
+            # A different ledger account cannot establish the original personal-wallet debit.
+            original.ledger_account_id = ensure_account(
+                session,
+                code="finance:test:unproved-recipient-debit",
+                account_type="liability",
+                normal_side="credit",
+                name="Synthetic unproved wallet",
+            )
+            session.flush()
+            with pytest.raises(ValueError, match="recipient_obligation_unsettled"):
+                auto_post_merry_go_round_payout(
+                    session,
+                    cycle_id=target_cycle_id,
+                    request_id=uuid4(),
+                    authority=authority,
+                    recipient_is_active=lambda *_: True,
+                )
+            return
         if recipient_recovered:
             with pytest.raises(ValueError, match="recipient_obligation_unsettled"):
                 request_contribution_payout(
@@ -541,6 +633,7 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
             )
         ).one()
         assert hold.details["reason_code"] == "recipient_recovery_funding"
+        assert payout.recovery_hold_audit_id == hold.id
         payout_id = payout.id
         # Retain an existing first-side approval and prove the final path checks the same evidence.
         payout.owner_approved_by = group_waiver.observer[1]
@@ -562,3 +655,168 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
             and payout.state == "held_for_review"
             and payout.journal_batch_id is None
         )
+
+    # Exact independent Group and Branch authorization remains required for all outcomes.
+    opener, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    group, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    branch, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    opened = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-round-cycles/{target_cycle_id}/reversal-cases",
+        headers={**opener, "Idempotency-Key": uuid4().hex},
+        json={"reason_code": "approved_cancellation"},
+    )
+    assert opened.status_code == 200, opened.text
+    case_id = opened.json()["case_id"]
+    approval = {"snapshot_digest": opened.json()["snapshot_digest"]}
+    url = f"/api/v1/admin/grow/merry-go-round-reversal-cases/{case_id}/approve"
+    one = setup.client.post(
+        f"{url}/group", headers={**group, "Idempotency-Key": uuid4().hex}, json=approval
+    )
+    assert one.status_code == 200 and one.json()["state"] == "pending", one.text
+    later_id = None
+    with Session(pg_engine) as session, session.begin():
+        if scenario == "balance_blocked":
+            _unattributed_debit(session, target_cycle_id)
+        elif scenario == "older_rights":
+            newer = ContributionCycle(
+                program_id=case.program_id,
+                cycle_number=3,
+                program_version=1,
+                target_minor=100_000,
+                state="scheduled",
+                starts_at=datetime.now(UTC) + timedelta(days=1),
+                due_at=datetime.now(UTC) + timedelta(days=8),
+            )
+            session.add(newer)
+            session.flush()
+            later_id = newer.id
+    second = setup.client.post(
+        f"{url}/branch", headers={**branch, "Idempotency-Key": uuid4().hex}, json=approval
+    )
+    assert second.status_code == 200, second.text
+    expected = (
+        "paid"
+        if scenario == "reversible"
+        else "superseded_turn"
+        if scenario == "older_rights"
+        else "unencumbered_balance_unproved"
+    )
+    with Session(pg_engine) as session:
+        payout = session.get(ContributionPayout, payout_id)
+        cycle = session.get(ContributionCycle, target_cycle_id)
+        assert payout is not None and cycle is not None
+        assert payout.recovery_hold_audit_id is not None and payout.posted_at is None
+        assert payout.journal_batch_id is None and payout.destination_wallet_id is None
+        if expected == "paid":
+            assert second.json()["state"] == "posted", second.text
+            assert payout.state == "rejected" and cycle.state == "cancelled"
+            refunds = session.scalars(
+                select(ContributionRefund)
+                .join(
+                    ContributionPaymentAllocation,
+                    ContributionPaymentAllocation.id == ContributionRefund.payment_allocation_id,
+                )
+                .where(ContributionPaymentAllocation.cycle_id == target_cycle_id)
+            ).all()
+            assert sorted(
+                (refund.destination_wallet_id, refund.amount_minor) for refund in refunds
+            ) == sorted([(case.wallet_id, 50_000), (observer_wallet, 50_000)])
+            assert _wallet_balance(session, case.wallet_id).posted_minor == 55_000
+            assert _wallet_balance(session, observer_wallet).posted_minor == 50_000
+            assert _attempt(session, obligation).applied_minor == 50_000
+        else:
+            assert second.json()["state"] == "pending", second.text
+            assert second.json()["blocker"] == expected, second.text
+            assert payout.state == "held_for_review" and cycle.state == "release_pending"
+            assert session.scalar(select(func.count()).select_from(ContributionRefund)) == 0
+            if later_id is not None:
+                later = session.get(ContributionCycle, later_id)
+                program = session.get(ContributionProgram, case.program_id)
+                assert later is not None and later.state == "scheduled"
+                assert program is not None and program.state == "active"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("dispatch_order", ["upcoming_first", "overdue_first", "concurrent"])
+def test_eligible_overdue_recovery_precedes_upcoming_same_wallet(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    group_waiver: GroupFixture,
+    dispatch_order: str,
+) -> None:
+    case = recovery_case
+    with Session(pg_engine) as session, session.begin():
+        following = _turn(session, group_waiver, case.program_id, rotation=1, position=2)
+        following_cycle = session.get(ContributionCycle, following.cycle_id)
+        assert following_cycle is not None
+        following_cycle.escrow_account_id = ensure_branch_escrow(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            branch_organization_id=setup.branch_id,
+        ).id
+        now = datetime.now(UTC)
+        following_cycle.due_at = now + timedelta(hours=1)
+        following_cycle.starts_at = now - timedelta(hours=5)
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    _synthetic_committed_grace(pg_engine, case.obligation_id)
+    _grant(setup, member=case.actor, obligation_id=case.obligation_id, maximum_minor=20_000)
+    upcoming_id = _consent(pg_engine, case.actor, following.cycle_id, cap=20_000)
+    if dispatch_order == "upcoming_first":
+        assert dispatch_wallet_collection_jobs(pg_engine, _TEST) == 0
+        assert _dispatch(pg_engine) == 1
+    elif dispatch_order == "overdue_first":
+        assert _dispatch(pg_engine) == 1
+    else:
+        with ThreadPoolExecutor(max_workers=2) as executor, Session(pg_engine) as blocker:
+            with blocker.begin():
+                pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+                assert (
+                    blocker.get(FinanceWalletBalance, case.wallet_id, with_for_update=True)
+                    is not None
+                )
+                recovery = executor.submit(_dispatch, pg_engine)
+                _wait_for_backend_lock(pg_engine, pid)
+                upcoming = executor.submit(dispatch_wallet_collection_jobs, pg_engine, _TEST)
+                assert upcoming.result(timeout=10) == 0
+            assert recovery.result(timeout=10) == 1
+    assert dispatch_wallet_collection_jobs(pg_engine, _TEST) == 1
+    with Session(pg_engine) as session:
+        assert _attempt(session, case.obligation_id).applied_minor == 20_000
+        upcoming_mandate = session.get(MerryGoRoundWalletMandate, upcoming_id)
+        assert upcoming_mandate is not None and upcoming_mandate.allocation_id is not None
+        upcoming_payment = session.get(
+            ContributionPaymentAllocation, upcoming_mandate.allocation_id
+        )
+        assert upcoming_payment is not None and upcoming_payment.amount_minor == 5000
+
+
+@pytest.mark.postgres
+def test_policy_published_during_recovery_is_recorded_at_fresh_evaluation(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    _synthetic_committed_grace(pg_engine, case.obligation_id)
+    _grant(setup, member=case.actor, obligation_id=case.obligation_id, maximum_minor=20_000)
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as publisher:
+        with publisher.begin():
+            pid = publisher.execute(select(func.pg_backend_pid())).scalar_one()
+            lock_debit_limit_policy_publication(publisher)
+            recovering = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, pid)
+            policy_id = _publish_cap(publisher, 500)
+            hold_clock = recovery_clock(publisher)
+        assert recovering.result(timeout=10) == 1
+    with Session(pg_engine) as session:
+        proof = _attempt(session, case.obligation_id)
+        assert proof.debit_limit_policy_id == policy_id and proof.evaluated_at >= hold_clock
+        assert proof.applied_minor == 500

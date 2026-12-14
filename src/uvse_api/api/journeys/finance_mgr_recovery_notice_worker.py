@@ -16,6 +16,7 @@ from uvse_api.domains.finance.merry_go_round.recovery import (
     read_recovery_obligation,
     recovery_clock,
     recovery_notice_intact,
+    recovery_turn_active,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     NOTICE_RESOURCE,
@@ -36,7 +37,7 @@ def publish_recovery_notice(session: Session, obligation_id: UUID) -> bool:
     if session.get(MerryGoRoundRecoveryNotice, obligation_id) is not None:
         return False
     obligation = read_recovery_obligation(session, obligation_id)
-    if obligation is None:
+    if obligation is None or not recovery_turn_active(session, obligation):
         return False
     authority = SqlOrganizationAuthority(session)
     if authority.scope(obligation.group_id, lock=True) is None:
@@ -138,7 +139,10 @@ def run_mgr_recovery_notices(
             SELECT assessment.cycle_participation_id FROM uvse_finance_group_penalty_assessment assessment
             JOIN LATERAL uvse_mgr_recovery_obligation(assessment.cycle_participation_id) obligation ON true
             LEFT JOIN uvse_finance_mgr_recovery_notice notice ON notice.obligation_id = assessment.cycle_participation_id
+            JOIN uvse_finance_contribution_cycle cycle ON cycle.id = obligation.cycle_id
+            JOIN uvse_finance_contribution_program program ON program.id = obligation.program_id
             WHERE notice.obligation_id IS NULL AND assessment.due_at < clock_timestamp()
+                AND cycle.state = 'active' AND program.state = 'active'
                 AND uvse_finance_group_member_current(obligation.membership_id, obligation.member_id, obligation.group_id, clock_timestamp())
             ORDER BY assessment.due_at, assessment.cycle_participation_id LIMIT :limit
         """),

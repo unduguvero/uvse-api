@@ -25,6 +25,9 @@ from uvse_api.domains.finance.merry_go_round.collection import (
     has_earlier_wallet_collection,
 )
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
+from uvse_api.domains.finance.merry_go_round.recovery_priority import (
+    has_eligible_overdue_wallet_recovery,
+)
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -100,6 +103,12 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
         .correlate(DurableJob)
         .scalar_subquery()
     )
+    wallet_id = (
+        select(MerryGoRoundWalletMandate.wallet_id)
+        .where(MerryGoRoundWalletMandate.id == DurableJob.subject_id)
+        .correlate(DurableJob)
+        .scalar_subquery()
+    )
     processed = 0
     for _ in range(limit):
         # Serial dispatch preserves deadline order for competing debits, including across workers.
@@ -114,7 +123,12 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
                 worker_id="finance.mgr.wallet_collection",
                 job_type=COLLECTION_JOB,
                 now=now,
-                eligible_when=~has_earlier_wallet_collection(DurableJob.subject_id, now=now),
+                eligible_when=(
+                    ~has_earlier_wallet_collection(DurableJob.subject_id, now=now)
+                    & ~has_eligible_overdue_wallet_recovery(
+                        wallet_id, now=now, require_debit_policy=settings.environment == "staging"
+                    )
+                ),
                 order_by=(due_at.asc().nulls_last(), DurableJob.subject_id.asc()),
                 limit=1,
                 lease_seconds=120,
@@ -141,7 +155,10 @@ def dispatch_wallet_collection_jobs(engine: Engine, settings: Settings, *, limit
                 ] = "handler_failed"
                 if str(error) == "mgr_wallet_collection_job_invalid":
                     error_code = "permanent_rejection"
-                elif str(error) == "mgr_wallet_collection_earlier_mandate_pending":
+                elif str(error) in {
+                    "mgr_wallet_collection_earlier_mandate_pending",
+                    "mgr_wallet_collection_overdue_recovery_pending",
+                }:
                     error_code = "temporary_unavailable"
                 retry_job(session, lease, error_code=error_code)
             processed += 1

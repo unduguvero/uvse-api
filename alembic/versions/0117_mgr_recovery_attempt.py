@@ -18,6 +18,9 @@ _ALLOCATION = "uvse_finance_contribution_payment_allocation"
 _PROOF = "uvse_mgr_recovery_attempt_proof"
 _PAYMENT = "uvse_mgr_recovery_payment_proof"
 _RETAIN = "uvse_mgr_recovery_retain_allocation"
+_PAYOUT = "uvse_finance_contribution_payout"
+_HOLD = "uvse_mgr_recovery_payout_hold"
+_REJECT = "mgr_recovery_payout_rejection_guard"
 
 
 def _reference(
@@ -86,6 +89,10 @@ def upgrade() -> None:
     )
     _guard_attempt()
     _guard_payment()
+    _guard_recovery_hold()
+    _guard_consumed_mandate()
+    _install_wallet_priority()
+    _install_activation_proof()
 
 
 def _guard_attempt() -> None:
@@ -288,10 +295,266 @@ def _guard_payment() -> None:
     """)
 
 
+def _guard_consumed_mandate() -> None:
+    op.execute(f"""
+        CREATE FUNCTION uvse_mgr_recovery_mandate_not_consumed() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM {_ATTEMPT} attempt WHERE attempt.obligation_id = NEW.obligation_id)
+            THEN
+                RAISE EXCEPTION 'MGR recovery obligation already has a terminal attempt'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER uvse_mgr_recovery_mandate_not_consumed
+        BEFORE INSERT OR UPDATE ON uvse_finance_mgr_recovery_mandate
+        FOR EACH ROW EXECUTE FUNCTION uvse_mgr_recovery_mandate_not_consumed();
+    """)
+
+
+def _guard_recovery_hold() -> None:
+    op.add_column(_PAYOUT, sa.Column("recovery_hold_audit_id", sa.Uuid(), nullable=True))
+    op.create_foreign_key(
+        op.f(f"fk_{_PAYOUT}_recovery_hold_audit_id_uvse_audit_record"),
+        _PAYOUT,
+        "uvse_audit_record",
+        ["recovery_hold_audit_id"],
+        ["id"],
+        ondelete="RESTRICT",
+    )
+    op.create_unique_constraint(
+        op.f(f"uq_{_PAYOUT}_recovery_hold_audit_id"), _PAYOUT, ["recovery_hold_audit_id"]
+    )
+    op.drop_constraint(op.f(f"ck_{_PAYOUT}_destination_wallet_hold"), _PAYOUT, type_="check")
+    op.create_check_constraint(
+        "destination_wallet_hold",
+        _PAYOUT,
+        "destination_wallet_id IS NOT NULL OR state = 'held_for_review' OR "
+        "(state = 'rejected' AND recovery_hold_audit_id IS NOT NULL)",
+    )
+    op.execute(f"""
+        CREATE FUNCTION {_HOLD}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                IF OLD.recovery_hold_audit_id IS NOT NULL THEN
+                    RAISE EXCEPTION 'MGR recovery payout hold is immutable' USING ERRCODE = '23514';
+                END IF;
+                RETURN OLD;
+            END IF;
+            IF TG_OP = 'UPDATE' AND OLD.recovery_hold_audit_id IS NOT NULL AND (
+                ROW(NEW.id, NEW.cycle_id, NEW.beneficiary_identity_id, NEW.beneficiary_organization_id,
+                    NEW.amount_minor, NEW.recovery_hold_audit_id)
+                IS DISTINCT FROM
+                ROW(OLD.id, OLD.cycle_id, OLD.beneficiary_identity_id, OLD.beneficiary_organization_id,
+                    OLD.amount_minor, OLD.recovery_hold_audit_id)
+                OR (OLD.state = 'rejected' AND NEW IS DISTINCT FROM OLD)
+                OR (NEW.state <> OLD.state AND NEW.state <> 'rejected')
+            ) THEN
+                RAISE EXCEPTION 'MGR recovery payout hold is immutable' USING ERRCODE = '23514';
+            END IF;
+            IF NEW.recovery_hold_audit_id IS NOT NULL AND (
+                NEW.state NOT IN ('held_for_review','rejected') OR NEW.journal_batch_id IS NOT NULL
+                OR NEW.posted_at IS NOT NULL OR NEW.destination_wallet_id IS NOT NULL
+                OR NEW.beneficiary_organization_id IS NOT NULL OR NEW.beneficiary_identity_id IS NULL
+                OR (TG_OP = 'INSERT' AND NEW.state <> 'held_for_review')
+                OR (TG_OP = 'UPDATE' AND OLD.recovery_hold_audit_id IS NULL AND NEW.state <> 'held_for_review')
+                OR NOT EXISTS (
+                    SELECT 1 FROM uvse_audit_record audit
+                    JOIN uvse_finance_contribution_cycle cycle ON cycle.id = NEW.cycle_id
+                    JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                    JOIN uvse_finance_merry_go_round_round turn ON turn.cycle_id = cycle.id
+                    JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.id = turn.recipient_id
+                    JOIN {_ATTEMPT} attempt ON attempt.cycle_id = cycle.id AND attempt.member_id = recipient.identity_id
+                    JOIN {_ALLOCATION} payment ON payment.id = attempt.allocation_id
+                    JOIN {_COMMAND} command ON command.id = payment.payment_command_id
+                    WHERE audit.id = NEW.recovery_hold_audit_id
+                      AND audit.action = 'finance.contribution.payout_held_for_review'
+                      AND audit.actor_type = 'system' AND audit.actor_id IS NULL AND audit.outcome = 'success'
+                      AND audit.resource_type = 'contribution_cycle' AND audit.resource_id = NEW.cycle_id
+                      AND audit.scope_id = program.scope_organization_id
+                      AND audit.details->>'reason_code' = 'recipient_recovery_funding'
+                      AND program.program_type = 'merry_go_round' AND recipient.program_id = program.id
+                      AND recipient.identity_id = NEW.beneficiary_identity_id
+                      AND command.funding_basis = 'overdue_wallet_recovery' AND command.state = 'posted'
+                      AND attempt.applied_minor > 0
+                      AND NEW.amount_minor = (
+                          SELECT sum(split.cycle_pot_minor)
+                          FROM uvse_finance_merry_go_round_obligation_allocation split
+                          WHERE split.cycle_id = NEW.cycle_id
+                      )
+                )
+            ) THEN
+                RAISE EXCEPTION 'MGR recovery payout hold is unproved or already issued' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER {_HOLD} BEFORE INSERT OR UPDATE OR DELETE ON {_PAYOUT}
+        FOR EACH ROW EXECUTE FUNCTION {_HOLD}();
+        CREATE FUNCTION {_REJECT}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_cycle cycle
+                JOIN uvse_finance_mgr_reversal_case reversal ON reversal.cycle_id = cycle.id
+                JOIN uvse_audit_record audit ON audit.id = reversal.posted_audit_id
+                WHERE cycle.id = NEW.cycle_id AND cycle.state = 'cancelled'
+                  AND reversal.state = 'posted' AND reversal.posted_at = cycle.ended_at
+                  AND audit.action = 'finance.contribution.mgr_reversal_posted'
+                  AND (SELECT count(*) FROM uvse_finance_mgr_reversal_approval approval
+                       WHERE approval.case_id = reversal.id) = 2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_contribution_cycle newer
+                      WHERE newer.program_id = cycle.program_id AND newer.cycle_number > cycle.cycle_number
+                  )
+            ) THEN
+                RAISE EXCEPTION 'Recovery hold rejection requires a complete current-turn reversal'
+                    USING ERRCODE = '23514', CONSTRAINT = '{_REJECT}';
+            END IF;
+            RETURN NULL;
+        END;
+        $$;
+        CREATE CONSTRAINT TRIGGER {_REJECT} AFTER UPDATE ON {_PAYOUT}
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (OLD.state = 'held_for_review' AND NEW.state = 'rejected'
+              AND NEW.recovery_hold_audit_id IS NOT NULL)
+        EXECUTE FUNCTION {_REJECT}();
+    """)
+
+
+def _install_wallet_priority() -> None:
+    op.execute(f"""
+        CREATE FUNCTION uvse_mgr_wallet_recovery_priority(
+            wallet_ref uuid, checked_at timestamptz, require_policy boolean
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_mgr_recovery_mandate mandate
+                JOIN uvse_finance_mgr_recovery_notice notice ON notice.obligation_id = mandate.obligation_id
+                JOIN uvse_finance_mgr_recovery_visibility visible ON visible.obligation_id = mandate.obligation_id
+                JOIN LATERAL uvse_mgr_recovery_obligation(mandate.obligation_id) actual ON true
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = actual.cycle_id
+                JOIN uvse_finance_contribution_program program ON program.id = actual.program_id
+                JOIN uvse_finance_contribution_cycle_participation snapshot ON snapshot.id = notice.obligation_id
+                JOIN uvse_finance_merry_go_round_round turn ON turn.id = actual.round_id
+                JOIN uvse_finance_merry_go_round_recipient scheduled ON scheduled.id = turn.recipient_id
+                JOIN uvse_finance_merry_go_round_recipient roster
+                  ON roster.program_id = program.id AND roster.rotation_number = scheduled.rotation_number
+                 AND roster.identity_id = notice.member_id AND roster.membership_id = notice.membership_id
+                JOIN uvse_membership membership ON membership.id = roster.membership_id
+                JOIN uvse_finance_wallet wallet ON wallet.id = mandate.wallet_id
+                JOIN uvse_finance_wallet_balance balance ON balance.wallet_id = wallet.id
+                JOIN uvse_finance_account account ON account.id = wallet.ledger_account_id
+                LEFT JOIN LATERAL (
+                    SELECT policy.id, policy.effective_at, policy.kyc_required, policy.activation_fee_required
+                    FROM uvse_finance_eligibility_policy policy
+                    WHERE policy.branch_organization_id = notice.branch_id AND policy.state = 'published'
+                      AND policy.effective_at <= checked_at
+                    ORDER BY policy.effective_at DESC, policy.version DESC LIMIT 1
+                ) eligibility ON true
+                WHERE mandate.wallet_id = wallet_ref AND mandate.revoked_at IS NULL
+                  AND mandate.authorized_at <= checked_at AND mandate.eligible_at <= checked_at
+                  AND checked_at < mandate.expires_at AND notice.due_at < checked_at
+                  AND mandate.eligible_at = visible.observed_at + interval '24 hours'
+                  AND visible.observed_at >= notice.inbox_created_at
+                  AND uvse_mgr_recovery_inbox_intact(notice.obligation_id)
+                  AND uvse_finance_group_member_current(
+                      notice.membership_id, notice.member_id, notice.group_id, checked_at
+                  )
+                  AND actual.program_id = notice.program_id AND actual.cycle_id = notice.cycle_id
+                  AND actual.participation_id = notice.participation_id AND actual.round_id = notice.round_id
+                  AND actual.branch_id = notice.branch_id AND actual.escrow_id = notice.escrow_id
+                  AND actual.group_id = notice.group_id AND actual.member_id = notice.member_id
+                  AND actual.membership_id = notice.membership_id AND actual.due_at = notice.due_at
+                  AND actual.membership_version = mandate.membership_version
+                  AND actual.assigned_minor = mandate.assigned_minor
+                  AND actual.outstanding_minor = mandate.outstanding_minor
+                  AND cycle.state = 'active' AND program.state = 'active' AND turn.state = 'collecting'
+                  AND wallet.identity_id = notice.member_id AND wallet.organization_id IS NULL
+                  AND wallet.purpose = 'personal' AND wallet.state = 'active' AND wallet.currency = 'KES'
+                  AND account.state = 'active' AND account.currency = 'KES'
+                  AND account.account_type = 'liability' AND account.normal_side = 'credit'
+                  AND balance.posted_minor > balance.held_minor
+                  AND (
+                      NOT require_policy OR EXISTS (
+                          SELECT 1 FROM uvse_finance_debit_limit_policy policy WHERE policy.published_at <= checked_at
+                      )
+                  )
+                  AND (
+                      eligibility.id IS NULL
+                      OR (snapshot.mgr_admitted_at < eligibility.effective_at
+                          AND snapshot.mgr_admission_membership_id = notice.membership_id)
+                      OR (
+                          (NOT eligibility.kyc_required OR EXISTS (
+                              SELECT 1 FROM uvse_kyc_case kyc WHERE kyc.user_id = notice.member_id
+                                AND kyc.state = 'verified' AND kyc.organization_id = notice.group_id
+                          ))
+                          AND (NOT eligibility.activation_fee_required OR EXISTS (
+                              SELECT 1 FROM uvse_finance_activation_fee fee WHERE fee.membership_id = membership.id
+                                AND fee.member_user_id = notice.member_id AND fee.cbo_organization_id = membership.cbo_id
+                                AND fee.branch_organization_id = notice.branch_id AND fee.completed_at IS NOT NULL
+                          ))
+                      )
+                  )
+                  AND NOT EXISTS (SELECT 1 FROM {_ATTEMPT} attempted WHERE attempted.obligation_id = notice.obligation_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_merry_go_round_exit departure WHERE departure.recipient_id = roster.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_durable_job job WHERE job.job_type = 'finance.mgr.wallet_recovery'
+                        AND job.subject_id = mandate.id AND job.status IN ('completed','dead_letter')
+                  )
+            )
+        $$
+    """)
+
+
+def _install_activation_proof() -> None:
+    op.execute("""
+        CREATE FUNCTION uvse_mgr_turn_activation_verified(cycle_ref uuid, turn_ref uuid, checked_at timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_merry_go_round_round turn
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = turn.cycle_id
+                JOIN uvse_finance_contribution_program program ON program.id = turn.program_id
+                    AND program.id = cycle.program_id
+                JOIN uvse_audit_record audit ON audit.scope_id = program.scope_organization_id
+                WHERE turn.id = turn_ref AND cycle.id = cycle_ref
+                  AND audit.occurred_at <= checked_at AND audit.outcome = 'success'
+                  AND (
+                    (audit.action = 'finance.contribution.cycle_started' AND audit.actor_type = 'system'
+                     AND audit.resource_type = 'finance_contribution_cycle' AND audit.resource_id = cycle.id
+                     AND audit.details->>'state' = 'active')
+                    OR
+                    (audit.action = 'finance.contribution.merry_go_round_approved' AND audit.actor_type = 'user'
+                     AND audit.resource_type = 'finance_merry_go_round_round' AND audit.resource_id = turn.id
+                     AND audit.details->>'state' = 'collecting')
+                  )
+            )
+        $$
+    """)
+
+
 def downgrade() -> None:
     op.execute(f"LOCK TABLE {_ATTEMPT} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_ATTEMPT})")):
         raise RuntimeError("MGR recovery attempt history prevents downgrade")
+    op.execute("DROP FUNCTION uvse_mgr_turn_activation_verified(uuid, uuid, timestamptz)")
+    op.execute("DROP FUNCTION uvse_mgr_wallet_recovery_priority(uuid, timestamptz, boolean)")
+    op.execute(
+        "DROP TRIGGER uvse_mgr_recovery_mandate_not_consumed ON uvse_finance_mgr_recovery_mandate"
+    )
+    op.execute("DROP FUNCTION uvse_mgr_recovery_mandate_not_consumed()")
+    op.execute(f"DROP TRIGGER {_REJECT} ON {_PAYOUT}")
+    op.execute(f"DROP FUNCTION {_REJECT}()")
+    op.execute(f"DROP TRIGGER {_HOLD} ON {_PAYOUT}")
+    op.execute(f"DROP FUNCTION {_HOLD}()")
+    op.drop_constraint(op.f(f"ck_{_PAYOUT}_destination_wallet_hold"), _PAYOUT, type_="check")
+    op.drop_column(_PAYOUT, "recovery_hold_audit_id")
+    op.create_check_constraint(
+        "destination_wallet_hold",
+        _PAYOUT,
+        "destination_wallet_id IS NOT NULL OR state = 'held_for_review'",
+    )
     op.execute(f"DROP TRIGGER {_RETAIN} ON {_ALLOCATION}")
     op.execute(f"DROP FUNCTION {_RETAIN}()")
     op.execute(f"DROP TRIGGER {_PAYMENT} ON {_COMMAND}")

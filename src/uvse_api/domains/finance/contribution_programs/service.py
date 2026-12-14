@@ -137,7 +137,7 @@ def _record_merry_go_round_payout_hold(
     scope_id: UUID,
     request_id: UUID,
     reason_code: str = "recipient_wallet_unavailable",
-) -> None:
+) -> UUID:
     audit = append_audit(
         session,
         actor_type=actor_type,
@@ -161,6 +161,7 @@ def _record_merry_go_round_payout_hold(
         resource_type="contribution_cycle",
         resource_id=cycle_id,
     )
+    return audit.id
 
 
 def group_membership_has_open_commitments(
@@ -1641,8 +1642,14 @@ def _require_merry_go_round_recipient_obligation(
         )
         .with_for_update(read=True)
     )
+    cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
+    escrow = (
+        session.get(ContributionEscrowAccount, cycle.escrow_account_id, populate_existing=True)
+        if cycle is not None and cycle.escrow_account_id is not None
+        else None
+    )
     payments = session.execute(
-        select(ContributionPaymentAllocation, ContributionPaymentCommand.funding_basis)
+        select(ContributionPaymentAllocation, ContributionPaymentCommand)
         .join(
             ContributionPaymentCommand,
             ContributionPaymentCommand.id == ContributionPaymentAllocation.payment_command_id,
@@ -1652,23 +1659,57 @@ def _require_merry_go_round_recipient_obligation(
             ContributionPaymentAllocation.participation_id == participation.id,
         )
         .with_for_update(read=True)
+        .execution_options(populate_existing=True)
     ).all()
     if (
         assigned_minor <= 0
         or allocation is None
         or allocation.amount_minor != assigned_minor
-        or sum(payment.amount_minor for payment, _basis in payments) != assigned_minor
-        or any(
-            payment.payer_identity_id != recipient_identity_id
-            or (wallet := session.get(FinanceWallet, payment.source_wallet_id)) is None
-            or wallet.identity_id != recipient_identity_id
-            or wallet.purpose != "personal"
-            or payment.refunded_minor != 0
-            for payment, _basis in payments
-        )
+        or cycle is None
+        or escrow is None
+        or escrow.state != "active"
+        or escrow.currency != "KES"
+        or sum(payment.amount_minor for payment, _command in payments) != assigned_minor
     ):
         raise ValueError("merry_go_round_recipient_obligation_unsettled")
-    if any(basis != "owner_wallet" for _payment, basis in payments):
+    for payment, command in payments:
+        wallet = session.get(FinanceWallet, payment.source_wallet_id, populate_existing=True)
+        if (
+            wallet is None
+            or wallet.identity_id != recipient_identity_id
+            or wallet.organization_id is not None
+            or wallet.purpose != "personal"
+            or wallet.currency != "KES"
+            or payment.payer_identity_id != recipient_identity_id
+            or payment.refunded_minor != 0
+            or payment.program_id != cycle.program_id
+            or payment.escrow_account_id != escrow.id
+            or payment.currency != "KES"
+            or command.currency != "KES"
+            or command.state != "posted"
+            or command.cycle_id != cycle.id
+            or command.participation_id != participation.id
+            or command.payer_identity_id != recipient_identity_id
+            or command.source_wallet_id != wallet.id
+            or command.amount_minor != payment.amount_minor
+            or command.journal_batch_id != payment.journal_batch_id
+        ):
+            raise ValueError("merry_go_round_recipient_obligation_unsettled")
+        try:
+            require_exact_journal(
+                session,
+                batch_id=command.journal_batch_id,
+                source_type="finance.contribution.payment",
+                source_id=command.id,
+                audit_id=command.audit_record_id,
+                lines=(
+                    JournalLine(wallet.ledger_account_id, "debit", payment.amount_minor),
+                    JournalLine(escrow.ledger_account_id, "credit", payment.amount_minor),
+                ),
+            )
+        except ValueError as failure:
+            raise ValueError("merry_go_round_recipient_obligation_unsettled") from failure
+    if any(command.funding_basis != "owner_wallet" for _payment, command in payments):
         raise MerryGoRoundRecipientRecoveryFunding("merry_go_round_recipient_obligation_unsettled")
     return assigned_minor
 
@@ -1804,6 +1845,19 @@ def auto_post_merry_go_round_payout(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    recipient_identity_id = recipient.identity_id
+    recipient_membership_id = recipient.membership_id
+    recipient_group_id = program.scope_organization_id
+
+    def require_active_recipient() -> datetime:
+        clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        if not recipient_is_active(
+            recipient_identity_id, recipient_membership_id, recipient_group_id, clock
+        ):
+            raise ValueError("merry_go_round_recipient_unavailable")
+        return clock
+
+    require_active_recipient()
     if recipient_has_recovery_funding or wallet is None or wallet.state != "active":
         if payout is None:
             payout = ContributionPayout(
@@ -1821,7 +1875,7 @@ def auto_post_merry_go_round_payout(
             payout.state = "held_for_review"
         cycle.state = "release_pending"
         round_row.state = "release_pending"
-        _record_merry_go_round_payout_hold(
+        hold_audit_id = _record_merry_go_round_payout_hold(
             session,
             actor_id=None,
             actor_type="system",
@@ -1834,6 +1888,9 @@ def auto_post_merry_go_round_payout(
                 else "recipient_wallet_unavailable"
             ),
         )
+        if recipient_has_recovery_funding:
+            payout.recovery_hold_audit_id = hold_audit_id
+        require_active_recipient()
         session.flush()
         return payout
 
@@ -1883,7 +1940,7 @@ def auto_post_merry_go_round_payout(
     )
     payout.state = "posted"
     payout.journal_batch_id = journal_id
-    payout.posted_at = session.scalar(select(func.clock_timestamp()))
+    payout.posted_at = require_active_recipient()
     cycle.state = "completed"
     cycle.ended_at = payout.posted_at
     complete_payout_round(session, program=program, round_row=round_row)
@@ -1953,6 +2010,7 @@ def request_contribution_payout(
     elif reconciled_minor != cycle.collected_minor:
         raise ValueError("contribution_cycle_not_reconciled")
     round_row = None
+    recipient: MerryGoRoundRecipient | None = None
     wallet: FinanceWallet | None = None
     beneficiary_identity_id = program.beneficiary_identity_id
     beneficiary_organization_id = program.beneficiary_organization_id
@@ -2054,6 +2112,12 @@ def request_contribution_payout(
             request_id=request_id,
         )
     session.flush()
+    if recipient is not None and recipient_is_active is not None:
+        clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        if not recipient_is_active(
+            recipient.identity_id, recipient.membership_id, program.scope_organization_id, clock
+        ):
+            raise ValueError("merry_go_round_recipient_unavailable")
     return payout
 
 

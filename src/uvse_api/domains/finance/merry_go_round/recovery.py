@@ -18,6 +18,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryMandate,
     MerryGoRoundRecoveryNotice,
@@ -184,6 +185,35 @@ def read_recovery_obligation(session: Session, obligation_id: UUID) -> RecoveryO
         )
         if row is not None
         else None
+    )
+
+
+def recovery_turn_active(
+    session: Session, obligation: RecoveryObligation | MerryGoRoundRecoveryNotice
+) -> bool:
+    """Only a genuine active collecting turn can admit a fresh recovery effect."""
+    return bool(
+        session.scalar(
+            select(
+                select(ContributionCycle.id)
+                .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
+                .join(MerryGoRoundRound, MerryGoRoundRound.cycle_id == ContributionCycle.id)
+                .where(
+                    ContributionCycle.id == obligation.cycle_id,
+                    ContributionCycle.state == "active",
+                    ContributionCycle.escrow_account_id == obligation.escrow_id,
+                    ContributionCycle.due_at == obligation.due_at,
+                    ContributionProgram.id == obligation.program_id,
+                    ContributionProgram.scope_organization_id == obligation.group_id,
+                    ContributionProgram.state == "active",
+                    ContributionProgram.program_type == "merry_go_round",
+                    MerryGoRoundRound.id == obligation.round_id,
+                    MerryGoRoundRound.program_id == obligation.program_id,
+                    MerryGoRoundRound.state == "collecting",
+                )
+                .exists()
+            )
+        )
     )
 
 

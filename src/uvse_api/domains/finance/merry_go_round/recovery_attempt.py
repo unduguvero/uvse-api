@@ -58,6 +58,16 @@ class RetryRecovery(RuntimeError):
 
 def current_rotation_strikes(session: Session, *, program_id: UUID, member_id: UUID) -> int:
     """Count strikes in the latest opened rotation and retain all earlier evidence."""
+    now = recovery_clock(session)
+    opened_proof = func.uvse_mgr_turn_activation_verified(
+        ContributionCycle.id, MerryGoRoundRound.id, now
+    ).is_(True)
+    posted_installment = (
+        select(ContributionPaymentAllocation.id)
+        .where(ContributionPaymentAllocation.cycle_id == ContributionCycle.id)
+        .correlate(ContributionCycle)
+        .exists()
+    )
     opened_rotation = (
         select(func.max(MerryGoRoundRecipient.rotation_number))
         .join(
@@ -68,8 +78,11 @@ def current_rotation_strikes(session: Session, *, program_id: UUID, member_id: U
         .join(ContributionCycle, ContributionCycle.id == MerryGoRoundRound.cycle_id)
         .where(
             MerryGoRoundRound.program_id == program_id,
-            MerryGoRoundRound.state.in_(("collecting", "release_pending", "completed")),
-            ContributionCycle.starts_at <= recovery_clock(session),
+            ContributionCycle.starts_at <= now,
+            or_(
+                MerryGoRoundRound.state.in_(("collecting", "release_pending", "completed")),
+                and_(MerryGoRoundRound.state == "cancelled", or_(opened_proof, posted_installment)),
+            ),
         )
         .scalar_subquery()
     )
@@ -298,9 +311,11 @@ def execute_recovery_attempt(
         maximum_minor=eligibility.eligible_minor,
         environment=environment,
     )
+    require_admission(notice.obligation_id, notice.cycle_id, membership)
     _current_window(
         session, mandate=mandate, notice=notice, authority=authority, membership=membership
     )
+    evaluated_at = recovery_clock(session)
     allocation = None
     if eligible > 0:
         _lock_posting_accounts(session, wallet, escrow)
@@ -315,8 +330,10 @@ def execute_recovery_attempt(
     _current_window(
         session, mandate=mandate, notice=notice, authority=authority, membership=membership
     )
-    if allocation is not None:
-        require_admission(notice.obligation_id, notice.cycle_id, membership)
+    require_admission(notice.obligation_id, notice.cycle_id, membership)
+    _current_window(
+        session, mandate=mandate, notice=notice, authority=authority, membership=membership
+    )
     attempted_at = recovery_clock(session)
     reason = (
         "collected"
@@ -358,7 +375,7 @@ def execute_recovery_attempt(
             applied_minor=eligible,
             remaining_minor=eligibility.outstanding_minor - eligible,
             reason=reason,
-            evaluated_at=eligibility.evaluated_at,
+            evaluated_at=evaluated_at,
             attempted_at=attempted_at,
             audit_record_id=audit.id,
             allocation_id=allocation.id if allocation is not None else None,
