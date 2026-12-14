@@ -25,6 +25,7 @@ from uvse_api.domains.finance.contributions.group_governance import GroupDecisio
 from uvse_api.domains.finance.contributions.group_governance_models import (
     FinanceGroupGovernanceCase,
     FinanceGroupGovernanceVote,
+    FinanceGroupPenaltyResolution,
     FinanceGroupPenaltyWaiver,
 )
 from uvse_api.domains.finance.contributions.models import (
@@ -279,15 +280,17 @@ def _decision(
     group_id: UUID,
     case_id: UUID,
     *,
-    lock: bool = False,
+    lock: Literal["read", "write"] | None = None,
 ) -> FinanceGroupGovernanceCase:
     statement = select(FinanceGroupGovernanceCase).where(
         FinanceGroupGovernanceCase.id == case_id,
         FinanceGroupGovernanceCase.group_id == group_id,
         FinanceGroupGovernanceCase.kind == "penalty_waiver",
     )
-    if lock:
-        statement = statement.with_for_update().execution_options(populate_existing=True)
+    if lock is not None:
+        statement = statement.with_for_update(read=lock == "read").execution_options(
+            populate_existing=True
+        )
     row = session.scalar(statement)
     if row is None:
         raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
@@ -364,12 +367,30 @@ def _receipt(
     decision: FinanceGroupGovernanceCase,
     votes: list[FinanceGroupGovernanceVote],
 ) -> GroupPenaltyWaiverReceipt:
-    waiver = session.get(FinanceGroupPenaltyWaiver, decision.subject_id)
+    settled = session.execute(
+        select(
+            FinanceGroupPenaltyResolution.kind,
+            FinanceGroupPenaltyWaiver.case_id,
+            FinanceGroupPenaltyWaiver.waived_at,
+        )
+        .select_from(FinanceGroupPenaltyResolution)
+        .outerjoin(
+            FinanceGroupPenaltyWaiver,
+            FinanceGroupPenaltyWaiver.assessment_id == FinanceGroupPenaltyResolution.assessment_id,
+        )
+        .where(FinanceGroupPenaltyResolution.assessment_id == decision.subject_id)
+    ).one_or_none()
     state: Literal["pending", "waived", "paid", "superseded"] = "pending"
-    if waiver is not None:
-        state = "waived" if waiver.case_id == decision.id else "superseded"
-    elif session.get(FinanceGroupPenaltyPayment, decision.subject_id) is not None:
-        state = "paid"
+    waived_at = None
+    if settled is not None:
+        kind, waived_case, clock = settled
+        if kind == "paid":
+            state = "paid"
+        elif waived_case == decision.id:
+            state = "waived"
+            waived_at = clock
+        else:
+            state = "superseded"
     return GroupPenaltyWaiverReceipt(
         case_id=decision.id,
         group_id=decision.group_id,
@@ -379,7 +400,7 @@ def _receipt(
         approved_offices=sorted(ExecutiveOffice(vote.office) for vote in votes),
         state=state,
         proposed_at=decision.proposed_at,
-        waived_at=waiver.waived_at if state == "waived" and waiver else None,
+        waived_at=waived_at,
     )
 
 
@@ -487,38 +508,33 @@ def read_group_penalty_waiver(
 
         def read() -> GroupPenaltyWaiverReview:
             _require_sandbox(workflow)
-            membership = _selected_member_scope(workflow, actor, _clock(session))
-            if (
-                membership.group_id != group_id
-                or membership.scope.kind is not OrganizationKind.GROUP
-            ):
+            hint = _selected_group_hint(workflow, actor, group_id)
+            # Match approval's lock order so the available-seat check sees one case revision.
+            decision = _decision(session, group_id, case_id, lock="read")
+            now = _clock(session)
+            membership = _selected_member_scope(workflow, actor, now, lock=True)
+            if membership.id != hint.id or membership.group_id != group_id:
                 raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
-            decision = _decision(session, group_id, case_id)
+
             votes = _votes(session, case_id)
             seats = _current_seats(
                 workflow,
                 _executives(session, group_id, lock=False),
                 group_id,
-                _clock(session),
+                now,
                 lock=False,
             )
-            conflicts = _conflicts(workflow, decision)
-            scopes = {
-                name
-                for name, seat in seats.items()
-                if conflicts.may_vote(
-                    voter_id=actor.user_id, membership_id=membership.id, seat=seat
-                )
-            }
-            if not scopes and actor.user_id not in {decision.proposer_id, decision.beneficiary_id}:
-                raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
+            context = GroupWaiverContext(actor, membership, seats)
             receipt = _receipt(session, decision, votes)
+            offices = _available_offices(workflow, decision, context, votes, receipt, now=now)
+            if not offices and not _may_read_waiver_history(
+                workflow, decision, context, votes, now=now
+            ):
+                raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
             return GroupPenaltyWaiverReview(
                 **receipt.model_dump(),
                 reason=decision.reason,
-                available_offices=sorted(scopes - set(receipt.approved_offices))
-                if receipt.state == "pending"
-                else [],
+                available_offices=offices,
             )
 
         return command(request, session, read)
@@ -547,14 +563,17 @@ def _recheck_vote(
     context: GroupWaiverContext,
     *,
     now: datetime,
+    lock: bool = True,
 ) -> bool:
+    seat = context.seats.get(ExecutiveOffice(vote.office))
+    if seat is None or seat.id != vote.office_appointment_id:
+        return False
     member = workflow.organizations.membership(
-        vote.voter_membership_id, vote.voter_id, now=now, lock=True
+        vote.voter_membership_id, vote.voter_id, now=now, lock=lock
     )
-    seat = context.seats[ExecutiveOffice(vote.office)]
     identity = workflow.session.get(Identity, vote.voter_id, populate_existing=True)
     incumbent = workflow.organizations.membership(
-        seat.membership_id, seat.user_id, now=now, lock=True
+        seat.membership_id, seat.user_id, now=now, lock=lock
     )
     return (
         member is not None
@@ -563,13 +582,94 @@ def _recheck_vote(
         and incumbent.group_id == decision.group_id
         and identity is not None
         and identity.status == "active"
-        and seat.id == vote.office_appointment_id
         and workflow.person_links.person_key(vote.voter_id) == vote.voter_person_key
         and _conflicts(workflow, decision).may_vote(
             voter_id=vote.voter_id,
             membership_id=vote.voter_membership_id,
             seat=seat,
         )
+    )
+
+
+def _prior_votes_current(
+    workflow: RequestWorkflow,
+    decision: FinanceGroupGovernanceCase,
+    context: GroupWaiverContext,
+    votes: list[FinanceGroupGovernanceVote],
+    *,
+    now: datetime,
+    lock: bool,
+) -> bool:
+    conflicts = _conflicts(workflow, decision)
+    return all(
+        _recheck_vote(workflow, decision, vote, context, now=now, lock=lock) for vote in votes
+    ) and not any(
+        conflicts.same_person(first.voter_id, second.voter_id)
+        for first, second in combinations(votes, 2)
+    )
+
+
+def _available_offices(
+    workflow: RequestWorkflow,
+    decision: FinanceGroupGovernanceCase,
+    context: GroupWaiverContext,
+    votes: list[FinanceGroupGovernanceVote],
+    receipt: GroupPenaltyWaiverReceipt,
+    *,
+    now: datetime,
+) -> list[ExecutiveOffice]:
+    conflicts = _conflicts(workflow, decision)
+    if (
+        receipt.state != "pending"
+        or set(context.seats) != set(ExecutiveOffice)
+        or decision.proposed_at > now
+        or not any(seat.id == decision.proposer_appointment_id for seat in context.seats.values())
+        or any(conflicts.same_person(vote.voter_id, context.actor.user_id) for vote in votes)
+    ):
+        return []
+    available = sorted(
+        name
+        for name, seat in context.seats.items()
+        if name not in receipt.approved_offices
+        and conflicts.may_vote(
+            voter_id=context.actor.user_id,
+            membership_id=context.membership.id,
+            seat=seat,
+        )
+    )
+    return (
+        available
+        if available
+        and _prior_votes_current(
+            workflow,
+            decision,
+            context,
+            votes,
+            now=now,
+            lock=False,
+        )
+        else []
+    )
+
+
+def _may_read_waiver_history(
+    workflow: RequestWorkflow,
+    decision: FinanceGroupGovernanceCase,
+    context: GroupWaiverContext,
+    votes: list[FinanceGroupGovernanceVote],
+    *,
+    now: datetime,
+) -> bool:
+    identity_id, membership_id = context.actor.user_id, context.membership.id
+    if identity_id == decision.beneficiary_id:
+        return True
+    if identity_id == decision.proposer_id and membership_id == decision.proposer_membership_id:
+        return any(seat.id == decision.proposer_appointment_id for seat in context.seats.values())
+    return any(
+        vote.voter_id == identity_id
+        and vote.voter_membership_id == membership_id
+        and _recheck_vote(workflow, decision, vote, context, now=now, lock=False)
+        for vote in votes
     )
 
 
@@ -598,10 +698,7 @@ def _approve_waiver(
         raise JourneyError("finance_group_waiver_seat_already_approved", 409)
     if any(conflicts.same_person(vote.voter_id, active_id) for vote in votes):
         raise JourneyError("finance_group_waiver_duplicate_person", 409)
-    if any(not _recheck_vote(workflow, decision, vote, context, now=now) for vote in votes) or any(
-        conflicts.same_person(first.voter_id, second.voter_id)
-        for first, second in combinations(votes, 2)
-    ):
+    if not _prior_votes_current(workflow, decision, context, votes, now=now, lock=True):
         raise JourneyError("finance_group_waiver_prior_approval_stale", 409)
 
     vote = FinanceGroupGovernanceVote(
@@ -650,7 +747,7 @@ def approve_group_penalty_waiver(
         def approve() -> GroupPenaltyWaiverReceipt:
             _require_sandbox(workflow)
             hint = _selected_group_hint(workflow, actor, group_id)
-            decision = _decision(session, group_id, case_id, lock=True)
+            decision = _decision(session, group_id, case_id, lock="write")
             votes = _votes(session, case_id)
             context = _lock_context(
                 workflow,
