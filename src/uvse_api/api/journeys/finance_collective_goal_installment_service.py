@@ -83,7 +83,11 @@ def _require_independent(
     context: InstallmentAuthority,
     request: CollectiveGoalInstallment,
 ) -> None:
-    interested = {request.requester_id, *(vote.voter_id for vote in context.votes)}
+    interested = {
+        request.requester_id,
+        context.plan.proposer_id,
+        *(vote.voter_id for vote in context.votes),
+    }
     if context.plan.beneficiary_identity_id is not None:
         interested.add(context.plan.beneficiary_identity_id)
     if GroupDecisionConflicts(workflow.person_links, interested).interested(actor.user_id):

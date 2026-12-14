@@ -36,6 +36,9 @@ from uvse_api.domains.finance.contribution_programs.collective_goal_models impor
     CollectiveGoalPlan,
     CollectiveGoalPlanVote,
 )
+from uvse_api.domains.finance.contribution_programs.collective_installment_budget import (
+    approved_collective_goal_budget,
+)
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
@@ -156,7 +159,7 @@ def _sandbox(workflow: RequestWorkflow) -> None:
 
 
 def _goal(
-    workflow: RequestWorkflow, goal_id: UUID, *, lock: bool = False
+    workflow: RequestWorkflow, goal_id: UUID, *, lock: bool = False, read: bool = False
 ) -> tuple[ContributionProgram, OrganizationScope]:
     statement = select(ContributionProgram).where(
         ContributionProgram.id == goal_id,
@@ -165,7 +168,7 @@ def _goal(
         ContributionProgram.owner_organization_id == ContributionProgram.scope_organization_id,
     )
     if lock:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update(read=read)
     goal = workflow.session.scalar(statement.execution_options(populate_existing=True))
     if goal is None:
         raise JourneyError("finance_collective_goal_unavailable", 404)
@@ -416,6 +419,11 @@ def propose_collective_goal_plan(
                     or not 1 <= (goal.proposed_target_minor or 0) <= MAX_MINOR_UNITS
                 ):
                     raise JourneyError("finance_collective_goal_revision_conflict", 409)
+                budget = int(body.budget_minor)
+                if budget < approved_collective_goal_budget(session, goal.id):
+                    raise JourneyError(
+                        "finance_collective_goal_budget_below_approved_installments", 409
+                    )
                 target = goal.proposed_target_minor
                 assert target is not None
                 if (
@@ -439,7 +447,7 @@ def propose_collective_goal_plan(
                     ),
                     beneficiary_organization_id=goal.beneficiary_organization_id,
                     goal_target_minor=target,
-                    budget_minor=int(body.budget_minor),
+                    budget_minor=budget,
                     purpose=body.purpose,
                     objective=body.objective,
                     starts_on=body.starts_on,

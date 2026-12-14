@@ -255,6 +255,7 @@ def upgrade() -> None:
                OR NOT uvse_collective_installment_plan_current(plan.id, NEW.decided_at)
                OR uvse_collective_installment_budget(plan.goal_id, plan.id) > plan.budget_minor
                OR uvse_collective_goal_same_person(NEW.reviewer_id, request.requester_id)
+               OR uvse_collective_goal_same_person(NEW.reviewer_id, plan.proposer_id)
                OR uvse_collective_goal_same_person(NEW.reviewer_id, plan.beneficiary_identity_id)
                OR EXISTS (
                    SELECT 1 FROM {_VOTE} vote WHERE vote.plan_id = plan.id
@@ -302,6 +303,66 @@ def upgrade() -> None:
         EXECUTE FUNCTION uvse_collective_installment_review_insert();
         """
     )
+    op.execute(
+        f"""
+        CREATE FUNCTION uvse_collective_plan_keep_approved_budget() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM id FROM uvse_finance_contribution_program WHERE id = NEW.goal_id FOR UPDATE;
+            -- NULL excludes pending reservations. Prior approvals survive revisions.
+            IF NEW.budget_minor < uvse_collective_installment_budget(NEW.goal_id, NULL::uuid) THEN
+                RAISE EXCEPTION 'Collective goal budget is below approved installments' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER trg_collective_goal_budget_floor
+        BEFORE INSERT ON {_PLAN} FOR EACH ROW
+        EXECUTE FUNCTION uvse_collective_plan_keep_approved_budget();
+
+        CREATE FUNCTION uvse_collective_legacy_payout_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            prior_cycle uuid;
+            new_cycle uuid;
+        BEGIN
+            IF TG_OP <> 'INSERT' THEN
+                prior_cycle := OLD.cycle_id;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_cycle := NEW.cycle_id;
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_cycle cycle
+                JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                WHERE cycle.id IN (prior_cycle, new_cycle) AND program.program_type = 'organization_goal'
+            ) THEN
+                RAISE EXCEPTION 'Collective goal requires dedicated disbursement' USING ERRCODE = '23514';
+            END IF;
+            RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+        END;
+        $$;
+        CREATE TRIGGER trg_collective_legacy_payout_fence
+        BEFORE INSERT OR UPDATE OR DELETE ON uvse_finance_contribution_payout
+        FOR EACH ROW EXECUTE FUNCTION uvse_collective_legacy_payout_fence();
+
+        CREATE FUNCTION uvse_collective_legacy_journal_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.source_type = 'finance.contribution.payout' AND EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payout payout
+                JOIN uvse_finance_contribution_cycle cycle ON cycle.id = payout.cycle_id
+                JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                WHERE payout.id = NEW.source_id AND program.program_type = 'organization_goal'
+            ) THEN
+                RAISE EXCEPTION 'Collective goal requires dedicated disbursement' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER trg_collective_legacy_journal_fence
+        BEFORE INSERT ON uvse_finance_journal_batch
+        FOR EACH ROW EXECUTE FUNCTION uvse_collective_legacy_journal_fence();
+        """
+    )
     for table in (_REQ, _REVIEW):
         op.execute(
             f"CREATE TRIGGER trg_collective_installment_immutable BEFORE UPDATE OR DELETE ON {table} "
@@ -317,6 +378,14 @@ def downgrade() -> None:
     op.execute(f"LOCK TABLE {_REQ}, {_REVIEW} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT 1 FROM {_REQ} LIMIT 1")):
         raise RuntimeError("Collective installment evidence must be retained before downgrade.")
+    op.execute(f"DROP TRIGGER trg_collective_goal_budget_floor ON {_PLAN}")
+    op.execute("DROP TRIGGER trg_collective_legacy_journal_fence ON uvse_finance_journal_batch")
+    op.execute(
+        "DROP TRIGGER trg_collective_legacy_payout_fence ON uvse_finance_contribution_payout"
+    )
+    op.execute("DROP FUNCTION uvse_collective_plan_keep_approved_budget()")
+    op.execute("DROP FUNCTION uvse_collective_legacy_journal_fence()")
+    op.execute("DROP FUNCTION uvse_collective_legacy_payout_fence()")
     op.drop_table(_REVIEW)
     op.drop_table(_REQ)
     op.execute("DROP FUNCTION uvse_collective_installment_review_insert()")

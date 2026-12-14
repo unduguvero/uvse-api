@@ -345,7 +345,10 @@ def list_collective_goal_installments(
         workflow.budget("collective_installment_read", str(actor.user_id), limit=30)
 
         def read() -> InstallmentQueue:
-            goal, scope = _goal(workflow, goal_id)
+            initial = workflow.session_view(actor)
+            # All installment and plan writes take the goal FOR UPDATE.
+            # Keep the selected plan, page and budget in the same serial view.
+            goal, scope = _goal(workflow, goal_id, lock=True, read=True)
             _admin_scope(workflow, actor, scope.organization_id)
             plan = session.get(CollectiveGoalPlan, plan_id)
             if (
@@ -368,6 +371,11 @@ def list_collective_goal_installments(
                 query = query.where(item.id > after)
             rows = session.execute(query).all()
             reserved = budget_reserved(session, latest)
+            if workflow.actor(Audience.ADMIN, business=True) != actor:
+                raise JourneyError("finance_collective_installment_scope_denied", 403)
+            _admin_scope(workflow, actor, scope.organization_id)
+            if workflow.session_view(actor).assignment_id != initial.assignment_id:
+                raise JourneyError("finance_collective_installment_scope_denied", 403)
             return InstallmentQueue(
                 items=[
                     _details(row, plan, review, latest=latest.id == plan.id)
@@ -399,12 +407,16 @@ def read_own_collective_goal_installment(
         workflow.budget("collective_installment_read", str(actor.user_id), limit=30)
 
         def read() -> InstallmentDetails:
+            member = _selected_member_scope(workflow, actor, _clock(session), lock=True)
+            goal, scope = _goal(workflow, goal_id, lock=True, read=True)
             row = _row(session, goal_id, plan_id, installment_id)
-            member = _selected_member_scope(workflow, actor, _clock(session))
             plan = session.get(CollectiveGoalPlan, plan_id)
+            held_scope = workflow.organizations.scope(member.scope.organization_id, lock=True)
             if (
                 plan is None
-                or plan.goal_id != goal_id
+                or plan.goal_id != goal.id
+                or plan.organization_id != scope.organization_id
+                or held_scope != member.scope
                 or row.requester_id != actor.user_id
                 or row.requester_membership_id != member.id
                 or (member.group_id if plan.organization_kind == "group" else member.cbo_id)
@@ -413,6 +425,11 @@ def read_own_collective_goal_installment(
                 raise JourneyError("finance_collective_installment_unavailable", 404)
             decision = session.get(CollectiveGoalInstallmentDecision, row.id)
             latest = current_plan(session, goal_id)
+            if (
+                workflow.actor(Audience.CLIENT, business=True) != actor
+                or _selected_member_scope(workflow, actor, _clock(session), lock=True) != member
+            ):
+                raise JourneyError("finance_collective_installment_scope_denied", 403)
             return _details(row, plan, decision, latest=latest is not None and latest.id == plan.id)
 
         return command(request, session, read)

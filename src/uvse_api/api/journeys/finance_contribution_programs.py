@@ -3711,6 +3711,11 @@ def pay_contribution(
     return execute(request, operation)
 
 
+def _require_generic_payout_product(program: ContributionProgram) -> None:
+    if program.program_type == "organization_goal":
+        raise JourneyError("finance_collective_goal_dedicated_disbursement_required", 409)
+
+
 @router.post("/admin/grow/contribution-cycles/{cycle_id}/payout", response_model=ApprovalView)
 def request_payout(
     cycle_id: UUID, request: Request, idempotency_key: IdempotencyKey
@@ -3727,6 +3732,7 @@ def request_payout(
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
             _admin_scope(workflow, actor, program.scope_organization_id)
+            _require_generic_payout_product(program)
 
             def recipient_is_active(
                 identity_id: UUID,
@@ -3870,13 +3876,34 @@ def approve_payout(
 
         def run() -> ApprovalView:
             actor = workflow.actor(Audience.ADMIN, business=True)
+            authorize_release = _release_authorizer(workflow, actor)
+            program_hint = session.scalar(
+                select(ContributionProgram)
+                .join(ContributionCycle, ContributionCycle.program_id == ContributionProgram.id)
+                .join(ContributionPayout, ContributionPayout.cycle_id == ContributionCycle.id)
+                .where(ContributionPayout.id == payout_id)
+                .execution_options(populate_existing=True)
+            )
+            if program_hint is not None and program_hint.program_type == "organization_goal":
+                requested_scope = (
+                    program_hint.owner_organization_id or program_hint.scope_organization_id
+                )
+                if approval_side == "branch_custodian":
+                    owner_scope = workflow.organizations.scope(program_hint.scope_organization_id)
+                    if owner_scope is None or len(owner_scope.ancestry) < 2:
+                        raise JourneyError("contribution_payout_scope_unavailable", 409)
+                    requested_scope = owner_scope.ancestry[-2]
+                if not authorize_release(actor.user_id, approval_side, requested_scope):
+                    raise JourneyError("contribution_payout_access_denied", 403)
+                _require_generic_payout_product(program_hint)
+
             payout = approve_contribution_payout(
                 session,
                 payout_id=payout_id,
                 approver_id=actor.user_id,
                 approval_side=approval_side,
                 authority=workflow.organizations,
-                authorize=_release_authorizer(workflow, actor),
+                authorize=authorize_release,
                 same_human=lambda other_id: _same_verified_person(
                     workflow, actor.user_id, other_id
                 ),
@@ -4060,6 +4087,7 @@ def list_admin_contribution_releases(
                         )
                         .where(
                             ContributionProgram.scope_organization_id.in_(scope_ids),
+                            ContributionProgram.program_type != "organization_goal",
                             or_(
                                 and_(
                                     ContributionPayout.state.in_(("pending_approval", "approved")),
@@ -4806,6 +4834,8 @@ def request_client_contribution_closeout(
                 )
             ):
                 raise JourneyError("contribution_closeout_not_requestable", 409)
+            if cycle.collected_minor >= cycle.target_minor:
+                _require_generic_payout_product(program)
             if program.program_type == "personal_goal" and body.request_type == "end":
                 withdrawal_id = session.scalar(
                     select(ContributionGoalWithdrawal.id)
@@ -4967,6 +4997,8 @@ def decide_admin_contribution_closeout(
                 raise JourneyError("contribution_cycle_version_conflict", 409)
             if closeout.request_type == "completion" and cycle.collected_minor < cycle.target_minor:
                 raise JourneyError("contribution_cycle_target_not_met", 409)
+            if body.decision == "approve" and cycle.collected_minor >= cycle.target_minor:
+                _require_generic_payout_product(program)
 
             now = _now(workflow)
             next_state = "approved" if body.decision == "approve" else "declined"
