@@ -4763,7 +4763,7 @@ def request_client_contribution_closeout(
             return actor, membership
 
         def run() -> CloseoutView:
-            actor, _membership = authorize_initiator()
+            actor, membership = authorize_initiator()
             cycle_ref = session.get(ContributionCycle, cycle_id, populate_existing=True)
             if cycle_ref is None:
                 raise JourneyError("contribution_cycle_unavailable", 404)
@@ -4771,6 +4771,7 @@ def request_client_contribution_closeout(
                 select(ContributionProgram)
                 .where(ContributionProgram.id == cycle_ref.program_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             cycle = session.scalar(
                 select(ContributionCycle)
@@ -4779,8 +4780,11 @@ def request_client_contribution_closeout(
                     ContributionCycle.program_id == cycle_ref.program_id,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if program is None or cycle is None:
+                raise JourneyError("contribution_cycle_unavailable", 404)
+            if authorize_initiator() != (actor, membership):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             if cycle.version != body.expected_cycle_version:
                 raise JourneyError("contribution_cycle_version_conflict", 409)
@@ -4874,7 +4878,7 @@ def request_client_contribution_closeout(
             return _closeout_view(closeout, cycle)
 
         def save_once() -> CloseoutView:
-            actor, _membership = authorize_initiator()
+            actor, membership = authorize_initiator()
             try:
                 result = execute_once(
                     session,
@@ -4886,6 +4890,8 @@ def request_client_contribution_closeout(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            if authorize_initiator() != (actor, membership):
+                raise JourneyError("contribution_cycle_unavailable", 404)
             return CloseoutView.model_validate(result.body)
 
         return command(request, session, save_once)

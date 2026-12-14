@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, SecretStr, StrictInt, model_validator
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -36,12 +36,15 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionGoalException,
     ContributionParticipation,
     ContributionPaymentAllocation,
+    ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
     ContributionRefund,
 )
 from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.infrastructure.idempotency.service import (
@@ -119,12 +122,13 @@ def _require_goal_owner(
         raise JourneyError("finance_goal_continuation_unavailable", 404)
 
 
-def _require_eligible(workflow: CompletionWorkflow, membership: MembershipSnapshot) -> None:
-    status = member_eligibility_for_membership(workflow, membership, now=None, lock=True).status
-    if status.restricted:
+def _require_eligible(workflow: CompletionWorkflow, membership: MembershipSnapshot) -> UUID:
+    eligibility = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
+    if eligibility.status.restricted:
         raise JourneyError(
-            "finance_member_restricted", 403, blockers=list(status.pending_requirements)
+            "finance_member_restricted", 403, blockers=list(eligibility.status.pending_requirements)
         )
+    return eligibility.branch_organization_id
 
 
 def _editable_assignment(
@@ -163,7 +167,7 @@ def _editable_assignment(
             | exists().where(ContributionPayout.cycle_id == cycle.id)
             | exists().where(
                 ContributionCloseoutRequest.cycle_id == cycle.id,
-                ContributionCloseoutRequest.state == "pending",
+                ContributionCloseoutRequest.state.in_(("pending", "approved")),
             )
             | exists().where(
                 ContributionExtensionRequest.cycle_id == cycle.id,
@@ -183,6 +187,76 @@ def _editable_assignment(
     if pending_claim:
         raise JourneyError("finance_goal_continuation_claims_pending", 409)
     return row[0], row[1]
+
+
+def _require_owned_payments(
+    session: Session,
+    cycle: ContributionCycle,
+    participant: ContributionParticipation,
+    escrow: ContributionEscrowAccount,
+) -> None:
+    allocation = ContributionPaymentAllocation
+    payment = ContributionPaymentCommand
+    journal = FinanceJournalBatch
+    entry = FinanceJournalEntry
+    line_count = (
+        select(func.count())
+        .select_from(entry)
+        .where(entry.journal_batch_id == journal.id)
+        .correlate(journal)
+        .scalar_subquery()
+    )
+    exact_payment = (
+        select(payment.id)
+        .join(FinanceWallet, FinanceWallet.id == payment.source_wallet_id)
+        .join(journal, journal.id == payment.journal_batch_id)
+        .where(
+            payment.id == allocation.payment_command_id,
+            allocation.program_id == cycle.program_id,
+            allocation.participation_id == participant.id,
+            allocation.payer_identity_id == participant.identity_id,
+            allocation.escrow_account_id == escrow.id,
+            payment.state == "posted",
+            payment.cycle_id == cycle.id,
+            payment.participation_id == participant.id,
+            payment.payer_identity_id == participant.identity_id,
+            payment.source_wallet_id == allocation.source_wallet_id,
+            payment.amount_minor == allocation.amount_minor,
+            payment.currency == "KES",
+            allocation.currency == "KES",
+            FinanceWallet.identity_id == participant.identity_id,
+            FinanceWallet.purpose == "personal",
+            FinanceWallet.organization_id.is_(None),
+            journal.id == allocation.journal_batch_id,
+            journal.source_type == "finance.contribution.payment",
+            journal.source_id == payment.id,
+            journal.audit_record_id == payment.audit_record_id,
+            line_count == 2,
+            exists()
+            .where(
+                entry.journal_batch_id == journal.id,
+                entry.account_id == FinanceWallet.ledger_account_id,
+                entry.direction == "debit",
+                entry.amount_minor == allocation.amount_minor,
+            )
+            .correlate(journal, FinanceWallet, allocation),
+            exists()
+            .where(
+                entry.journal_batch_id == journal.id,
+                entry.account_id == escrow.ledger_account_id,
+                entry.direction == "credit",
+                entry.amount_minor == allocation.amount_minor,
+            )
+            .correlate(journal, allocation),
+        )
+        .correlate(allocation)
+        .exists()
+    )
+    invalid = session.scalar(
+        select(exists().where(allocation.cycle_id == cycle.id, ~exact_payment))
+    )
+    if invalid:
+        raise JourneyError("finance_goal_continuation_balance_invalid", 409)
 
 
 def _update_terms(
@@ -212,7 +286,7 @@ def _update_terms(
         or (body.action == "rollover" and new_target <= cycle.target_minor)
     ):
         raise JourneyError("finance_goal_continuation_terms_invalid", 422)
-    _require_eligible(workflow, membership)
+    branch_id = _require_eligible(workflow, membership)
     participant, snapshot = _editable_assignment(session, cycle, membership.user_id)
     escrow = (
         session.get(
@@ -224,7 +298,7 @@ def _update_terms(
         if cycle.escrow_account_id is not None
         else None
     )
-    if escrow is None or escrow.branch_organization_id != membership.scope.ancestry[1]:
+    if escrow is None or escrow.branch_organization_id != branch_id:
         raise JourneyError("finance_goal_continuation_unavailable", 404)
     try:
         reconciled = reconcile_contribution_cycle(session, cycle_id=cycle.id)
@@ -232,17 +306,10 @@ def _update_terms(
         raise JourneyError("finance_goal_continuation_balance_invalid", 409) from None
     if reconciled != cycle.collected_minor:
         raise JourneyError("finance_goal_continuation_balance_invalid", 409)
+    _require_owned_payments(session, cycle, participant, escrow)
 
     continuation_id = uuid4()
     prior_version = cycle.version
-    cycle.due_at = body.due_at
-    cycle.target_minor = new_target
-    cycle.version += 1
-    if new_target != snapshot.assigned_minor:
-        participant.assigned_minor = new_target
-        participant.version += 1
-        snapshot.assigned_minor = new_target
-        snapshot.version += 1
     audit = append_audit(
         session,
         actor_type="user",
@@ -253,9 +320,8 @@ def _update_terms(
         scope_id=program.scope_organization_id,
         request_id=workflow.request_id,
         outcome="success",
-        details={"purpose": body.action, "amount_minor": new_target, "version": cycle.version},
+        details={"purpose": body.action, "amount_minor": new_target, "version": prior_version + 1},
     )
-    session.flush()
     session.add(
         ContributionGoalContinuation(
             id=continuation_id,
@@ -272,6 +338,15 @@ def _update_terms(
             audit_id=audit.id,
         )
     )
+    session.flush()
+    cycle.due_at = body.due_at
+    cycle.target_minor = new_target
+    cycle.version += 1
+    if new_target != snapshot.assigned_minor:
+        participant.assigned_minor = new_target
+        participant.version += 1
+        snapshot.assigned_minor = new_target
+        snapshot.version += 1
     enqueue(
         session,
         audit=audit,
@@ -347,6 +422,8 @@ def continue_personal_goal(
             _require_goal_owner(workflow, program, membership)
             if fresh and body.due_at <= _now(workflow):
                 raise JourneyError("finance_goal_continuation_terms_invalid", 422)
+            if fresh:
+                session.execute(text("SET CONSTRAINTS uvse_goal_continuation_applied IMMEDIATE"))
             return GoalContinuationReceipt.model_validate(result.body)
 
         return command(request, session, run)
