@@ -20,8 +20,10 @@ from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.api.journeys.finance_fixed_deposit_worker import dispatch_fixed_deposit_maturities
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.models import FinanceEligibilityPolicy
 from uvse_api.domains.finance.savings.fixed_deposit_models import FinanceFixedDeposit
 from uvse_api.domains.finance.savings.fixed_deposit_policy import quote_sandbox_fixed_deposit
 from uvse_api.domains.finance.savings.fixed_deposits import (
@@ -30,6 +32,7 @@ from uvse_api.domains.finance.savings.fixed_deposits import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
@@ -226,3 +229,113 @@ def test_fixed_deposit_client_quotes_and_funds_exact_terms_for_the_owner(
         setup.client.get(path, headers=member).json()["error"]["code"]
         == "finance_fixed_deposit_sandbox_unavailable"
     )
+
+
+@pytest.mark.postgres
+def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_credits_wallet(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    headers, owner, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="savings-restriction@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + owner.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=owner,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner, amount_minor=300_000
+        )
+    _add_recent_totp_proof(pg_engine, headers)
+    deposits = "/api/v1/client/finance/fixed-deposits"
+    savings = "/api/v1/client/finance/personal-savings"
+    quote = setup.client.post(
+        f"{deposits}/quotes", headers=headers, json={"principal_minor": 100_000}
+    )
+    assert quote.status_code == 200, quote.text
+    operations = (
+        (
+            f"{deposits}/funding",
+            {
+                "principal_minor": 100_000,
+                "terms_digest": quote.json()["terms_digest"],
+                "wallet_pin": "123456",
+            },
+        ),
+        (f"{savings}/funding", {"amount_minor": 25_000, "wallet_pin": "123456"}),
+        (f"{savings}/withdrawals", {"amount_minor": 5_000, "wallet_pin": "123456"}),
+    )
+    completed = []
+    for path, body in operations:
+        request_headers = {**headers, "Idempotency-Key": token_urlsafe(24)}
+        response = setup.client.post(path, headers=request_headers, json=body)
+        assert response.status_code == 201, response.text
+        completed.append((path, body, request_headers, response.json()))
+
+    with Session(pg_engine) as session, session.begin():
+        administrator = session.scalars(
+            select(Identity).where(Identity.email == "admin@example.com")
+        ).one()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        policy_id = uuid4()
+        audit_ids = []
+        for action in ("draft.created", "published"):
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=administrator.id,
+                action=f"finance.eligibility_policy.{action}",
+                resource_type="finance_eligibility_policy",
+                resource_id=policy_id,
+                scope_id=setup.branch_id,
+                request_id=uuid4(),
+                outcome="success",
+            )
+            audit_ids.append(audit.id)
+        session.add(
+            FinanceEligibilityPolicy(
+                id=policy_id,
+                branch_organization_id=setup.branch_id,
+                version=1,
+                state="published",
+                kyc_required=True,
+                grace_period_seconds=86_400,
+                notice_effective_at=now - timedelta(days=2),
+                effective_at=now - timedelta(days=1),
+                published_at=now - timedelta(days=3),
+                created_by=administrator.id,
+                created_audit_record_id=audit_ids[0],
+                published_audit_record_id=audit_ids[1],
+            )
+        )
+        term = session.scalars(select(FinanceFixedDeposit)).one()
+        due = term.matures_at
+
+    for path, body, request_headers, receipt in completed:
+        denied = setup.client.post(
+            path, headers={**headers, "Idempotency-Key": token_urlsafe(24)}, json=body
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["error"]["code"] == "finance_member_restricted"
+        replay = setup.client.post(path, headers=request_headers, json=body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json() == receipt
+
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 1
+    assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 0
+    eligibility = setup.client.get("/api/v1/client/finance/eligibility", headers=headers)
+    assert eligibility.status_code == 200, eligibility.text
+    assert eligibility.json()["blockers"] == ["kyc"]
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and balance.posted_minor == 280_493 and balance.held_minor == 0
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 5

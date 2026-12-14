@@ -217,17 +217,17 @@ def fund_member_fixed_deposit(
                 return error_response(request, JourneyError("wallet_pin_invalid", 422))
             now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             membership = _selected_member_scope(workflow, actor, now, lock=True)
-            eligibility = member_eligibility_for_membership(
-                workflow, membership, now=now, lock=True
-            )
-            if eligibility.status.restricted:
-                raise JourneyError(
-                    "finance_member_restricted",
-                    403,
-                    blockers=list(eligibility.status.pending_requirements),
-                )
 
             def persist(current: Session) -> StoredResult:
+                eligibility = member_eligibility_for_membership(
+                    workflow, membership, now=now, lock=True
+                )
+                if eligibility.status.restricted:
+                    raise JourneyError(
+                        "finance_member_restricted",
+                        403,
+                        blockers=list(eligibility.status.pending_requirements),
+                    )
                 deposit = fund_fixed_deposit(
                     current,
                     membership=membership,
