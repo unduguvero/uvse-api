@@ -30,10 +30,19 @@ class GroupDecisionConflicts:
         return any(self.same_person(identity_id, interested) for interested in self.interested_ids)
 
     def may_vote(
-        self, *, voter_id: UUID, membership_id: UUID, seat: ExecutiveAppointmentSnapshot
+        self,
+        *,
+        voter_id: UUID,
+        membership_id: UUID,
+        seat: ExecutiveAppointmentSnapshot,
+        seats: Collection[ExecutiveAppointmentSnapshot] = (),
     ) -> bool:
         if self.interested(voter_id):
             return False
-        return self.interested(seat.user_id) or (
-            seat.user_id == voter_id and seat.membership_id == membership_id
+        if seat.user_id == voter_id and seat.membership_id == membership_id:
+            return True
+        # An unconflicted incumbent is needed in their own seat. An alternate
+        # account linked to that incumbent cannot be used as a substitute either.
+        return self.interested(seat.user_id) and not any(
+            other.id != seat.id and self.same_person(voter_id, other.user_id) for other in seats
         )

@@ -305,6 +305,49 @@ def test_waiver_requires_three_current_independent_group_seats(
         "secretary",
     ]
     chair = {**terms, "office": "chairperson", "approve": True}
+    treasurer_only = setup.client.get(path, headers=group.treasurer[0])
+    assert treasurer_only.status_code == 200, treasurer_only.text
+    assert treasurer_only.json()["available_offices"] == ["treasurer"]
+    reserve = setup.client.post(f"{path}/approve", json=chair, headers=_key(group.treasurer))
+    assert reserve.status_code == 403
+    assert reserve.json()["error"]["code"] == "finance_group_waiver_seat_denied"
+    with Session(pg_engine) as session, session.begin():
+        chair_id = session.scalars(
+            select(ExecutiveAppointment.id).where(
+                ExecutiveAppointment.organization_id == group.group_id,
+                ExecutiveAppointment.office == "chairperson",
+            )
+        ).one()
+        case_id = UUID(path.rsplit("/", 1)[-1])
+        with (
+            pytest.raises(DBAPIError, match="Invalid Group governance vote evidence"),
+            session.begin_nested(),
+        ):
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=group.treasurer[1],
+                action="finance.contribution.mgr.penalty_waiver_approved",
+                resource_type="finance_group_governance_case",
+                resource_id=case_id,
+                scope_id=group.group_id,
+                outcome="success",
+                request_id=uuid4(),
+                details={"terms_sha256": f"sha256:{terms['terms_digest']}"},
+            )
+            session.add(
+                FinanceGroupGovernanceVote(
+                    case_id=case_id,
+                    office="chairperson",
+                    office_appointment_id=chair_id,
+                    voter_id=group.treasurer[1],
+                    voter_membership_id=group.treasurer[2],
+                    voter_person_key=group.treasurer[1],
+                    audit_record_id=audit.id,
+                    approved_at=datetime.now(UTC),
+                )
+            )
+            session.flush()
     secretary = {**chair, "office": "secretary"}
     treasurer = {**chair, "office": "treasurer"}
     for member in (group.proposer, group.beneficiary):

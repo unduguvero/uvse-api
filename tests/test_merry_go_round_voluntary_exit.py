@@ -270,6 +270,7 @@ def test_voluntary_exit_takes_effect_after_the_last_settled_turn(
             denied = setup.client.post(exit_path, headers=_key(departing), json=body)
             assert denied.status_code == 409, denied.text
             assert denied.json()["error"]["code"] == "merry_go_round_exit_unsettled_penalty"
+        assert assignment_id is not None
         _waive_exit_penalty(
             setup,
             pg_engine,

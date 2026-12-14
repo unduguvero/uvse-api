@@ -588,6 +588,7 @@ def _recheck_vote(
             voter_id=vote.voter_id,
             membership_id=vote.voter_membership_id,
             seat=seat,
+            seats=context.seats.values(),
         )
     )
 
@@ -636,6 +637,7 @@ def _available_offices(
             voter_id=context.actor.user_id,
             membership_id=context.membership.id,
             seat=seat,
+            seats=context.seats.values(),
         )
     )
     return (
@@ -693,7 +695,12 @@ def _approve_waiver(
     if conflicts.interested(active_id):
         raise JourneyError("finance_group_waiver_self_approval_denied", 403)
     seat = context.seats[body.office]
-    if not conflicts.may_vote(voter_id=active_id, membership_id=context.membership.id, seat=seat):
+    if not conflicts.may_vote(
+        voter_id=active_id,
+        membership_id=context.membership.id,
+        seat=seat,
+        seats=context.seats.values(),
+    ):
         raise JourneyError("finance_group_waiver_seat_denied", 403)
     if any(vote.office == body.office for vote in votes):
         raise JourneyError("finance_group_waiver_seat_already_approved", 409)
@@ -761,6 +768,7 @@ def approve_group_penalty_waiver(
                 voter_id=actor.user_id,
                 membership_id=context.membership.id,
                 seat=context.seats[body.office],
+                seats=context.seats.values(),
             ):
                 raise JourneyError("finance_group_waiver_seat_denied", 403)
 

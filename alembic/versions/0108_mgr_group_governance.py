@@ -189,6 +189,9 @@ def _install_proof_guards() -> None:
                     AND NEW.voter_person_key = uvse_finance_group_person_key(NEW.voter_id)
                     AND NOT uvse_finance_group_same_person(NEW.voter_id, decision.proposer_id)
                     AND NOT uvse_finance_group_same_person(NEW.voter_id, decision.beneficiary_id)
+                    AND NOT uvse_finance_group_has_other_seat(
+                        NEW.voter_id, decision.group_id, office.id, clock_timestamp()
+                    )
                     AND (
                         (office.member_user_id = NEW.voter_id AND office.membership_id = member.id)
                         OR uvse_finance_group_same_person(office.member_user_id, decision.proposer_id)
@@ -229,6 +232,24 @@ def _install_proof_guards() -> None:
                     AND member.group_id = group_ref AND member.state = 'active'
                     AND identity.status = 'active' AND member.starts_at <= checked_at
                     AND (member.expires_at IS NULL OR member.expires_at > checked_at)
+            )
+        $$
+        """
+    )
+    op.execute(
+        """
+        CREATE FUNCTION uvse_finance_group_has_other_seat(
+            voter_ref uuid, group_ref uuid, target_ref uuid, checked_at timestamptz
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_executive_appointment office
+                WHERE office.id <> target_ref AND office.organization_id = group_ref
+                    AND office.organization_kind = 'group' AND office.state = 'active'
+                    AND office.appointed_at <= checked_at
+                    AND uvse_finance_group_member_current(
+                        office.membership_id, office.member_user_id, group_ref, checked_at
+                    )
+                    AND uvse_finance_group_same_person(voter_ref, office.member_user_id)
             )
         $$
         """
@@ -306,6 +327,9 @@ def _install_proof_guards() -> None:
                             AND vote.voter_person_key = uvse_finance_group_person_key(vote.voter_id)
                             AND NOT uvse_finance_group_same_person(vote.voter_id, decision.proposer_id)
                             AND NOT uvse_finance_group_same_person(vote.voter_id, decision.beneficiary_id)
+                            AND NOT uvse_finance_group_has_other_seat(
+                                vote.voter_id, decision.group_id, office.id, checked_at
+                            )
                             AND (
                                 (office.member_user_id = vote.voter_id AND office.membership_id = vote.voter_membership_id)
                                 OR uvse_finance_group_same_person(office.member_user_id, decision.proposer_id)
@@ -399,6 +423,7 @@ def downgrade() -> None:
         "prove_group_penalty_resolution",
     ):
         op.execute(f"DROP FUNCTION uvse_finance_{function}()")
+    op.execute("DROP FUNCTION uvse_finance_group_has_other_seat(uuid, uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_finance_group_member_current(uuid, uuid, uuid, timestamptz)")
     op.execute("DROP FUNCTION uvse_finance_group_same_person(uuid, uuid)")
     op.execute("DROP FUNCTION uvse_finance_group_person_key(uuid)")
