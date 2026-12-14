@@ -113,6 +113,13 @@ class FinanceGroupPenaltyRotationPolicy(Base):
     __tablename__ = "uvse_finance_group_penalty_rotation_policy"
     __table_args__ = (
         CheckConstraint("rotation_number > 0", name="rotation"),
+        ForeignKeyConstraint(
+            ["first_round_id"],
+            ["uvse_finance_merry_go_round_round.id"],
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
         UniqueConstraint("first_round_id", name="uq_penalty_policy_rotation_round"),
     )
 
@@ -120,9 +127,7 @@ class FinanceGroupPenaltyRotationPolicy(Base):
         ForeignKey("uvse_finance_contribution_program.id", ondelete="RESTRICT"), primary_key=True
     )
     rotation_number: Mapped[int] = mapped_column(primary_key=True)
-    first_round_id: Mapped[UUID] = mapped_column(
-        ForeignKey("uvse_finance_merry_go_round_round.id", ondelete="RESTRICT")
-    )
+    first_round_id: Mapped[UUID]
     policy_proposal_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_group_penalty_policy_version.proposal_id", ondelete="RESTRICT")
     )

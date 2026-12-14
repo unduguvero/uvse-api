@@ -11,12 +11,17 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_group_penalty_payments import IdempotencyKey, _clock
-from uvse_api.api.journeys.finance_group_penalty_waivers import GroupWaiverContext, _lock_context
+from uvse_api.api.journeys.finance_group_penalty_waivers import (
+    GroupWaiverContext,
+    _current_seats,
+    _executives,
+)
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
@@ -37,7 +42,12 @@ from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
 )
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
-from uvse_api.domains.organizations.contracts import ExecutiveOffice, MembershipSnapshot
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.contracts import (
+    ExecutiveOffice,
+    MembershipSnapshot,
+    OrganizationKind,
+)
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
@@ -100,13 +110,124 @@ def _digest(group_id: UUID, expected_version: int, amount: int) -> str:
     return sha256(terms.encode("ascii")).hexdigest()
 
 
-def _member(
-    workflow: RequestWorkflow, actor: AuthenticatedActor, group_id: UUID, *, lock: bool = False
+def _member_hint(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, group_id: UUID
 ) -> MembershipSnapshot:
-    membership = _selected_member_scope(workflow, actor, _clock(workflow.session), lock=lock)
-    if membership.group_id != group_id or membership.scope.organization_id != group_id:
+    record = workflow.session.get(IdentitySession, actor.session_id, populate_existing=True)
+    membership = (
+        workflow.organizations.membership(
+            record.membership_id, actor.user_id, now=_clock(workflow.session)
+        )
+        if record is not None and record.membership_id is not None
+        else None
+    )
+    if (
+        membership is None
+        or membership.group_id != group_id
+        or membership.scope.organization_id != group_id
+    ):
         raise JourneyError("finance_group_penalty_policy_unavailable", 404)
     return membership
+
+
+def _current_member(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, hint: MembershipSnapshot
+) -> datetime:
+    fresh_actor = workflow.actor(Audience.CLIENT, business=True)
+    if fresh_actor != actor:
+        raise JourneyError("authentication_required", 401)
+    now = _clock(workflow.session)
+    selected = _selected_member_scope(workflow, fresh_actor, now)
+    if selected != hint:
+        raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+    return now
+
+
+def _lock_scope(workflow: RequestWorkflow, hint: MembershipSnapshot) -> None:
+    scope = workflow.organizations.scope(hint.scope.organization_id, lock=True)
+    if scope is None or scope != hint.scope or scope.kind is not OrganizationKind.GROUP:
+        raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+
+
+def _lock_memberships(session: Session, membership_ids: set[UUID], *, nowait: bool) -> set[UUID]:
+    return set(
+        session.scalars(
+            select(Membership.id)
+            .where(Membership.id.in_(membership_ids))
+            .order_by(Membership.id)
+            .with_for_update(read=True, nowait=nowait)
+        )
+    )
+
+
+def _read_authority(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, hint: MembershipSnapshot
+) -> None:
+    _lock_scope(workflow, hint)
+    if _lock_memberships(workflow.session, {hint.id}, nowait=False) != {hint.id}:
+        raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+    # Initial MGR approval may hold a membership while waiting on its identity.
+    # After the membership wait, do not wait on a competing identity/session writer.
+    try:
+        workflow.session.scalar(
+            select(Identity.id)
+            .where(Identity.id == actor.user_id)
+            .with_for_update(read=True, nowait=True)
+        )
+        workflow.session.scalar(
+            select(IdentitySession.id)
+            .where(IdentitySession.id == actor.session_id)
+            .with_for_update(read=True, nowait=True)
+        )
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise JourneyError("finance_group_penalty_policy_scope_busy", 409) from None
+    _current_member(workflow, actor, hint)
+
+
+def _write_authority(
+    workflow: RequestWorkflow,
+    actor: AuthenticatedActor,
+    hint: MembershipSnapshot,
+    *,
+    proposer_id: UUID,
+    votes: tuple[Vote, ...] = (),
+) -> GroupWaiverContext:
+    session = workflow.session
+    group_id = hint.scope.organization_id
+    executives = _executives(session, group_id, lock=False)
+    workflow.person_links.lock_identities(
+        {
+            actor.user_id,
+            proposer_id,
+            *(seat.member_user_id for seat in executives),
+            *(vote.voter_id for vote in votes),
+        }
+    )
+    _lock_scope(workflow, hint)
+    # Staff approval of a new MGR may lock memberships before their identities.
+    # Keep person locks ordered and reject a conflicting membership wait.
+    membership_ids = {
+        hint.id,
+        *(seat.membership_id for seat in executives),
+        *(vote.membership_id for vote in votes),
+    }
+    try:
+        if _lock_memberships(session, membership_ids, nowait=True) != membership_ids:
+            raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise JourneyError("finance_group_penalty_policy_scope_busy", 409) from None
+    rows = _executives(session, group_id, lock=True)
+    if {seat.id for seat in executives} != {seat.id for seat in rows}:
+        raise JourneyError("finance_group_penalty_policy_seats_changed", 409)
+    now = _current_member(workflow, actor, hint)
+    seats = _current_seats(workflow, rows, group_id, now, lock=False)
+    if set(seats) != set(ExecutiveOffice):
+        raise JourneyError("finance_group_penalty_policy_seats_changed", 409)
+    return GroupWaiverContext(actor, hint, seats)
 
 
 def _require_sandbox(workflow: RequestWorkflow) -> None:
@@ -126,7 +247,7 @@ def _read[T](
         workflow.budget("finance_group_penalty_policy_read", str(actor.user_id), limit=30)
 
         def read() -> T:
-            _member(workflow, actor, group_id, lock=True)
+            _read_authority(workflow, actor, _member_hint(workflow, actor, group_id))
             return effect(session)
 
         return command(request, session, read)
@@ -147,7 +268,9 @@ def _write(
         _require_sandbox(workflow)
         workflow.budget("finance_group_penalty_policy_write", str(actor.user_id))
         return command(
-            request, session, lambda: effect(workflow, actor, _member(workflow, actor, group_id))
+            request,
+            session,
+            lambda: effect(workflow, actor, _member_hint(workflow, actor, group_id)),
         )
 
     return execute(request, run)
@@ -196,10 +319,7 @@ def _recheck(workflow: RequestWorkflow, context: GroupWaiverContext) -> datetime
     group_id = context.membership.scope.organization_id
     if not workflow.mfa.require_recent(context.actor):
         raise JourneyError("mfa_recent_proof_required", 403)
-    now = _clock(workflow.session)
-    selected = _selected_member_scope(workflow, context.actor, now)
-    if selected != context.membership:
-        raise JourneyError("finance_group_penalty_policy_unavailable", 404)
+    now = _current_member(workflow, context.actor, context.membership)
     for seat in context.seats.values():
         membership = workflow.organizations.membership(seat.membership_id, seat.user_id, now=now)
         if membership is None or membership.group_id != group_id:
@@ -311,7 +431,7 @@ def propose_group_penalty_policy(
     def propose(
         workflow: RequestWorkflow, actor: AuthenticatedActor, hint: MembershipSnapshot
     ) -> GroupPenaltyProposalView:
-        context = _lock_context(workflow, actor, hint, interested=set(), votes=[])
+        context = _write_authority(workflow, actor, hint, proposer_id=actor.user_id)
         seat = next(
             (
                 seat
@@ -403,20 +523,8 @@ def approve_group_penalty_policy(
         session = workflow.session
         proposal = _proposal(session, group_id, proposal_id, lock=True)
         votes = _votes(session, proposal.id)
-        context = _lock_context(
-            workflow,
-            actor,
-            hint,
-            interested={proposal.proposer_id, *(vote.voter_id for vote in votes)},
-            votes=[],
-        )
-        list(
-            session.scalars(
-                select(Membership.id)
-                .where(Membership.id.in_(vote.membership_id for vote in votes))
-                .order_by(Membership.id)
-                .with_for_update(read=True)
-            )
+        context = _write_authority(
+            workflow, actor, hint, proposer_id=proposal.proposer_id, votes=tuple(votes)
         )
         _recheck(workflow, context)
         seat = context.seats[body.office]

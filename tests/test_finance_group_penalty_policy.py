@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from queue import Queue
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import UUID
 
@@ -12,6 +12,7 @@ import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -41,6 +42,7 @@ from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAss
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
@@ -73,20 +75,21 @@ def _ballot(terms: str, office: str) -> dict[str, str | bool]:
     return {"terms_digest": terms, "office": office, "approve": True}
 
 
-def _wait_for_group_lock(session: Session, holding_pid: int) -> None:
+def _wait_for_lock(session: Session, holding_pid: int, *, locktype: str | None = None) -> None:
     deadline = monotonic() + 8
     while monotonic() < deadline:
         if session.scalar(
             text("""
                 SELECT EXISTS (SELECT 1 FROM pg_locks locked
-                    WHERE locked.locktype = 'advisory' AND NOT locked.granted
+                    WHERE (CAST(:locktype AS text) IS NULL OR locked.locktype = :locktype)
+                        AND NOT locked.granted
                         AND :holding_pid = ANY(pg_blocking_pids(locked.pid)))
             """),
-            {"holding_pid": holding_pid},
+            {"holding_pid": holding_pid, "locktype": locktype},
         ):
             return
         sleep(0.02)
-    pytest.fail("publication and rotation seal did not synchronize on the Group lock")
+    pytest.fail("the request did not reach the expected PostgreSQL lock")
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,9 +136,18 @@ def _turn(
     *,
     rotation: int,
     position: int,
+    cycle_number: int | None = None,
 ) -> TurnFixture:
     now = datetime.now(UTC)
-    if position == 1:
+    existing = session.scalar(
+        select(MerryGoRoundRecipient.id)
+        .where(
+            MerryGoRoundRecipient.program_id == program_id,
+            MerryGoRoundRecipient.rotation_number == rotation,
+        )
+        .limit(1)
+    )
+    if existing is None:
         order = (
             (group.observer, group.replacement_two)
             if rotation == 1
@@ -164,7 +176,7 @@ def _turn(
             MerryGoRoundRecipient.position == position,
         )
     ).one()
-    count = 2 * (rotation - 1) + position
+    count = cycle_number if cycle_number is not None else 2 * (rotation - 1) + position
     cycle = ContributionCycle(
         program_id=program_id,
         cycle_number=count,
@@ -340,7 +352,7 @@ def test_penalty_assessment_uses_rotation_seal_when_publication_waits_for_same_g
                 headers=_key(group.treasurer),
             )
             holding_pid = session.execute(select(func.pg_backend_pid())).scalar_one()
-            _wait_for_group_lock(session, holding_pid)
+            _wait_for_lock(session, holding_pid, locktype="advisory")
         published = future.result(timeout=10)
     assert published.status_code == 200, published.text
     assert published.json()["state"] == "published"
@@ -463,7 +475,7 @@ def test_waiting_rotation_seals_the_inflight_publication_after_it_commits(
         waiting_turn = executor.submit(seal)
         try:
             with Session(pg_engine) as observer:
-                _wait_for_group_lock(observer, pid)
+                _wait_for_lock(observer, pid, locktype="advisory")
         finally:
             release.set()
         published = publication.result(timeout=10)
@@ -495,3 +507,201 @@ def test_policy_migration_downgrade_refuses_immutable_group_history(
         command.downgrade(config, revision.down_revision)
     persisted = setup.client.get(path, headers=group_waiver.proposer[0])
     assert persisted.status_code == 200 and persisted.json()["terms_digest"] == terms
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expires", ["membership", "session"])
+def test_penalty_read_reauthorizes_after_membership_lock_wait(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    policy_path: str,
+    expires: str,
+) -> None:
+    actor = group_waiver.proposer
+    review, _ = _propose(setup, policy_path, actor)
+    with Session(pg_engine) as session, session.begin():
+        expiry = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(seconds=4)
+        if expires == "membership":
+            session.execute(
+                update(Membership).where(Membership.id == actor[2]).values(expires_at=expiry)
+            )
+        else:
+            session.execute(
+                update(IdentitySession)
+                .where(IdentitySession.user_id == actor[1])
+                .values(expires_at=expiry)
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                select(Membership.id).where(Membership.id == actor[2]).with_for_update()
+            ).scalar_one()
+            holder = session.execute(select(func.pg_backend_pid())).scalar_one()
+            request = executor.submit(
+                setup.client.get,
+                review if expires == "membership" else policy_path,
+                headers=actor[0],
+            )
+            _wait_for_lock(session, holder)
+            assert session.execute(select(func.clock_timestamp())).scalar_one() < expiry
+            deadline = monotonic() + 6
+            while session.execute(select(func.clock_timestamp())).scalar_one() < expiry:
+                assert monotonic() < deadline
+                sleep(0.02)
+        result = request.result(timeout=10)
+    assert result.status_code == (403 if expires == "membership" else 401), result.text
+    assert "amount_minor" not in result.json()
+
+
+@pytest.mark.postgres
+def test_simultaneous_seat_approvals_publish_one_current_policy_without_deadlock(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    policy_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = group_waiver
+    review, terms = _propose(setup, policy_path, group.proposer)
+    endpoint = f"{review}/approve"
+    first = setup.client.post(
+        endpoint, json=_ballot(terms, "chairperson"), headers=_key(group.replacement_one)
+    )
+    assert first.status_code == 200, first.text
+    at_proposal_lock = Barrier(2)
+    original = finance_group_penalty_policy._proposal
+
+    def sync_proposal(
+        session: Session,
+        group_id: UUID,
+        proposal_id: UUID,
+        *,
+        lock: bool = False,
+    ) -> FinanceGroupPenaltyPolicyProposal:
+        if lock:
+            at_proposal_lock.wait(timeout=10)
+        return original(session, group_id, proposal_id, lock=lock)
+
+    monkeypatch.setattr(finance_group_penalty_policy, "_proposal", sync_proposal)
+    # These requests must reach the command concurrently through distinct socket peer budgets.
+    with (
+        TestClient(setup.client.app, client=("192.0.2.10", 50100)) as secretary,
+        TestClient(setup.client.app, client=("192.0.2.11", 50101)) as treasurer,
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        peers = [
+            executor.submit(client.post, endpoint, json=_ballot(terms, seat), headers=_key(actor))
+            for client, seat, actor in (
+                (secretary, "secretary", group.beneficiary),
+                (treasurer, "treasurer", group.treasurer),
+            )
+        ]
+        responses = [peer.result(timeout=15) for peer in peers]
+    assert [response.status_code for response in responses] == [200, 200], [
+        response.text for response in responses
+    ]
+    assert sorted(response.json()["state"] for response in responses) == ["pending", "published"]
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVersion)) == 1
+        )
+        assert session.scalar(select(func.count()).select_from(FinanceGroupPenaltyPolicyVote)) == 3
+
+
+@pytest.mark.postgres
+def test_policy_vote_releases_identity_locks_when_initial_roster_holds_membership(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    policy_path: str,
+) -> None:
+    group = group_waiver
+    review, terms = _propose(setup, policy_path, group.proposer)
+    endpoint = f"{review}/approve"
+    ballot, headers = _ballot(terms, "secretary"), _key(group.beneficiary)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                select(Membership.id).where(Membership.id == group.treasurer[2]).with_for_update()
+            ).scalar_one()
+            attempted = executor.submit(setup.client.post, endpoint, json=ballot, headers=headers)
+            denied = attempted.result(timeout=10)
+            assert (
+                denied.status_code == 409
+                and denied.json()["error"]["code"] == "finance_group_penalty_policy_scope_busy"
+            )
+    accepted = setup.client.post(endpoint, json=ballot, headers=headers)
+    assert accepted.status_code == 200 and accepted.json()["approved_offices"] == ["secretary"]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cancelled_opening_retry_preserves_original_policy_and_nonfirst_opening_seals(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    policy_path: str,
+    legacy: bool,
+) -> None:
+    group = group_waiver
+    config = migration_config()
+    if legacy:
+        revision = ScriptDirectory.from_config(config).get_revision("0112_group_mgr_penalty_policy")
+        assert revision is not None and isinstance(revision.down_revision, str)
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, revision.down_revision)
+    with Session(pg_engine) as session, session.begin():
+        original_program = _program(session, group).id
+        original = _turn(session, group, original_program, rotation=1, position=1)
+        round_row = session.get(MerryGoRoundRound, original.round_id)
+        cycle = session.get(ContributionCycle, original.cycle_id)
+        assert round_row is not None and cycle is not None
+        round_row.state = "cancelled"
+        cycle.state = "expired"
+    if legacy:
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+
+    review, terms = _propose(setup, policy_path, group.proposer)
+    for actor, seat in (
+        (group.replacement_one, "chairperson"),
+        (group.beneficiary, "secretary"),
+        (group.treasurer, "treasurer"),
+    ):
+        accepted = setup.client.post(
+            f"{review}/approve", json=_ballot(terms, seat), headers=_key(actor)
+        )
+        assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "published"
+
+    with Session(pg_engine) as session, session.begin():
+        retry = _turn(session, group, original_program, rotation=1, position=1, cycle_number=2)
+        earlier = session.get(FinanceGroupPenaltyRotationPolicy, (original_program, 1))
+        if legacy:
+            assert earlier is None
+        else:
+            assert earlier is not None and earlier.first_round_id == original.round_id
+            assert earlier.policy_proposal_id is None
+        assert group_penalty_for_cycle(
+            session, cycle_id=retry.cycle_id, group_id=group.group_id
+        ) == (1, 10_000)
+
+        new_program = _program(session, group).id
+        alternate_opening = _turn(
+            session, group, new_program, rotation=1, position=2, cycle_number=1
+        )
+        later_first_position = _turn(
+            session, group, new_program, rotation=1, position=1, cycle_number=2
+        )
+        snapshot = session.get(FinanceGroupPenaltyRotationPolicy, (new_program, 1))
+        assert snapshot is not None and snapshot.first_round_id == alternate_opening.round_id
+        assert snapshot.policy_proposal_id == UUID(review.split("/")[-1])
+        for turn in (alternate_opening, later_first_position):
+            assert group_penalty_for_cycle(
+                session, cycle_id=turn.cycle_id, group_id=group.group_id
+            ) == (2, 12_345)

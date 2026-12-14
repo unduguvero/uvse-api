@@ -111,7 +111,13 @@ def upgrade() -> None:
         sa.Column("policy_proposal_id", sa.Uuid()),
         sa.Column("sealed_at", sa.DateTime(timezone=True), nullable=False),
         _fk("program_id", _PROGRAM),
-        _fk("first_round_id", _ROUND),
+        sa.ForeignKeyConstraint(
+            ["first_round_id"],
+            [f"{_ROUND}.id"],
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
         _fk("policy_proposal_id", _POLICY, "proposal_id"),
         _check(_SNAPSHOT, "rotation", "rotation_number > 0"),
         sa.UniqueConstraint("first_round_id", name="uq_penalty_policy_rotation_round"),
@@ -308,20 +314,32 @@ def _seal_and_assessment() -> None:
             FROM {_PROGRAM} p
                 JOIN {_RECIPIENT} recipient ON recipient.program_id = p.id
             WHERE p.id = NEW.program_id AND p.program_type = 'merry_go_round'
-                AND recipient.id = NEW.recipient_id AND recipient.position = 1;
-            IF FOUND THEN
-                PERFORM uvse_lock_group_mgr_penalty_policy(group_ref);
-                SELECT policy.proposal_id, policy.published_at INTO policy_ref, publication_time
-                FROM {_POLICY} policy WHERE policy.group_id = group_ref
-                ORDER BY policy.version DESC LIMIT 1;
-                INSERT INTO {_SNAPSHOT} (program_id, rotation_number, first_round_id, policy_proposal_id, sealed_at)
-                VALUES (NEW.program_id, rotation, NEW.id, policy_ref,
-                    GREATEST(clock_timestamp(), publication_time));
+                AND recipient.id = NEW.recipient_id
+            FOR UPDATE OF p;
+            IF NOT FOUND THEN
+                RETURN NEW;
             END IF;
-            RETURN NULL;
+            PERFORM uvse_lock_group_mgr_penalty_policy(group_ref);
+            -- Earlier cancelled rounds still prove the rotation opened, even before this migration.
+            IF EXISTS (
+                SELECT 1 FROM {_ROUND} earlier
+                JOIN {_RECIPIENT} assigned ON assigned.program_id = earlier.program_id
+                    AND assigned.id = earlier.recipient_id
+                WHERE earlier.program_id = NEW.program_id AND assigned.rotation_number = rotation
+            ) THEN
+                RETURN NEW;
+            END IF;
+            SELECT policy.proposal_id, policy.published_at INTO policy_ref, publication_time
+            FROM {_POLICY} policy WHERE policy.group_id = group_ref
+            ORDER BY policy.version DESC LIMIT 1;
+            INSERT INTO {_SNAPSHOT} (program_id, rotation_number, first_round_id, policy_proposal_id, sealed_at)
+            VALUES (NEW.program_id, rotation, NEW.id, policy_ref,
+                GREATEST(clock_timestamp(), publication_time));
+            RETURN NEW;
         END;
         $$;
-        CREATE TRIGGER trg_seal_mgr_penalty_policy AFTER INSERT ON {_ROUND}
+        -- BEFORE INSERT sees earlier turns even when one statement inserts multiple turns.
+        CREATE TRIGGER trg_seal_mgr_penalty_policy BEFORE INSERT ON {_ROUND}
             FOR EACH ROW EXECUTE FUNCTION uvse_seal_mgr_penalty_policy();
 
         CREATE FUNCTION uvse_mgr_penalty_for_cycle(cycle_ref uuid, group_ref uuid)
