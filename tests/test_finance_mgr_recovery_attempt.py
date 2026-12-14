@@ -945,6 +945,7 @@ def test_overdue_priority_uses_exact_markerless_admission_when_commit_tracking_i
             session.add(audit)
         committed = session.get(ContributionCycleParticipation, obligation_id)
         assert committed is not None and committed.mgr_admitted_at is None
+    assert run_group_penalty_assessments(pg_engine, limit=10) == 2
     run_mgr_recovery_notices(pg_engine, environment="test")
     _synthetic_committed_grace(pg_engine, obligation_id)
     _grant(setup, member=case.actor, obligation_id=obligation_id, maximum_minor=12_345)
