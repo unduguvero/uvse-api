@@ -10446,6 +10446,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
 ) -> None:
     from sqlalchemy.exc import IntegrityError
 
+    from uvse_api.domains.audit.records.models import AuditRecord
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
@@ -10714,6 +10715,10 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             (row.share_capital_minor, row.cbo_savings_minor, row.cycle_pot_minor)
             for row in allocations
         } == {expected_split}
+        for allocation in allocations:
+            audit = session.get(AuditRecord, allocation.audit_record_id)
+            assert audit is not None
+            assert audit.details["rounding_policy"] == "largest_remainder_pot_tiebreak_v1"
         recipient_wallet.state = recipient_wallet_state
         cycle_id = cycle.id
         payment_id = payment.id
@@ -10806,6 +10811,23 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             assert (
                 recipient_balance is not None and recipient_balance.posted_minor == expected_payout
             )
+        from conftest import migration_config
+        from sqlalchemy.exc import DBAPIError
+
+        from alembic import command
+
+        if assigned_minor % 4:
+            with pytest.raises(DBAPIError, match="cannot downgrade posted MGR rounded allocations"):
+                with pg_engine.begin() as connection:
+                    config = migration_config()
+                    config.attributes["connection"] = connection
+                    command.downgrade(config, "0102_mgr_rotation_enrollment")
+        else:
+            with pg_engine.begin() as connection:
+                config = migration_config()
+                config.attributes["connection"] = connection
+                command.downgrade(config, "0102_mgr_rotation_enrollment")
+                command.upgrade(config, "head")
         assert (
             dispatch_merry_go_round_payout_jobs(
                 pg_engine, setup.crypto, worker_id="test.merry-go-round-replay"

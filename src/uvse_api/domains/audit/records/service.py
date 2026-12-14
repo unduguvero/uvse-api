@@ -34,6 +34,7 @@ _DETAIL_KEYS = {
     "request_type",
     "cycle_version",
     "ordering_algorithm",
+    "rounding_policy",
     "rotation_number",
     "input_membership_set_sha256",
     "ordered_membership_sequence_sha256",
@@ -59,6 +60,7 @@ _UUID_DETAIL_KEYS = {
 }
 _ENUM_DETAIL_VALUES = {
     "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
+    "rounding_policy": {"largest_remainder_pot_tiebreak_v1"},
     "request_type": {"completion", "end"},
 }
 _POSITIVE_INT_DETAIL_KEYS = {"cycle_version", "rotation_number", "units"}

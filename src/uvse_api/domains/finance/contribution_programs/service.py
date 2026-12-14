@@ -914,7 +914,7 @@ def _allocate_merry_go_round_obligation(
             "share_capital_minor": share_capital_minor,
             "cbo_savings_minor": cbo_savings_minor,
             "cycle_pot_minor": cycle_pot_minor,
-            "rounding_policy": "largest_remainder_pot_tiebreak",
+            "rounding_policy": "largest_remainder_pot_tiebreak_v1",
         },
     )
     journal_id = post_journal(
