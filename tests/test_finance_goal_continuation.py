@@ -276,6 +276,40 @@ def test_continuation_cannot_record_a_fabricated_previous_deadline(
 
 
 @pytest.mark.postgres
+def test_continuation_rejects_diverted_historical_wallet_evidence(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> None:
+    initial, due_at = _complete_target(setup, pg_engine, goal)
+    _, unrelated_owner, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="continuation-unrelated-wallet@example.com"
+    )
+    with Session(pg_engine) as session, session.begin():
+        other_wallet = _fund_synthetic_personal_wallet(
+            session, identity_id=unrelated_owner, amount_minor=100
+        )
+        allocation = session.scalar(
+            select(ContributionPaymentAllocation)
+            .where(ContributionPaymentAllocation.cycle_id == goal.cycle_id)
+            .limit(1)
+        )
+        assert allocation is not None and allocation.source_wallet_id == goal.wallet_id
+        allocation.source_wallet_id = other_wallet
+    attempted = setup.client.post(
+        f"{goal.cycle_path}/goal-continuation",
+        headers=_key(goal.owner),
+        json={
+            "action": "rollover",
+            "expected_version": initial,
+            "due_at": due_at,
+            "target_minor": "25000",
+            "wallet_pin": "123456",
+        },
+    )
+    assert attempted.status_code == 409, attempted.text
+    assert attempted.json()["error"]["code"] == "finance_goal_continuation_balance_invalid"
+
+
+@pytest.mark.postgres
 def test_waiting_closeout_refreshes_cycle_after_concurrent_rollover(
     setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
 ) -> None:
