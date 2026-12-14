@@ -30,6 +30,9 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
         < calls.index("uvse-schedule-grow-contribution-obligations")
         < calls.index("uvse-dispatch-contribution-reminders")
     )
+    assert calls.index("uvse-fund-grow-program-savings") == (
+        calls.index("uvse-schedule-grow-contribution-obligations") + 1
+    )
     assert "uvse-schedule-cbo-subscriptions" in calls
     assert "uvse-refund-ended-activation-fees" in calls
     assert calls.index("uvse-assess-group-penalties") < calls.index(

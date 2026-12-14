@@ -15,6 +15,7 @@ _COMMANDS = (
     "uvse-expire-finance-requests",
     "uvse-schedule-contribution-cycles",
     "uvse-schedule-grow-contribution-obligations",
+    "uvse-fund-grow-program-savings",
     "uvse-schedule-cbo-subscriptions",
     "uvse-dispatch-contribution-reminders",
     "uvse-refund-ended-activation-fees",

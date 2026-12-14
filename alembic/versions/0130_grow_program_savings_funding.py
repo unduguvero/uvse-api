@@ -199,6 +199,7 @@ def _install_guards() -> None:
                 RAISE EXCEPTION 'Grow savings custody is immutable' USING ERRCODE = '23514';
             END IF;
             PERFORM id FROM uvse_finance_grow_program WHERE id = NEW.program_id FOR UPDATE;
+            PERFORM id FROM uvse_finance_account WHERE id = NEW.ledger_account_id FOR UPDATE;
             IF NOT EXISTS (
                 SELECT 1 FROM uvse_finance_account account JOIN uvse_audit_record audit ON audit.id = NEW.audit_id
                 JOIN LATERAL (
@@ -218,6 +219,34 @@ def _install_guards() -> None:
             ) THEN
                 RAISE EXCEPTION 'Grow savings custody requires a dedicated empty liability account and approved savings terms'
                     USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE FUNCTION uvse_guard_grow_savings_wallet_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM uvse_finance_account WHERE id = NEW.ledger_account_id
+                       AND code LIKE concat('finance:grow:%', chr(58), 'savings'))
+               OR EXISTS (SELECT 1 FROM {_CUSTODY} WHERE ledger_account_id = NEW.ledger_account_id)
+            THEN
+                RAISE EXCEPTION 'Grow savings custody cannot become a wallet' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE FUNCTION uvse_guard_grow_savings_due_window() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            window_seconds integer;
+        BEGIN
+            SELECT (version.recurring_contribution ->> 'collection_window_seconds')::integer INTO window_seconds
+            FROM uvse_finance_grow_contribution_mandate mandate
+            JOIN {_VERSION} version ON version.id = mandate.version_id AND version.program_id = mandate.program_id
+            WHERE mandate.id = NEW.mandate_id AND version.recurring_contribution ->> 'purpose' = 'program_savings';
+            IF FOUND AND (window_seconds IS NULL
+                          OR clock_timestamp() >= NEW.due_at + make_interval(secs => window_seconds))
+            THEN
+                RAISE EXCEPTION 'Grow savings installment must be recorded in its authorized collection window'
+                    USING ERRCODE = '23514', CONSTRAINT = 'grow_savings_due_window';
             END IF;
             RETURN NEW;
         END;
@@ -325,9 +354,13 @@ def _install_guards() -> None:
         $$;
         CREATE FUNCTION uvse_grow_savings_guard_custody_journal() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF EXISTS (SELECT 1 FROM {_CUSTODY} WHERE ledger_account_id = NEW.account_id)
-               AND NOT EXISTS (SELECT 1 FROM uvse_finance_journal_batch batch WHERE batch.id = NEW.journal_batch_id
-                               AND batch.source_type = '{_SOURCE}' AND NEW.direction = 'credit')
+            IF (EXISTS (SELECT 1 FROM {_CUSTODY} WHERE ledger_account_id = NEW.account_id)
+                OR EXISTS (SELECT 1 FROM uvse_finance_account WHERE id = NEW.account_id
+                           AND code LIKE concat('finance:grow:%', chr(58), 'savings')))
+               AND NOT EXISTS (SELECT 1 FROM uvse_finance_journal_batch batch
+                               JOIN {_CUSTODY} custody ON custody.ledger_account_id = NEW.account_id
+                               WHERE batch.id = NEW.journal_batch_id AND batch.source_type = '{_SOURCE}'
+                                 AND NEW.direction = 'credit')
             THEN
                 RAISE EXCEPTION 'Grow savings custody requires its designated funding journal' USING ERRCODE = '23514';
             END IF;
@@ -339,6 +372,10 @@ def _install_guards() -> None:
         EXECUTE FUNCTION uvse_grow_savings_require_funding();
         CREATE TRIGGER uvse_grow_savings_guard_custody_journal BEFORE INSERT ON uvse_finance_journal_entry
         FOR EACH ROW EXECUTE FUNCTION uvse_grow_savings_guard_custody_journal();
+        CREATE TRIGGER uvse_grow_savings_wallet_binding BEFORE INSERT OR UPDATE OF ledger_account_id
+        ON uvse_finance_wallet FOR EACH ROW EXECUTE FUNCTION uvse_guard_grow_savings_wallet_binding();
+        CREATE TRIGGER uvse_grow_savings_due_window BEFORE INSERT ON uvse_finance_grow_contribution_obligation
+        FOR EACH ROW EXECUTE FUNCTION uvse_guard_grow_savings_due_window();
     """)
     for table, function in (
         (_CUSTODY, "uvse_guard_grow_savings_custody"),
@@ -368,11 +405,17 @@ def downgrade() -> None:
         raise RuntimeError("Grow program savings terms and funding evidence must be retained")
     op.execute("DROP TRIGGER uvse_grow_savings_guard_custody_journal ON uvse_finance_journal_entry")
     op.execute("DROP TRIGGER uvse_grow_savings_require_funding ON uvse_finance_journal_batch")
+    op.execute("DROP TRIGGER uvse_grow_savings_wallet_binding ON uvse_finance_wallet")
+    op.execute(
+        "DROP TRIGGER uvse_grow_savings_due_window ON uvse_finance_grow_contribution_obligation"
+    )
     op.drop_table(_FUNDING)
     op.drop_table(_CUSTODY)
     for function in (
         "uvse_grow_savings_guard_custody_journal",
         "uvse_grow_savings_require_funding",
+        "uvse_guard_grow_savings_wallet_binding",
+        "uvse_guard_grow_savings_due_window",
         "uvse_guard_grow_savings_funding",
         "uvse_guard_grow_savings_custody",
     ):

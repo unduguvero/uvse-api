@@ -37,6 +37,7 @@ uvse-collect-merry-go-round-wallet = "uvse_api.api.journeys.finance_merry_go_rou
 uvse-reconcile-provider-statements = "uvse_api.api.journeys.finance_provider_statement_reconciliation_cli:main"
 uvse-schedule-contribution-cycles = "uvse_api.api.journeys.finance_contribution_recurrence_cli:main"
 uvse-schedule-grow-contribution-obligations = "uvse_api.api.journeys.finance_grow_contribution_schedule_worker:main"
+uvse-fund-grow-program-savings = "uvse_api.api.journeys.finance_grow_savings_funding_worker:main"
 uvse-refund-ended-activation-fees = "uvse_api.api.journeys.finance_activation_refunds:main"
 uvse-assess-group-penalties = "uvse_api.api.journeys.finance_group_penalties:main"
 uvse-notify-mgr-overdue-recovery = "uvse_api.api.journeys.finance_mgr_recovery_notice_worker:main"

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import Engine, func, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
@@ -169,10 +169,34 @@ def _advance(
     installment: int,
 ) -> None:
     next_installment = installment + 1 if installment < terms.installments else None
+    _point_cursor(schedule, terms, next_installment)
+
+
+def _point_cursor(
+    schedule: FinanceGrowContributionSchedule,
+    terms: GrowProgramRecurringContribution,
+    next_installment: int | None,
+) -> None:
     scheduled = terms.due_at(next_installment) if next_installment is not None else None
     schedule.next_installment = next_installment
     schedule.next_due_at = scheduled
     schedule.next_check_at = scheduled
+
+
+def _skip_elapsed_savings_slots(
+    schedule: FinanceGrowContributionSchedule,
+    terms: GrowProgramRecurringContribution,
+    now: datetime,
+) -> None:
+    window = terms.collection_window_seconds
+    if window is None or schedule.next_due_at is None:
+        return
+    elapsed_due = now - timedelta(seconds=window)
+    if schedule.next_due_at <= elapsed_due:
+        next_installment = terms.first_installment_at_or_after(
+            elapsed_due + timedelta(microseconds=1)
+        )
+        _point_cursor(schedule, terms, next_installment)
 
 
 def _record_installment(
@@ -240,8 +264,15 @@ def _record_installment(
         schedule.next_check_at = _clock(session) + _BLOCKED_RECHECK
         return False
     recorded_at = _clock(session)
-    if due > recorded_at or due < mandate.authorized_at:
+    _skip_elapsed_savings_slots(schedule, terms, recorded_at)
+    installment, due = schedule.next_installment, schedule.next_due_at
+    if installment is None or due is None or due > recorded_at:
+        return False
+    if due < mandate.authorized_at:
         raise ValueError("grow_program_contribution_schedule_conflict")
+    savings_ends_at = (
+        terms.collection_ends_at(installment) if terms.purpose == "program_savings" else None
+    )
     duplicate = session.scalar(
         select(FinanceGrowContributionObligation.id).where(
             FinanceGrowContributionObligation.enrollment_id == mandate.enrollment_id,
@@ -253,42 +284,56 @@ def _record_installment(
         return False
     obligation_id = uuid4()
     blocked_at = None
-    with session.begin_nested() as effects:
-        audit = append_audit(
-            session,
-            actor_type="system",
-            action="finance.grow.contribution_installment_due",
-            resource_type="finance_grow_contribution_obligation",
-            resource_id=obligation_id,
-            scope_id=program_id,
-            request_id=uuid4(),
-            outcome="success",
-            details={"count": installment, "amount_minor": terms.amount_minor},
-        )
-        session.add(
-            FinanceGrowContributionObligation(
-                id=obligation_id,
-                mandate_id=mandate_id,
-                enrollment_id=mandate.enrollment_id,
-                installment=installment,
-                amount_minor=terms.amount_minor,
-                due_at=due,
-                recorded_at=recorded_at,
-                audit_id=audit.id,
+    elapsed_at = None
+    try:
+        with session.begin_nested() as effects:
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="finance.grow.contribution_installment_due",
+                resource_type="finance_grow_contribution_obligation",
+                resource_id=obligation_id,
+                scope_id=program_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"count": installment, "amount_minor": terms.amount_minor},
             )
-        )
-        # The trigger checks the exact unadvanced cursor before accepting the new installment.
-        session.flush()
-        enqueue(
-            session,
-            audit=audit,
-            event_type=audit.action,
-            resource_type="finance_grow_contribution_obligation",
-            resource_id=obligation_id,
-        )
-        if not _still_eligible(session, mandate, program, version, identity):
-            blocked_at = _clock(session)
-            effects.rollback()
+            session.add(
+                FinanceGrowContributionObligation(
+                    id=obligation_id,
+                    mandate_id=mandate_id,
+                    enrollment_id=mandate.enrollment_id,
+                    installment=installment,
+                    amount_minor=terms.amount_minor,
+                    due_at=due,
+                    recorded_at=recorded_at,
+                    audit_id=audit.id,
+                )
+            )
+            # The trigger checks the exact unadvanced cursor before accepting the new installment.
+            session.flush()
+            enqueue(
+                session,
+                audit=audit,
+                event_type=audit.action,
+                resource_type="finance_grow_contribution_obligation",
+                resource_id=obligation_id,
+            )
+            if not _still_eligible(session, mandate, program, version, identity):
+                blocked_at = _clock(session)
+            checked_at = _clock(session)
+            if savings_ends_at is not None and checked_at >= savings_ends_at:
+                elapsed_at = checked_at
+            if blocked_at is not None or elapsed_at is not None:
+                effects.rollback()
+    except DBAPIError as error:
+        diagnostic = getattr(error.orig, "diag", None)
+        if getattr(diagnostic, "constraint_name", None) != "grow_savings_due_window":
+            raise
+        elapsed_at = _clock(session)
+    if elapsed_at is not None:
+        _skip_elapsed_savings_slots(schedule, terms, elapsed_at)
+        return False
     if blocked_at is not None:
         schedule.next_check_at = blocked_at + _BLOCKED_RECHECK
         return False

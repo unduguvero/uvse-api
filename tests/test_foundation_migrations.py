@@ -256,11 +256,23 @@ def test_empty_grow_catalogue_migration_downgrades_and_reupgrades(pg_engine: Eng
         assert not inspect(connection).has_table("uvse_finance_grow_contribution_schedule")
         assert not inspect(connection).has_table("uvse_finance_grow_savings_custody")
         assert not inspect(connection).has_table("uvse_finance_grow_savings_funding")
+        assert (
+            connection.exec_driver_sql(
+                "SELECT to_regprocedure('uvse_guard_grow_savings_wallet_binding()')"
+            ).scalar_one()
+            is None
+        )
         assert not inspect(connection).has_table("uvse_finance_grow_program_proposal")
         assert not inspect(connection).has_table("uvse_finance_grow_program_terms_acceptance")
         assert not inspect(connection).has_table("uvse_finance_grow_program_version")
         assert not inspect(connection).has_table("uvse_finance_share_capital_purchase")
         command.upgrade(config, "head")
+        assert (
+            connection.exec_driver_sql(
+                "SELECT to_regprocedure('uvse_guard_grow_savings_wallet_binding()')"
+            ).scalar_one()
+            is not None
+        )
         command.check(config)
         _assert_migration_head(connection)
 
