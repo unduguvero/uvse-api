@@ -43,12 +43,31 @@ class MerryGoRoundRecoveryNotice(Base):
     member_id: Mapped[UUID]
     membership_id: Mapped[UUID]
     group_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_organization.id", ondelete="RESTRICT"))
+    program_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_program.id", ondelete="RESTRICT")
+    )
+    cycle_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_cycle.id", ondelete="RESTRICT")
+    )
+    participation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_participation.id", ondelete="RESTRICT")
+    )
+    round_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_merry_go_round_round.id", ondelete="RESTRICT")
+    )
+    branch_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_organization.id", ondelete="RESTRICT"))
+    escrow_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_escrow.id", ondelete="RESTRICT")
+    )
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     inbox_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_notification_inbox.id", ondelete="RESTRICT")
     )
     audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    inbox_created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("clock_timestamp()")
     )
     publishing_transaction: Mapped[str] = mapped_column(
         String(20), server_default=text("pg_current_xact_id()::text")

@@ -15,6 +15,7 @@ from uvse_api.domains.finance.merry_go_round.recovery import (
     lock_recovery_obligation,
     read_recovery_obligation,
     recovery_clock,
+    recovery_notice_intact,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     NOTICE_RESOURCE,
@@ -82,6 +83,12 @@ def publish_recovery_notice(session: Session, obligation_id: UUID) -> bool:
             member_id=obligation.member_id,
             membership_id=obligation.membership_id,
             group_id=obligation.group_id,
+            program_id=obligation.program_id,
+            cycle_id=obligation.cycle_id,
+            participation_id=obligation.participation_id,
+            round_id=obligation.round_id,
+            branch_id=obligation.branch_id,
+            escrow_id=obligation.escrow_id,
             due_at=obligation.due_at,
             inbox_id=inbox_id,
             audit_record_id=audit.id,
@@ -101,7 +108,9 @@ def observe_recovery_notice(session: Session, obligation_id: UUID) -> bool:
     ):
         return False
     authority = SqlOrganizationAuthority(session)
-    if authority.scope(notice.group_id, lock=True) is None:
+    if authority.scope(notice.group_id, lock=True) is None or not recovery_notice_intact(
+        session, notice
+    ):
         return False
     membership = authority.membership(
         notice.membership_id, notice.member_id, now=recovery_clock(session), lock=True

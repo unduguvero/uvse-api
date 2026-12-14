@@ -12,7 +12,7 @@ import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
 from fastapi import FastAPI
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_policy import _program, _turn, _wait_for_lock
@@ -33,6 +33,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionEscrowAccount,
     ContributionParticipation,
     ContributionProgram,
 )
@@ -41,7 +42,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     post_contribution_payment,
 )
 from uvse_api.domains.finance.holds.service import create_hold
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round import recovery
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryMandate,
@@ -49,14 +50,14 @@ from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryVisibility,
 )
 from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.contracts import MGR_RECOVERY_NOTICE_KIND
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.contracts import MembershipSnapshot
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -211,6 +212,12 @@ def test_recovery_notice_is_private_and_observed_only_after_its_publication_comm
         assert _inbox_ids(setup, case.actor) == set()
     assert _inbox_ids(setup, case.actor) == {str(inbox_id)}
     assert _inbox_ids(setup, case.other) == set()
+    exact_notice = f"/api/v1/client/grow/merry-go-round/recovery-notices/{inbox_id}"
+    resolved = setup.client.get(exact_notice, headers=case.actor[0])
+    assert resolved.status_code == 200 and resolved.headers["cache-control"] == "no-store"
+    assert resolved.json()["obligation_id"] == str(case.obligation_id)
+    assert resolved.json()["cycle_id"] == str(case.cycle_id)
+    assert setup.client.get(exact_notice, headers=case.other[0]).status_code == 404
     assert setup.client.get(case.path, headers=case.other[0]).status_code == 404
     quote = setup.client.post(
         f"{case.path}/quote",
@@ -249,6 +256,7 @@ def test_recovery_notice_is_private_and_observed_only_after_its_publication_comm
             .values(expires_at=func.clock_timestamp())
         )
     assert _inbox_ids(setup, case.actor) == set()
+    assert setup.client.get(exact_notice, headers=case.actor[0]).status_code in {403, 404}
     assert (
         setup.client.post(
             f"/api/v1/client/notifications/{inbox_id}/read", headers=case.actor[0]
@@ -510,3 +518,268 @@ def test_recovery_mandate_rechecks_recent_mfa_after_the_wallet_admission_wait(
             session.scalar(select(func.count()).select_from(FinanceJournalBatch))
             == case.journal_count
         )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("wait_for_wallet", [False, True])
+def test_recovery_rejects_a_closed_personal_ledger_after_a_wallet_wait(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    wait_for_wallet: bool,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    mandate_id, _, eligible = _authorize(setup, case)
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get(FinanceWallet, case.wallet_id)
+        assert wallet is not None
+        account_id = wallet.ledger_account_id
+        wallet.state = "frozen"
+    with Session(pg_engine) as session, session.begin():
+        frozen = recovery.recovery_attempt_eligibility(
+            session,
+            authority=SqlOrganizationAuthority(session),
+            membership=_membership(session, case.actor),
+            mandate_id=mandate_id,
+            environment="test",
+            now=eligible,
+        )
+        assert (
+            frozen is not None
+            and frozen.eligible_minor == 0
+            and frozen.zero_funds_reason == "wallet_frozen"
+        )
+
+    def attempt() -> recovery.RecoveryAttemptEligibility | None:
+        with Session(pg_engine) as session, session.begin():
+            return recovery.recovery_attempt_eligibility(
+                session,
+                authority=SqlOrganizationAuthority(session),
+                membership=_membership(session, case.actor),
+                mandate_id=mandate_id,
+                environment="test",
+                now=eligible,
+            )
+
+    close = update(FinanceAccount).where(FinanceAccount.id == account_id).values(state="closed")
+    if wait_for_wallet:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with Session(pg_engine) as session, session.begin():
+                lock_wallet_debit_admission(session, case.wallet_id)
+                blocker = session.execute(select(func.pg_backend_pid())).scalar_one()
+                waiting = executor.submit(attempt)
+                _wait_for_lock(session, blocker, locktype="advisory")
+                session.execute(close)
+            assert waiting.result(timeout=10) is None
+    else:
+        with Session(pg_engine) as session, session.begin():
+            session.execute(close)
+        assert attempt() is None
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == case.journal_count
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("escrow_change", ["wrong_branch", "frozen", "closed", "closed_ledger"])
+def test_recovery_rejects_unusable_exact_branch_escrow(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    escrow_change: str,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    mandate_id, _, eligible = _authorize(setup, case)
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, case.cycle_id)
+        assert cycle is not None and cycle.escrow_account_id is not None
+        escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
+        assert escrow is not None
+        if escrow_change == "wrong_branch":
+            other = Organization(
+                kind="branch",
+                name="Unrelated synthetic Branch",
+                parent_id=setup.foundation_id,
+                parent_kind="foundation",
+            )
+            session.add(other)
+            session.flush()
+            cycle.escrow_account_id = ensure_branch_escrow(
+                session,
+                authority=SqlOrganizationAuthority(session),
+                branch_organization_id=other.id,
+            ).id
+        elif escrow_change == "closed_ledger":
+            session.execute(
+                update(FinanceAccount)
+                .where(FinanceAccount.id == escrow.ledger_account_id)
+                .values(state="closed")
+            )
+        else:
+            escrow.state = escrow_change
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            recovery.recovery_attempt_eligibility(
+                session,
+                authority=SqlOrganizationAuthority(session),
+                membership=_membership(session, case.actor),
+                mandate_id=mandate_id,
+                environment="test",
+                now=eligible,
+            )
+            is None
+        )
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == case.journal_count
+        )
+
+
+@pytest.mark.postgres
+def test_recovery_rejects_reassignment_to_an_equivalent_cycle(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    group_waiver: GroupFixture,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    mandate_id, _, eligible = _authorize(setup, case)
+    with Session(pg_engine) as session, session.begin():
+        old = session.get(ContributionCycle, case.cycle_id)
+        assignment = session.get(ContributionCycleParticipation, case.obligation_id)
+        assert old is not None and assignment is not None
+        replacement = _turn(session, group_waiver, case.program_id, rotation=1, position=2)
+        equivalent = session.get(ContributionCycle, replacement.cycle_id)
+        assert equivalent is not None
+        equivalent.due_at = old.due_at
+        equivalent.escrow_account_id = old.escrow_account_id
+        session.execute(
+            delete(ContributionCycleParticipation).where(
+                ContributionCycleParticipation.cycle_id == equivalent.id,
+                ContributionCycleParticipation.participation_id == assignment.participation_id,
+            )
+        )
+        assignment.cycle_id = equivalent.id
+        session.flush()
+        rebound = recovery.read_recovery_obligation(session, case.obligation_id)
+        assert (
+            rebound is not None
+            and rebound.cycle_id == equivalent.id
+            and rebound.outstanding_minor == 50_000
+        )
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            recovery.recovery_attempt_eligibility(
+                session,
+                authority=SqlOrganizationAuthority(session),
+                membership=_membership(session, case.actor),
+                mandate_id=mandate_id,
+                environment="test",
+                now=eligible,
+            )
+            is None
+        )
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == case.journal_count
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("observed", [False, True])
+def test_recovery_inbox_routing_and_copy_are_immutable_and_drift_is_rejected(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    observed: bool,
+) -> None:
+    case = recovery_case
+    authorized: tuple[UUID, str, datetime] | None = None
+    if observed:
+        run_mgr_recovery_notices(pg_engine, environment="test")
+        authorized = _authorize(setup, case)
+    else:
+        with Session(pg_engine) as session, session.begin():
+            assert publish_recovery_notice(session, case.obligation_id)
+    with Session(pg_engine) as session:
+        notice = session.get(MerryGoRoundRecoveryNotice, case.obligation_id)
+        assert notice is not None
+        inbox_id = notice.inbox_id
+    # Ordinary inbox actions may still update their own read/archive fields.
+    assert (
+        setup.client.post(
+            f"/api/v1/client/notifications/{inbox_id}/read", headers=case.actor[0]
+        ).status_code
+        == 200
+    )
+    assert (
+        setup.client.post(
+            f"/api/v1/client/notifications/{inbox_id}/archive", headers=case.actor[0]
+        ).status_code
+        == 200
+    )
+    with Session(pg_engine) as session, session.begin():
+        for changed in (
+            {"title": "Replacement copy"},
+            {"recipient_id": case.other[1]},
+            {"resource_id": uuid4()},
+            {"created_at": func.clock_timestamp()},
+        ):
+            with (
+                pytest.raises(DBAPIError, match="inbox evidence is immutable"),
+                session.begin_nested(),
+            ):
+                session.execute(
+                    update(NotificationInboxItem)
+                    .where(NotificationInboxItem.id == inbox_id)
+                    .values(**changed)
+                )
+        # Introduce a corrupted historical fixture, then restore the normal database guard.
+        session.execute(
+            text(
+                "ALTER TABLE uvse_notification_inbox DISABLE TRIGGER trg_mgr_recovery_inbox_immutable"
+            )
+        )
+        session.execute(
+            update(NotificationInboxItem)
+            .where(NotificationInboxItem.id == inbox_id)
+            .values(resource_id=uuid4())
+        )
+        session.execute(
+            text(
+                "ALTER TABLE uvse_notification_inbox ENABLE TRIGGER trg_mgr_recovery_inbox_immutable"
+            )
+        )
+    with Session(pg_engine) as session, session.begin():
+        if authorized is not None:
+            mandate_id, _, eligible = authorized
+            assert (
+                recovery.recovery_attempt_eligibility(
+                    session,
+                    authority=SqlOrganizationAuthority(session),
+                    membership=_membership(session, case.actor),
+                    mandate_id=mandate_id,
+                    environment="test",
+                    now=eligible,
+                )
+                is None
+            )
+        else:
+            assert not observe_recovery_notice(session, case.obligation_id)
+            with (
+                pytest.raises(DBAPIError, match="available from a committed transaction"),
+                session.begin_nested(),
+            ):
+                session.add(MerryGoRoundRecoveryVisibility(obligation_id=case.obligation_id))
+                session.flush()
+    assert (
+        setup.client.get(
+            f"/api/v1/client/grow/merry-go-round/recovery-notices/{inbox_id}", headers=case.actor[0]
+        ).status_code
+        == 404
+    )

@@ -23,9 +23,13 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.merry_go_round.recovery import (
     RECOVERY_WAIT,
     RecoveryTerms,
+    lock_recovery_escrow,
     lock_recovery_obligation,
+    lock_recovery_wallet_account,
     read_recovery_obligation,
     recovery_clock,
+    recovery_notice_intact,
+    recovery_obligation_matches,
     recovery_terms,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import (
@@ -46,6 +50,7 @@ from uvse_api.infrastructure.idempotency.service import (
 )
 
 _PATH = "/client/grow/merry-go-round/obligations/{obligation_id}/recovery"
+_NOTICE_PATH = "/client/grow/merry-go-round/recovery-notices/{inbox_id}"
 _OPERATION = "finance.contribution.mgr.recovery_mandate"
 router = APIRouter(
     tags=["MGR recovery authorization"],
@@ -76,6 +81,9 @@ class RecoveryRevocationRequest(_FixedDepositPinRequest):
 
 class RecoveryQuoteView(Contract):
     obligation_id: UUID
+    program_id: UUID
+    cycle_id: UUID
+    participation_id: UUID
     group_id: UUID
     wallet_id: UUID
     currency: Literal["KES"] = "KES"
@@ -97,6 +105,9 @@ class RecoveryMandateView(RecoveryQuoteView):
 
 class RecoveryReviewView(Contract):
     obligation_id: UUID
+    program_id: UUID
+    cycle_id: UUID
+    participation_id: UUID
     inbox_id: UUID
     due_at: datetime
     eligible_at: datetime | None
@@ -135,6 +146,7 @@ def _context(
         or login is None
         or login.membership_id != notice.membership_id
         or not lock_recovery_obligation(session, obligation_id)
+        or not recovery_notice_intact(session, notice)
     ):
         raise JourneyError("mgr_recovery_unavailable", 404)
     if workflow.organizations.scope(notice.group_id, lock=True) is None:
@@ -157,7 +169,12 @@ def _context(
 
 
 def _request[T](
-    request: Request, obligation_id: UUID, *, effect: Callable[[RecoveryContext], T], write: bool
+    request: Request,
+    obligation_id: UUID | None,
+    *,
+    effect: Callable[[RecoveryContext], T],
+    write: bool,
+    inbox_id: UUID | None = None,
 ) -> T | JSONResponse:
     def run(session: Session) -> T | JSONResponse:
         workflow = RequestWorkflow(session, request)
@@ -169,7 +186,21 @@ def _request[T](
             str(actor.user_id),
             limit=10 if write else 30,
         )
-        return command(request, session, lambda: effect(_context(workflow, actor, obligation_id)))
+
+        def perform() -> T:
+            target = obligation_id
+            if target is None:
+                target = session.scalar(
+                    select(MerryGoRoundRecoveryNotice.obligation_id).where(
+                        MerryGoRoundRecoveryNotice.inbox_id == inbox_id,
+                        MerryGoRoundRecoveryNotice.member_id == actor.user_id,
+                    )
+                )
+            if target is None:
+                raise JourneyError("mgr_recovery_unavailable", 404)
+            return effect(_context(workflow, actor, target))
+
+        return command(request, session, perform)
 
     return execute(request, run)
 
@@ -178,10 +209,14 @@ def _quote(context: RecoveryContext, body: RecoveryQuoteRequest) -> RecoveryTerm
     if context.visibility is None:
         raise JourneyError("mgr_recovery_notice_pending", 409)
     session = context.workflow.session
+    if not lock_recovery_escrow(session, context.notice):
+        raise JourneyError("mgr_recovery_escrow_unavailable", 409)
     try:
         wallet = lock_member_wallet_for_movement(session, context.actor.user_id)
     except ValueError:
         raise JourneyError("finance_wallet_unavailable", 409) from None
+    if not lock_recovery_wallet_account(session, wallet):
+        raise JourneyError("finance_wallet_unavailable", 409)
     now = _require_current(context)
     obligation = read_recovery_obligation(session, context.notice.obligation_id)
     if obligation is None or now >= body.expires_at:
@@ -202,6 +237,9 @@ def _quote(context: RecoveryContext, body: RecoveryQuoteRequest) -> RecoveryTerm
 def _quote_view(terms: RecoveryTerms) -> RecoveryQuoteView:
     return RecoveryQuoteView(
         obligation_id=terms.obligation_id,
+        program_id=terms.program_id,
+        cycle_id=terms.cycle_id,
+        participation_id=terms.participation_id,
         group_id=terms.group_id,
         wallet_id=terms.wallet_id,
         due_at=terms.due_at,
@@ -220,6 +258,9 @@ def _mandate_view(
     return RecoveryMandateView(
         mandate_id=mandate.id,
         obligation_id=mandate.obligation_id,
+        program_id=context.notice.program_id,
+        cycle_id=context.notice.cycle_id,
+        participation_id=context.notice.participation_id,
         group_id=context.notice.group_id,
         wallet_id=mandate.wallet_id,
         due_at=context.notice.due_at,
@@ -299,37 +340,51 @@ def _once(
     return RecoveryMandateView.model_validate(stored.body)
 
 
+def _review(context: RecoveryContext) -> RecoveryReviewView:
+    session = context.workflow.session
+    notice = context.notice
+    obligation = read_recovery_obligation(session, notice.obligation_id)
+    mandate = session.scalar(
+        select(MerryGoRoundRecoveryMandate)
+        .where(
+            MerryGoRoundRecoveryMandate.obligation_id == notice.obligation_id,
+            MerryGoRoundRecoveryMandate.revoked_at.is_(None),
+            MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
+        )
+        .order_by(MerryGoRoundRecoveryMandate.authorized_at.desc())
+        .limit(1)
+    )
+    return RecoveryReviewView(
+        obligation_id=notice.obligation_id,
+        inbox_id=notice.inbox_id,
+        program_id=notice.program_id,
+        cycle_id=notice.cycle_id,
+        participation_id=notice.participation_id,
+        due_at=notice.due_at,
+        eligible_at=context.visibility.observed_at + RECOVERY_WAIT if context.visibility else None,
+        outstanding_minor=(
+            str(obligation.outstanding_minor)
+            if obligation is not None and recovery_obligation_matches(notice, obligation)
+            else None
+        ),
+        mandate=_mandate_view(context, mandate) if mandate else None,
+    )
+
+
 @router.get(_PATH, response_model=RecoveryReviewView)
 def read_mgr_recovery(
     obligation_id: UUID, request: Request, response: Response
 ) -> RecoveryReviewView | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
+    return _request(request, obligation_id, effect=_review, write=False)
 
-    def review(context: RecoveryContext) -> RecoveryReviewView:
-        session = context.workflow.session
-        obligation = read_recovery_obligation(session, obligation_id)
-        mandate = session.scalar(
-            select(MerryGoRoundRecoveryMandate)
-            .where(
-                MerryGoRoundRecoveryMandate.obligation_id == obligation_id,
-                MerryGoRoundRecoveryMandate.revoked_at.is_(None),
-                MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
-            )
-            .order_by(MerryGoRoundRecoveryMandate.authorized_at.desc())
-            .limit(1)
-        )
-        return RecoveryReviewView(
-            obligation_id=obligation_id,
-            inbox_id=context.notice.inbox_id,
-            due_at=context.notice.due_at,
-            eligible_at=context.visibility.observed_at + RECOVERY_WAIT
-            if context.visibility
-            else None,
-            outstanding_minor=str(obligation.outstanding_minor) if obligation else None,
-            mandate=_mandate_view(context, mandate) if mandate else None,
-        )
 
-    return _request(request, obligation_id, effect=review, write=False)
+@router.get(_NOTICE_PATH, response_model=RecoveryReviewView)
+def resolve_mgr_recovery_notice(
+    inbox_id: UUID, request: Request, response: Response
+) -> RecoveryReviewView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return _request(request, None, effect=_review, write=False, inbox_id=inbox_id)
 
 
 @router.post(f"{_PATH}/quote", response_model=RecoveryQuoteView)

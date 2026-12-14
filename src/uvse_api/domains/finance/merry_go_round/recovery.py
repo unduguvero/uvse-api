@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionEscrowAccount,
     ContributionParticipation,
     ContributionProgram,
 )
@@ -35,6 +36,9 @@ class RecoveryObligation:
     program_id: UUID
     cycle_id: UUID
     participation_id: UUID
+    round_id: UUID
+    branch_id: UUID
+    escrow_id: UUID
     membership_id: UUID
     member_id: UUID
     group_id: UUID
@@ -52,6 +56,12 @@ class RecoveryTerms:
     member_id: UUID
     wallet_id: UUID
     inbox_id: UUID
+    program_id: UUID
+    cycle_id: UUID
+    participation_id: UUID
+    round_id: UUID
+    branch_id: UUID
+    escrow_id: UUID
     membership_version: int
     due_at: datetime
     assigned_minor: int
@@ -70,6 +80,12 @@ class RecoveryTerms:
             str(self.member_id),
             str(self.wallet_id),
             str(self.inbox_id),
+            str(self.program_id),
+            str(self.cycle_id),
+            str(self.participation_id),
+            str(self.round_id),
+            str(self.branch_id),
+            str(self.escrow_id),
             self.membership_version,
             self.due_at.astimezone(UTC).isoformat(timespec="microseconds"),
             self.assigned_minor,
@@ -94,6 +110,9 @@ class RecoveryAttemptEligibility:
     program_id: UUID
     participation_id: UUID
     cycle_id: UUID
+    round_id: UUID
+    branch_id: UUID
+    escrow_id: UUID
     source_wallet_id: UUID
     outstanding_minor: int
     eligible_minor: int
@@ -149,16 +168,19 @@ def read_recovery_obligation(session: Session, obligation_id: UUID) -> RecoveryO
     ).one_or_none()
     return (
         RecoveryObligation(
-            row.program_id,
-            row.cycle_id,
-            row.participation_id,
-            row.membership_id,
-            row.member_id,
-            row.group_id,
-            row.membership_version,
-            row.due_at,
-            row.assigned_minor,
-            row.outstanding_minor,
+            program_id=row.program_id,
+            cycle_id=row.cycle_id,
+            participation_id=row.participation_id,
+            round_id=row.round_id,
+            branch_id=row.branch_id,
+            escrow_id=row.escrow_id,
+            membership_id=row.membership_id,
+            member_id=row.member_id,
+            group_id=row.group_id,
+            membership_version=row.membership_version,
+            due_at=row.due_at,
+            assigned_minor=row.assigned_minor,
+            outstanding_minor=row.outstanding_minor,
         )
         if row is not None
         else None
@@ -185,6 +207,89 @@ def current_recovery_member(
     )
 
 
+def lock_recovery_wallet_account(session: Session, wallet: FinanceWallet) -> bool:
+    """An unavailable ledger account is invalid authority, even for a frozen wallet."""
+    return (
+        session.scalar(
+            select(FinanceAccount.id)
+            .where(
+                FinanceAccount.id == wallet.ledger_account_id,
+                FinanceAccount.code == f"wallet:identity:{wallet.identity_id}:personal",
+                FinanceAccount.state == "active",
+                FinanceAccount.currency == "KES",
+                FinanceAccount.account_type == "liability",
+                FinanceAccount.normal_side == "credit",
+            )
+            # Journal posters can lock this account before their wallet projection.
+            .with_for_update(read=True, skip_locked=True)
+        )
+        is not None
+    )
+
+
+def recovery_notice_intact(session: Session, notice: MerryGoRoundRecoveryNotice) -> bool:
+    return (
+        session.scalar(
+            text("SELECT uvse_mgr_recovery_inbox_intact(:id)"), {"id": notice.obligation_id}
+        )
+        is True
+    )
+
+
+def lock_recovery_escrow(session: Session, notice: MerryGoRoundRecoveryNotice) -> bool:
+    """Validate and retain the active liability of the Branch authorized for this cycle."""
+    return (
+        session.scalar(
+            select(ContributionEscrowAccount.id)
+            .join(FinanceAccount, FinanceAccount.id == ContributionEscrowAccount.ledger_account_id)
+            .where(
+                ContributionEscrowAccount.id == notice.escrow_id,
+                ContributionEscrowAccount.branch_organization_id == notice.branch_id,
+                ContributionEscrowAccount.branch_organization_kind == "branch",
+                ContributionEscrowAccount.state == "active",
+                ContributionEscrowAccount.currency == "KES",
+                FinanceAccount.code == f"finance:contribution:escrow:branch:{notice.branch_id}",
+                FinanceAccount.account_type == "liability",
+                FinanceAccount.normal_side == "credit",
+                FinanceAccount.state == "active",
+                FinanceAccount.currency == "KES",
+            )
+            .with_for_update(
+                read=True, skip_locked=True, of=(ContributionEscrowAccount, FinanceAccount)
+            )
+        )
+        is not None
+    )
+
+
+def recovery_obligation_matches(
+    notice: MerryGoRoundRecoveryNotice, obligation: RecoveryObligation
+) -> bool:
+    return (
+        notice.due_at,
+        notice.member_id,
+        notice.membership_id,
+        notice.group_id,
+        notice.program_id,
+        notice.cycle_id,
+        notice.participation_id,
+        notice.round_id,
+        notice.branch_id,
+        notice.escrow_id,
+    ) == (
+        obligation.due_at,
+        obligation.member_id,
+        obligation.membership_id,
+        obligation.group_id,
+        obligation.program_id,
+        obligation.cycle_id,
+        obligation.participation_id,
+        obligation.round_id,
+        obligation.branch_id,
+        obligation.escrow_id,
+    )
+
+
 def recovery_terms(
     notice: MerryGoRoundRecoveryNotice,
     visibility: MerryGoRoundRecoveryVisibility,
@@ -194,12 +299,7 @@ def recovery_terms(
     maximum_minor: int,
     expires_at: datetime,
 ) -> RecoveryTerms:
-    if (notice.due_at, notice.member_id, notice.membership_id, notice.group_id) != (
-        obligation.due_at,
-        obligation.member_id,
-        obligation.membership_id,
-        obligation.group_id,
-    ):
+    if not recovery_obligation_matches(notice, obligation):
         raise ValueError("mgr_recovery_terms_changed")
     eligible_at = visibility.observed_at + RECOVERY_WAIT
     if type(maximum_minor) is not int or not 1 <= maximum_minor <= obligation.outstanding_minor:
@@ -213,6 +313,12 @@ def recovery_terms(
         notice.member_id,
         wallet_id,
         notice.inbox_id,
+        notice.program_id,
+        notice.cycle_id,
+        notice.participation_id,
+        notice.round_id,
+        notice.branch_id,
+        notice.escrow_id,
         obligation.membership_version,
         notice.due_at,
         obligation.assigned_minor,
@@ -259,6 +365,8 @@ def recovery_attempt_eligibility(
         or notice.group_id != membership.scope.organization_id
         or notice.member_id != membership.user_id
         or authority.scope(notice.group_id, lock=True) != membership.scope
+        or not recovery_notice_intact(session, notice)
+        or not lock_recovery_escrow(session, notice)
     ):
         return None
     # Don't wait on identity writers that may be holding authority for a different aggregate.
@@ -291,7 +399,8 @@ def recovery_attempt_eligibility(
         or wallet.state not in {"active", "frozen"}
     ):
         return None
-    ledger_account = session.get(FinanceAccount, wallet.ledger_account_id, populate_existing=True)
+    if not lock_recovery_wallet_account(session, wallet):
+        return None
     clock = recovery_clock(session)
     if now is not None:
         clock = max(clock, now)
@@ -322,7 +431,7 @@ def recovery_attempt_eligibility(
     if terms.digest != mandate.terms_digest or terms.eligible_at != mandate.eligible_at:
         return None
     reason: Literal["wallet_frozen", "no_available_funds"] | None = None
-    if wallet.state == "frozen" or ledger_account is None or ledger_account.state != "active":
+    if wallet.state == "frozen":
         eligible = 0
         reason = "wallet_frozen"
     else:
@@ -340,6 +449,9 @@ def recovery_attempt_eligibility(
         obligation.program_id,
         obligation.participation_id,
         obligation.cycle_id,
+        obligation.round_id,
+        obligation.branch_id,
+        obligation.escrow_id,
         wallet.id,
         obligation.outstanding_minor,
         eligible,
