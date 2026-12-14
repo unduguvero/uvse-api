@@ -3564,10 +3564,10 @@
     {
       "action_family": "finance.contribution.mgr.discipline.{response,group_approved,group_refused,cbo_confirmed,cbo_refused}",
       "source": "src/uvse_api/api/journeys/finance_mgr_discipline.py",
-      "function": "_audit",
+      "function": "_record",
       "recipient_channel_policy": "Private case decisions are visible only to the authenticated subject or currently authorized case reviewers. General audit listings exclude subject-case relationships.",
       "test_references": [
-        "tests/test_finance_mgr_discipline.py::test_three_recoveries_open_one_private_review_and_require_current_unanimity"
+        "tests/test_finance_mgr_discipline.py::test_private_response_and_unanimous_independent_future_exclusion"
       ]
     },
     {
@@ -3575,14 +3575,18 @@
       "source": "src/uvse_api/api/journeys/finance_mgr_discipline_worker.py",
       "function": "publish_discipline_notice",
       "recipient_channel_policy": "The exact member receives a private in-app notice. A later transaction observes its committed visibility. No email is generated.",
-      "test_references": []
+      "test_references": [
+        "tests/test_finance_mgr_discipline.py::test_notice_immutability_deadline_refusal_and_evidence_downgrade_guard"
+      ]
     },
     {
       "action_family": "finance.collective_installment.{requested,reviewed}",
       "source": "src/uvse_api/api/journeys/finance_collective_goal_installment_service.py",
       "function": "audit_installment",
       "recipient_channel_policy": "The exact requester and eligible scoped financial reviewer can use private receipt and queue routes. Audit records contain installment references; no ledger movement or email is generated.",
-      "test_references": []
+      "test_references": [
+        "tests/test_finance_collective_goal_installments.py::test_collective_installments_reserve_and_review_exact_evidence_with_no_custody"
+      ]
     }
   ]
 }
