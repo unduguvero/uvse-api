@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     String,
     UniqueConstraint,
     text,
@@ -23,6 +24,7 @@ DISCIPLINE_RESOURCE = "finance_mgr_discipline_case"
 class MerryGoRoundDisciplineCase(Base):
     __tablename__ = "uvse_finance_mgr_discipline_case"
     __table_args__ = (
+        Index("ix_mgr_discipline_group_member", "group_id", "member_id"),
         ForeignKeyConstraint(
             ["membership_id", "member_id"],
             ["uvse_membership.id", "uvse_membership.user_id"],

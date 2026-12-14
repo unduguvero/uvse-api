@@ -13,6 +13,7 @@ from uvse_api.domains.finance.merry_go_round.discipline_models import (
 )
 from uvse_api.domains.finance.merry_go_round.recovery import recovery_clock
 from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import MGR_DISCIPLINE_NOTICE_KIND, NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -26,6 +27,13 @@ def _case_for_notice(session: Session, case_id: UUID) -> MerryGoRoundDisciplineC
         .with_for_update(skip_locked=True, key_share=True)
     )
     if case is None:
+        return None
+    identity = session.scalar(
+        select(Identity.id)
+        .where(Identity.id == case.member_id, Identity.status == "active")
+        .with_for_update(read=True, skip_locked=True)
+    )
+    if identity is None:
         return None
     authority = SqlOrganizationAuthority(session)
     if authority.scope(case.group_id, lock=True) is None:
@@ -56,7 +64,7 @@ def publish_discipline_notice(session: Session, case_id: UUID) -> bool:
         scope_id=case.group_id,
         request_id=uuid4(),
         outcome="success",
-        details={"rotation_number": case.rotation_number, "strike_count": 3},
+        details={"rotation_number": case.rotation_number},
     )
     inbox_id = NotificationInboxService(session).enqueue(
         NotificationEvent(

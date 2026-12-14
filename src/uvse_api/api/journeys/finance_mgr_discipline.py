@@ -215,8 +215,16 @@ def _load_context(
         ):
             raise _unavailable()
     else:
-        selected = _selected_member_scope(workflow, actor, recovery_clock(session))
-        if selected.group_id != hint.group_id:
+        # A hint must not take the ordinary business-session SHARE locks
+        # before acquiring the case and ordered identity locks.
+        selected = (
+            workflow.organizations.membership(
+                login.membership_id, actor.user_id, now=recovery_clock(session)
+            )
+            if login.membership_id is not None
+            else None
+        )
+        if selected is None or selected.group_id != hint.group_id:
             raise _unavailable()
         if mode == "member" and (
             actor.user_id != hint.member_id or selected.id != hint.membership_id
@@ -395,7 +403,7 @@ def _run(
     return execute(request, run)
 
 
-def _record(context: _Context, event: str, details: dict[str, str | int | bool]) -> UUID:
+def _record(context: _Context, event: str, details: dict[str, str | int | bool | None]) -> UUID:
     audit = append_audit(
         context.workflow.session,
         actor_type="user",
@@ -525,7 +533,9 @@ def submit_mgr_discipline_vote(
                     membership_id=authority.scope_record_id,
                     person_key=context.workflow.person_links.person_key(context.actor.user_id),
                     approved=body.approve,
-                    audit_id=_record(context, event, {"office": body.office.value}),
+                    audit_id=_record(
+                        context, event, {"rotation_number": context.case.rotation_number}
+                    ),
                 )
             )
 

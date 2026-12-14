@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
@@ -16,12 +16,12 @@ from uvse_api.domains.finance.merry_go_round.discipline_models import (
 def discipline_grace(session: Session, observed_at: datetime | None) -> datetime | None:
     if observed_at is None:
         return None
-    return session.scalar(
-        text("SELECT uvse_mgr_discipline_grace(:observed_at) AS deadline").columns(
-            deadline=DateTime(timezone=True)
-        ),
-        {"observed_at": observed_at},
+    deadline = session.scalar(
+        text("SELECT uvse_mgr_discipline_grace(:observed_at)"), {"observed_at": observed_at}
     )
+    if not isinstance(deadline, datetime):
+        raise RuntimeError("mgr_discipline_clock_unavailable")
+    return deadline
 
 
 def discipline_votes(session: Session, case_id: UUID) -> tuple[MerryGoRoundDisciplineVote, ...]:
