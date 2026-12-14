@@ -29,6 +29,9 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
     assert "uvse-refund-ended-activation-fees" in calls
     assert "uvse-assess-group-penalties" in calls
     assert "uvse-dispatch-merry-go-round-payouts" in calls
+    assert calls.index("uvse-collect-merry-go-round-wallet") < calls.index(
+        "uvse-dispatch-merry-go-round-payouts"
+    )
     assert "uvse-reconcile-provider-statements" in calls
     assert "uvse-dispatch-finance-payouts" not in calls
     assert "uvse-dispatch-email" not in calls

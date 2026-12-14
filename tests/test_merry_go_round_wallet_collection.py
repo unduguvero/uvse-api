@@ -8,7 +8,6 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,7 +21,6 @@ from test_signup_http import (
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
-from uvse_api.api.journeys.finance_merry_go_round_collection import router
 from uvse_api.api.journeys.finance_merry_go_round_collection_worker import (
     dispatch_wallet_collection_jobs,
 )
@@ -290,10 +288,6 @@ def test_owner_requires_exact_quote_step_up_pin_and_can_revoke(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if not any(getattr(route, "name", None) == "accept_wallet_mandate" for route in app.routes):
-        app.include_router(router, prefix="/api/v1")
     owner, other = _members(setup, pg_engine)
     cycle_id = _turn(setup, pg_engine, [owner, other], starts_ago=timedelta(minutes=1))
     with Session(pg_engine) as session, session.begin():
@@ -784,10 +778,6 @@ def test_restricted_member_cannot_authorize_or_collect_post_effective_installmen
     setup: Setup,
     pg_engine: Engine,
 ) -> None:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if not any(getattr(route, "name", None) == "accept_wallet_mandate" for route in app.routes):
-        app.include_router(router, prefix="/api/v1")
     owner, other = _members(setup, pg_engine)
     cycle_id = _turn(setup, pg_engine, [owner, other])
     with Session(pg_engine) as session, session.begin():
@@ -825,10 +815,6 @@ def test_assignment_insert_wait_cannot_backdate_admission_past_restriction(
     setup: Setup,
     pg_engine: Engine,
 ) -> None:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if not any(getattr(route, "name", None) == "accept_wallet_mandate" for route in app.routes):
-        app.include_router(router, prefix="/api/v1")
     owner, other = _members(setup, pg_engine)
     lock_key = 438_170_201
     with Session(pg_engine) as session, session.begin():
