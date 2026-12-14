@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Engine, func, or_, select
+from sqlalchemy import Engine, String, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -29,6 +29,7 @@ from uvse_api.domains.organizations.contracts import (
     ScopedRole,
 )
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.jobs.service import (
     JobLease,
     claim_jobs,
@@ -39,6 +40,7 @@ from uvse_api.infrastructure.jobs.service import (
 from uvse_api.infrastructure.security.proofs import ProofProtector
 
 _JOB_TYPE = "finance.merry_go_round.payout"
+_JOB_KEY_PREFIX = "mgr-payout:"
 _SUBJECT_TYPE = "contribution_cycle"
 _PAYOUT_DEPENDENCY_ERRORS = {
     "contribution_cycle_not_releasable",
@@ -49,6 +51,16 @@ _PAYOUT_DEPENDENCY_ERRORS = {
 
 def _enqueue_ready_cycles(session: Session, *, limit: int) -> int:
     """Repair missing enqueue events for fully funded cycles without a held or posted payout."""
+    # Every existing stable key owns its cycle's payout attempt, including dead letters.
+    existing_job = (
+        select(1)
+        .where(
+            DurableJob.job_type == _JOB_TYPE,
+            DurableJob.dedupe_key == literal(_JOB_KEY_PREFIX) + cast(ContributionCycle.id, String),
+        )
+        .correlate(ContributionCycle)
+        .exists()
+    )
     rows = session.execute(
         select(ContributionCycle, ContributionProgram.scope_organization_id)
         .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
@@ -58,6 +70,7 @@ def _enqueue_ready_cycles(session: Session, *, limit: int) -> int:
             ContributionProgram.state == "active",
             ContributionCycle.state.in_(("active", "release_pending")),
             ContributionCycle.collected_minor >= ContributionCycle.target_minor,
+            ~existing_job,
             or_(
                 ContributionPayout.id.is_(None),
                 ContributionPayout.state.in_(("pending_approval", "approved")),
@@ -72,7 +85,7 @@ def _enqueue_ready_cycles(session: Session, *, limit: int) -> int:
         enqueue_job(
             session,
             job_type=_JOB_TYPE,
-            dedupe_key=f"mgr-payout:{cycle.id}",
+            dedupe_key=f"{_JOB_KEY_PREFIX}{cycle.id}",
             subject_type=_SUBJECT_TYPE,
             subject_id=cycle.id,
             scope_id=scope_id,
