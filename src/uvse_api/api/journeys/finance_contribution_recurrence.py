@@ -7,6 +7,13 @@ from uuid import UUID, uuid4
 from sqlalchemy import ColumnElement, Engine, and_, func, or_, select
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
+from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
+    apply_approved_enrollments,
+    approved_enrollments,
+    current_rotation_cursor,
+    first_rotation_turn_is_eligible,
+    lock_enrollment_members,
+)
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -210,7 +217,12 @@ def _preparation_candidates(
 
 
 def prepare_recurring_cycles(
-    session: Session, *, protector: ProofProtector, now: datetime, limit: int = 50
+    session: Session,
+    *,
+    protector: ProofProtector,
+    now: datetime,
+    limit: int = 50,
+    mgr_enrollment_enabled: bool = False,
 ) -> int:
     """Create one next cycle per eligible program; caller owns the transaction."""
     require_transaction(session)
@@ -263,6 +275,30 @@ def prepare_recurring_cycles(
         if existing is not None:
             continue
 
+        cursor = (
+            current_rotation_cursor(session, program.id)
+            if program.program_type == "merry_go_round"
+            else None
+        )
+        candidates = (
+            approved_enrollments(session, program_id=program.id, rotation_number=cursor.number + 1)
+            if mgr_enrollment_enabled
+            and cursor is not None
+            and cursor.number > 0
+            and cursor.next_recipient is None
+            else []
+        )
+        eligibility_now = now
+        if cursor is not None and candidates:
+            lock_enrollment_members(
+                session,
+                membership_ids=[row.membership_id for row in cursor.roster]
+                + [row.membership_id for row in candidates],
+                identity_ids=[row.identity_id for row in cursor.roster]
+                + [row.identity_id for row in candidates],
+            )
+            clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            eligibility_now = max(now, clock)
         participation_rows = list(
             session.scalars(
                 select(ContributionParticipation)
@@ -270,7 +306,7 @@ def prepare_recurring_cycles(
                 .join(Membership, Membership.user_id == Identity.id)
                 .where(
                     ContributionParticipation.program_id == program.id,
-                    _eligible_participant(program.scope_organization_id, now),
+                    _eligible_participant(program.scope_organization_id, eligibility_now),
                 )
                 .order_by(ContributionParticipation.id)
                 .with_for_update()
@@ -282,41 +318,10 @@ def prepare_recurring_cycles(
         target_minor = sum(row.assigned_minor or 0 for row in participation_rows)
         if target_minor <= 0:
             continue
-        next_recipient: MerryGoRoundRecipient | None = None
-        if program.program_type == "merry_go_round":
-            latest_rotation = session.scalar(
-                select(func.max(MerryGoRoundRecipient.rotation_number)).where(
-                    MerryGoRoundRecipient.program_id == program.id
-                )
-            )
-            roster = list(
-                session.scalars(
-                    select(MerryGoRoundRecipient)
-                    .where(
-                        MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == latest_rotation,
-                    )
-                    .order_by(MerryGoRoundRecipient.position)
-                    .with_for_update()
-                )
-            )
-            if latest_rotation is not None and latest_rotation > 1:
-                baseline_members = {
-                    (membership_id, identity_id)
-                    for membership_id, identity_id in session.execute(
-                        select(
-                            MerryGoRoundRecipient.membership_id, MerryGoRoundRecipient.identity_id
-                        ).where(
-                            MerryGoRoundRecipient.program_id == program.id,
-                            MerryGoRoundRecipient.rotation_number == 1,
-                        )
-                    )
-                }
-                if (
-                    len(roster) != len(baseline_members)
-                    or {(row.membership_id, row.identity_id) for row in roster} != baseline_members
-                ):
-                    raise RuntimeError("merry_go_round_rotation_sequence_incomplete")
+        next_cycle_id = uuid4()
+        next_recipient = cursor.next_recipient if cursor is not None else None
+        if cursor is not None:
+            roster = cursor.roster
             participant_ids = {row.identity_id for row in participation_rows}
             roster_identities = {row.identity_id for row in roster}
             if (
@@ -349,26 +354,31 @@ def prepare_recurring_cycles(
                     resource_id=program.id,
                 )
                 continue
-            scheduled_recipient_ids = set(
-                session.scalars(
-                    select(MerryGoRoundRound.recipient_id).where(
-                        MerryGoRoundRound.program_id == program.id,
-                        MerryGoRoundRound.recipient_id.in_([row.id for row in roster]),
-                        MerryGoRoundRound.state.in_(
-                            ("scheduled", "collecting", "release_pending", "completed")
-                        ),
-                    )
-                )
-            )
-            next_recipient = next(
-                (row for row in roster if row.id not in scheduled_recipient_ids), None
-            )
             if next_recipient is None:
-                if latest_rotation is None or program.approved_by is None:
+                original_reviewer = program.approved_by
+                if cursor.number == 0 or original_reviewer is None:
                     raise RuntimeError("merry_go_round_rotation_sequence_unavailable")
-                rotation_number = latest_rotation + 1
-                membership_by_id = {row.membership_id: row for row in roster}
-                input_membership_ids = sorted(membership_by_id, key=str)
+                rotation_number = cursor.number + 1
+                identity_by_membership = {row.membership_id: row.identity_id for row in roster}
+                reviewer_by_membership = {row.membership_id: row.approved_by for row in roster}
+                additions = apply_approved_enrollments(
+                    session,
+                    program=program,
+                    roster=roster,
+                    candidates=candidates,
+                    rotation_number=rotation_number,
+                    new_cycle_id=next_cycle_id,
+                    prior_target_minor=target_minor,
+                    now=eligibility_now,
+                )
+                for enrollment, participation in additions:
+                    if enrollment.reviewer_id is None:
+                        raise RuntimeError("merry_go_round_enrollment_reviewer_unavailable")
+                    identity_by_membership[enrollment.membership_id] = enrollment.identity_id
+                    reviewer_by_membership[enrollment.membership_id] = enrollment.reviewer_id
+                    participation_rows.append(participation)
+                    target_minor += enrollment.assigned_minor
+                input_membership_ids = sorted(identity_by_membership, key=str)
                 ordered_membership_ids = generate_merry_go_round_order(input_membership_ids)
                 if len(ordered_membership_ids) != len(input_membership_ids) or set(
                     ordered_membership_ids
@@ -380,8 +390,8 @@ def prepare_recurring_cycles(
                         rotation_number=rotation_number,
                         position=position,
                         membership_id=membership_id,
-                        identity_id=membership_by_id[membership_id].identity_id,
-                        approved_by=program.approved_by,
+                        identity_id=identity_by_membership[membership_id],
+                        approved_by=reviewer_by_membership[membership_id],
                         approved_at=now,
                     )
                     for position, membership_id in enumerate(ordered_membership_ids, start=1)
@@ -425,6 +435,7 @@ def prepare_recurring_cycles(
             now=now,
         )
         cycle = ContributionCycle(
+            id=next_cycle_id,
             program_id=program.id,
             cycle_number=next_number,
             program_version=program.version,
@@ -509,7 +520,12 @@ def prepare_recurring_cycles(
 
 
 def activate_scheduled_cycles(
-    session: Session, *, protector: ProofProtector, now: datetime, limit: int = 50
+    session: Session,
+    *,
+    protector: ProofProtector,
+    now: datetime,
+    limit: int = 50,
+    mgr_enrollment_enabled: bool = False,
 ) -> int:
     """Open Admin-confirmed cycles at their start time, rechecking membership."""
     require_transaction(session)
@@ -644,7 +660,20 @@ def activate_scheduled_cycles(
                 continue
             enrolled.append((snapshot, participation.identity_id))
 
-        if merry_go_round and round_row is not None and len(enrolled) != len(snapshots):
+        if (
+            merry_go_round
+            and round_row is not None
+            and (
+                len(enrolled) != len(snapshots)
+                or not first_rotation_turn_is_eligible(
+                    session,
+                    program=program,
+                    round_row=round_row,
+                    now=now,
+                    enrollment_enabled=mgr_enrollment_enabled,
+                )
+            )
+        ):
             cycle.state = "cancelled"
             cycle.ended_at = now
             round_row.state = "cancelled"
@@ -701,7 +730,11 @@ def activate_scheduled_cycles(
 
 
 def run_recurring_cycle_scheduler(
-    engine: Engine, protector: ProofProtector, *, limit: int = 50
+    engine: Engine,
+    protector: ProofProtector,
+    *,
+    limit: int = 50,
+    mgr_enrollment_enabled: bool = False,
 ) -> int:
     """Prepare eligible cycles and activate due, Admin-confirmed cycles."""
     if type(limit) is not int or not 1 <= limit <= 500:
@@ -711,10 +744,22 @@ def run_recurring_cycle_scheduler(
         now = session.scalar(select(func.clock_timestamp()))
         if now is None:
             raise RuntimeError("contribution_recurrence_clock_unavailable")
-        processed += prepare_recurring_cycles(session, protector=protector, now=now, limit=limit)
+        processed += prepare_recurring_cycles(
+            session,
+            protector=protector,
+            now=now,
+            limit=limit,
+            mgr_enrollment_enabled=mgr_enrollment_enabled,
+        )
     with Session(engine) as session, session.begin():
         now = session.scalar(select(func.clock_timestamp()))
         if now is None:
             raise RuntimeError("contribution_recurrence_clock_unavailable")
-        processed += activate_scheduled_cycles(session, protector=protector, now=now, limit=limit)
+        processed += activate_scheduled_cycles(
+            session,
+            protector=protector,
+            now=now,
+            limit=limit,
+            mgr_enrollment_enabled=mgr_enrollment_enabled,
+        )
     return processed

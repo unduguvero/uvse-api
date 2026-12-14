@@ -52,6 +52,7 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanProductPolicy,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
+    MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
 )
@@ -288,5 +289,6 @@ __all__ = [
     "ContributionRefund",
     "MerryGoRoundObligationAllocation",
     "MerryGoRoundRecipient",
+    "MerryGoRoundEnrollment",
     "MerryGoRoundRound",
 ]

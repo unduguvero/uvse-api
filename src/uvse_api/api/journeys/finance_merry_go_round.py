@@ -21,6 +21,11 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     _notify,
     _now,
 )
+from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
+    MGR_MAX_TARGET_MINOR,
+    MGR_ROSTER_CAPACITY,
+    has_other_active_rotation,
+)
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.records.service import append_audit
@@ -74,25 +79,18 @@ def generate_merry_go_round_order(membership_ids: list[UUID]) -> list[UUID]:
 def _ensure_no_other_active_rotation(
     session: Session, *, member_identity_ids: list[UUID], program_id: UUID
 ) -> None:
-    active_program_id = session.scalar(
-        select(MerryGoRoundRecipient.program_id)
-        .join(ContributionProgram, ContributionProgram.id == MerryGoRoundRecipient.program_id)
-        .where(
-            MerryGoRoundRecipient.identity_id.in_(member_identity_ids),
-            ContributionProgram.id != program_id,
-            ContributionProgram.program_type == "merry_go_round",
-            ContributionProgram.state.in_(("approved", "active", "paused")),
-        )
-        .limit(1)
-    )
-    if active_program_id is not None:
+    if has_other_active_rotation(
+        session, member_identity_ids=member_identity_ids, program_id=program_id
+    ):
         raise JourneyError("merry_go_round_active_rotation_conflict", 409)
 
 
 class MerryGoRoundApproval(Contract):
     expected_program_version: int = Field(ge=1)
     per_member_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
-    participant_membership_ids: Annotated[list[UUID], Field(min_length=2, max_length=100)]
+    participant_membership_ids: Annotated[
+        list[UUID], Field(min_length=2, max_length=MGR_ROSTER_CAPACITY)
+    ]
 
     @model_validator(mode="after")
     def unique_members(self) -> Self:
@@ -265,7 +263,7 @@ def approve_merry_go_round(
                     raise JourneyError("merry_go_round_deadline_invalid", 409)
                 per_member_minor = _amount(body.per_member_minor)
                 target_minor = per_member_minor * len(body.participant_membership_ids)
-                if target_minor > 9_000_000_000_000_000:
+                if target_minor > MGR_MAX_TARGET_MINOR:
                     raise JourneyError("merry_go_round_target_invalid", 422)
 
                 memberships = list(

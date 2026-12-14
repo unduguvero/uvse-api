@@ -126,6 +126,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_contribution_refund",
             "uvse_finance_merry_go_round_obligation_allocation",
             "uvse_finance_merry_go_round_recipient",
+            "uvse_finance_mgr_enrollment",
             "uvse_finance_merry_go_round_round",
             "uvse_finance_reconciliation_finding",
             "uvse_finance_provider_statement_batch",

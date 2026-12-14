@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 130,
   "literal_call_site_count": 146,
-  "dynamic_call_site_count": 39,
+  "dynamic_call_site_count": 40,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -545,7 +545,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "activate_scheduled_cycles",
-          "line": 587,
+          "line": 603,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -581,7 +581,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 460,
+          "line": 471,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -695,7 +695,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
           "function": "persist",
-          "line": 448,
+          "line": 446,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_merry_go_round_round'",
@@ -733,7 +733,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 329,
+          "line": 334,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -751,7 +751,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 391,
+          "line": 401,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -775,7 +775,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 181,
+          "line": 150,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -795,7 +795,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
           "function": "pay_group_penalty",
-          "line": 165,
+          "line": 147,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -2788,7 +2788,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
       "function": "activate_scheduled_cycles",
-      "line": 666,
+      "line": 695,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_contribution_cycle'",
@@ -2836,7 +2836,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
-      "line": 1309,
+      "line": 1307,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_program'",
@@ -2844,6 +2844,18 @@
       "scope_id": "scope.organization_id",
       "outcome": "'success'",
       "action_expression": "f'finance.contribution.merry_go_round_{verb}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
+      "function": "audit_enrollment",
+      "line": 267,
+      "actor_type": "'user' if actor_id is not None else 'system'",
+      "actor_id": "actor_id",
+      "resource_type": "ENROLLMENT_RESOURCE",
+      "resource_id": "enrollment.id",
+      "scope_id": "group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{ENROLLMENT_ACTION}.{action}'"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_payouts.py",
@@ -3168,6 +3180,18 @@
       "scope_id": "row.group_id",
       "outcome": "'success'",
       "action_expression": "action_name"
+    }
+  ],
+  "dynamic_action_policies": [
+    {
+      "action_family": "finance.contribution.merry_go_round.enrollment.{requested,approved,declined,applied,stale}",
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
+      "function": "audit_enrollment",
+      "recipient_channel_policy": "The command records same-transaction audit and reference-only outbox evidence. Client reads are member-owned, and the review queue is scoped to that Group Leader. The existing cycle-prepared and cycle-started notices cover materialized participation.",
+      "test_references": [
+        "tests/test_merry_go_round_enrollment.py::test_enrollment_seals_only_into_next_rotation_with_durable_consent",
+        "tests/test_merry_go_round_enrollment.py::test_two_approved_queues_cannot_commit_one_member_to_two_rotations"
+      ]
     }
   ]
 }
