@@ -895,7 +895,13 @@ def test_overdue_priority_uses_exact_markerless_admission_when_commit_tracking_i
     matching_transaction: bool,
 ) -> None:
     case = recovery_case
+    capture_trigger = (
+        "ALTER TABLE uvse_finance_contribution_cycle_participation {} TRIGGER "
+        "uvse_mgr_installment_admission_capture"
+    )
     with Session(pg_engine) as session, session.begin():
+        # Simulate rows written before the admission trigger existed.
+        session.execute(text(capture_trigger.format("DISABLE")))
         historical = _turn(
             session, group_waiver, _program(session, group_waiver).id, rotation=1, position=1
         )
@@ -933,9 +939,12 @@ def test_overdue_priority_uses_exact_markerless_admission_when_commit_tracking_i
         )
         if matching_transaction:
             session.add(audit)
-    if not matching_transaction:
-        with Session(pg_engine) as session, session.begin():
+    with Session(pg_engine) as session, session.begin():
+        session.execute(text(capture_trigger.format("ENABLE")))
+        if not matching_transaction:
             session.add(audit)
+        committed = session.get(ContributionCycleParticipation, obligation_id)
+        assert committed is not None and committed.mgr_admitted_at is None
     run_mgr_recovery_notices(pg_engine, environment="test")
     _synthetic_committed_grace(pg_engine, obligation_id)
     _grant(setup, member=case.actor, obligation_id=obligation_id, maximum_minor=12_345)
