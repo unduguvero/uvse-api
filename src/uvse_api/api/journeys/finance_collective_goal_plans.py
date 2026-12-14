@@ -39,6 +39,7 @@ from uvse_api.domains.finance.contribution_programs.collective_goal_models impor
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.contracts import (
     ExecutiveAppointmentSnapshot,
     ExecutiveOffice,
@@ -193,12 +194,40 @@ def _self_seat(
     )
 
 
+def _unlocked_member_hint(
+    workflow: RequestWorkflow, actor: AuthenticatedActor
+) -> MembershipSnapshot:
+    # The hint must not acquire the identity SHARE lock used by session_view.
+    # All reachable identities are taken together before current authorization.
+    membership_id = workflow.session.scalar(
+        select(IdentitySession.membership_id).where(
+            IdentitySession.id == actor.session_id,
+            IdentitySession.user_id == actor.user_id,
+            IdentitySession.audience == Audience.CLIENT,
+        )
+    )
+    member = (
+        workflow.organizations.membership(
+            membership_id, actor.user_id, now=_clock(workflow.session)
+        )
+        if membership_id is not None
+        else None
+    )
+    if member is None:
+        raise JourneyError("finance_collective_goal_unavailable", 404)
+    return member
+
+
 def _context(
     workflow: RequestWorkflow, actor: AuthenticatedActor, goal_id: UUID, *, write: bool
 ) -> Governance:
     session = workflow.session
     goal, scope = _goal(workflow, goal_id)
-    selected = _selected_member_scope(workflow, actor, _clock(session))
+    selected = (
+        _unlocked_member_hint(workflow, actor)
+        if write
+        else _selected_member_scope(workflow, actor, _clock(session))
+    )
     if not _potential_member(selected, scope):
         raise JourneyError("finance_collective_goal_unavailable", 404)
     rows = executive_rows(session, scope, lock=False)
@@ -220,16 +249,25 @@ def _context(
         # Other finance commands lock identity before goal. Sort the complete identity
         # set before step-up so linked accounts and concurrent votes do not invert locks.
         workflow.person_links.lock_identities(identity_ids)
-        session.scalars(
-            select(Membership.id)
+        memberships = session.scalars(
+            select(Membership)
             .where(Membership.id.in_(membership_ids))
             .order_by(Membership.id)
             .with_for_update(read=True)
+            .execution_options(populate_existing=True)
         ).all()
         expected_scope_id = scope.organization_id
         goal, scope = _goal(workflow, goal_id, lock=True)
         if scope.organization_id != expected_scope_id:
             raise JourneyError("finance_collective_goal_scope_changed", 409)
+        if scope.kind is OrganizationKind.CBO:
+            child_groups = {
+                row.group_id
+                for row in memberships
+                if row.cbo_id == scope.organization_id and row.group_id is not None
+            }
+            for child_id in sorted(child_groups):
+                workflow.organizations.scope(child_id, lock=True)
         locked_rows = executive_rows(session, scope, lock=True)
         if {row.id for row in rows} != {row.id for row in locked_rows}:
             raise JourneyError("finance_collective_goal_seats_changed", 409)
@@ -292,6 +330,29 @@ def _plan_current(session: Session, plan: CollectiveGoalPlan, context: Governanc
             session, plan, context.votes, context.seats, context.scope, now=context.now
         )
     )
+
+
+def _revalidate_result(
+    workflow: RequestWorkflow,
+    actor: AuthenticatedActor,
+    context: Governance,
+    receipt: CollectiveGoalPlanReceipt,
+) -> Governance:
+    # Audit, outbox and idempotency writes may wait through a time-based revocation.
+    # Validate the durable result under the existing locks before the savepoint commits.
+    current = _context(workflow, actor, context.goal.id, write=True)
+    plan = current.prior
+    if (
+        current.member != context.member
+        or current.scope != context.scope
+        or plan is None
+        or plan.id != receipt.plan_id
+        or plan.revision != receipt.revision
+        or plan.terms_digest != receipt.terms_digest
+        or not _plan_current(workflow.session, plan, current)
+    ):
+        raise JourneyError("finance_collective_goal_plan_stale", 409)
+    return current
 
 
 def _details(
@@ -419,7 +480,12 @@ def propose_collective_goal_plan(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
-            return CollectiveGoalPlanReceipt.model_validate(stored.body)
+            receipt = CollectiveGoalPlanReceipt.model_validate(stored.body)
+            refreshed = _revalidate_result(workflow, actor, context, receipt)
+            held_seat = _self_seat(refreshed.member, refreshed.seats)
+            if held_seat is None or held_seat.id != seat.id:
+                raise JourneyError("finance_collective_goal_executive_required", 403)
+            return receipt
 
         return command(request, session, change)
 
@@ -502,7 +568,18 @@ def vote_collective_goal_plan(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
-            return CollectiveGoalVoteReceipt.model_validate(stored.body)
+            receipt = CollectiveGoalVoteReceipt.model_validate(stored.body)
+            refreshed = _revalidate_result(workflow, actor, context, receipt)
+            if not any(
+                vote.voter_id == actor.user_id
+                and vote.voter_membership_id == refreshed.member.id
+                and vote.office == receipt.office
+                and vote.office_appointment_id == seat.id
+                and vote.decision == receipt.decision
+                for vote in refreshed.votes
+            ):
+                raise JourneyError("finance_collective_goal_receipt_unavailable", 403)
+            return receipt
 
         return command(request, session, change)
 

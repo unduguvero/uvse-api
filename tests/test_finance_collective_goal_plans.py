@@ -3,7 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from secrets import token_urlsafe
+from time import monotonic, sleep
 from uuid import UUID
 
 import pytest
@@ -11,7 +13,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import migration_config
 from fastapi import FastAPI
-from sqlalchemy import Engine, func, inspect, select, update
+from sqlalchemy import Engine, func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
@@ -32,8 +34,14 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
-from uvse_api.domains.organizations.models import AdminAssignment, ExecutiveAppointment
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    ExecutiveAppointment,
+    Membership,
+    Organization,
+)
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 type Member = tuple[dict[str, str], UUID, UUID]
@@ -74,7 +82,14 @@ def _previous_revision(config: Config) -> str:
     return revision.down_revision
 
 
-def _case(setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, kind: str) -> Case:
+def _case(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    kind: str,
+    organization_beneficiary: bool = False,
+) -> Case:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     app = setup.client.app
     assert isinstance(app, FastAPI)
@@ -145,8 +160,9 @@ def _case(setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, *, k
             program_type="organization_goal",
             funding_mode="fixed_total",
             title="Collective business plan",
-            beneficiary_type="member",
-            beneficiary_identity_id=members[2][1],
+            beneficiary_type="organization" if organization_beneficiary else "member",
+            beneficiary_identity_id=None if organization_beneficiary else members[2][1],
+            beneficiary_organization_id=organization_id if organization_beneficiary else None,
             proposed_target_minor=100_000,
             state="active",
             version=2,
@@ -345,3 +361,158 @@ def test_empty_collective_goal_plan_migration_round_trip(pg_engine: Engine) -> N
         assert not inspect(connection).has_table("uvse_finance_collective_goal_plan")
         command.upgrade(config, "head")
         assert inspect(connection).has_table("uvse_finance_collective_goal_plan_vote")
+
+
+def _open_test_plan(setup: Setup, case: Case) -> tuple[str, str]:
+    response = setup.client.post(case.path, headers=_key(case.proposer[0]), json=_proposal())
+    assert response.status_code == 201, response.text
+    receipt = response.json()
+    return f"{case.path}/{receipt['plan_id']}/votes", str(receipt["terms_digest"])
+
+
+def _wait_for_workers(blocker: Session, *, count: int, fragment: str = "") -> None:
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        blocker.execute(text("SELECT pg_stat_clear_snapshot()"))
+        waiting = blocker.execute(
+            text(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) "
+                "AND strpos(query, :fragment) > 0"
+            ),
+            {"fragment": fragment},
+        ).scalar_one()
+        if waiting == count:
+            return
+        sleep(0.025)
+    pytest.fail("Governance command did not reach the expected PostgreSQL lock")
+
+
+@pytest.mark.postgres
+def test_collective_goal_peer_votes_and_duplicate_retries_share_ordered_locks(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case(setup, pg_engine, monkeypatch, kind="group", organization_beneficiary=True)
+    path, digest = _open_test_plan(setup, case)
+
+    def vote(headers: dict[str, str], office: str) -> dict[str, object]:
+        response = setup.client.post(
+            path,
+            headers=headers,
+            json={"office": office, "decision": "approve", "terms_digest": digest},
+        )
+        assert response.status_code == 200, response.text
+        result: dict[str, object] = response.json()
+        return result
+
+    secretary_key = _key(case.secretary[0])
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            first_identity = min(case.proposer[1], case.secretary[1], case.beneficiary[1])
+            blocker.execute(
+                select(Identity.id).where(Identity.id == first_identity).with_for_update()
+            )
+            first = executor.submit(vote, secretary_key, "secretary")
+            second = executor.submit(vote, _key(case.beneficiary[0]), "treasurer")
+            _wait_for_workers(blocker, count=2, fragment="uvse_identity")
+        secretary_vote = first.result(timeout=10)
+        assert second.result(timeout=10)["office"] == "treasurer"
+        duplicates = [executor.submit(vote, secretary_key, "secretary") for _ in range(2)]
+        assert all(future.result(timeout=10) == secretary_vote for future in duplicates)
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(CollectiveGoalPlanVote)) == 2
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("replay", [False, True], ids=["write", "receipt"])
+def test_collective_goal_rolls_back_if_prior_authority_expires_during_trailing_wait(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, replay: bool
+) -> None:
+    case = _case(setup, pg_engine, monkeypatch, kind="group", organization_beneficiary=True)
+    path, digest = _open_test_plan(setup, case)
+    secretary = _key(case.secretary[0])
+    secretary_body = {"office": "secretary", "decision": "approve", "terms_digest": digest}
+    prior = setup.client.post(path, headers=secretary, json=secretary_body)
+    assert prior.status_code == 200, prior.text
+
+    treasurer = _key(case.beneficiary[0])
+    treasurer_body = {**secretary_body, "office": "treasurer"}
+    if replay:
+        earlier = setup.client.post(path, headers=treasurer, json=treasurer_body)
+        assert earlier.status_code == 200, earlier.text
+    with Session(pg_engine) as session, session.begin():
+        expires_at = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(
+            seconds=7
+        )
+        member = session.get(Membership, case.secretary[2])
+        assert member is not None
+        member.expires_at = expires_at
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            if replay:
+                key_digest = sha256(treasurer["Idempotency-Key"].encode()).hexdigest()
+                operation = "finance.collective_goal.plan.vote"
+                material = f"{case.beneficiary[1]}:{operation}:{key_digest}".encode()
+                lock_id = int.from_bytes(sha256(material).digest()[:8], "big", signed=True)
+                blocker.execute(select(func.pg_advisory_xact_lock(lock_id)))
+                statement = "pg_advisory_xact_lock"
+            else:
+                blocker.execute(text("LOCK TABLE uvse_outbox_event IN SHARE MODE"))
+                statement = "INSERT INTO uvse_outbox_event"
+            future = executor.submit(
+                setup.client.post, path, headers=treasurer, json=treasurer_body
+            )
+            _wait_for_workers(blocker, count=1, fragment=statement)
+            assert blocker.execute(select(func.clock_timestamp())).scalar_one() < expires_at
+            deadline = monotonic() + 9
+            while blocker.execute(select(func.clock_timestamp())).scalar_one() < expires_at:
+                assert monotonic() < deadline
+                sleep(0.03)
+        result = future.result(timeout=10)
+    assert result.status_code == 409, result.text
+    assert result.json()["error"]["code"] == "finance_collective_goal_plan_stale"
+    with Session(pg_engine) as session:
+        vote_count = 2 if replay else 1
+        assert (
+            session.scalar(select(func.count()).select_from(CollectiveGoalPlanVote)) == vote_count
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .join(OutboxEvent, OutboxEvent.audit_record_id == AuditRecord.id)
+                .where(AuditRecord.resource_type == "finance_collective_goal_plan")
+            )
+            == vote_count + 1
+        )
+
+
+@pytest.mark.postgres
+def test_cbo_governance_waits_for_appointed_members_child_group_ancestry(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case(setup, pg_engine, monkeypatch, kind="cbo", organization_beneficiary=True)
+    path, digest = _open_test_plan(setup, case)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            child = blocker.scalar(
+                select(Organization).where(Organization.id == setup.group_id).with_for_update()
+            )
+            assert child is not None
+            future = executor.submit(
+                setup.client.post,
+                path,
+                headers=_key(case.secretary[0]),
+                json={"office": "secretary", "decision": "approve", "terms_digest": digest},
+            )
+            _wait_for_workers(blocker, count=1, fragment="uvse_organization")
+            child.state = "inactive"
+            child.version += 1
+        response = future.result(timeout=10)
+    assert response.status_code in (403, 404, 409), response.text
+    current = setup.client.get(case.admin_path, headers=case.reviewer)
+    assert current.status_code == 200 and current.json()["governance_state"] == "stale"
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(CollectiveGoalPlanVote)) == 0
