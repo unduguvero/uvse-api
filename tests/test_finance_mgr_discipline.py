@@ -115,12 +115,15 @@ def discipline_case(
     subject = group.beneficiary
     populate_before_upgrade = getattr(request, "param", False) is True
     if populate_before_upgrade:
-        config = migration_config()
-        revision = ScriptDirectory.from_config(config).get_revision("0119_mgr_discipline")
-        assert revision is not None and isinstance(revision.down_revision, str)
+        # Create real strike evidence with the current ledger schema before running
+        # the historical backfill. Later custody migrations changed the live ORM.
         with pg_engine.begin() as connection:
-            config.attributes["connection"] = connection
-            command.downgrade(config, revision.down_revision)
+            connection.execute(
+                text(
+                    "ALTER TABLE uvse_finance_mgr_recovery_attempt "
+                    "DISABLE TRIGGER trg_mgr_discipline_capture"
+                )
+            )
     with Session(pg_engine) as session, session.begin():
         program_id = _program(session, group).id
         session.add(
@@ -220,8 +223,15 @@ def discipline_case(
                 current_rotation_strikes(session, program_id=program_id, member_id=subject[1]) == 0
             )
         config = migration_config()
+        revision = ScriptDirectory.from_config(config).get_revision("0119_mgr_discipline")
+        assert revision is not None and isinstance(revision.down_revision, str)
         with pg_engine.begin() as connection:
+            assert (
+                connection.scalar(text("SELECT count(*) FROM uvse_finance_mgr_discipline_case"))
+                == 0
+            )
             config.attributes["connection"] = connection
+            command.downgrade(config, revision.down_revision)
             command.upgrade(config, "head")
     with Session(pg_engine) as session, session.begin():
         case = session.scalars(select(MerryGoRoundDisciplineCase)).one()

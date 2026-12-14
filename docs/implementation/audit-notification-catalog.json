@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 141,
-  "literal_call_site_count": 157,
+  "literal_action_count": 143,
+  "literal_call_site_count": 159,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
