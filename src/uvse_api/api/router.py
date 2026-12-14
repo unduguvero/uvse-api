@@ -23,6 +23,9 @@ from uvse_api.api.journeys.finance_fixed_deposits import router as finance_fixed
 from uvse_api.api.journeys.finance_group_penalty_payments import (
     router as finance_group_penalty_payments_router,
 )
+from uvse_api.api.journeys.finance_group_penalty_waivers import (
+    router as finance_group_penalty_waivers_router,
+)
 from uvse_api.api.journeys.finance_grow_program_catalogue import (
     router as finance_grow_program_catalogue_router,
 )
@@ -79,6 +82,7 @@ api_router.include_router(finance_provider_cases_router)
 api_router.include_router(finance_personal_savings_router)
 api_router.include_router(finance_fixed_deposits_router)
 api_router.include_router(finance_group_penalty_payments_router)
+api_router.include_router(finance_group_penalty_waivers_router)
 api_router.include_router(finance_restrictions_router)
 api_router.include_router(finance_reversals_router)
 api_router.include_router(finance_share_capital_router)

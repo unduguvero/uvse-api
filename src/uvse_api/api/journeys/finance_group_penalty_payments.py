@@ -23,6 +23,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycleParticipation,
     ContributionProgram,
 )
+from uvse_api.domains.finance.contributions.group_governance_models import FinanceGroupPenaltyWaiver
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
     FinanceGroupPenaltyPayment,
@@ -77,6 +78,7 @@ class GroupPenaltyView(Contract):
     assessed_at: datetime
     journal_batch_id: UUID | None
     paid_at: datetime | None
+    waived_at: datetime | None = None
 
 
 class GroupPenaltyPage(Contract):
@@ -124,6 +126,8 @@ def pay_group_penalty(
     already_paid = session.get(FinanceGroupPenaltyPayment, assessment_id)
     if already_paid is not None:
         return assessment, already_paid
+    if session.get(FinanceGroupPenaltyWaiver, assessment_id) is not None:
+        raise JourneyError("finance_group_penalty_already_waived", 409)
 
     payable_cycle = session.scalar(
         select(ContributionCycle.id)
@@ -207,7 +211,9 @@ def pay_group_penalty(
 
 
 def _view(
-    assessment: FinanceGroupPenaltyAssessment, receipt: FinanceGroupPenaltyPayment | None
+    assessment: FinanceGroupPenaltyAssessment,
+    receipt: FinanceGroupPenaltyPayment | None,
+    waiver: FinanceGroupPenaltyWaiver | None = None,
 ) -> GroupPenaltyView:
     return GroupPenaltyView(
         assessment_id=assessment.cycle_participation_id,
@@ -219,6 +225,7 @@ def _view(
         assessed_at=assessment.assessed_at,
         journal_batch_id=receipt.journal_batch_id if receipt is not None else None,
         paid_at=receipt.posted_at if receipt is not None else None,
+        waived_at=waiver.waived_at if waiver is not None else None,
     )
 
 
@@ -227,7 +234,10 @@ def _page(
 ) -> GroupPenaltyPage:
     assessment = FinanceGroupPenaltyAssessment
     receipt = FinanceGroupPenaltyPayment
-    statement = select(assessment, receipt).outerjoin(receipt).where(scope)
+    waiver = FinanceGroupPenaltyWaiver
+    statement = (
+        select(assessment, receipt, waiver).outerjoin(receipt).outerjoin(waiver).where(scope)
+    )
     if before is not None:
         anchor = session.scalar(
             select(assessment).where(scope, assessment.cycle_participation_id == before)
@@ -244,7 +254,7 @@ def _page(
         ).limit(limit + 1)
     ).all()
     return GroupPenaltyPage(
-        items=[_view(row, payment) for row, payment in rows[:limit]],
+        items=[_view(row, payment, forgiveness) for row, payment, forgiveness in rows[:limit]],
         next_before=rows[limit - 1][0].cycle_participation_id if len(rows) > limit else None,
     )
 

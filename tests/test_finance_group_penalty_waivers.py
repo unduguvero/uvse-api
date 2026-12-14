@@ -1,0 +1,528 @@
+"""Exercise three-seat scoped waivers without touching provider rails."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hmac import digest
+from secrets import token_urlsafe
+from threading import Barrier
+from uuid import UUID, uuid4
+
+import pytest
+from conftest import migration_config
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
+from test_signup_http import setup as setup
+
+from alembic import command
+from uvse_api.api.journeys import application, finance_requests
+from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleParticipation,
+    ContributionParticipation,
+    ContributionProgram,
+)
+from uvse_api.domains.finance.contributions.group_governance_models import (
+    FinanceGroupGovernanceVote,
+    FinanceGroupPenaltyResolution,
+    FinanceGroupPenaltyWaiver,
+)
+from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership
+from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+type Member = tuple[dict[str, str], UUID, UUID]
+
+
+@dataclass(frozen=True, slots=True)
+class GroupFixture:
+    group_id: UUID
+    proposer: Member
+    beneficiary: Member
+    treasurer: Member
+    replacement_one: Member
+    replacement_two: Member
+    outsider: Member
+    assessment_id: UUID
+    wallet_id: UUID
+
+    @property
+    def path(self) -> str:
+        return f"/api/v1/client/finance/groups/{self.group_id}/penalty-waivers"
+
+    @property
+    def payment_path(self) -> str:
+        return f"/api/v1/client/finance/group-penalties/{self.assessment_id}/pay"
+
+
+def _key(member: Member) -> dict[str, str]:
+    return {**member[0], "Idempotency-Key": token_urlsafe(24)}
+
+
+@pytest.fixture
+def group_waiver(setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> GroupFixture:
+    monkeypatch.setattr(finance_requests, "get_settings", lambda: application.get_settings())
+    roles = ("proposer", "beneficiary", "treasurer", "replacement-one", "replacement-two")
+    members = [
+        _seed_contribution_client_member(
+            setup,
+            pg_engine,
+            group_id=setup.group_id,
+            email=f"waiver-{role}@example.test",
+        )
+        for role in roles
+    ]
+    outsider = _seed_contribution_client_member(
+        setup, pg_engine, email="waiver-outsider@example.test"
+    )
+    for member in members:
+        _add_recent_totp_proof(pg_engine, member[0])
+    proposer, beneficiary, treasurer, first, second = members
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        for office, member in zip(
+            ("chairperson", "secretary", "treasurer"), members[:3], strict=True
+        ):
+            session.add(
+                ExecutiveAppointment(
+                    membership_id=member[2],
+                    member_user_id=member[1],
+                    organization_id=setup.group_id,
+                    organization_kind="group",
+                    office=office,
+                    state="active",
+                    appointed_by=proposer[1],
+                    appointed_at=now - timedelta(seconds=1),
+                )
+            )
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + beneficiary[1].bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=beneficiary[1],
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=beneficiary[1], amount_minor=25_000
+        )
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=proposer[1],
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Synthetic waiver",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="active",
+        )
+        session.add(program)
+        session.flush()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=program.version,
+            target_minor=50_000,
+            state="active",
+            starts_at=now - timedelta(days=3),
+            due_at=now - timedelta(days=2),
+        )
+        session.add(cycle)
+        session.flush()
+        participant = ContributionParticipation(
+            program_id=program.id,
+            target_type="member",
+            identity_id=beneficiary[1],
+            state="approved",
+            assigned_minor=50_000,
+        )
+        session.add(participant)
+        session.flush()
+        enrollment = ContributionCycleParticipation(
+            cycle_id=cycle.id,
+            participation_id=participant.id,
+            assigned_minor=50_000,
+            state="enrolled",
+        )
+        session.add(enrollment)
+        session.flush()
+        assessment_id = enrollment.id
+    assert run_group_penalty_assessments(pg_engine, limit=10) == 1
+    return GroupFixture(
+        setup.group_id,
+        proposer,
+        beneficiary,
+        treasurer,
+        first,
+        second,
+        outsider,
+        assessment_id,
+        wallet_id,
+    )
+
+
+def _propose(setup: Setup, group: GroupFixture) -> tuple[str, dict[str, str]]:
+    request = {
+        "assessment_id": str(group.assessment_id),
+        "expected_amount_minor": 10_000,
+        "reason": "Approved synthetic event exception",
+    }
+    headers = _key(group.proposer)
+    response = setup.client.post(group.path, json=request, headers=headers)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["state"] == "pending" and "reason" not in result
+    assert setup.client.post(group.path, json=request, headers=headers).json() == result
+    assert (
+        setup.client.post(
+            group.path, json={**request, "reason": "Changed terms"}, headers=headers
+        ).status_code
+        == 409
+    )
+    assert (
+        setup.client.post(group.path, json=request, headers=_key(group.outsider)).status_code == 404
+    )
+    return f"{group.path}/{result['case_id']}", {"terms_digest": result["terms_digest"]}
+
+
+@pytest.mark.postgres
+def test_waiver_requires_three_current_independent_group_seats(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = group_waiver
+    with monkeypatch.context() as hosted:
+        hosted_settings = application.get_settings().model_copy(
+            update={"environment": "staging", "database_url": None}
+        )
+        hosted.setattr(application, "get_settings", lambda: hosted_settings)
+        disabled = setup.client.post(
+            group.path,
+            headers=_key(group.proposer),
+            json={
+                "assessment_id": str(group.assessment_id),
+                "expected_amount_minor": 10_000,
+                "reason": "Synthetic disabled route check",
+            },
+        )
+        assert disabled.status_code == 503
+        assert disabled.json()["error"]["code"] == "finance_group_penalty_waiver_disabled"
+    path, terms = _propose(setup, group)
+    assert setup.client.get(path, headers=group.outsider[0]).status_code == 404
+    assert setup.client.get(path, headers=group.replacement_one[0]).json()["available_offices"] == [
+        "chairperson",
+        "secretary",
+    ]
+    chair = {**terms, "office": "chairperson", "approve": True}
+    secretary = {**chair, "office": "secretary"}
+    treasurer = {**chair, "office": "treasurer"}
+    for member in (group.proposer, group.beneficiary):
+        assert (
+            setup.client.post(f"{path}/approve", json=chair, headers=_key(member)).status_code
+            == 403
+        )
+    assert (
+        setup.client.post(
+            f"{path}/approve", json=treasurer, headers=_key(group.replacement_one)
+        ).status_code
+        == 403
+    )
+    assert (
+        setup.client.post(
+            f"{path}/approve", json={**chair, "approve": 1}, headers=_key(group.replacement_one)
+        ).status_code
+        == 422
+    )
+    assert (
+        setup.client.post(
+            f"{path}/approve",
+            json={**chair, "terms_digest": "1" * 64},
+            headers=_key(group.replacement_one),
+        ).status_code
+        == 409
+    )
+    first_key = _key(group.replacement_one)
+    vote_one = setup.client.post(f"{path}/approve", json=chair, headers=first_key)
+    assert vote_one.status_code == 200, vote_one.text
+    assert vote_one.json()["approved_offices"] == ["chairperson"]
+    assert (
+        setup.client.post(f"{path}/approve", json=chair, headers=first_key).json()
+        == vote_one.json()
+    )
+    duplicate = setup.client.post(
+        f"{path}/approve", json=secretary, headers=_key(group.replacement_one)
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "finance_group_waiver_duplicate_person"
+    voted = setup.client.post(
+        f"{path}/approve", json=secretary, headers=_key(group.replacement_two)
+    )
+    assert voted.status_code == 200 and voted.json()["state"] == "pending", voted.text
+    assert setup.client.get(path, headers=group.beneficiary[0]).json()["waived_at"] is None
+    case_id = UUID(path.rsplit("/", 1)[-1])
+    with Session(pg_engine) as session, session.begin():
+        with (
+            pytest.raises(DBAPIError, match="requires three scoped approvals"),
+            session.begin_nested(),
+        ):
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=group.replacement_one[1],
+                action="finance.contribution.mgr.penalty_waived",
+                resource_type="finance_group_governance_case",
+                resource_id=case_id,
+                scope_id=group.group_id,
+                outcome="success",
+                request_id=uuid4(),
+                details={"terms_sha256": f"sha256:{terms['terms_digest']}"},
+            )
+            session.add(
+                FinanceGroupPenaltyWaiver(
+                    assessment_id=group.assessment_id,
+                    case_id=case_id,
+                    audit_record_id=audit.id,
+                    waived_at=datetime.now(UTC),
+                )
+            )
+            session.flush()
+
+    final_key = _key(group.treasurer)
+    waived = setup.client.post(f"{path}/approve", json=treasurer, headers=final_key)
+    assert waived.status_code == 200, waived.text
+    receipt = waived.json()
+    assert receipt["state"] == "waived" and receipt["waived_at"]
+    assert receipt["approved_offices"] == ["chairperson", "secretary", "treasurer"]
+    assert setup.client.post(f"{path}/approve", json=treasurer, headers=final_key).json() == receipt
+    owner = setup.client.get("/api/v1/client/finance/group-penalties", headers=group.beneficiary[0])
+    item = owner.json()["items"][0]
+    assert item["waived_at"] == receipt["waived_at"] and item["journal_batch_id"] is None
+    rejected = setup.client.post(
+        group.payment_path, json={"wallet_pin": "123456"}, headers=_key(group.beneficiary)
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["error"]["code"] == "finance_group_penalty_already_waived"
+
+    with Session(pg_engine) as session, session.begin():
+        balance = session.get(FinanceWalletBalance, group.wallet_id)
+        assert balance is not None and balance.posted_minor == 25_000
+        assert session.get(FinanceGroupPenaltyPayment, group.assessment_id) is None
+        resolution = session.get(FinanceGroupPenaltyResolution, group.assessment_id)
+        waiver = session.get(FinanceGroupPenaltyWaiver, group.assessment_id)
+        assert resolution is not None and resolution.kind == "waived" and waiver is not None
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.resource_id == waiver.case_id)
+            )
+            == 5
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(OutboxEvent)
+                .where(OutboxEvent.resource_id == waiver.case_id)
+            )
+            == 5
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceJournalBatch)
+                .where(FinanceJournalBatch.source_id == group.assessment_id)
+            )
+            == 0
+        )
+        with (
+            pytest.raises(DBAPIError, match="duplicate key"),
+            session.begin_nested(),
+        ):
+            session.execute(
+                text("""
+                INSERT INTO uvse_finance_group_penalty_payment
+                    (assessment_id, source_wallet_id, destination_wallet_id, amount_minor,
+                     journal_batch_id, audit_record_id, posted_at)
+                VALUES (:assessment, :source, :destination, 10000, :journal, :audit, now())
+            """),
+                {
+                    "assessment": group.assessment_id,
+                    "source": group.wallet_id,
+                    "destination": uuid4(),
+                    "journal": uuid4(),
+                    "audit": uuid4(),
+                },
+            )
+        with (
+            pytest.raises(DBAPIError, match="history is immutable"),
+            session.begin_nested(),
+        ):
+            session.execute(
+                text(
+                    "DELETE FROM uvse_finance_group_penalty_waiver WHERE assessment_id = :assessment"
+                ),
+                {"assessment": group.assessment_id},
+            )
+        voter_session = session.scalars(
+            select(IdentitySession).where(IdentitySession.user_id == group.treasurer[1])
+        ).one()
+        voter_session.revoked_at = datetime.now(UTC)
+    assert (
+        setup.client.post(f"{path}/approve", json=treasurer, headers=final_key).status_code == 401
+    )
+
+
+@pytest.mark.postgres
+def test_waiver_and_wallet_payment_race_has_one_terminal_resolution(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    path, terms = _propose(setup, group)
+    for member, office in (
+        (group.replacement_one, "chairperson"),
+        (group.replacement_two, "secretary"),
+    ):
+        result = setup.client.post(
+            f"{path}/approve",
+            json={**terms, "office": office, "approve": True},
+            headers=_key(member),
+        )
+        assert result.status_code == 200, result.text
+    start = Barrier(2)
+
+    def finalize() -> int:
+        start.wait(timeout=10)
+        return setup.client.post(
+            f"{path}/approve",
+            json={
+                **terms,
+                "office": "treasurer",
+                "approve": True,
+            },
+            headers=_key(group.treasurer),
+        ).status_code
+
+    def pay() -> int:
+        start.wait(timeout=10)
+        return setup.client.post(
+            group.payment_path, json={"wallet_pin": "123456"}, headers=_key(group.beneficiary)
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        finalizing, paying = pool.submit(finalize), pool.submit(pay)
+        responses = (finalizing.result(timeout=30), paying.result(timeout=30))
+    assert responses in {(200, 409), (409, 201)}
+    with Session(pg_engine) as session:
+        resolution = session.get(FinanceGroupPenaltyResolution, group.assessment_id)
+        assert resolution is not None
+        balance = session.get(FinanceWalletBalance, group.wallet_id)
+        assert balance is not None
+        waived = responses[0] == 200
+        assert (session.get(FinanceGroupPenaltyWaiver, group.assessment_id) is not None) == waived
+        assert (session.get(FinanceGroupPenaltyPayment, group.assessment_id) is not None) != waived
+        assert resolution.kind == ("waived" if waived else "paid")
+        assert balance.posted_minor == (25_000 if waived else 15_000)
+
+
+@pytest.mark.postgres
+def test_linked_proposer_and_ended_vote_cannot_satisfy_governance(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    path, terms = _propose(setup, group)
+    with Session(pg_engine) as session, session.begin():
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        session.add_all(
+            [
+                IdentityPersonBinding(person_id=person.id, identity_id=member[1])
+                for member in (group.proposer, group.replacement_one)
+            ]
+        )
+    aliased = setup.client.post(
+        f"{path}/approve",
+        json={
+            **terms,
+            "office": "chairperson",
+            "approve": True,
+        },
+        headers=_key(group.replacement_one),
+    )
+    assert aliased.status_code == 403, aliased.text
+    first = setup.client.post(
+        f"{path}/approve",
+        json={
+            **terms,
+            "office": "chairperson",
+            "approve": True,
+        },
+        headers=_key(group.replacement_two),
+    )
+    assert first.status_code == 200, first.text
+    with Session(pg_engine) as session, session.begin():
+        prior_membership = session.get(Membership, group.replacement_two[2])
+        assert prior_membership is not None
+        prior_membership.state = "revoked"
+        prior_membership.revoked_at = datetime.now(UTC)
+    next_vote = setup.client.post(
+        f"{path}/approve",
+        json={
+            **terms,
+            "office": "treasurer",
+            "approve": True,
+        },
+        headers=_key(group.treasurer),
+    )
+    assert next_vote.status_code == 409, next_vote.text
+    assert next_vote.json()["error"]["code"] == "finance_group_waiver_prior_approval_stale"
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceGroupGovernanceVote)) == 1
+        assert session.get(FinanceGroupPenaltyResolution, group.assessment_id) is None
+
+
+@pytest.mark.postgres
+def test_existing_paid_penalty_backfills_resolution_on_upgrade(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    result = setup.client.post(
+        group.payment_path,
+        json={"wallet_pin": "123456"},
+        headers=_key(group.beneficiary),
+    )
+    assert result.status_code == 201, result.text
+    journal_id = UUID(result.json()["journal_batch_id"])
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0107_mgr_voluntary_exit")
+        command.upgrade(config, "head")
+        command.check(config)
+    with Session(pg_engine) as session:
+        payment = session.get(FinanceGroupPenaltyPayment, group.assessment_id)
+        resolution = session.get(FinanceGroupPenaltyResolution, group.assessment_id)
+        assert payment is not None and payment.journal_batch_id == journal_id
+        assert resolution is not None and resolution.kind == "paid"
+        assert session.get(FinanceGroupPenaltyWaiver, group.assessment_id) is None

@@ -25,6 +25,12 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionRefund,
     MerryGoRoundObligationAllocation,
 )
+from uvse_api.domains.finance.contributions.group_governance_models import (
+    FinanceGroupGovernanceCase,
+    FinanceGroupGovernanceVote,
+    FinanceGroupPenaltyResolution,
+    FinanceGroupPenaltyWaiver,
+)
 from uvse_api.domains.finance.contributions.models import (
     ContributionObligation,
     ContributionPayment,
@@ -280,8 +286,12 @@ __all__ = [
     "FinanceProviderEvent",
     "FinanceStatusQuery",
     "ContributionObligation",
+    "FinanceGroupGovernanceCase",
+    "FinanceGroupGovernanceVote",
     "FinanceGroupPenaltyAssessment",
     "FinanceGroupPenaltyPayment",
+    "FinanceGroupPenaltyResolution",
+    "FinanceGroupPenaltyWaiver",
     "ContributionPayment",
     "ContributionSubscription",
     "ContributionReminder",
