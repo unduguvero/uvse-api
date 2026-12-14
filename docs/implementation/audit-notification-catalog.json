@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 154,
-  "literal_call_site_count": 170,
+  "literal_action_count": 159,
+  "literal_call_site_count": 175,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -526,7 +526,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2636,
+          "line": 2678,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -583,7 +583,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5553,
+          "line": 5594,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -621,7 +621,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5752,
+          "line": 5793,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -639,7 +639,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "reconcile",
-          "line": 4657,
+          "line": 4698,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_cycle'",
@@ -657,7 +657,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 4784,
+          "line": 4825,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_extension_request'",
@@ -715,7 +715,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_post_goal_withdrawal",
-          "line": 942,
+          "line": 946,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -771,7 +771,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 1141,
+          "line": 1145,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -963,7 +963,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2412,
+          "line": 2421,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -983,7 +983,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2728,
+          "line": 2737,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1001,7 +1001,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2521,
+          "line": 2530,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1019,7 +1019,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1421,
+          "line": 1430,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1037,7 +1037,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1306,
+          "line": 1315,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1073,7 +1073,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 574,
+          "line": 578,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -1134,7 +1134,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 2224,
+          "line": 2256,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1152,7 +1152,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3202,
+          "line": 3243,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1190,7 +1190,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3001,
+          "line": 3037,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1208,7 +1208,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2665,
+          "line": 2707,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1355,6 +1355,106 @@
         "tests/test_grow_contribution_mandates.py::test_legacy_unsupported_schedules_are_retained_without_starving_due_work"
       ],
       "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
+      "action": "finance.grow.matching.budget_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "_post_budget_funding",
+          "line": 610,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The exact sponsor receives a receipt for the balanced general-wallet debit and dedicated matching budget credit. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "review",
+          "line": 718,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "An independently authorized same-sponsor approver acts on the exact intent. Funds post only after the configured approval count. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "expire_matching_budget_intent",
+          "line": 232,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The local expiry worker releases the exact overdue hold. The scoped audit preserves the previous intent without movement. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "persist",
+          "line": 477,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent_id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The sponsor requester receives a scoped exact funding intent. Only a reservation on the canonical general wallet is created. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "open_budget",
+          "line": 374,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget'",
+          "resource_id": "budget_id",
+          "scope_id": "grant.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The exact sponsor receives a scoped budget receipt. The empty dedicated restricted account carries no automatic pledge or payout. No external notification is sent."
     },
     {
       "action": "finance.grow.matching.claim_submitted",
@@ -3178,106 +3278,6 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.grow.matching.budget_funded",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
-          "function": "_post_budget_funding",
-          "line": 589,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_budget_intent'",
-          "resource_id": "intent.id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
-      ],
-      "recipient_channel_policy": "The exact sponsor receives a receipt for the balanced general-wallet debit and dedicated matching budget credit. No external notification is sent."
-    },
-    {
-      "action": "finance.grow.matching.budget_funding_decided",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
-          "function": "review",
-          "line": 685,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_budget_intent'",
-          "resource_id": "intent.id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
-      ],
-      "recipient_channel_policy": "An independently authorized same-sponsor approver acts on the exact intent. Funds post only after the configured approval count. No external notification is sent."
-    },
-    {
-      "action": "finance.grow.matching.budget_funding_expired",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
-          "function": "expire_matching_budget_intent",
-          "line": 230,
-          "actor_type": "'system'",
-          "actor_id": null,
-          "resource_type": "'finance_grow_matching_budget_intent'",
-          "resource_id": "intent.id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
-      ],
-      "recipient_channel_policy": "The local expiry worker releases the exact overdue hold. The scoped audit preserves the previous intent without movement. No external notification is sent."
-    },
-    {
-      "action": "finance.grow.matching.budget_funding_requested",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
-          "function": "persist",
-          "line": 463,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_budget_intent'",
-          "resource_id": "intent_id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
-      ],
-      "recipient_channel_policy": "The sponsor requester receives a scoped exact funding intent. Only a reservation on the canonical general wallet is created. No external notification is sent."
-    },
-    {
-      "action": "finance.grow.matching.budget_opened",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
-          "function": "open_budget",
-          "line": 359,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_budget'",
-          "resource_id": "budget_id",
-          "scope_id": "grant.scope.organization_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
-      ],
-      "recipient_channel_policy": "The exact sponsor receives a scoped budget receipt. The empty dedicated restricted account carries no automatic pledge or payout. No external notification is sent."
     }
   ],
   "dynamic_call_sites": [
