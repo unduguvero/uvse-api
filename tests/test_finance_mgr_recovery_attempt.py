@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from time import sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from test_finance_group_penalty_waivers import GroupFixture, Member, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_recovery import RecoveryFixture, _authorize
 from test_finance_mgr_recovery import recovery_case as recovery_case
+from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _fund_synthetic_personal_wallet
 from test_signup_http import setup as setup
 
@@ -104,11 +106,18 @@ def _synthetic_committed_grace(engine: Engine, obligation_id: UUID) -> None:
             session.execute(text(f"ALTER TABLE {table} ENABLE TRIGGER {trigger}"))
 
 
-def _grant(setup: Setup, *, member: Member, obligation_id: UUID, maximum_minor: int) -> UUID:
+def _grant(
+    setup: Setup,
+    *,
+    member: Member,
+    obligation_id: UUID,
+    maximum_minor: int,
+    expires_at: datetime | None = None,
+) -> UUID:
     path = f"/api/v1/client/grow/merry-go-round/obligations/{obligation_id}/recovery"
     payload = {
         "maximum_minor": maximum_minor,
-        "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        "expires_at": (expires_at or (datetime.now(UTC) + timedelta(days=1))).isoformat(),
     }
     quote = setup.client.post(f"{path}/quote", headers=member[0], json=payload)
     assert quote.status_code == 200, quote.text
@@ -217,6 +226,72 @@ def test_verified_zero_unheld_funds_counts_one_strike_for_two_workers(
     with pytest.raises(IntegrityError, match="history is immutable"):
         with Session(pg_engine) as session, session.begin():
             _attempt(session, case.obligation_id).reason = "wallet_frozen"
+
+
+@pytest.mark.postgres
+def test_recovery_expiry_while_receipt_waits_rolls_back_payment_and_strike(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    _synthetic_committed_grace(pg_engine, case.obligation_id)
+    lock_key = 438_170_209
+    with Session(pg_engine) as setup_session, setup_session.begin():
+        setup_session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_mgr_recovery_receipt_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.notice_kind = 'finance.contribution.paid' THEN
+                    PERFORM pg_advisory_xact_lock({lock_key});
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+        """)
+        )
+        setup_session.execute(
+            text("""
+            CREATE TRIGGER uvse_test_mgr_recovery_receipt_wait BEFORE INSERT ON uvse_notification_inbox
+            FOR EACH ROW EXECUTE FUNCTION uvse_test_mgr_recovery_receipt_wait()
+        """)
+        )
+    expires_at = datetime.now(UTC) + timedelta(seconds=4)
+    _grant(
+        setup,
+        member=case.actor,
+        obligation_id=case.obligation_id,
+        maximum_minor=1000,
+        expires_at=expires_at,
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            worker = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, pid)
+            delay = (expires_at - datetime.now(UTC)).total_seconds()
+            if delay > 0:
+                sleep(delay + 0.05)
+        assert worker.result(timeout=10) == 1
+    assert _dispatch(pg_engine) == 0
+    with Session(pg_engine) as session:
+        assert session.get(MerryGoRoundRecoveryAttempt, case.obligation_id) is None
+        assert _wallet_balance(session, case.wallet_id).posted_minor == 25_000
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == case.journal_count
+        )
+        assert (
+            session.scalar(
+                select(NotificationInboxItem.id).where(
+                    NotificationInboxItem.recipient_id == case.actor[1],
+                    NotificationInboxItem.notice_kind == "finance.contribution.paid",
+                )
+            )
+            is None
+        )
 
 
 @pytest.mark.postgres
