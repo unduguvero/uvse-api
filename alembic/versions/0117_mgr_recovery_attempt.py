@@ -357,6 +357,10 @@ def _guard_recovery_hold() -> None:
                 NEW.state NOT IN ('held_for_review','rejected') OR NEW.journal_batch_id IS NOT NULL
                 OR NEW.posted_at IS NOT NULL OR NEW.destination_wallet_id IS NOT NULL
                 OR NEW.beneficiary_organization_id IS NOT NULL OR NEW.beneficiary_identity_id IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM uvse_finance_journal_batch journal
+                    WHERE journal.source_type = 'finance.contribution.payout' AND journal.source_id = NEW.id
+                )
                 OR (TG_OP = 'INSERT' AND NEW.state <> 'held_for_review')
                 OR (TG_OP = 'UPDATE' AND OLD.recovery_hold_audit_id IS NULL AND NEW.state <> 'held_for_review')
                 OR NOT EXISTS (
@@ -401,6 +405,10 @@ def _guard_recovery_hold() -> None:
                 WHERE cycle.id = NEW.cycle_id AND cycle.state = 'cancelled'
                   AND reversal.state = 'posted' AND reversal.posted_at = cycle.ended_at
                   AND audit.action = 'finance.contribution.mgr_reversal_posted'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_journal_batch journal
+                      WHERE journal.source_type = 'finance.contribution.payout' AND journal.source_id = NEW.id
+                  )
                   AND (SELECT count(*) FROM uvse_finance_mgr_reversal_approval approval
                        WHERE approval.case_id = reversal.id) = 2
                   AND NOT EXISTS (
@@ -473,6 +481,7 @@ def _install_wallet_priority() -> None:
                   AND wallet.purpose = 'personal' AND wallet.state = 'active' AND wallet.currency = 'KES'
                   AND account.state = 'active' AND account.currency = 'KES'
                   AND account.account_type = 'liability' AND account.normal_side = 'credit'
+                  AND account.code = 'wallet:identity:' || wallet.identity_id || ':personal'
                   AND balance.posted_minor > balance.held_minor
                   AND (
                       NOT require_policy OR EXISTS (

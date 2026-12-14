@@ -51,7 +51,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
 )
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
-from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.recovery import recovery_clock
@@ -501,7 +501,15 @@ def test_older_recovery_retry_keeps_precedence_for_the_same_wallet(
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    "scenario", ["other_member", "forged_ordinary", "reversible", "balance_blocked", "older_rights"]
+    "scenario",
+    [
+        "other_member",
+        "forged_ordinary",
+        "reversible",
+        "balance_blocked",
+        "older_rights",
+        "orphan_issuance",
+    ],
 )
 def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
     setup: Setup,
@@ -683,6 +691,32 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
     with Session(pg_engine) as session, session.begin():
         if scenario == "balance_blocked":
             _unattributed_debit(session, target_cycle_id)
+        elif scenario == "orphan_issuance":
+            settlement = session.scalars(
+                select(MerryGoRoundObligationAllocation)
+                .where(MerryGoRoundObligationAllocation.cycle_id == target_cycle_id)
+                .limit(1)
+            ).one()
+            recipient_wallet = session.get(FinanceWallet, case.wallet_id)
+            assert recipient_wallet is not None
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="finance.test.payout_issued",
+                resource_type="test",
+                request_id=uuid4(),
+                outcome="success",
+            )
+            post_journal(
+                session,
+                source_type="finance.contribution.payout",
+                source_id=payout_id,
+                audit_record_id=audit.id,
+                lines=(
+                    JournalLine(settlement.cycle_pot_account_id, "debit", 1),
+                    JournalLine(recipient_wallet.ledger_account_id, "credit", 1),
+                ),
+            )
         elif scenario == "older_rights":
             newer = ContributionCycle(
                 program_id=case.program_id,
@@ -705,6 +739,8 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
         if scenario == "reversible"
         else "superseded_turn"
         if scenario == "older_rights"
+        else "payout_already_issued"
+        if scenario == "orphan_issuance"
         else "unencumbered_balance_unproved"
     )
     with Session(pg_engine) as session:

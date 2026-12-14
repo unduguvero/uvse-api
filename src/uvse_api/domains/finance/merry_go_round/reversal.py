@@ -24,7 +24,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
-from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.reversal_ledger import (
@@ -443,7 +447,18 @@ def _post_settlement(
         .execution_options(populate_existing=True)
     )
     if payout is not None:
-        if payout.state == "posted" or payout.journal_batch_id is not None or payout.posted_at:
+        issued_journal = session.scalar(
+            select(FinanceJournalBatch.id).where(
+                FinanceJournalBatch.source_type == "finance.contribution.payout",
+                FinanceJournalBatch.source_id == payout.id,
+            )
+        )
+        if (
+            payout.state == "posted"
+            or payout.journal_batch_id is not None
+            or payout.posted_at is not None
+            or issued_journal is not None
+        ):
             raise ValueError("payout_already_issued")
         if payout.state != "rejected" and (
             payout.state != "held_for_review"
