@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 162,
-  "literal_call_site_count": 178,
+  "literal_action_count": 164,
+  "literal_call_site_count": 180,
   "dynamic_call_site_count": 57,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -526,7 +526,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2636,
+          "line": 2678,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -583,7 +583,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5553,
+          "line": 5594,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -621,7 +621,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5752,
+          "line": 5793,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -639,7 +639,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "reconcile",
-          "line": 4657,
+          "line": 4698,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_cycle'",
@@ -657,7 +657,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 4784,
+          "line": 4825,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_extension_request'",
@@ -715,7 +715,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_post_goal_withdrawal",
-          "line": 942,
+          "line": 946,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -771,7 +771,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 1141,
+          "line": 1145,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -963,7 +963,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2412,
+          "line": 2421,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -983,7 +983,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2728,
+          "line": 2737,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1001,7 +1001,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2521,
+          "line": 2530,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1019,7 +1019,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1421,
+          "line": 1430,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1037,7 +1037,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1306,
+          "line": 1315,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -1073,7 +1073,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 574,
+          "line": 578,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -1134,7 +1134,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 2224,
+          "line": 2256,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1152,7 +1152,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3202,
+          "line": 3243,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1190,7 +1190,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3001,
+          "line": 3037,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1208,7 +1208,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2665,
+          "line": 2707,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1362,7 +1362,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
           "function": "_post_budget_funding",
-          "line": 610,
+          "line": 614,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_budget_intent'",
@@ -1382,7 +1382,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
           "function": "review",
-          "line": 718,
+          "line": 722,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_budget_intent'",
@@ -1422,7 +1422,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
           "function": "persist",
-          "line": 477,
+          "line": 479,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_budget_intent'",
@@ -1442,7 +1442,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
           "function": "open_budget",
-          "line": 374,
+          "line": 376,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_budget'",
@@ -1495,6 +1495,46 @@
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
       "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+    },
+    {
+      "action": "finance.grow.matching.grant_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
+          "function": "approve",
+          "line": 454,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
+      ],
+      "recipient_channel_policy": "A current independent Admin of the sponsoring Branch or Foundation reserves the exact eligible amount from funded matching custody. The audit is bound to the private claim and no money moves at approval."
+    },
+    {
+      "action": "finance.grow.matching.grant_paid",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
+          "function": "settle",
+          "line": 609,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
+      ],
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -3341,46 +3381,6 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.grow.matching.grant_approved",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
-          "function": "approve",
-          "line": 419,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_claim'",
-          "resource_id": "claim.id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
-      ],
-      "recipient_channel_policy": "A current independent Admin of the sponsoring Branch or Foundation reserves the exact eligible amount from funded matching custody. The audit is bound to the private claim and no money moves at approval."
-    },
-    {
-      "action": "finance.grow.matching.grant_paid",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
-          "function": "settle",
-          "line": 571,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_grow_matching_claim'",
-          "resource_id": "claim.id",
-          "scope_id": "budget.sponsor_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
-      ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     }
   ],
   "dynamic_call_sites": [
