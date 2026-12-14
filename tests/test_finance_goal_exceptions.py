@@ -274,10 +274,11 @@ def test_emergency_withdrawal_and_incomplete_closure_preserve_ordinary_allowance
                 outcome="success",
                 details={"terms_sha256": f"sha256:{case.terms_digest}"},
             )
+            decided_at = session.execute(select(func.clock_timestamp())).scalar_one()
             case.state = "approved"
             case.decided_by = reviewer
             case.assignment_id = goal.branch_assignment
-            case.decided_at = session.execute(select(func.clock_timestamp())).scalar_one()
+            case.decided_at = decided_at
             case.decision_audit_id = proof.id
             session.flush()
             session.execute(text("SET CONSTRAINTS uvse_goal_exception_decision_receipt IMMEDIATE"))
