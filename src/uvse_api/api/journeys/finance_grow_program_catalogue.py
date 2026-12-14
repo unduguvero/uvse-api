@@ -478,6 +478,7 @@ def _admin_catalogue_result(
     )
     if version is None:
         raise JourneyError("grow_program_catalogue_version_not_found", 404)
+    _require_program_admin_scope(workflow, actor, program)
     return _admin_view(program, version)
 
 
@@ -1437,6 +1438,9 @@ def accept_client_grow_program_terms(
                 identity_id=actor.user_id,
                 membership_id=membership.id,
             )
+            _program, current_membership = _lock_member_program(workflow, actor, program_id)
+            if current_membership.id != membership.id:
+                raise JourneyError("grow_program_terms_enrollment_required", 409)
             if stored.status_code == 200:
                 return JSONResponse(status_code=200, content=stored.body)
             return GrowProgramTermsAcceptanceView.model_validate(stored.body)
@@ -1565,6 +1569,7 @@ def invite_member_to_grow_program(
             target = _active_grow_membership_by_id(
                 workflow, membership_id, program.publisher_organization_id
             )
+            _require_program_admin_scope(workflow, actor, program)
             _require_stored_membership(stored, target.id)
             if stored.body.get("program_id") != str(program_id):
                 raise JourneyError("grow_program_enrollment_scope_unavailable", 404)
@@ -1730,6 +1735,7 @@ def decide_admin_grow_program_participation(
             )
             if member.user_id != enrollment.identity_id:
                 raise JourneyError("grow_program_enrollment_scope_unavailable", 404)
+            _require_program_admin_scope(workflow, actor, program)
             _require_stored_membership(stored, member.id)
             return GrowProgramEnrollmentView.model_validate(stored.body)
 
@@ -1825,6 +1831,7 @@ def list_client_grow_program_enrollments(
                 )
                 .where(
                     FinanceGrowProgramEnrollment.identity_id == actor.user_id,
+                    FinanceGrowProgramEnrollment.membership_id == membership.id,
                     FinanceGrowProgram.publisher_organization_id.in_(visible_scope_ids),
                 )
                 .order_by(
