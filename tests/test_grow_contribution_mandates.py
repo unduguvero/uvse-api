@@ -13,6 +13,7 @@ from test_grow_program_catalogue_http import _published_grow_program
 from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
@@ -24,8 +25,9 @@ def _key(headers: dict[str, str]) -> dict[str, str]:
 
 @pytest.mark.postgres
 def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     _, program_id = _published_grow_program(
         setup,
         pg_engine,
