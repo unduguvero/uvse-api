@@ -80,27 +80,71 @@ def upgrade() -> None:
     op.create_index("ix_uvse_finance_welfare_settlement_fund_id", _TABLE, ["fund_id"])
     op.execute(
         f"""
+        CREATE FUNCTION uvse_welfare_batch_lines_match(
+            batch_ref uuid, custody_ref uuid, custody_direction text,
+            wallet_code text, wallet_ref uuid, exact_amount bigint
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT (
+                SELECT count(*) FROM uvse_finance_journal_entry line WHERE line.journal_batch_id = batch_ref
+            ) = 2 AND EXISTS (
+                SELECT 1 FROM uvse_finance_journal_entry line
+                WHERE line.journal_batch_id = batch_ref AND line.account_id = custody_ref
+                  AND line.direction = custody_direction AND line.amount_minor = exact_amount
+                  AND line.currency = 'KES'
+            ) AND EXISTS (
+                SELECT 1 FROM uvse_finance_journal_entry line
+                JOIN uvse_finance_account account ON account.id = line.account_id
+                WHERE line.journal_batch_id = batch_ref AND line.account_id <> custody_ref
+                  AND (wallet_ref IS NULL OR line.account_id = wallet_ref)
+                  AND line.direction = CASE custody_direction WHEN 'credit' THEN 'debit' ELSE 'credit' END
+                  AND line.amount_minor = exact_amount AND line.currency = 'KES'
+                  AND account.code = wallet_code AND account.currency = 'KES'
+                  AND account.account_type = 'liability' AND account.normal_side = 'credit'
+            )
+        $$;
+
         CREATE FUNCTION uvse_welfare_custody_amounts(fund_ref uuid)
         RETURNS TABLE (funded_minor numeric, balance_minor numeric)
         LANGUAGE sql STABLE AS $$
-            SELECT entries.funded, entries.funded - entries.paid
+            SELECT receipts.funded, receipts.funded - receipts.paid
             FROM uvse_finance_welfare_fund fund
+            JOIN uvse_finance_welfare_fund_proposal proposal ON proposal.id = fund.proposal_id
             JOIN uvse_finance_account account ON account.id = fund.ledger_account_id
             CROSS JOIN LATERAL (
-                SELECT coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'credit'), 0) funded,
-                       coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'debit'), 0) paid,
-                       count(*) FILTER (WHERE funding.id IS NULL AND payout.case_id IS NULL) unknown
-                FROM uvse_finance_journal_entry line
-                LEFT JOIN uvse_finance_welfare_contribution funding
-                    ON funding.journal_batch_id = line.journal_batch_id AND funding.fund_id = fund_ref
-                    AND funding.amount_minor = line.amount_minor AND line.direction = 'credit'
-                LEFT JOIN {_TABLE} payout
-                    ON payout.journal_batch_id = line.journal_batch_id AND payout.fund_id = fund_ref
-                    AND payout.amount_minor = line.amount_minor AND line.direction = 'debit'
-                WHERE line.account_id = fund.ledger_account_id
-            ) entries
-            WHERE fund.proposal_id = fund_ref AND entries.unknown = 0
-              AND entries.funded - entries.paid BETWEEN 0 AND 9223372036854775807
+                SELECT
+                    coalesce(sum(proof.amount_minor) FILTER (WHERE proof.fund_direction = 'credit'), 0) funded,
+                    coalesce(sum(proof.amount_minor) FILTER (WHERE proof.fund_direction = 'debit'), 0) paid,
+                    count(*) FILTER (WHERE journal.id IS NULL OR NOT uvse_welfare_batch_lines_match(
+                        proof.journal_batch_id, fund.ledger_account_id, proof.fund_direction,
+                        proof.wallet_code, proof.wallet_ref, proof.amount_minor
+                    )) malformed
+                FROM (
+                    SELECT receipt.journal_batch_id, receipt.id AS source_id,
+                           'finance.welfare.fund.contributed' AS source_type, 'credit' AS fund_direction,
+                           receipt.audit_id, receipt.posted_at, receipt.amount_minor,
+                           'wallet:identity:' || receipt.payer_id::text || chr(58) || 'personal' AS wallet_code,
+                           NULL::uuid AS wallet_ref
+                    FROM uvse_finance_welfare_contribution receipt WHERE receipt.fund_id = fund_ref
+                    UNION ALL
+                    SELECT posted.journal_batch_id, posted.case_id, '{_SOURCE}', 'debit',
+                           posted.audit_id, posted.posted_at, posted.amount_minor,
+                           'wallet:identity:' || proposal.beneficiary_id::text || chr(58) || 'personal',
+                           posted.wallet_ledger_account_id
+                    FROM {_TABLE} posted WHERE posted.fund_id = fund_ref
+                ) proof
+                LEFT JOIN {_BATCH} journal ON journal.id = proof.journal_batch_id
+                    AND journal.source_type = proof.source_type AND journal.source_id = proof.source_id
+                    AND journal.audit_record_id = proof.audit_id AND journal.posted_at = proof.posted_at
+                    AND journal.state = 'posted'
+            ) receipts
+            CROSS JOIN LATERAL (
+                SELECT coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'credit'), 0) credits,
+                       coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'debit'), 0) debits
+                FROM uvse_finance_journal_entry line WHERE line.account_id = fund.ledger_account_id
+            ) ledger
+            WHERE fund.proposal_id = fund_ref AND receipts.malformed = 0
+              AND ledger.credits = receipts.funded AND ledger.debits = receipts.paid
+              AND receipts.funded - receipts.paid BETWEEN 0 AND 9223372036854775807
               AND account.code = 'finance:welfare:fund:' || fund_ref::text AND account.state = 'active'
               AND account.account_type = 'liability' AND account.normal_side = 'credit'
               AND account.currency = 'KES'
@@ -184,14 +228,6 @@ def upgrade() -> None:
                 )) THEN
                 RAISE EXCEPTION 'Welfare settlement is outside the disclosed lifecycle' USING ERRCODE = '23514';
             END IF;
-            SELECT capacity.funded_minor, capacity.available_minor INTO funded, remaining
-            FROM uvse_welfare_use_capacity(form.id, evidence.kind, evidence.id) capacity;
-            IF funded IS NULL OR remaining < 0 OR (
-                evidence.kind = 'payout' AND NOT form.allow_partial_before_target AND funded < form.target_minor
-            ) THEN
-                RAISE EXCEPTION 'Welfare settlement requires reconciled unencumbered custody' USING ERRCODE = '23514';
-            END IF;
-
             IF NOT EXISTS (
                 SELECT 1 FROM uvse_organization member_group
                 JOIN uvse_organization cbo_org ON cbo_org.id = member_group.parent_id
@@ -232,6 +268,14 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Welfare settlement requires independent authority and exact beneficiary wallet'
                     USING ERRCODE = '23514';
             END IF;
+            SELECT capacity.funded_minor, capacity.available_minor INTO funded, remaining
+            FROM uvse_welfare_use_capacity(form.id, evidence.kind, evidence.id) capacity;
+            IF funded IS NULL OR remaining < 0 OR (
+                evidence.kind = 'payout' AND NOT form.allow_partial_before_target AND funded < form.target_minor
+            ) THEN
+                RAISE EXCEPTION 'Welfare settlement requires reconciled unencumbered custody' USING ERRCODE = '23514';
+            END IF;
+
             binding := 'sha256:' || uvse_welfare_use_digest(ARRAY[
                 'uvse.welfare.settlement.v1', form.id::text, evidence.id::text, evidence.case_sha256,
                 evidence.audit_id::text, cbo.audit_id::text, branch.audit_id::text, branch.reviewer_assignment_id::text,
@@ -241,8 +285,6 @@ def upgrade() -> None:
             IF NOT EXISTS (
                 SELECT 1 FROM {_BATCH} journal
                 JOIN uvse_audit_record audit ON audit.id = journal.audit_record_id
-                JOIN uvse_finance_journal_entry debit ON debit.journal_batch_id = journal.id
-                JOIN uvse_finance_journal_entry credit ON credit.journal_batch_id = journal.id
                 WHERE journal.id = batch_ref AND journal.source_id = evidence.id AND journal.source_type = '{_SOURCE}'
                   AND journal.state = 'posted' AND journal.posted_at = receipt.posted_at
                   AND audit.id = receipt.audit_id AND audit.action = '{_SOURCE}' AND audit.actor_type = 'user'
@@ -251,10 +293,11 @@ def upgrade() -> None:
                   AND audit.details->>'terms_sha256' = binding AND audit.details->>'state' = 'posted'
                   AND audit.details->>'assignment_id' = branch.reviewer_assignment_id::text
                   AND audit.details->'amount_minor' = to_jsonb(receipt.amount_minor)
-                  AND debit.account_id = fund.ledger_account_id AND debit.direction = 'debit'
-                  AND credit.account_id = receipt.wallet_ledger_account_id AND credit.direction = 'credit'
-                  AND debit.amount_minor = receipt.amount_minor AND credit.amount_minor = receipt.amount_minor
-                  AND (SELECT count(*) FROM uvse_finance_journal_entry line WHERE line.journal_batch_id = batch_ref) = 2
+                  AND uvse_welfare_batch_lines_match(
+                      batch_ref, fund.ledger_account_id, 'debit',
+                      'wallet:identity:' || form.beneficiary_id::text || chr(58) || 'personal',
+                      receipt.wallet_ledger_account_id, receipt.amount_minor
+                  )
             ) THEN
                 RAISE EXCEPTION 'Welfare settlement requires exact immutable wallet posting' USING ERRCODE = '23514';
             END IF;
@@ -279,6 +322,29 @@ def upgrade() -> None:
             RETURN NEW;
         END;
         $$;
+
+        CREATE FUNCTION uvse_welfare_settlement_entry_guard()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM uvse_finance_journal_batch
+                WHERE id = NEW.journal_batch_id AND source_type = '{_SOURCE}'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM {_TABLE} posted
+                JOIN uvse_finance_welfare_fund fund ON fund.proposal_id = posted.fund_id
+                JOIN uvse_finance_welfare_fund_proposal proposal ON proposal.id = fund.proposal_id
+                WHERE posted.journal_batch_id = NEW.journal_batch_id
+                  AND uvse_welfare_batch_lines_match(
+                      posted.journal_batch_id, fund.ledger_account_id, 'debit',
+                      'wallet:identity:' || proposal.beneficiary_id::text || chr(58) || 'personal',
+                      posted.wallet_ledger_account_id, posted.amount_minor
+                  )
+            ) THEN
+                RAISE EXCEPTION 'Welfare settlement requires its original two journal lines' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
         """
     )
     op.execute(
@@ -298,6 +364,10 @@ def upgrade() -> None:
         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_type = '{_SOURCE}') "
         "EXECUTE FUNCTION uvse_welfare_settlement_batch_guard()"
     )
+    op.execute(
+        "CREATE CONSTRAINT TRIGGER welfare_settlement_entry_proof AFTER INSERT ON uvse_finance_journal_entry "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_welfare_settlement_entry_guard()"
+    )
     _journal_guard(permit_settlement=True)
     _use_guard(settlement_aware=True)
 
@@ -308,13 +378,16 @@ def downgrade() -> None:
         raise RuntimeError("Welfare settlement history must be retained")
     _journal_guard(permit_settlement=False)
     _use_guard(settlement_aware=False)
+    op.execute("DROP TRIGGER welfare_settlement_entry_proof ON uvse_finance_journal_entry")
     op.execute(f"DROP TRIGGER welfare_settlement_batch_proof ON {_BATCH}")
     op.drop_table(_TABLE)
+    op.execute("DROP FUNCTION uvse_welfare_settlement_entry_guard()")
     op.execute("DROP FUNCTION uvse_welfare_settlement_batch_guard()")
     op.execute("DROP FUNCTION uvse_welfare_settlement_receipt_guard()")
     op.execute("DROP FUNCTION uvse_require_welfare_settlement(uuid)")
     op.execute("DROP FUNCTION uvse_welfare_use_capacity(uuid, text, uuid)")
     op.execute("DROP FUNCTION uvse_welfare_custody_amounts(uuid)")
+    op.execute("DROP FUNCTION uvse_welfare_batch_lines_match(uuid, uuid, text, text, uuid, bigint)")
 
 
 def _use_guard(*, settlement_aware: bool) -> None:

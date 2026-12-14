@@ -26,6 +26,7 @@ from uvse_api.domains.finance.policies.eligibility import evaluate_member_eligib
 from uvse_api.domains.finance.policies.models import FinanceEligibilityPolicy
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.welfare.custody import close_expired_welfare_funds
+from uvse_api.domains.finance.welfare.funding_models import WelfareContribution
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.finance.welfare.settlement_models import (
     WELFARE_SETTLEMENT_SOURCE,
@@ -569,3 +570,123 @@ def test_upgrade_does_not_recognize_legacy_unattributed_welfare_credits(
     assert refused.json()["error"]["code"] == "finance_welfare_custody_reconciliation_required"
     with pg_engine.begin() as connection:
         assert connection.scalar(text("SELECT count(*) FROM uvse_finance_welfare_settlement")) == 0
+
+
+def _post_fixture_payout(
+    setup: Setup,
+    engine: Engine,
+    path: str,
+    leader: dict[str, str],
+) -> UUID:
+    cbo, _ = _admin(engine, "cbo_admin", setup.cbo_id, "cbo")
+    branch, _ = _admin(engine, "branch_admin", setup.branch_id, "branch")
+    case, data = _make_case(setup, path, leader, 200)
+    _approve(setup, case, data, cbo)
+    _approve(setup, case, data, branch)
+    response = setup.client.post(f"{case}/settlement", json=data, headers=_key(branch))
+    assert response.status_code == 200, response.text
+    return UUID(response.json()["journal_batch_id"])
+
+
+def _additional_fixture_account(session: Session, suffix: str) -> UUID:
+    return ensure_account(
+        session,
+        code=f"test:welfare:journal-fault:{suffix}",
+        name="Synthetic unrelated account",
+        account_type="asset",
+        normal_side="debit",
+    )
+
+
+def _copy_fixture_lines(session: Session, batch_id: UUID, *, unrelated: bool) -> None:
+    originals = list(
+        session.scalars(
+            select(FinanceJournalEntry)
+            .where(FinanceJournalEntry.journal_batch_id == batch_id)
+            .order_by(FinanceJournalEntry.line_number)
+        )
+    )
+    assert len(originals) == 2
+    for index, line in enumerate(originals, start=3):
+        account = _additional_fixture_account(session, str(index)) if unrelated else line.account_id
+        session.add(
+            FinanceJournalEntry(
+                account_id=account,
+                journal_batch_id=batch_id,
+                line_number=index,
+                direction=line.direction,
+                amount_minor=line.amount_minor,
+            )
+        )
+    session.flush()
+
+
+def test_settled_welfare_journal_rejects_appending_any_ledger_line(
+    setup: Setup,
+    pg_engine: Engine,
+) -> None:
+    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    fund_path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=400)
+    _wallet(pg_engine, beneficiary)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 500)
+    batch_id = _post_fixture_payout(setup, pg_engine, fund_path, leader)
+    with (
+        pytest.raises(DBAPIError, match="original two journal lines"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        session.add(
+            FinanceJournalEntry(
+                account_id=_additional_fixture_account(session, "credit"),
+                journal_batch_id=batch_id,
+                line_number=3,
+                direction="credit",
+                amount_minor=1,
+            )
+        )
+    for unrelated in (False, True):
+        with (
+            pytest.raises(DBAPIError, match="original two journal lines"),
+            Session(pg_engine) as session,
+            session.begin(),
+        ):
+            _copy_fixture_lines(session, batch_id, unrelated=unrelated)
+    assert setup.client.get(fund_path, headers=leader).json()["restricted_balance_minor"] == "300"
+
+
+@pytest.mark.parametrize(
+    "settlement", [False, True], ids=["duplicate-funding", "off-custody-settlement"]
+)
+def test_reconciliation_refuses_malformed_historical_welfare_receipt_batches(
+    setup: Setup,
+    pg_engine: Engine,
+    settlement: bool,
+) -> None:
+    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    fund_path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=400)
+    _wallet(pg_engine, beneficiary)
+    receipt = record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 500)
+    if settlement:
+        batch_id = _post_fixture_payout(setup, pg_engine, fund_path, leader)
+        fence = "welfare_settlement_entry_proof"
+    else:
+        with Session(pg_engine) as session:
+            batch_id = session.get_one(
+                WelfareContribution, UUID(receipt["contribution_id"])
+            ).journal_batch_id
+        fence = "uvse_welfare_credit_receipt"
+
+    # Represent older malformed receipts with one narrowly disabled trigger on
+    # this disposable database. Restore the trigger before reading the fund.
+    with Session(pg_engine) as session, session.begin():
+        session.execute(text(f"ALTER TABLE uvse_finance_journal_entry DISABLE TRIGGER {fence}"))
+        _copy_fixture_lines(session, batch_id, unrelated=settlement)
+        session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        session.execute(text(f"ALTER TABLE uvse_finance_journal_entry ENABLE TRIGGER {fence}"))
+
+    status = setup.client.get(fund_path, headers=leader)
+    assert status.status_code == 409
+    assert status.json()["error"]["code"] == "finance_welfare_custody_reconciliation_required"
+    new_case = setup.client.post(f"{fund_path}/use-cases", headers=_key(leader), json=_body(1))
+    assert new_case.status_code == 409
+    assert new_case.json()["error"]["code"] == "finance_welfare_custody_reconciliation_required"
