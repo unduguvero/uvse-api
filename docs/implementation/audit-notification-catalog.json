@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 131,
-  "literal_call_site_count": 147,
+  "literal_action_count": 133,
+  "literal_call_site_count": 149,
   "dynamic_call_site_count": 42,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -545,7 +545,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "activate_scheduled_cycles",
-          "line": 660,
+          "line": 726,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -581,7 +581,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 517,
+          "line": 583,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -733,7 +733,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 380,
+          "line": 437,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -746,12 +746,32 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.contribution.merry_go_round_roster_below_minimum",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+          "function": "_close_underfilled_rotation",
+          "line": 208,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_program'",
+          "resource_id": "program.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_merry_go_round_voluntary_exit.py::test_voluntary_exit_takes_effect_after_the_last_settled_turn"
+      ],
+      "recipient_channel_policy": "Same-transaction internal outbox and audit record the new program state and revision. No notice is addressed to an unrelated Group."
+    },
+    {
       "action": "finance.contribution.merry_go_round_sequence_generated",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 447,
+          "line": 513,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -766,6 +786,26 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.contribution.merry_go_round_voluntary_exit",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment.py",
+          "function": "persist",
+          "line": 415,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_merry_go_round_exit'",
+          "resource_id": "exit_id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_merry_go_round_voluntary_exit.py::test_voluntary_exit_takes_effect_after_the_last_settled_turn"
+      ],
+      "recipient_channel_policy": "The authenticated member receives the exact idempotent receipt; the same transaction stores the scoped audit event and internal outbox."
+    },
+    {
       "action": "finance.contribution.mgr.penalty_assessed",
       "test_references": [
         "tests/test_finance_group_penalties.py::test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle"
@@ -775,7 +815,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 181,
+          "line": 224,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -2809,7 +2849,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
       "function": "activate_scheduled_cycles",
-      "line": 739,
+      "line": 805,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_contribution_cycle'",
@@ -2869,7 +2909,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
       "function": "audit_enrollment",
-      "line": 271,
+      "line": 304,
       "actor_type": "'user' if actor_id is not None else 'system'",
       "actor_id": "actor_id",
       "resource_type": "ENROLLMENT_RESOURCE",
