@@ -504,7 +504,8 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
         ):
             session.execute(
                 text(
-                    "TRUNCATE uvse_finance_contribution_payment_allocation, uvse_finance_contribution_refund"
+                    "TRUNCATE uvse_finance_contribution_payment_allocation, "
+                    "uvse_finance_contribution_refund, uvse_finance_mgr_wallet_mandate"
                 )
             )
 
@@ -560,8 +561,8 @@ def test_mgr_reversal_rechecks_original_approval_expiring_during_assignment_lock
                 while monotonic() < timeout:
                     waiting, clock = monitor.execute(
                         text(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                            "WHERE :holder = ANY(pg_blocking_pids(pid))), clock_timestamp()"
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                            "AND :holder = ANY(pg_blocking_pids(pid))), clock_timestamp()"
                         ),
                         {"holder": holder_pid},
                     ).one()

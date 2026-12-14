@@ -6,12 +6,11 @@ from datetime import UTC, datetime, timedelta
 from queue import Queue
 from threading import Barrier, Event
 from time import monotonic, sleep
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -28,7 +27,6 @@ from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import lock
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
-    ContributionCycleParticipation,
     ContributionParticipation,
     ContributionProgram,
 )
@@ -49,11 +47,7 @@ from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 @pytest.fixture
-def policy_path(setup: Setup, group_waiver: GroupFixture) -> str:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if "/api/v1/client/finance/groups/{group_id}/penalty-policy" not in app.openapi()["paths"]:
-        app.include_router(finance_group_penalty_policy.router, prefix="/api/v1")
+def policy_path(group_waiver: GroupFixture) -> str:
     return f"/api/v1/client/finance/groups/{group_waiver.group_id}/penalty-policy"
 
 
@@ -193,11 +187,18 @@ def _turn(
     for member in session.scalars(
         select(ContributionParticipation).where(ContributionParticipation.program_id == program_id)
     ):
-        obligation = ContributionCycleParticipation(
-            cycle_id=cycle.id, participation_id=member.id, assigned_minor=50_000, state="enrolled"
+        obligation_id = uuid4()
+        # The legacy rotation fixture also runs at the pre-policy revision, before
+        # the current ORM's time-of-admission fields exist.
+        session.execute(
+            text(
+                "INSERT INTO uvse_finance_contribution_cycle_participation "
+                "(id, cycle_id, participation_id, assigned_minor, state) "
+                "VALUES (:id, :cycle_id, :participation_id, 50000, 'enrolled')"
+            ),
+            {"id": obligation_id, "cycle_id": cycle.id, "participation_id": member.id},
         )
-        session.add(obligation)
-        obligations.append(obligation)
+        obligations.append(obligation_id)
     round_row = MerryGoRoundRound(
         program_id=program_id,
         cycle_id=cycle.id,
@@ -207,7 +208,7 @@ def _turn(
     )
     session.add(round_row)
     session.flush()
-    return TurnFixture(cycle.id, round_row.id, tuple(obligation.id for obligation in obligations))
+    return TurnFixture(cycle.id, round_row.id, tuple(obligations))
 
 
 def _close_turn(session: Session, turn: TurnFixture) -> None:
