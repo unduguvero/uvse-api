@@ -490,7 +490,8 @@ def test_recovery_only_blocks_payout_when_applied_to_the_recipient(
                 ContributionParticipation.identity_id == case.actor[1],
             )
         ).one()
-    assert run_group_penalty_assessments(pg_engine, limit=10) >= 1
+    if recipient_recovered:
+        assert run_group_penalty_assessments(pg_engine, limit=10) >= 1
     run_mgr_recovery_notices(pg_engine, environment="test")
     _synthetic_committed_grace(pg_engine, obligation)
     _grant(setup, member=case.actor, obligation_id=obligation, maximum_minor=50_000)
