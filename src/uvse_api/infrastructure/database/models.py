@@ -176,6 +176,7 @@ from uvse_api.domains.finance.wallets.models import (
     FinanceWalletBalance,
     FinanceWithdrawalDestination,
 )
+from uvse_api.domains.finance.welfare.models import WelfareFundProposal
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
@@ -282,6 +283,7 @@ __all__ = [
     "FinanceJournalBatch",
     "FinanceJournalEntry",
     "FinanceWallet",
+    "WelfareFundProposal",
     "FinanceWalletBalance",
     "FinanceWithdrawalDestination",
     "FinanceHold",

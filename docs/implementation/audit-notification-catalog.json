@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 140,
-  "literal_call_site_count": 156,
+  "literal_action_count": 141,
+  "literal_call_site_count": 157,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1978,6 +1978,26 @@
         "tests/test_wallet_statement_export.py::test_wallet_statement_exports_only_the_selected_owner_and_exact_period"
       ],
       "recipient_channel_policy": "Only the selected Client wallet owner gets an uncached CSV. The scoped audit retains the wallet and count of exported journal entries. No notification is sent."
+    },
+    {
+      "action": "finance.welfare.fund.proposed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "persist",
+          "line": 228,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund_proposal'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "The selected Group Leader receives the private proposal receipt after recent TOTP. The general audit record identifies the proposal and submitting actor without the beneficiary or evidence details. No member notice or payment is triggered."
     },
     {
       "action": "finance.withdrawal.dispatch_started",

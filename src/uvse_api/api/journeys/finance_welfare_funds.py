@@ -1,0 +1,311 @@
+"""Collect private sandbox welfare proposals without opening a fund or moving money."""
+
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Annotated, Literal, cast
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Header, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime, Field, StrictBool, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.api.journeys.completion import CompletionWorkflow
+from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
+from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.welfare.models import WelfareFundProposal
+from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.contracts import (
+    AssignmentSnapshot,
+    OrganizationKind,
+    ScopedRole,
+)
+from uvse_api.infrastructure.idempotency.service import (
+    IdempotencyConflict,
+    StoredResult,
+    execute_once,
+)
+
+router = APIRouter(
+    prefix="/admin/finance/groups/{group_id}/welfare-fund-proposals",
+    tags=["Welfare fund proposals"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
+)
+type WelfarePurpose = Literal["medical", "bereavement", "disaster", "education", "other"]
+type IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
+type EvidenceDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class WelfareFundProposalRequest(Contract):
+    beneficiary_id: UUID
+    beneficiary_membership_id: UUID
+    purpose: WelfarePurpose
+    target_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+    closes_at: AwareDatetime
+    allow_partial_before_target: StrictBool
+    evidence_id: UUID
+    evidence_sha256: EvidenceDigest
+
+    @field_validator("target_minor")
+    @classmethod
+    def signed_amount(cls, value: str) -> str:
+        if int(value) > MAX_MINOR_UNITS:
+            raise ValueError("Unsupported welfare target")
+        return value
+
+
+class WelfareFundProposalView(WelfareFundProposalRequest):
+    proposal_id: UUID
+    group_id: UUID
+    cbo_id: UUID
+    branch_id: UUID
+    terms_sha256: EvidenceDigest
+    proposed_at: AwareDatetime
+    state: Literal["proposed"] = "proposed"
+    residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+
+
+def _now(session: Session) -> datetime:
+    clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    return clock
+
+
+def _view(row: WelfareFundProposal) -> WelfareFundProposalView:
+    return WelfareFundProposalView(
+        proposal_id=row.id,
+        group_id=row.group_id,
+        cbo_id=row.cbo_id,
+        branch_id=row.branch_id,
+        beneficiary_id=row.beneficiary_id,
+        beneficiary_membership_id=row.beneficiary_membership_id,
+        purpose=cast(WelfarePurpose, row.purpose),
+        target_minor=str(row.target_minor),
+        closes_at=row.closes_at,
+        allow_partial_before_target=row.allow_partial_before_target,
+        evidence_id=row.evidence_id,
+        evidence_sha256=row.evidence_sha256,
+        terms_sha256=row.terms_sha256,
+        proposed_at=row.proposed_at,
+    )
+
+
+def _operator(workflow: CompletionWorkflow) -> AuthenticatedActor:
+    actor = workflow.actor(Audience.ADMIN, business=True)
+    if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+        raise JourneyError("finance_welfare_proposals_unavailable", 503)
+    workflow.budget("finance_welfare_proposal", str(actor.user_id), limit=25)
+    return actor
+
+
+def _group_leader(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, group_id: UUID
+) -> AssignmentSnapshot:
+    if not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    selected = workflow.session_view(actor)
+    if selected.assignment_id is None or selected.organization_id != group_id:
+        raise JourneyError("finance_welfare_scope_denied", 403)
+    current = workflow.organizations.assignment(
+        selected.assignment_id, actor.user_id, now=_now(workflow.session), lock=True
+    )
+    if (
+        current is None
+        or current.role is not ScopedRole.GROUP_LEADER
+        or current.scope.kind is not OrganizationKind.GROUP
+        or current.scope.organization_id != group_id
+        or len(current.scope.ancestry) != 4
+        or not workflow.authorizer.authorize(
+            actor,
+            "finance.contribution.manage",
+            ResourceScope(
+                "organization",
+                resource_id=group_id,
+                organization_id=group_id,
+                tenant_id=current.scope.foundation_id,
+            ),
+        )
+    ):
+        raise JourneyError("finance_welfare_scope_denied", 403)
+    if not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    return current
+
+
+def _beneficiary(
+    workflow: CompletionWorkflow, group_id: UUID, cbo_id: UUID, body: WelfareFundProposalRequest
+) -> None:
+    now = _now(workflow.session)
+    member = workflow.organizations.membership(
+        body.beneficiary_membership_id, body.beneficiary_id, now=now, lock=True
+    )
+    identity = workflow.session.get(Identity, body.beneficiary_id, populate_existing=True)
+    if (
+        member is None
+        or member.group_id != group_id
+        or member.cbo_id != cbo_id
+        or identity is None
+        or identity.status != "active"
+        or identity.activated_at is None
+        or identity.activated_at > now
+    ):
+        raise JourneyError("finance_welfare_beneficiary_unavailable", 409)
+
+
+@router.post("", response_model=WelfareFundProposalView, status_code=201)
+def propose_welfare_fund(
+    group_id: UUID,
+    body: WelfareFundProposalRequest,
+    key: IdempotencyKey,
+    request: Request,
+    response: Response,
+) -> WelfareFundProposalView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareFundProposalView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def propose() -> WelfareFundProposalView:
+            actor = _operator(workflow)
+            assignment_id = session.scalar(
+                select(IdentitySession.assignment_id).where(
+                    IdentitySession.id == actor.session_id, IdentitySession.user_id == actor.user_id
+                )
+            )
+            hint = (
+                workflow.organizations.assignment(assignment_id, actor.user_id, now=_now(session))
+                if assignment_id is not None
+                else None
+            )
+            if (
+                hint is None
+                or hint.role is not ScopedRole.GROUP_LEADER
+                or hint.scope.organization_id != group_id
+            ):
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            member = workflow.organizations.membership(
+                body.beneficiary_membership_id, body.beneficiary_id, now=_now(session)
+            )
+            if member is None or member.group_id != group_id:
+                raise JourneyError("finance_welfare_beneficiary_unavailable", 409)
+            workflow.person_links.lock_identities((actor.user_id, body.beneficiary_id))
+            leader = _group_leader(workflow, actor, group_id)
+            _, cbo_id, branch_id, _ = leader.scope.ancestry
+            closes = body.closes_at.astimezone(UTC)
+            exact_digest = sha256(
+                "\0".join(
+                    (
+                        "uvse.welfare.proposal.v1",
+                        str(group_id),
+                        str(cbo_id),
+                        str(branch_id),
+                        str(body.beneficiary_id),
+                        str(body.beneficiary_membership_id),
+                        body.purpose,
+                        body.target_minor,
+                        closes.isoformat(),
+                        "true" if body.allow_partial_before_target else "false",
+                        str(body.evidence_id),
+                        body.evidence_sha256,
+                        "case_specific_hold",
+                    )
+                ).encode()
+            ).hexdigest()
+
+            def persist(current: Session) -> StoredResult:
+                _beneficiary(workflow, group_id, cbo_id, body)
+                if _group_leader(workflow, actor, group_id) != leader:
+                    raise JourneyError("finance_welfare_scope_denied", 403)
+                proposal_id = uuid4()
+                now = _now(current)
+                if closes <= now:
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                audit = append_audit(
+                    current,
+                    actor_type="user",
+                    actor_id=actor.user_id,
+                    action="finance.welfare.fund.proposed",
+                    resource_type="finance_welfare_fund_proposal",
+                    resource_id=proposal_id,
+                    scope_id=group_id,
+                    request_id=workflow.request_id,
+                    outcome="success",
+                    details={"purpose": "welfare_fund", "amount_minor": int(body.target_minor)},
+                )
+                proposal = WelfareFundProposal(
+                    id=proposal_id,
+                    group_id=group_id,
+                    cbo_id=cbo_id,
+                    branch_id=branch_id,
+                    proposer_id=actor.user_id,
+                    proposer_assignment_id=leader.id,
+                    beneficiary_id=body.beneficiary_id,
+                    beneficiary_membership_id=body.beneficiary_membership_id,
+                    purpose=body.purpose,
+                    target_minor=int(body.target_minor),
+                    closes_at=closes,
+                    allow_partial_before_target=body.allow_partial_before_target,
+                    evidence_id=body.evidence_id,
+                    evidence_sha256=body.evidence_sha256,
+                    terms_sha256=exact_digest,
+                    proposed_at=now,
+                    audit_id=audit.id,
+                )
+                current.add(proposal)
+                current.flush()
+                _beneficiary(workflow, group_id, cbo_id, body)
+                if _group_leader(workflow, actor, group_id) != leader:
+                    raise JourneyError("finance_welfare_scope_denied", 403)
+                if closes <= _now(current):
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                return StoredResult(201, _view(proposal).model_dump(mode="json"))
+
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.welfare.fund.propose:{group_id}",
+                    key=key,
+                    payload={"terms_sha256": exact_digest},
+                    command=persist,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            return WelfareFundProposalView.model_validate(result.body)
+
+        return command(request, session, propose)
+
+    return execute(request, run)
+
+
+@router.get("/{proposal_id}", response_model=WelfareFundProposalView)
+def read_welfare_fund_proposal(
+    group_id: UUID, proposal_id: UUID, request: Request, response: Response
+) -> WelfareFundProposalView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareFundProposalView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> WelfareFundProposalView:
+            actor = _operator(workflow)
+            leader = _group_leader(workflow, actor, group_id)
+            proposal = session.scalar(
+                select(WelfareFundProposal).where(
+                    WelfareFundProposal.id == proposal_id, WelfareFundProposal.group_id == group_id
+                )
+            )
+            if proposal is None or _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_proposal_not_found", 404)
+            return _view(proposal)
+
+        return command(request, session, read)
+
+    return execute(request, run)
