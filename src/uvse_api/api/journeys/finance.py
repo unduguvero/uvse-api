@@ -257,10 +257,15 @@ def export_client_wallet_statement(
         def read() -> Response:
             if workflow.session_view(actor).membership_id is None:
                 raise PermissionError("finance_wallet_scope_denied")
-            if not timedelta(0) < end - start <= _WALLET_EXPORT_PERIOD:
+            try:
+                period_start = start.astimezone(UTC)
+                period_end = end.astimezone(UTC)
+            except (OverflowError, ValueError):
+                raise JourneyError("finance_wallet_statement_period_invalid", 422) from None
+            if not timedelta(0) < period_end - period_start <= _WALLET_EXPORT_PERIOD:
                 raise JourneyError("finance_wallet_statement_period_invalid", 422)
             observed_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
-            if end > observed_at:
+            if period_end > observed_at:
                 raise JourneyError("finance_wallet_statement_period_invalid", 422)
             wallet = session.scalar(
                 select(FinanceWallet).where(
@@ -286,7 +291,7 @@ def export_client_wallet_statement(
                 )
                 .where(
                     FinanceJournalEntry.account_id == wallet.ledger_account_id,
-                    FinanceJournalBatch.posted_at < end,
+                    FinanceJournalBatch.posted_at < period_end,
                 )
                 .cte("wallet_statement_ledger")
             )
@@ -302,12 +307,12 @@ def export_client_wallet_statement(
                         0,
                     ).label("amount_minor")
                 )
-                .where(ledger.c.posted_at < start)
+                .where(ledger.c.posted_at < period_start)
                 .cte("wallet_statement_opening")
             )
             period = (
                 select(ledger)
-                .where(ledger.c.posted_at >= start)
+                .where(ledger.c.posted_at >= period_start)
                 .order_by(ledger.c.posted_at, ledger.c.entry_id)
                 .limit(_WALLET_EXPORT_LIMIT + 1)
                 .cte("wallet_statement_period")
@@ -342,9 +347,7 @@ def export_client_wallet_statement(
                 )
             )
             balance = int(rows[0].opening_minor)
-            writer.writerow(
-                ("opening", "", start.astimezone(UTC).isoformat(), "", balance, "KES", "")
-            )
+            writer.writerow(("opening", "", period_start.isoformat(), "", balance, "KES", ""))
             entry_count = 0
             for row in rows:
                 if row.entry_id is None:
@@ -363,9 +366,7 @@ def export_client_wallet_statement(
                     )
                 )
                 entry_count += 1
-            writer.writerow(
-                ("closing", "", end.astimezone(UTC).isoformat(), "", balance, "KES", "")
-            )
+            writer.writerow(("closing", "", period_end.isoformat(), "", balance, "KES", ""))
             append_audit(
                 session,
                 actor_type="user",

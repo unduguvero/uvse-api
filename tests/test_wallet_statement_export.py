@@ -133,6 +133,13 @@ def test_wallet_statement_exports_only_the_selected_owner_and_exact_period(
     )
     assert reversed_period.status_code == 422
     assert reversed_period.json()["error"]["code"] == "finance_wallet_statement_period_invalid"
+    for invalid_range in (
+        {"start": "0001-01-01T00:00:00+03:00", "end": "0001-01-02T00:00:00+03:00"},
+        {"start": "9999-12-30T23:59:59-03:00", "end": "9999-12-31T23:59:59-03:00"},
+    ):
+        invalid = setup.client.get(_PATH, headers=owner, params=invalid_range)
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "finance_wallet_statement_period_invalid"
     with monkeypatch.context() as patch:
         patch.setattr(finance, "_WALLET_EXPORT_LIMIT", 1)
         too_many = setup.client.get(_PATH, headers=owner, params=filters)
