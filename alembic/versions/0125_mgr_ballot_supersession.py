@@ -92,6 +92,7 @@ def _current_ballots() -> None:
             AND NOT EXISTS (
                 SELECT 1 FROM {_CURRENT}(case_row.id) peer
                 WHERE peer.case_id = case_row.id AND peer.office <> office_name
+                    AND uvse_mgr_discipline_vote_current(case_row, peer, checked_at) IS TRUE
                     AND uvse_finance_group_same_person(peer.voter_id, voter_ref)
             )
         $$;

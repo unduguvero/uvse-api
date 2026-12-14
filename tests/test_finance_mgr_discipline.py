@@ -982,6 +982,54 @@ def test_stale_discipline_ballots_allow_one_current_independent_replacement(
     assert accepted.status_code == 200 and accepted.json()["state"] == "cbo_review", accepted.text
     assert setup.client.get(admin_path, headers=admin).status_code == 200
 
+    # Two people can exchange offices and each cast a fresh ballot. Their stale
+    # ballots in their former offices do not count toward the current quorum.
+    with Session(pg_engine) as session, session.begin():
+        chair_replacement = next(
+            ballot.audit_id
+            for ballot in discipline_votes(session, case.case_id)
+            if ballot.office == "chairperson"
+        )
+        current_seats = session.scalars(
+            select(ExecutiveAppointment).where(
+                ExecutiveAppointment.organization_id == group.group_id,
+                ExecutiveAppointment.office.in_(("chairperson", "treasurer")),
+                ExecutiveAppointment.state == "active",
+            )
+        ).all()
+        now = datetime.now(UTC)
+        for seat in current_seats:
+            seat.state = "revoked"
+            seat.revoked_at = now
+            seat.version += 1
+        session.flush()
+        for changed_office, holder in (
+            ("chairperson", group.treasurer),
+            ("treasurer", group.observer),
+        ):
+            session.add(
+                ExecutiveAppointment(
+                    membership_id=holder[2],
+                    member_user_id=holder[1],
+                    organization_id=group.group_id,
+                    organization_kind="group",
+                    office=changed_office,
+                    state="active",
+                    appointed_by=group.proposer[1],
+                    appointed_at=now,
+                )
+            )
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    for swapped_voter, office in (
+        (group.treasurer, "chairperson"),
+        (group.observer, "treasurer"),
+    ):
+        queue = setup.client.get(group_queue, headers=swapped_voter[0])
+        assert [item["case_id"] for item in queue.json()["items"]] == [str(case.case_id)]
+        swapped = vote(swapped_voter, office)
+        assert swapped.status_code == 200, swapped.text
+    assert setup.client.get(admin_path, headers=admin).status_code == 200
+
     # Change the original substitute's verified-person proof while their request
     # is waiting on the case row.
     with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
@@ -1059,7 +1107,7 @@ def test_stale_discipline_ballots_allow_one_current_independent_replacement(
                 MerryGoRoundDisciplineVote.case_id == case.case_id,
             )
         ).all()
-        assert len(ballots) == 5
+        assert len(ballots) == 7
         assert {ballot.audit_id for ballot in ballots if ballot.supersedes_audit_id is None} == set(
             original.values()
         )
@@ -1070,14 +1118,16 @@ def test_stale_discipline_ballots_allow_one_current_independent_replacement(
         } == {
             original["chairperson"],
             original["secretary"],
+            original["treasurer"],
+            chair_replacement,
         }
         current = {
             ballot.office: ballot.voter_id for ballot in discipline_votes(session, case.case_id)
         }
         assert current == {
-            "chairperson": group.observer[1],
+            "chairperson": group.treasurer[1],
             "secretary": group.replacement_two[1],
-            "treasurer": group.treasurer[1],
+            "treasurer": group.observer[1],
         }
         assert session.get(MerryGoRoundDisciplineDecision, case.case_id) is not None
         assert _journals(session) == case.journal_count
