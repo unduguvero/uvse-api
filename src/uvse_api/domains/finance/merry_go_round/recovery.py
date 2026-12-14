@@ -38,6 +38,7 @@ class RecoveryObligation:
     membership_id: UUID
     member_id: UUID
     group_id: UUID
+    membership_version: int
     due_at: datetime
     assigned_minor: int
     outstanding_minor: int
@@ -51,6 +52,7 @@ class RecoveryTerms:
     member_id: UUID
     wallet_id: UUID
     inbox_id: UUID
+    membership_version: int
     due_at: datetime
     assigned_minor: int
     outstanding_minor: int
@@ -68,6 +70,7 @@ class RecoveryTerms:
             str(self.member_id),
             str(self.wallet_id),
             str(self.inbox_id),
+            self.membership_version,
             self.due_at.astimezone(UTC).isoformat(timespec="microseconds"),
             self.assigned_minor,
             self.outstanding_minor,
@@ -86,6 +89,7 @@ class RecoveryAttemptEligibility:
     inbox_id: UUID
     member_id: UUID
     membership_id: UUID
+    membership_version: int
     group_id: UUID
     program_id: UUID
     participation_id: UUID
@@ -151,6 +155,7 @@ def read_recovery_obligation(session: Session, obligation_id: UUID) -> RecoveryO
             row.membership_id,
             row.member_id,
             row.group_id,
+            row.membership_version,
             row.due_at,
             row.assigned_minor,
             row.outstanding_minor,
@@ -208,6 +213,7 @@ def recovery_terms(
         notice.member_id,
         wallet_id,
         notice.inbox_id,
+        obligation.membership_version,
         notice.due_at,
         obligation.assigned_minor,
         obligation.outstanding_minor,
@@ -299,6 +305,7 @@ def recovery_attempt_eligibility(
         obligation is None
         or obligation.outstanding_minor != mandate.outstanding_minor
         or obligation.assigned_minor != mandate.assigned_minor
+        or obligation.membership_version != mandate.membership_version
     ):
         return None
     try:
@@ -328,6 +335,7 @@ def recovery_attempt_eligibility(
         notice.inbox_id,
         notice.member_id,
         notice.membership_id,
+        mandate.membership_version,
         notice.group_id,
         obligation.program_id,
         obligation.participation_id,

@@ -352,7 +352,7 @@ def test_recovery_mandate_enforces_window_caps_zero_funds_and_revocation(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("change", ["due", "membership", "amount"])
+@pytest.mark.parametrize("change", ["due", "membership", "scope_revision", "amount"])
 def test_recovery_rechecks_current_authority_and_terms_after_program_lock_wait(
     setup: Setup,
     pg_engine: Engine,
@@ -393,6 +393,12 @@ def test_recovery_rechecks_current_authority_and_terms_after_program_lock_wait(
                     update(Membership)
                     .where(Membership.id == case.actor[2])
                     .values(expires_at=func.clock_timestamp())
+                )
+            elif change == "scope_revision":
+                session.execute(
+                    update(Membership)
+                    .where(Membership.id == case.actor[2])
+                    .values(version=Membership.version + 1)
                 )
             elif change == "due":
                 cycle = session.get(ContributionCycle, case.cycle_id)

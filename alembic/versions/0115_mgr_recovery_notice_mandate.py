@@ -100,6 +100,7 @@ def upgrade() -> None:
         _uuid("obligation_id", f"{_VISIBLE}.obligation_id"),
         _uuid("wallet_id"),
         _uuid("member_id"),
+        sa.Column("membership_version", sa.Integer(), nullable=False),
         sa.Column("assigned_minor", sa.BigInteger(), nullable=False),
         sa.Column("outstanding_minor", sa.BigInteger(), nullable=False),
         sa.Column("maximum_minor", sa.BigInteger(), nullable=False),
@@ -118,6 +119,7 @@ def upgrade() -> None:
         ),
         sa.UniqueConstraint("authorization_audit_id", name="uq_mgr_recovery_mandate_authorization"),
         sa.UniqueConstraint("revocation_audit_id", name="uq_mgr_recovery_mandate_revocation"),
+        _check(_MANDATE, "membership_version", "membership_version > 0"),
         _check(
             _MANDATE,
             "amounts",
@@ -147,11 +149,11 @@ def _install_scope_and_notice() -> None:
     op.execute(f"""
         CREATE FUNCTION uvse_mgr_recovery_obligation(assignment_ref uuid)
         RETURNS TABLE (program_id uuid, cycle_id uuid, participation_id uuid, membership_id uuid,
-                       member_id uuid, group_id uuid, due_at timestamptz, assigned_minor bigint,
+                       member_id uuid, group_id uuid, membership_version integer, due_at timestamptz, assigned_minor bigint,
                        outstanding_minor bigint)
         LANGUAGE sql STABLE AS $$
             SELECT program.id, cycle.id, member.id, recipient.membership_id, recipient.identity_id,
-                   program.scope_organization_id, cycle.due_at, assignment.assigned_minor,
+                   program.scope_organization_id, roster_member.version, cycle.due_at, assignment.assigned_minor,
                    (assignment.assigned_minor - payments.total)::bigint
             FROM {_ASSIGNMENT} assignment
             JOIN {_ASSESSMENT} assessment ON assessment.cycle_participation_id = assignment.id
@@ -164,6 +166,8 @@ def _install_scope_and_notice() -> None:
             JOIN uvse_finance_merry_go_round_recipient assigned ON assigned.program_id = program.id AND assigned.id = turn.recipient_id
             JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.program_id = program.id
                 AND recipient.rotation_number = assigned.rotation_number AND recipient.identity_id = member.identity_id
+            JOIN uvse_membership roster_member ON roster_member.id = recipient.membership_id
+                AND roster_member.user_id = recipient.identity_id AND roster_member.group_id = program.scope_organization_id
             JOIN LATERAL (
                 SELECT coalesce(sum(allocation.amount_minor), 0) AS total
                 FROM uvse_finance_contribution_payment_allocation allocation
@@ -284,6 +288,7 @@ def _install_mandate() -> None:
                         JOIN uvse_finance_wallet wallet ON wallet.id = NEW.wallet_id
                         WHERE obligation.due_at = notice.due_at AND obligation.member_id = notice.member_id
                             AND obligation.membership_id = notice.membership_id AND obligation.group_id = notice.group_id
+                            AND obligation.membership_version = NEW.membership_version
                             AND obligation.assigned_minor = NEW.assigned_minor
                             AND obligation.outstanding_minor = NEW.outstanding_minor
                             AND NEW.eligible_at = visibility.observed_at + interval '24 hours'
@@ -295,6 +300,7 @@ def _install_mandate() -> None:
                     ) OR NEW.terms_digest <> encode(sha256(convert_to(replace(json_build_array(
                         'uvse-mgr-own-wallet-recovery-v1', NEW.obligation_id, notice.group_id,
                         notice.membership_id, notice.member_id, NEW.wallet_id, notice.inbox_id,
+                        NEW.membership_version,
                         to_char(notice.due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
                         NEW.assigned_minor, NEW.outstanding_minor, NEW.maximum_minor, 'KES',
                         to_char(NEW.eligible_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',

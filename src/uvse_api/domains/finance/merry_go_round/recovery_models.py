@@ -78,6 +78,7 @@ class MerryGoRoundRecoveryMandate(Base):
         ),
         UniqueConstraint("authorization_audit_id", name="uq_mgr_recovery_mandate_authorization"),
         UniqueConstraint("revocation_audit_id", name="uq_mgr_recovery_mandate_revocation"),
+        CheckConstraint("membership_version > 0", name="membership_version"),
         CheckConstraint(
             "maximum_minor > 0 AND maximum_minor <= outstanding_minor AND outstanding_minor <= assigned_minor",
             name="amounts",
@@ -96,6 +97,7 @@ class MerryGoRoundRecoveryMandate(Base):
     )
     wallet_id: Mapped[UUID]
     member_id: Mapped[UUID]
+    membership_version: Mapped[int]
     assigned_minor: Mapped[int] = mapped_column(BigInteger)
     outstanding_minor: Mapped[int] = mapped_column(BigInteger)
     maximum_minor: Mapped[int] = mapped_column(BigInteger)

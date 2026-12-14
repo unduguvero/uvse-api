@@ -372,6 +372,7 @@ def authorize_mgr_recovery(
                 obligation_id=obligation_id,
                 wallet_id=terms.wallet_id,
                 member_id=terms.member_id,
+                membership_version=terms.membership_version,
                 assigned_minor=terms.assigned_minor,
                 outstanding_minor=terms.outstanding_minor,
                 maximum_minor=terms.maximum_minor,
