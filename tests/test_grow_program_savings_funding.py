@@ -85,11 +85,25 @@ def test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_sha
         )
         assert session.scalar(select(func.count()).select_from(FinanceGrowSavingsFunding)) == 0
         job.next_attempt_at = session.execute(select(func.clock_timestamp())).scalar_one()
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        attempts = [
-            workers.submit(dispatch_grow_savings_funding, pg_engine, _SETTINGS) for _ in range(2)
-        ]
-        assert sorted(attempt.result(timeout=12) for attempt in attempts) == [0, 1]
+    with (
+        Session(pg_engine.execution_options(isolation_level="REPEATABLE READ")) as stale,
+        stale.begin(),
+    ):
+        assert stale.get(FinanceGrowProgram, scheduled.program_id) is not None
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            attempts = [
+                workers.submit(dispatch_grow_savings_funding, pg_engine, _SETTINGS)
+                for _ in range(2)
+            ]
+            assert sorted(attempt.result(timeout=12) for attempt in attempts) == [0, 1]
+        with pytest.raises(DBAPIError) as conflict, stale.begin_nested():
+            stale.get(
+                FinanceGrowProgram,
+                scheduled.program_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+        assert getattr(conflict.value.orig, "sqlstate", None) == "40001"
     assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 0
 
     with Session(pg_engine) as session, session.begin():
@@ -180,6 +194,32 @@ def test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_sha
                 JournalLine(custody.ledger_account_id, "credit", 1),
             ),
         )
+    with (
+        pytest.raises(DBAPIError, match="custody requires its designated funding journal"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        wallet = lock_member_wallet_for_movement(session, scheduled.identity_id)
+        custody = session.get(FinanceGrowSavingsCustody, scheduled.program_id)
+        assert custody is not None
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.misrouted_grow_journal",
+            resource_type="test",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="finance.test.misrouted_grow_journal",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(custody.ledger_account_id, "debit", 1),
+                JournalLine(wallet.ledger_account_id, "credit", 1),
+            ),
+        )
 
 
 @pytest.mark.postgres
@@ -212,14 +252,6 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
     _wait_until_due(pg_engine, due + timedelta(seconds=1))
     assert schedule_grow_contribution_obligations(pg_engine, environment="test") == len(grants)
 
-    revoked = grants["revoked"]
-    assert (
-        setup.client.delete(
-            f"{revoked.catalogue_path}/contribution-mandates/{revoked.mandate_id}",
-            headers=revoked.headers,
-        ).status_code
-        == 200
-    )
     superseded = grants["superseded"]
     with Session(pg_engine) as session, session.begin():
         version = session.scalars(
@@ -256,7 +288,27 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
             request_id=uuid4(),
         )
 
-    assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 4
+    revoked = grants["revoked"]
+    with Session(pg_engine) as holder, holder.begin():
+        assert holder.get(FinanceGrowProgram, revoked.program_id, with_for_update=True) is not None
+        assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 3
+    assert (
+        setup.client.delete(
+            f"{revoked.catalogue_path}/contribution-mandates/{revoked.mandate_id}",
+            headers=revoked.headers,
+        ).status_code
+        == 200
+    )
+    with Session(pg_engine) as session, session.begin():
+        retry = session.scalars(
+            select(DurableJob).where(
+                DurableJob.job_type == "finance.grow.program_savings_funding",
+                DurableJob.scope_id == revoked.program_id,
+            )
+        ).one()
+        assert retry.status == "pending" and retry.last_error_code == "temporary_unavailable"
+        retry.next_attempt_at = session.execute(select(func.clock_timestamp())).scalar_one()
+    assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 1
     with Session(pg_engine) as session, session.begin():
         rows = {row.program_id: row for row in session.scalars(select(FinanceGrowSavingsFunding))}
         assert rows[grants["insufficient_funds"].program_id].outcome == "insufficient_funds"

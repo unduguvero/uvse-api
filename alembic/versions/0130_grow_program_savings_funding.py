@@ -230,6 +230,10 @@ def _install_guards() -> None:
                 RAISE EXCEPTION 'Grow savings funding decisions are immutable' USING ERRCODE = '23514';
             END IF;
             PERFORM id FROM uvse_finance_grow_program WHERE id = NEW.program_id FOR UPDATE;
+            IF NEW.outcome = 'posted' THEN
+                -- Fence any concurrent repeatable-read snapshot of the shared savings budget.
+                UPDATE uvse_finance_grow_program SET created_at = created_at WHERE id = NEW.program_id;
+            END IF;
             SELECT obligation.mandate_id INTO grant_ref FROM uvse_finance_grow_contribution_obligation obligation
             WHERE obligation.id = NEW.obligation_id;
             PERFORM id FROM uvse_finance_grow_contribution_mandate WHERE id = grant_ref FOR UPDATE;
