@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
-from sqlalchemy import func, select, text
+from sqlalchemy import ColumnElement, func, select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -241,15 +241,16 @@ def expire_matching_budget_intent(
     return True
 
 
-def _wallet(session: Session, budget: GrowMatchingBudget) -> FinanceWallet:
-    scope = (
+def _wallet(session: Session, budget: GrowMatchingBudget, *, require_active: bool) -> FinanceWallet:
+    scope: tuple[ColumnElement[bool], ...] = (
         FinanceWallet.organization_id == budget.sponsor_id,
         FinanceWallet.organization_kind == budget.sponsor_kind,
         FinanceWallet.identity_id.is_(None),
         FinanceWallet.purpose == "general",
         FinanceWallet.currency == "KES",
-        FinanceWallet.state == "active",
     )
+    if require_active:
+        scope = (*scope, FinanceWallet.state == "active")
     wallet_id = session.scalar(select(FinanceWallet.id).where(*scope))
     if wallet_id is None:
         raise JourneyError("grow_matching_sponsor_wallet_unavailable", 409)
@@ -265,7 +266,9 @@ def _wallet(session: Session, budget: GrowMatchingBudget) -> FinanceWallet:
     return wallet
 
 
-def _ledger_chart(session: Session, budget: GrowMatchingBudget, wallet: FinanceWallet) -> None:
+def _ledger_chart(
+    session: Session, budget: GrowMatchingBudget, wallet: FinanceWallet, *, require_active: bool
+) -> None:
     ids = (budget.ledger_account_id, wallet.ledger_account_id)
     rows = {
         row.id: row
@@ -288,7 +291,7 @@ def _ledger_chart(session: Session, budget: GrowMatchingBudget, wallet: FinanceW
             or account.account_type != "liability"
             or account.normal_side != "credit"
             or account.currency != "KES"
-            or account.state != "active"
+            or (require_active and account.state != "active")
             for account in rows.values()
         )
         or session.scalar(
@@ -298,6 +301,15 @@ def _ledger_chart(session: Session, budget: GrowMatchingBudget, wallet: FinanceW
         )
     ):
         raise JourneyError("grow_matching_budget_reconciliation_required", 409)
+
+
+def _funding_admission(
+    workflow: CompletionWorkflow, budget: GrowMatchingBudget, *, require_active: bool = True
+) -> tuple[FinanceWallet, datetime]:
+    session = workflow.session
+    wallet = _wallet(session, budget, require_active=require_active)
+    _ledger_chart(session, budget, wallet, require_active=require_active)
+    return wallet, _admission_clock(workflow)
 
 
 def _funding_error(error: ValueError) -> JourneyError:
@@ -419,9 +431,7 @@ def request_matching_budget_funding(
                 funded, held = _totals(current, budget.id)
                 if funded + held + body.amount_minor > budget.ceiling_minor:
                     raise JourneyError("grow_matching_sponsor_budget_exceeded", 409)
-                wallet = _wallet(current, budget)
-                _ledger_chart(current, budget, wallet)
-                now = _admission_clock(workflow)
+                wallet, now = _funding_admission(workflow, budget)
                 policy, required = _approval_policy(current, at=now, amount=body.amount_minor)
                 debit_policy = authorize_wallet_debit(
                     current,
@@ -548,13 +558,11 @@ def _post_budget_funding(
     budget: GrowMatchingBudget,
     intent: GrowMatchingBudgetIntent,
     choices: list[GrowMatchingBudgetDecision],
+    *,
+    wallet: FinanceWallet,
 ) -> None:
     session = workflow.session
-    wallet = _wallet(session, budget)
-    if wallet.id != intent.source_wallet_id:
-        raise JourneyError("grow_matching_sponsor_wallet_unavailable", 409)
-    _ledger_chart(session, budget, wallet)
-    now = _admission_clock(workflow)
+    now = _catalogue_now(workflow)
     policy, required = _approval_policy(session, at=now, amount=intent.amount_minor)
     if policy.id != intent.approval_policy_id or required != intent.approvals_required:
         raise JourneyError("grow_matching_budget_approval_stale", 409)
@@ -574,7 +582,7 @@ def _post_budget_funding(
         raise JourneyError("grow_matching_budget_funding_unavailable", 409)
     if not consume_hold(session, hold_id=hold.id):
         raise JourneyError("grow_matching_budget_funding_unavailable", 409)
-    authorize_wallet_debit(
+    debit_policy = authorize_wallet_debit(
         session,
         source=wallet,
         total_debit_minor=intent.amount_minor,
@@ -582,10 +590,19 @@ def _post_budget_funding(
         admitted_at=now,
     )
     if (
-        _require_sponsor(workflow, actor, program) != grant
+        workflow.actor(Audience.ADMIN, business=True) != actor
+        or _require_sponsor(workflow, actor, program) != grant
         or _catalogue_now(workflow) >= intent.expires_at
     ):
         raise JourneyError("grow_matching_sponsor_authority_denied", 403)
+    details: dict[str, str | int | bool | None] = {
+        "terms_sha256": f"sha256:{intent.request_sha256}",
+        "assignment_id": str(grant.id),
+        "amount_minor": intent.amount_minor,
+        "source_wallet_id": str(wallet.id),
+    }
+    if debit_policy is not None:
+        details["debit_limit_policy_id"] = str(debit_policy)
     audit = append_audit(
         session,
         actor_type="user",
@@ -596,12 +613,7 @@ def _post_budget_funding(
         scope_id=budget.sponsor_id,
         request_id=workflow.request_id,
         outcome="success",
-        details={
-            "terms_sha256": f"sha256:{intent.request_sha256}",
-            "assignment_id": str(grant.id),
-            "amount_minor": intent.amount_minor,
-            "source_wallet_id": str(wallet.id),
-        },
+        details=details,
     )
     journal_id = post_journal(
         session,
@@ -680,6 +692,25 @@ def decide_matching_budget_funding(
             if now >= intent.expires_at:
                 expire_matching_budget_intent(session, budget, intent)
                 return _intent_view(session, intent)
+            declining = body.decision == "declined"
+            final_approval = not declining and len(choices) + 1 == intent.approvals_required
+            locked_wallet = None
+            if declining or final_approval:
+                # The approval trigger reads finance policy. Hold the wallet,
+                # chart and debit-policy locks before inserting the decision.
+                locked_wallet, now = _funding_admission(
+                    workflow, budget, require_active=not declining
+                )
+                if locked_wallet.id != intent.source_wallet_id:
+                    raise JourneyError("grow_matching_sponsor_wallet_unavailable", 409)
+                if (
+                    workflow.actor(Audience.ADMIN, business=True) != actor
+                    or _require_sponsor(workflow, actor, program) != grant
+                ):
+                    raise JourneyError("grow_matching_sponsor_authority_denied", 403)
+                if now >= intent.expires_at:
+                    expire_matching_budget_intent(session, budget, intent)
+                    return _intent_view(session, intent)
             if body.decision == "approved":
                 _require_live_quorum(workflow, budget, intent, choices)
             audit = append_audit(
@@ -710,15 +741,29 @@ def decide_matching_budget_funding(
             )
             session.add(choice)
             session.flush()
-            if body.decision == "declined":
-                release_hold(session, hold_id=intent.hold_id)
-            elif len(choices) + 1 >= intent.approvals_required:
+            if declining:
+                if not release_hold(session, hold_id=intent.hold_id):
+                    raise JourneyError("grow_matching_budget_funding_unavailable", 409)
+            elif final_approval:
+                assert locked_wallet is not None
                 try:
                     _post_budget_funding(
-                        workflow, actor, grant, program, budget, intent, [*choices, choice]
+                        workflow,
+                        actor,
+                        grant,
+                        program,
+                        budget,
+                        intent,
+                        [*choices, choice],
+                        wallet=locked_wallet,
                     )
                 except ValueError as error:
                     raise _funding_error(error) from None
+            if (
+                workflow.actor(Audience.ADMIN, business=True) != actor
+                or _require_sponsor(workflow, actor, program) != grant
+            ):
+                raise JourneyError("grow_matching_sponsor_authority_denied", 403)
             return _intent_view(session, intent)
 
         return command(request, session, review)

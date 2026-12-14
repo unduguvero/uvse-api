@@ -23,22 +23,21 @@ def expire_matching_budget_funding(engine: Engine, *, environment: str, limit: i
     with Session(engine) as session, session.begin():
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         rows = session.execute(
-            select(GrowMatchingBudgetIntent.budget_id, GrowMatchingBudgetIntent.id)
+            select(GrowMatchingBudget, GrowMatchingBudgetIntent.id)
+            .select_from(GrowMatchingBudgetIntent)
+            .join(GrowMatchingBudget, GrowMatchingBudget.id == GrowMatchingBudgetIntent.budget_id)
             .join(FinanceHold, FinanceHold.id == GrowMatchingBudgetIntent.hold_id)
             .where(FinanceHold.state == "active", GrowMatchingBudgetIntent.expires_at <= now)
             .order_by(
+                GrowMatchingBudget.sponsor_id,
                 GrowMatchingBudgetIntent.budget_id,
                 GrowMatchingBudgetIntent.expires_at,
                 GrowMatchingBudgetIntent.id,
             )
+            .with_for_update(of=GrowMatchingBudget, skip_locked=True)
             .limit(limit)
         ).all()
-        for budget_id, intent_id in rows:
-            budget = session.get(
-                GrowMatchingBudget, budget_id, with_for_update={"skip_locked": True}
-            )
-            if budget is None:
-                continue
+        for budget, intent_id in rows:
             intent = session.get(
                 GrowMatchingBudgetIntent, intent_id, with_for_update={"skip_locked": True}
             )

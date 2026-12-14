@@ -256,6 +256,7 @@ def _install_budget_guards() -> None:
                 SELECT 1 FROM uvse_finance_grow_program_version version_row
                 WHERE version_row.id = NEW.version_id AND version_row.program_id = NEW.program_id
                   AND version_row.state = 'published' AND version_row.published_at <= NEW.opened_at
+                  AND (version_row.budget_minor IS NULL OR NEW.ceiling_minor <= version_row.budget_minor)
             ) OR NOT uvse_grow_matching_sponsor_grant(
                 NEW.opened_by, NEW.opened_assignment_id, NEW.sponsor_id, NEW.sponsor_kind, checked_at
             ) OR NOT uvse_grow_matching_budget_chart(NEW)
@@ -328,6 +329,7 @@ def _install_budget_guards() -> None:
         DECLARE
             budget {_BUDGET}%ROWTYPE;
             intent {_INTENT}%ROWTYPE;
+            prior_count bigint;
             checked_at timestamptz;
         BEGIN
             IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -339,7 +341,19 @@ def _install_budget_guards() -> None:
             WHERE id = NEW.reviewer_id OR id = intent.requester_id OR id IN (
                 SELECT reviewer_id FROM {_DECISION} WHERE intent_id = intent.id
             ) ORDER BY id FOR SHARE NOWAIT;
-            IF NEW.decision = 'approved' THEN
+            SELECT count(*) INTO prior_count FROM {_DECISION} WHERE intent_id = intent.id;
+            IF NEW.decision = 'declined' OR prior_count + 1 = intent.approvals_required THEN
+                -- Match request admission before taking the finance policy lock.
+                PERFORM pg_advisory_xact_lock(hashtextextended(
+                    'finance:wallet-debit:' || intent.source_wallet_id::text, 0
+                ));
+                PERFORM id FROM {_WALLET} WHERE id = intent.source_wallet_id FOR UPDATE NOWAIT;
+                PERFORM id FROM {_ACCOUNT} WHERE id = budget.ledger_account_id OR id = (
+                    SELECT ledger_account_id FROM {_WALLET} WHERE id = intent.source_wallet_id
+                ) ORDER BY id FOR UPDATE NOWAIT;
+                PERFORM pg_advisory_xact_lock_shared(438170113);
+            END IF;
+            IF NEW.decision IN ('approved','declined') THEN
                 PERFORM pg_advisory_xact_lock_shared(438170112);
             END IF;
             checked_at := clock_timestamp();
@@ -351,7 +365,7 @@ def _install_budget_guards() -> None:
                OR EXISTS (
                     SELECT 1 FROM {_DECISION} prior WHERE prior.intent_id = intent.id
                       AND (prior.decision = 'declined' OR uvse_finance_group_same_person(prior.reviewer_id, NEW.reviewer_id))
-               ) OR (SELECT count(*) FROM {_DECISION} WHERE intent_id = intent.id) >= intent.approvals_required
+               ) OR prior_count >= intent.approvals_required
                OR NOT uvse_grow_matching_sponsor_grant(
                     NEW.reviewer_id, NEW.reviewer_assignment_id, budget.sponsor_id, budget.sponsor_kind, checked_at
                ) OR (NEW.decision = 'approved' AND (
@@ -599,6 +613,32 @@ def _install_posting_guards() -> None:
             RETURN NEW;
         END;
         $$;
+
+        CREATE FUNCTION uvse_guard_grow_matching_decision_final() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            intent {_INTENT}%ROWTYPE;
+            hold_state text;
+            batch_ref uuid;
+        BEGIN
+            SELECT * INTO STRICT intent FROM {_INTENT} WHERE id = NEW.intent_id;
+            SELECT state INTO STRICT hold_state FROM {_HOLD} WHERE id = intent.hold_id;
+            SELECT journal_batch_id INTO batch_ref FROM {_POST} WHERE intent_id = intent.id;
+            IF NEW.decision = 'declined' THEN
+                IF hold_state <> 'released' OR batch_ref IS NOT NULL THEN
+                    RAISE EXCEPTION 'Grow matching decline requires the original hold to be released'
+                        USING ERRCODE = '23514';
+                END IF;
+            ELSIF (SELECT count(*) FROM {_DECISION}
+                   WHERE intent_id = intent.id AND decision = 'approved') = intent.approvals_required THEN
+                IF hold_state <> 'consumed' OR batch_ref IS NULL THEN
+                    RAISE EXCEPTION 'Grow matching completed quorum requires the consumed hold and exact posting'
+                        USING ERRCODE = '23514';
+                END IF;
+                PERFORM uvse_require_grow_matching_budget_posting(batch_ref);
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
     """)
     op.execute(
         f"CREATE TRIGGER grow_matching_hold_shape BEFORE UPDATE OR DELETE ON {_HOLD} "
@@ -612,6 +652,11 @@ def _install_posting_guards() -> None:
     op.execute(
         f"CREATE TRIGGER grow_matching_posting_check AFTER INSERT ON {_POST} "
         "FOR EACH ROW EXECUTE FUNCTION uvse_guard_grow_matching_budget_journal()"
+    )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER grow_matching_decision_proof AFTER INSERT ON {_DECISION} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_guard_grow_matching_decision_final()"
     )
     op.execute(
         f"CREATE CONSTRAINT TRIGGER grow_matching_batch_proof AFTER INSERT ON {_BATCH} "
@@ -646,6 +691,7 @@ def downgrade() -> None:
         op.drop_table(table)
     for signature in (
         "uvse_guard_grow_matching_budget_journal()",
+        "uvse_guard_grow_matching_decision_final()",
         "uvse_require_grow_matching_budget_posting(uuid)",
         "uvse_guard_grow_matching_hold_final()",
         "uvse_guard_grow_matching_hold_shape()",
