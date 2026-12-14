@@ -127,11 +127,11 @@ class GrowProgramCatalogueContentRequest(Contract):
             raise ValueError("grow_program_catalogue_enrollment_window_invalid")
         if self.budget_minor is not None and int(self.budget_minor) > MAX_MINOR_UNITS:
             raise ValueError("grow_program_catalogue_budget_invalid")
-        if (
-            self.recurring_contribution is not None
-            and self.recurring_contribution.terms().first_due_at < self.enrollment_opens_at
-        ):
-            raise ValueError("grow_program_recurring_terms_before_enrollment")
+        if self.recurring_contribution is not None:
+            terms = self.recurring_contribution.terms()
+            if terms.first_due_at < self.enrollment_opens_at:
+                raise ValueError("grow_program_recurring_terms_before_enrollment")
+            terms.require_supported_schedule()
         return self
 
     def content(self) -> GrowProgramContent:

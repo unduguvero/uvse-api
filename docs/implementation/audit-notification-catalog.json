@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 139,
-  "literal_call_site_count": 155,
+  "literal_action_count": 140,
+  "literal_call_site_count": 156,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1302,7 +1302,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_contribution_schedule_worker.py",
           "function": "_record_installment",
-          "line": 212,
+          "line": 257,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_grow_contribution_obligation'",
@@ -1317,12 +1317,32 @@
       "recipient_channel_policy": "The sandbox records the scheduled contribution with an internal audit and outbox reference. The authenticated mandate owner can read its exact due occurrence. No wallet debit or email is triggered."
     },
     {
+      "action": "finance.grow.contribution_schedule_unsupported",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_contribution_schedule_worker.py",
+          "function": "_initialize_schedules",
+          "line": 79,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_schedule'",
+          "resource_id": "owner.id",
+          "scope_id": "owner.program_id",
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_legacy_unsupported_schedules_are_retained_without_starving_due_work"
+      ],
+      "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
       "action": "finance.grow.program_catalogue.draft_created",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "_create_version",
-          "line": 41,
+          "line": 43,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1342,7 +1362,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "publish_grow_program_version",
-          "line": 205,
+          "line": 207,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1362,7 +1382,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "submit_grow_program_proposal",
-          "line": 663,
+          "line": 667,
           "actor_type": "'user'",
           "actor_id": "proposer_identity_id",
           "resource_type": "'finance_grow_program_proposal'",
@@ -1382,7 +1402,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "accept_grow_program_terms",
-          "line": 887,
+          "line": 891,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_terms_acceptance'",
@@ -3373,7 +3393,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "_audit_grow_enrollment",
-      "line": 318,
+      "line": 320,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_enrollment'",
@@ -3385,7 +3405,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "decide_grow_program_proposal",
-      "line": 802,
+      "line": 806,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_proposal'",

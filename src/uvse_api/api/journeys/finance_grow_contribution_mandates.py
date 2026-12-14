@@ -220,7 +220,12 @@ def _grant(
         or not version.id == enrollment.version_id == body.version_id
     ):
         raise JourneyError("grow_program_contribution_terms_unavailable", 409)
-    terms = grow_program_recurring_from_storage(version.recurring_contribution)
+    try:
+        terms = grow_program_recurring_from_storage(version.recurring_contribution)
+        if terms is not None:
+            terms.require_supported_schedule()
+    except (ValueError, OverflowError):
+        raise JourneyError("grow_program_contribution_terms_unavailable", 409) from None
     if terms is None or not compare_digest(
         body.terms_sha256, grow_program_terms_digest(version.terms, terms)
     ):

@@ -95,15 +95,18 @@ class GrowProgramRecurringContribution:
             or self.first_due_at.utcoffset() is None
         ):
             raise ValueError("grow_program_recurring_terms_invalid")
+
+    def require_supported_schedule(self) -> None:
+        """Validate the full range when accepting or scheduling a new commitment."""
         self.due_at(self.installments)
 
     def due_at(self, installment: int) -> datetime:
         """Anchor every installment to the same first due date in UTC."""
         if type(installment) is not int or not 1 <= installment <= self.installments:
             raise ValueError("grow_program_recurring_installment_invalid")
-        start = self.first_due_at.astimezone(UTC)
-        offset = installment - 1
         try:
+            start = self.first_due_at.astimezone(UTC)
+            offset = installment - 1
             if self.frequency == "weekly":
                 return start + timedelta(weeks=offset)
             year, month = divmod(start.year * 12 + start.month - 1 + offset, 12)

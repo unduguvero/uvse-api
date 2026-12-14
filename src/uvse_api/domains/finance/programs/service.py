@@ -37,6 +37,8 @@ def _create_version(
     actor_id: UUID,
     request_id: UUID,
 ) -> FinanceGrowProgramVersion:
+    if content.recurring_contribution is not None:
+        content.recurring_contribution.require_supported_schedule()
     version_id = uuid4()
     audit = append_audit(
         session,
@@ -659,6 +661,8 @@ def submit_grow_program_proposal(
         raise ValueError("grow_program_proposal_proposer_scope_invalid")
     if publisher_organization_kind not in {"foundation", "branch"}:
         raise ValueError("grow_program_proposal_publisher_scope_invalid")
+    if content.recurring_contribution is not None:
+        content.recurring_contribution.require_supported_schedule()
     proposal_id = uuid4()
     audit = append_audit(
         session,

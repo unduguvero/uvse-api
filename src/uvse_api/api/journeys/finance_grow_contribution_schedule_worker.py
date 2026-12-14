@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import Engine, func, select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -38,6 +37,11 @@ from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.outbox.service import enqueue
 
 _BLOCKED_RECHECK = timedelta(hours=1)
+_BUSY_RECHECK = timedelta(minutes=1)
+
+
+class _ScheduleBusy(RuntimeError):
+    """An exact mandate or one of its required rows is held by another command."""
 
 
 def _clock(session: Session) -> datetime:
@@ -55,20 +59,42 @@ def _initialize_schedules(session: Session, limit: int) -> None:
         .where(mandate.revoked_at.is_(None), cursor.mandate_id.is_(None))
         .order_by(mandate.authorized_at, mandate.id)
         .limit(limit)
+        .with_for_update(of=mandate, key_share=True, skip_locked=True)
     )
     for owner, storage in rows:
-        terms = grow_program_recurring_from_storage(storage)
-        ordinal = terms.first_installment_at_or_after(owner.authorized_at) if terms else None
-        due = terms.due_at(ordinal) if terms and ordinal is not None else None
-        session.execute(
-            insert(cursor)
-            .values(
+        if session.get(cursor, owner.id) is not None:
+            continue
+        ordinal: int | None = None
+        due: datetime | None = None
+        unsupported_audit_id: UUID | None = None
+        try:
+            terms = grow_program_recurring_from_storage(storage)
+            if terms is None:
+                raise ValueError("grow_program_recurring_terms_missing")
+            terms.require_supported_schedule()
+            ordinal = terms.first_installment_at_or_after(owner.authorized_at)
+            due = terms.due_at(ordinal) if ordinal is not None else None
+        except (ValueError, OverflowError):
+            ordinal = due = None
+            unsupported_audit_id = append_audit(
+                session,
+                actor_type="system",
+                action="finance.grow.contribution_schedule_unsupported",
+                resource_type="finance_grow_contribution_schedule",
+                resource_id=owner.id,
+                scope_id=owner.program_id,
+                request_id=uuid4(),
+                outcome="failure",
+                details={"reason_code": "unsupported_recurring_terms"},
+            ).id
+        session.add(
+            cursor(
                 mandate_id=owner.id,
                 next_installment=ordinal,
                 next_due_at=due,
                 next_check_at=due,
+                unsupported_audit_id=unsupported_audit_id,
             )
-            .on_conflict_do_nothing(index_elements=[cursor.mandate_id])
         )
 
 
@@ -154,21 +180,40 @@ def _record_installment(
 ) -> bool:
     # Grant and wallet operations acquire the identity before program and account locks.
     identity = session.get(
-        Identity, identity_id, with_for_update={"read": True}, populate_existing=True
+        Identity,
+        identity_id,
+        with_for_update={"read": True, "skip_locked": True},
+        populate_existing=True,
     )
+    if identity is None:
+        raise _ScheduleBusy("identity_locked")
     program = session.scalar(
         select(FinanceGrowProgram)
         .where(FinanceGrowProgram.id == program_id)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    if identity is None or program is None:
+    if program is None:
+        raise _ScheduleBusy("program_locked")
+    mandate = session.get(
+        FinanceGrowContributionMandate,
+        mandate_id,
+        with_for_update={"skip_locked": True},
+        populate_existing=True,
+    )
+    if mandate is None:
+        raise _ScheduleBusy("mandate_locked")
+    if mandate.revoked_at is not None:
         return False
-    mandate = session.get(FinanceGrowContributionMandate, mandate_id, with_for_update=True)
-    if mandate is None or mandate.revoked_at is not None:
-        return False
-    schedule = session.get(FinanceGrowContributionSchedule, mandate_id, with_for_update=True)
-    if schedule is None or schedule.next_installment is None or schedule.next_due_at is None:
+    schedule = session.get(
+        FinanceGrowContributionSchedule,
+        mandate_id,
+        with_for_update={"skip_locked": True},
+        populate_existing=True,
+    )
+    if schedule is None:
+        raise _ScheduleBusy("cursor_locked")
+    if schedule.next_installment is None or schedule.next_due_at is None:
         return False
     installment, due = schedule.next_installment, schedule.next_due_at
     if schedule.next_check_at is None or schedule.next_check_at > _clock(session):
@@ -256,8 +301,10 @@ def schedule_grow_contribution_obligations(
 ) -> int:
     if environment not in {"staging", "test"} or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("grow_program_contribution_schedule_unavailable")
+    scan_limit = max(16, 4 * limit)
     with Session(engine) as session, session.begin():
-        _initialize_schedules(session, limit)
+        _initialize_schedules(session, scan_limit)
+        session.flush()
         mandate = FinanceGrowContributionMandate
         schedule = FinanceGrowContributionSchedule
         rows = session.execute(
@@ -265,12 +312,25 @@ def schedule_grow_contribution_obligations(
             .join(schedule, schedule.mandate_id == mandate.id)
             .where(mandate.revoked_at.is_(None), schedule.next_check_at <= _clock(session))
             .order_by(schedule.next_check_at, schedule.mandate_id)
-            .limit(limit)
+            .limit(scan_limit)
         ).all()
     recorded = 0
     for mandate_id, identity_id, program_id in rows:
-        with Session(engine) as session, session.begin():
-            recorded += _record_installment(session, mandate_id, identity_id, program_id)
+        try:
+            with Session(engine) as session, session.begin():
+                recorded += _record_installment(session, mandate_id, identity_id, program_id)
+        except _ScheduleBusy:
+            with Session(engine) as session, session.begin():
+                checkpoint = session.get(
+                    FinanceGrowContributionSchedule,
+                    mandate_id,
+                    with_for_update={"skip_locked": True},
+                )
+                now = _clock(session)
+                if checkpoint and checkpoint.next_check_at and checkpoint.next_check_at <= now:
+                    checkpoint.next_check_at = now + _BUSY_RECHECK
+        if recorded == limit:
+            break
     return recorded
 
 

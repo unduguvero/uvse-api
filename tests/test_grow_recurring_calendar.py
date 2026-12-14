@@ -2,7 +2,11 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from uvse_api.domains.finance.programs.contracts import GrowProgramRecurringContribution
+from uvse_api.domains.finance.programs.contracts import (
+    GrowProgramRecurringContribution,
+    grow_program_recurring_from_storage,
+    grow_program_terms_digest,
+)
 
 
 def test_month_end_is_anchored_to_original_utc_date_across_installments() -> None:
@@ -31,7 +35,12 @@ def test_weekly_schedule_skips_installments_before_consent() -> None:
 
 @pytest.mark.parametrize("cadence", ["weekly", "monthly"])
 def test_schedule_must_fit_representable_dates(cadence: str) -> None:
+    legacy = GrowProgramRecurringContribution(
+        1, cadence, datetime(2028, 1, 1, tzinfo=UTC), 1_000_000_000
+    )
+    assert grow_program_recurring_from_storage(legacy.storage()) == legacy
+    assert grow_program_terms_digest("Legacy terms", legacy) == grow_program_terms_digest(
+        "Legacy terms", grow_program_recurring_from_storage(legacy.storage())
+    )
     with pytest.raises(ValueError, match="grow_program_recurring_window_out_of_range"):
-        GrowProgramRecurringContribution(
-            1, cadence, datetime(2028, 1, 1, tzinfo=UTC), 1_000_000_000
-        )
+        legacy.require_supported_schedule()
