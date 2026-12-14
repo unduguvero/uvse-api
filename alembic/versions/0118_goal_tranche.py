@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from alembic import op
 
 revision: str = "0118_goal_tranche"
-down_revision: str | None = "0114_goal_continuation"
+down_revision: str | None = "0117_mgr_recovery_attempt"
 branch_labels: str | tuple[str, ...] | None = None
 depends_on: str | tuple[str, ...] | None = None
 
