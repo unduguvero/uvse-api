@@ -30,7 +30,8 @@ from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.database.transactions import require_transaction, unit_of_work
 
 _DEFAULT_POLICY_VERSION = 1
-_CYCLE_STATES = ("active", "release_pending", "completed", "expired")
+# The scheduler only marks cycles expired when their collection window never opened.
+_CYCLE_STATES = ("active", "release_pending", "completed")
 
 
 def _own_paid_at_deadline() -> ScalarSelect[int]:

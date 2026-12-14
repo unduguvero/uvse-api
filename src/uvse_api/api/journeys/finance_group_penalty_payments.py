@@ -16,6 +16,10 @@ from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleParticipation,
+)
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
     FinanceGroupPenaltyPayment,
@@ -116,6 +120,14 @@ def pay_group_penalty(
     already_paid = session.get(FinanceGroupPenaltyPayment, assessment_id)
     if already_paid is not None:
         return assessment, already_paid
+
+    cycle_state = session.scalar(
+        select(ContributionCycle.state)
+        .join(ContributionCycleParticipation)
+        .where(ContributionCycleParticipation.id == assessment_id)
+    )
+    if cycle_state == "expired":
+        raise JourneyError("finance_group_penalty_assessment_not_effective", 409)
 
     source_id = session.scalar(
         select(FinanceWallet.id).where(

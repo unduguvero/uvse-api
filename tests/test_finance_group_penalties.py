@@ -239,6 +239,94 @@ def test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle(
 
 
 @pytest.mark.postgres
+def test_missed_start_never_creates_or_collects_a_group_penalty(pg_engine) -> None:
+    from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+    from uvse_api.api.journeys.finance_group_penalty_payments import pay_group_penalty
+    from uvse_api.api.journeys.transport import JourneyError
+    from uvse_api.domains.finance.contributions.models import (
+        FinanceGroupPenaltyAssessment,
+        FinanceGroupPenaltyPayment,
+    )
+    from uvse_api.domains.organizations.contracts import MembershipSnapshot
+
+    group_id, enrolled_members, due_at = _enrolled_fixture(
+        pg_engine, payments_posted_after_deadline=True
+    )
+    cycle_participant_id, member_id = enrolled_members[0]
+    with Session(pg_engine) as session, session.begin():
+        snapshot = session.get(ContributionCycleParticipation, cycle_participant_id)
+        assert snapshot is not None
+        original = session.get(ContributionCycle, snapshot.cycle_id)
+        assert original is not None
+        missed = ContributionCycle(
+            program_id=original.program_id,
+            cycle_number=2,
+            program_version=original.program_version,
+            target_minor=snapshot.assigned_minor,
+            escrow_account_id=original.escrow_account_id,
+            state="expired",
+            starts_at=due_at - timedelta(days=1),
+            due_at=due_at,
+            ended_at=due_at,
+        )
+        session.add(missed)
+        session.flush()
+        assignment = ContributionCycleParticipation(
+            cycle_id=missed.id,
+            participation_id=snapshot.participation_id,
+            assigned_minor=snapshot.assigned_minor,
+        )
+        session.add(assignment)
+        session.flush()
+        missed_assignment_id = assignment.id
+        missed_amount = assignment.assigned_minor
+
+    assert run_group_penalty_assessments(pg_engine, limit=10) == 2
+    with Session(pg_engine) as session, session.begin():
+        assert session.get(FinanceGroupPenaltyAssessment, missed_assignment_id) is None
+        # Preserve an assessment written by the older sandbox job, but deny a new debit.
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.contribution.mgr.penalty_assessed",
+            resource_type="finance_contribution_cycle_participation",
+            resource_id=missed_assignment_id,
+            scope_id=group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceGroupPenaltyAssessment(
+                cycle_participation_id=missed_assignment_id,
+                member_id=member_id,
+                group_id=group_id,
+                currency="KES",
+                amount_minor=10_000,
+                outstanding_at_due_minor=missed_amount,
+                policy_version=1,
+                due_at=due_at,
+                assessed_at=due_at + timedelta(seconds=1),
+                audit_record_id=audit.id,
+            )
+        )
+        session.flush()
+        group = SqlOrganizationAuthority(session).scope(group_id)
+        assert group is not None
+        member = MembershipSnapshot(uuid4(), member_id, group.ancestry[1], group_id, group)
+        with pytest.raises(JourneyError, match="finance_group_penalty_assessment_not_effective"):
+            pay_group_penalty(
+                session,
+                assessment_id=missed_assignment_id,
+                membership=member,
+                request_id=uuid4(),
+                environment="test",
+            )
+        assert session.get(FinanceGroupPenaltyAssessment, missed_assignment_id) is not None
+        assert session.get(FinanceGroupPenaltyPayment, missed_assignment_id) is None
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 4
+
+
+@pytest.mark.postgres
 def test_payment_credits_exact_group_general_funds_once_and_denies_other_member(pg_engine) -> None:
     from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
     from uvse_api.api.journeys.finance_group_penalty_payments import pay_group_penalty
