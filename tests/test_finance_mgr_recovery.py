@@ -11,7 +11,6 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from fastapi import FastAPI
 from sqlalchemy import Engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -23,7 +22,6 @@ from test_signup_http import setup as setup
 
 from alembic import command
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
-from uvse_api.api.journeys.finance_mgr_recovery import router
 from uvse_api.api.journeys.finance_mgr_recovery_notice_worker import (
     observe_recovery_notice,
     publish_recovery_notice,
@@ -78,13 +76,6 @@ class RecoveryFixture:
 
 @pytest.fixture
 def recovery_case(setup: Setup, group_waiver: GroupFixture, pg_engine: Engine) -> RecoveryFixture:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if (
-        "/api/v1/client/grow/merry-go-round/obligations/{obligation_id}/recovery"
-        not in app.openapi()["paths"]
-    ):
-        app.include_router(router, prefix="/api/v1")
     actor = group_waiver.replacement_two
     with Session(pg_engine) as session, session.begin():
         program_id = _program(session, group_waiver).id

@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 135,
   "literal_call_site_count": 151,
-  "dynamic_call_site_count": 49,
+  "dynamic_call_site_count": 51,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -2993,6 +2993,30 @@
       "scope_id": "proposal.group_id",
       "outcome": "'success'",
       "action_expression": "f'{TERMS_ACTION}.{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_recovery.py",
+      "function": "_audit",
+      "line": 297,
+      "actor_type": "'user'",
+      "actor_id": "context.actor.user_id",
+      "resource_type": "MANDATE_RESOURCE",
+      "resource_id": "mandate.id",
+      "scope_id": "context.notice.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{_OPERATION}_{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_recovery_notice_worker.py",
+      "function": "publish_recovery_notice",
+      "line": 57,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "NOTICE_RESOURCE",
+      "resource_id": "obligation_id",
+      "scope_id": "obligation.group_id",
+      "outcome": "'success'",
+      "action_expression": "MGR_RECOVERY_NOTICE_KIND"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_payouts.py",
