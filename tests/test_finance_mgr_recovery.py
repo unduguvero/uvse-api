@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hmac import digest
 from queue import Queue
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -47,8 +48,10 @@ from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryNotice,
     MerryGoRoundRecoveryVisibility,
 )
+from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.notifications.contracts import MGR_RECOVERY_NOTICE_KIND
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
@@ -452,3 +455,58 @@ def test_recovery_migration_refuses_to_remove_committed_private_notice_evidence(
         command.downgrade(config, revision.down_revision)
     with Session(pg_engine) as session:
         assert session.get(MerryGoRoundRecoveryVisibility, recovery_case.obligation_id) is not None
+
+
+@pytest.mark.postgres
+def test_recovery_mandate_rechecks_recent_mfa_after_the_wallet_admission_wait(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+) -> None:
+    case = recovery_case
+    run_mgr_recovery_notices(pg_engine, environment="test")
+    terms = {
+        "maximum_minor": 2000,
+        "expires_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+    }
+    quote = setup.client.post(f"{case.path}/quote", json=terms, headers=case.actor[0])
+    assert quote.status_code == 200, quote.text
+    with Session(pg_engine) as session, session.begin():
+        expiry = recovery.recovery_clock(session) + timedelta(seconds=4)
+        session.execute(
+            update(MfaSessionProof)
+            .where(MfaSessionProof.user_id == case.actor[1])
+            .values(verified_at=expiry - timedelta(minutes=5))
+        )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            lock_wallet_debit_admission(session, case.wallet_id)
+            blocking_pid = session.execute(select(func.pg_backend_pid())).scalar_one()
+            pending = executor.submit(
+                setup.client.post,
+                f"{case.path}/mandate",
+                headers=_key(case.actor),
+                json={
+                    **terms,
+                    "accept_terms": True,
+                    "wallet_pin": "123456",
+                    "terms_digest": quote.json()["terms_digest"],
+                },
+            )
+            _wait_for_lock(session, blocking_pid, locktype="advisory")
+            assert recovery.recovery_clock(session) < expiry
+            deadline = monotonic() + 6
+            while recovery.recovery_clock(session) < expiry:
+                assert monotonic() < deadline
+                sleep(0.02)
+        rejected = pending.result(timeout=10)
+    assert (
+        rejected.status_code == 403
+        and rejected.json()["error"]["code"] == "mfa_recent_proof_required"
+    )
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(MerryGoRoundRecoveryMandate)) == 0
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == case.journal_count
+        )

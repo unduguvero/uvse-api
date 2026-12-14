@@ -234,9 +234,13 @@ def _mandate_view(
     )
 
 
-def _pin(context: RecoveryContext, body: _FixedDepositPinRequest) -> bool:
+def _require_recent_mfa(context: RecoveryContext) -> None:
     if not context.workflow.mfa.require_recent(context.actor):
         raise JourneyError("mfa_recent_proof_required", 403)
+
+
+def _pin(context: RecoveryContext, body: _FixedDepositPinRequest) -> bool:
+    _require_recent_mfa(context)
     return context.workflow.pin.verify(
         context.actor,
         pin=body.wallet_pin.get_secret_value(),
@@ -290,6 +294,7 @@ def _once(
         )
     except IdempotencyConflict:
         raise JourneyError("idempotency_payload_conflict", 409) from None
+    _require_recent_mfa(context)
     _require_current(context)
     return RecoveryMandateView.model_validate(stored.body)
 
@@ -352,6 +357,7 @@ def authorize_mgr_recovery(
 
         def persist(session: Session) -> StoredResult:
             terms = _quote(context, body)
+            _require_recent_mfa(context)
             if terms.digest != body.terms_digest:
                 raise JourneyError("mgr_recovery_terms_changed", 409)
             if (
@@ -425,6 +431,7 @@ def revoke_mgr_recovery(
             return error_response(request, JourneyError("wallet_pin_invalid", 422))
 
         def persist(current: Session) -> StoredResult:
+            _require_recent_mfa(context)
             now = _require_current(context)
             if mandate.revoked_at is None:
                 mandate.revocation_audit_id = _audit(context, mandate, "revoked")
