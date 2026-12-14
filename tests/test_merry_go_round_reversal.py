@@ -1,11 +1,13 @@
 """Disposable PostgreSQL proof for the governed cancellation and inverse ledger."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_signup_http import (
@@ -46,6 +48,12 @@ from uvse_api.domains.finance.share_capital.service import (
     read_share_capital_aggregate,
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.persons.models import (
+    IdentityLinkRequest,
+    IdentityPersonEvent,
+    VerifiedPerson,
+)
+from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
 from uvse_api.domains.organizations.contracts import OrganizationKind, ScopedRole
 from uvse_api.domains.organizations.models import AdminAssignment
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -222,6 +230,59 @@ def _unattributed_debit(session: Session, cycle_id: UUID) -> None:
     )
 
 
+def _seed_historical_shared_person(
+    engine: Engine, opener_assignment_id: UUID, reviewer_assignment_id: UUID, client_id: UUID
+) -> None:
+    with Session(engine) as session, session.begin():
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        admin_ids = []
+        for assignment_id in (opener_assignment_id, reviewer_assignment_id):
+            admin_id = session.scalars(
+                select(AdminAssignment.user_id).where(AdminAssignment.id == assignment_id)
+            ).one()
+            admin_ids.append(admin_id)
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=admin_id,
+                action="test.identity.history",
+                resource_type="identity_link_request",
+                request_id=uuid4(),
+                outcome="success",
+            )
+            link = IdentityLinkRequest(
+                kind="link",
+                state="accepted",
+                requester_id=client_id,
+                target_id=admin_id,
+                requester_audience="client",
+                target_audience="admin",
+                person_id=person.id,
+                audit_record_id=audit.id,
+                expires_at=now + timedelta(hours=1),
+                accepted_at=now,
+            )
+            session.add(link)
+            session.flush()
+            session.add(
+                IdentityPersonEvent(
+                    person_id=person.id,
+                    identity_id=admin_id,
+                    request_id=link.id,
+                    event_type="linked",
+                    actor_id=admin_id,
+                    audience="admin",
+                    audit_record_id=audit.id,
+                )
+            )
+        links = SqlPersonLinkAuthority(session)
+        assert links.shared_person(*admin_ids) is None
+        assert links.ever_shared_person(*admin_ids)
+
+
 @pytest.mark.postgres
 @pytest.mark.parametrize(
     ("scenario", "blocker"),
@@ -240,6 +301,9 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
     cycle_id, member_ids, wallets = _funded_turn(
         setup, pg_engine, complete=scenario in {"posted_payout", "held_payout"}
     )
+    opener, opener_assignment_id = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
     group, group_assignment_id = kyc_reviewer(
         pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
     )
@@ -248,7 +312,7 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
     )
     outside, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
     open_url = f"/api/v1/admin/grow/merry-go-round-cycles/{cycle_id}/reversal-cases"
-    open_key = _key(group)
+    open_key = _key(opener)
     reason = {"reason_code": "approved_cancellation"}
     opened = setup.client.post(open_url, json=reason, headers=open_key)
     assert opened.status_code == 200, opened.text
@@ -259,6 +323,21 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
     assert setup.client.post(open_url, json=reason, headers=open_key).json() == opening
     url = f"/api/v1/admin/grow/merry-go-round-reversal-cases/{case_id}"
     assert setup.client.get(f"{url}/branch", headers=outside).status_code == 404
+    denied = setup.client.post(f"{url}/approve/group", json=approval_data, headers=_key(opener))
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "mgr_reversal_independent_approver_required"
+    if scenario == "reversible":
+        linked, linked_assignment_id = kyc_reviewer(
+            pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+        )
+        assert opener_assignment_id is not None and linked_assignment_id is not None
+        _seed_historical_shared_person(
+            pg_engine, opener_assignment_id, linked_assignment_id, member_ids[0]
+        )
+        denied = setup.client.post(f"{url}/approve/group", json=approval_data, headers=_key(linked))
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "mgr_reversal_independent_approver_required"
+    assert setup.client.get(f"{url}/group", headers=group).json()["approved_sides"] == []
     rejected = setup.client.post(
         f"{url}/approve/group", json={"snapshot_digest": "0" * 64}, headers=_key(group)
     )
@@ -391,3 +470,118 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
         ):
             session.delete(inverse[0])
             session.flush()
+
+        payment = payments[0]
+        refund = refunds[payment.id]
+        for row in (payment, refund):
+            with (
+                pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
+                session.begin_nested(),
+            ):
+                session.delete(row)
+                session.flush()
+        with (
+            pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
+            session.begin_nested(),
+        ):
+            payment.refunded_minor = 0
+            session.flush()
+        with (
+            pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
+            session.begin_nested(),
+        ):
+            refund.amount_minor += 1
+            session.flush()
+        with (
+            pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
+            session.begin_nested(),
+        ):
+            session.execute(text("TRUNCATE uvse_finance_contribution_refund"))
+        with (
+            pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
+            session.begin_nested(),
+        ):
+            session.execute(
+                text(
+                    "TRUNCATE uvse_finance_contribution_payment_allocation, uvse_finance_contribution_refund"
+                )
+            )
+
+
+@pytest.mark.postgres
+def test_mgr_reversal_rechecks_original_approval_expiring_during_assignment_lock(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    cycle_id, _, _ = _funded_turn(setup, pg_engine, complete=False)
+    opener, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    group, group_assignment_id = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    branch, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    opened = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-round-cycles/{cycle_id}/reversal-cases",
+        json={"reason_code": "approved_cancellation"},
+        headers=_key(opener),
+    )
+    assert opened.status_code == 200, opened.text
+    opening = opened.json()
+    approval_data = {"snapshot_digest": opening["snapshot_digest"]}
+    url = f"/api/v1/admin/grow/merry-go-round-reversal-cases/{opening['case_id']}"
+    first = setup.client.post(f"{url}/approve/group", json=approval_data, headers=_key(group))
+    assert first.status_code == 200, first.text
+    assert first.json()["approved_sides"] == ["group"]
+    with Session(pg_engine) as session, session.begin():
+        assignment = session.get(AdminAssignment, group_assignment_id)
+        assert assignment is not None
+        database_clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+        expires_at = database_clock + timedelta(seconds=7)
+        assignment.expires_at = expires_at
+
+    with ThreadPoolExecutor(max_workers=1) as executor, pg_engine.connect() as holder:
+        tx = holder.begin()
+        try:
+            holder_pid = holder.execute(select(func.pg_backend_pid())).scalar_one()
+            holder.execute(
+                select(AdminAssignment.id)
+                .where(AdminAssignment.id == group_assignment_id)
+                .with_for_update()
+            ).scalar_one()
+            pending = executor.submit(
+                setup.client.post, f"{url}/approve/branch", json=approval_data, headers=_key(branch)
+            )
+            with pg_engine.connect() as monitor:
+                timeout = monotonic() + 12
+                observed_wait = False
+                while monotonic() < timeout:
+                    waiting, clock = monitor.execute(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                            "WHERE :holder = ANY(pg_blocking_pids(pid))), clock_timestamp()"
+                        ),
+                        {"holder": holder_pid},
+                    ).one()
+                    observed_wait |= waiting and clock < expires_at
+                    if waiting and clock > expires_at:
+                        break
+                    assert not pending.done(), (
+                        "Approval did not wait on the original assignment lock"
+                    )
+                    sleep(0.02)
+                else:
+                    pytest.fail("The approval did not wait through the database-clock expiry")
+                assert observed_wait
+        finally:
+            tx.rollback()
+        response = pending.result(timeout=10)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "pending"
+    assert response.json()["blocker"] == "approval_authority_changed"
+    assert response.json()["approved_sides"] == ["branch", "group"]
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(ContributionRefund)) == 0
+        assert session.scalar(select(func.count()).select_from(MerryGoRoundAllocationReversal)) == 0

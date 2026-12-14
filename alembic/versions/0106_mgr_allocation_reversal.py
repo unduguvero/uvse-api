@@ -15,6 +15,8 @@ depends_on: str | Sequence[str] | None = None
 _CASE = "uvse_finance_mgr_reversal_case"
 _APPROVAL = "uvse_finance_mgr_reversal_approval"
 _REVERSAL = "uvse_finance_mgr_allocation_reversal"
+_PAYMENT = "uvse_finance_contribution_payment_allocation"
+_REFUND = "uvse_finance_contribution_refund"
 
 
 def _reference(name: str, table: str, *, nullable: bool = False) -> sa.Column[UUID]:
@@ -123,7 +125,7 @@ def upgrade() -> None:
                     JOIN uvse_organization cbo ON cbo.id = g.parent_id
                     JOIN uvse_organization b ON b.id = cbo.parent_id
                     WHERE a.id = NEW.opened_audit_id
-                      AND a.action = 'finance.contribution.mgr_reversal_requested'
+                      AND a.action = 'finance.contribution.mgr_reversal_requested' AND a.actor_type = 'user'
                       AND a.resource_type = 'merry_go_round_reversal'
                       AND a.resource_id = NEW.id AND a.scope_id = NEW.group_id
                       AND a.details->>'terms_sha256' = 'sha256:' || NEW.snapshot_digest
@@ -150,12 +152,25 @@ def upgrade() -> None:
             IF NOT EXISTS (
                 SELECT 1 FROM {_CASE} c
                 JOIN uvse_audit_record a ON a.id = NEW.audit_id
+                JOIN uvse_audit_record opening ON opening.id = c.opened_audit_id
                 JOIN uvse_admin_assignment s ON s.id = NEW.assignment_id
                 WHERE c.id = NEW.case_id AND c.state = 'pending'
                   AND a.action = 'finance.contribution.mgr_reversal_approved'
                   AND a.resource_type = 'merry_go_round_reversal'
                   AND a.resource_id = c.id AND a.scope_id = c.group_id
                   AND a.actor_id = NEW.identity_id AND s.user_id = NEW.identity_id
+                  AND opening.actor_id <> NEW.identity_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_identity_person_binding opener
+                      JOIN uvse_identity_person_binding reviewer ON reviewer.person_id = opener.person_id
+                      WHERE opener.identity_id = opening.actor_id AND reviewer.identity_id = NEW.identity_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_identity_person_event opener
+                      JOIN uvse_identity_person_event reviewer ON reviewer.person_id = opener.person_id
+                      WHERE opener.identity_id = opening.actor_id AND reviewer.identity_id = NEW.identity_id
+                        AND opener.event_type = 'linked' AND reviewer.event_type = 'linked'
+                  )
                   AND a.details->>'terms_sha256' = 'sha256:' || c.snapshot_digest
                   AND (
                       (NEW.side = 'group' AND s.organization_id = c.group_id AND s.role = 'group_leader')
@@ -302,6 +317,58 @@ def upgrade() -> None:
         "EXECUTE FUNCTION uvse_mgr_reversal_settlement_guard()"
     )
 
+    op.execute(
+        f"""
+        CREATE FUNCTION uvse_mgr_reversal_retained_payment() RETURNS trigger AS $$
+        DECLARE candidate_ids uuid[] := ARRAY[]::uuid[];
+        BEGIN
+            IF TG_OP = 'TRUNCATE' THEN
+                IF EXISTS (SELECT 1 FROM {_CASE} WHERE state = 'posted') THEN
+                    RAISE EXCEPTION 'Posted MGR reversal payment history is immutable' USING ERRCODE = '23514';
+                END IF;
+                RETURN NULL;
+            END IF;
+            IF TG_TABLE_NAME = '{_PAYMENT}' THEN
+                IF TG_OP <> 'INSERT' THEN
+                    candidate_ids := array_append(candidate_ids, OLD.cycle_id);
+                END IF;
+                IF TG_OP <> 'DELETE' THEN
+                    candidate_ids := array_append(candidate_ids, NEW.cycle_id);
+                END IF;
+            ELSE
+                SELECT ARRAY(
+                    SELECT p.cycle_id FROM {_PAYMENT} p WHERE p.id = ANY(
+                        CASE TG_OP
+                            WHEN 'INSERT' THEN ARRAY[NEW.payment_allocation_id]
+                            WHEN 'DELETE' THEN ARRAY[OLD.payment_allocation_id]
+                            ELSE ARRAY[OLD.payment_allocation_id, NEW.payment_allocation_id]
+                        END
+                    )
+                ) INTO candidate_ids;
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM {_CASE} WHERE cycle_id = ANY(candidate_ids) AND state = 'posted'
+            ) THEN
+                RAISE EXCEPTION 'Posted MGR reversal payment history is immutable' USING ERRCODE = '23514';
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                RETURN OLD;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+        """
+    )
+    for table in (_PAYMENT, _REFUND):
+        op.execute(
+            f"CREATE TRIGGER mgr_reversal_retained_payment BEFORE INSERT OR UPDATE OR DELETE ON {table} "
+            "FOR EACH ROW EXECUTE FUNCTION uvse_mgr_reversal_retained_payment()"
+        )
+        op.execute(
+            f"CREATE TRIGGER mgr_reversal_retained_truncate BEFORE TRUNCATE ON {table} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION uvse_mgr_reversal_retained_payment()"
+        )
+
 
 def downgrade() -> None:
     op.execute(f"LOCK TABLE {_CASE}, {_APPROVAL}, {_REVERSAL} IN ACCESS EXCLUSIVE MODE")
@@ -316,6 +383,10 @@ def downgrade() -> None:
         $$
         """
     )
+    for table in (_PAYMENT, _REFUND):
+        op.execute(f"DROP TRIGGER mgr_reversal_retained_truncate ON {table}")
+        op.execute(f"DROP TRIGGER mgr_reversal_retained_payment ON {table}")
+    op.execute("DROP FUNCTION uvse_mgr_reversal_retained_payment()")
     for table in (_REVERSAL, _APPROVAL, _CASE):
         op.drop_table(table)
     op.execute("DROP FUNCTION uvse_mgr_reversal_insert_guard()")

@@ -13,7 +13,7 @@ from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionEscrowAccount,
@@ -545,6 +545,7 @@ def _post_settlement(
             )
         )
         payment.refunded_minor = payment.amount_minor
+    session.flush()
     cycle.state = "cancelled"
     cycle.ended_at = posted_at
     cycle.version += 1
@@ -639,6 +640,10 @@ def approve_reversal(
     interested = {payment.payer_identity_id for payment in funds.payments}
     if scheduled_recipient is not None:
         interested.add(scheduled_recipient)
+    opening = get_audit_reference(session, row.opened_audit_id)
+    if opening is None or opening.actor_id is None:
+        raise ValueError("mgr_reversal_unavailable")
+    interested.add(opening.actor_id)
     other_approvers = tuple(
         approval.identity_id for key, approval in sorted(approvals.items()) if key != side
     )
@@ -670,16 +675,22 @@ def approve_reversal(
     if len(approvals) < 2:
         return row
     session.flush()
+
+    def check_approvals(*, lock: bool) -> None:
+        clock = now()
+        for approval_side, approval in sorted(approvals.items()):
+            assignment = authority.assignment(
+                approval.assignment_id, approval.identity_id, now=clock, lock=lock
+            )
+            if assignment is None or not approver_is_active(approval.identity_id):
+                raise ValueError("approval_authority_changed")
+            assignment_scope = turn.group_id if approval_side == "group" else turn.branch_id
+            _require_assignment(assignment, approval_side, assignment_scope)
+
     try:
         with session.begin_nested():
-            for approval_side, approval in sorted(approvals.items()):
-                assignment = authority.assignment(
-                    approval.assignment_id, approval.identity_id, now=now(), lock=True
-                )
-                if assignment is None or not approver_is_active(approval.identity_id):
-                    raise ValueError("approval_authority_changed")
-                assignment_scope = turn.group_id if approval_side == "group" else turn.branch_id
-                _require_assignment(assignment, approval_side, assignment_scope)
+            check_approvals(lock=True)
+            check_approvals(lock=False)
             _post_settlement(
                 session,
                 turn=turn,
@@ -690,6 +701,7 @@ def approve_reversal(
                 authority=authority,
                 request_id=request_id,
             )
+            check_approvals(lock=False)
     except (PermissionError, ValueError) as failure:
         blocker = str(failure)
         row.blocker = _BLOCKER_CODE.get(blocker, "settlement_proof_failed")
