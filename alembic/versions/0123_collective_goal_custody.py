@@ -201,6 +201,9 @@ def upgrade() -> None:
             IF owner_org IS NULL OR NEW.state <> 'posted' THEN
                 RETURN NEW;
             END IF;
+            IF NEW.posted_at IS NULL THEN
+                RAISE EXCEPTION 'Collective refund settlement time is missing' USING ERRCODE = '23514';
+            END IF;
             checked_at := clock_timestamp();
             IF NOT EXISTS (
                 SELECT 1 FROM uvse_admin_assignment owner_assignment

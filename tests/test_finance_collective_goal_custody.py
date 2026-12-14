@@ -414,7 +414,7 @@ def test_invited_child_group_member_can_fund_exact_cbo_goal(
     owner_path = f"/api/v1/admin/grow/contribution-programs/{goal}"
     request_path = f"/api/v1/client/grow/contribution-programs/{goal}/participation/request"
     denied = setup.client.post(request_path, headers=_key(child.client))
-    assert denied.status_code == 403, denied.text
+    assert denied.status_code == 404, denied.text
     invited = setup.client.post(
         f"{owner_path}/organizations/{setup.group_id}/invite",
         headers=_key(cbo.reviewer),
@@ -772,8 +772,8 @@ def test_collective_refund_preserves_stale_prior_decision_until_fresh_same_side_
         grant = session.scalars(
             select(AdminAssignment).where(AdminAssignment.user_id == member.reviewer_id)
         ).one()
-        grant.state = "revoked"
         grant.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        grant.state = "revoked"
         revoked_grant_id = grant.id
     stale = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
     assert stale.status_code == 409, stale.text

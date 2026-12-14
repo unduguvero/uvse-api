@@ -2966,9 +2966,10 @@ def approve_contribution_refund(
                 JournalLine(destination.ledger_account_id, "credit", refund.amount_minor),
             ),
         )
+        posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
         refund.state = "posted"
         refund.journal_batch_id = journal_id
-        refund.posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        refund.posted_at = posted_at
         payment.refunded_minor += refund.amount_minor
         if program.program_type == "personal_goal":
             if cycle.collected_minor < refund.amount_minor:
