@@ -335,7 +335,7 @@ def _install_posting() -> None:
     """)
     op.execute(f"DROP TRIGGER grow_matching_entry_proof ON {_ENTRY}")
     for table, trigger, check in (
-        (_ENTRY, "grow_matching_grant_entry_proof", ""),
+        (_ENTRY, "grow_matching_entry_proof", ""),
         (_BATCH, "grow_matching_grant_batch_proof", f"WHEN (NEW.source_type = '{_GRANT_SOURCE}') "),
         (_POSTED, "grow_matching_grant_receipt_proof", ""),
     ):
@@ -361,7 +361,7 @@ def downgrade() -> None:
     ):
         raise RuntimeError("Grow matching grant evidence must be retained")
     op.execute(f"DROP TRIGGER grow_matching_grant_batch_proof ON {_BATCH}")
-    op.execute(f"DROP TRIGGER grow_matching_grant_entry_proof ON {_ENTRY}")
+    op.execute(f"DROP TRIGGER grow_matching_entry_proof ON {_ENTRY}")
     op.execute(
         f"CREATE CONSTRAINT TRIGGER grow_matching_entry_proof AFTER INSERT ON {_ENTRY} "
         "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_guard_grow_matching_budget_journal()"
