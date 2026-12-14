@@ -31,10 +31,10 @@ from uvse_api.api.journeys.finance_merry_go_round_terms import router as merry_g
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
-from uvse_api.domains.finance.contributions.group_penalty_policy import (
-    try_lock_group_penalty_policy,
+from uvse_api.domains.finance.merry_go_round.discipline import (
+    rotation_discipline_exclusions,
+    try_lock_discipline_roster,
 )
-from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -249,7 +249,7 @@ def _eligible_join(
         is not None
     ):
         raise JourneyError("merry_go_round_already_enrolled", 409)
-    if not try_lock_group_penalty_policy(session, program.scope_organization_id):
+    if not try_lock_discipline_roster(session, program.scope_organization_id):
         raise JourneyError("mgr_discipline_roster_busy", 409)
     if identity_id in rotation_discipline_exclusions(
         session,

@@ -30,10 +30,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionParticipation,
     ContributionProgram,
 )
-from uvse_api.domains.finance.contributions.group_penalty_policy import (
-    try_lock_group_penalty_policy,
+from uvse_api.domains.finance.merry_go_round.discipline import (
+    rotation_discipline_exclusions,
+    try_lock_discipline_roster,
 )
-from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -440,7 +440,7 @@ def prepare_recurring_cycles(
             else set()
         )
         if cursor is not None and rotation_number > 0:
-            if cursor.next_recipient is None and not try_lock_group_penalty_policy(
+            if cursor.next_recipient is None and not try_lock_discipline_roster(
                 session, program.scope_organization_id
             ):
                 continue

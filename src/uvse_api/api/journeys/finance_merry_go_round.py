@@ -40,11 +40,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
-from uvse_api.domains.finance.contributions.group_penalty_policy import (
-    try_lock_group_penalty_policy,
-)
 from uvse_api.domains.finance.contributions.service import MERRY_GO_ROUND_MIN_SPLIT_MINOR
-from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
+from uvse_api.domains.finance.merry_go_round.discipline import (
+    rotation_discipline_exclusions,
+    try_lock_discipline_roster,
+)
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
@@ -403,7 +403,7 @@ def approve_merry_go_round(
                     authority=workflow.organizations,
                     branch_organization_id=branch_id,
                 )
-                if not try_lock_group_penalty_policy(session, scope.organization_id):
+                if not try_lock_discipline_roster(session, scope.organization_id):
                     raise JourneyError("mgr_discipline_roster_busy", 409)
                 if rotation_discipline_exclusions(
                     session,
@@ -1359,7 +1359,7 @@ def _merry_go_round_lifecycle(
                             .with_for_update()
                         )
                     )
-                    if rotation.next_recipient is None and not try_lock_group_penalty_policy(
+                    if rotation.next_recipient is None and not try_lock_discipline_roster(
                         session, scope.organization_id
                     ):
                         raise JourneyError("mgr_discipline_roster_busy", 409)

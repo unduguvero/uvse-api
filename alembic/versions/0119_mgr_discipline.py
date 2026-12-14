@@ -369,6 +369,11 @@ def _roster_sealing() -> None:
         INSERT INTO {_SEAL} (program_id, rotation_number)
         SELECT DISTINCT program_id, rotation_number FROM {_RECIPIENT};
 
+        CREATE FUNCTION uvse_try_lock_mgr_discipline_roster(group_ref uuid)
+        RETURNS boolean LANGUAGE sql VOLATILE AS $$
+            SELECT pg_try_advisory_xact_lock(hashtextextended('uvse-mgr-discipline-roster:' || group_ref::text, 0))
+        $$;
+
         CREATE FUNCTION uvse_mgr_discipline_exclusions(group_ref uuid, program_ref uuid, rotation integer, before_order bigint)
         RETURNS SETOF uuid LANGUAGE sql VOLATILE AS $$
             SELECT DISTINCT case_row.member_id FROM {_CASE} case_row
@@ -399,7 +404,7 @@ def _roster_sealing() -> None:
         BEGIN
             SELECT scope_organization_id INTO STRICT group_ref FROM {_PROGRAM}
             WHERE id = NEW.program_id AND program_type = 'merry_go_round' FOR UPDATE;
-            IF NOT uvse_try_lock_group_mgr_penalty_policy(group_ref) THEN
+            IF NOT uvse_try_lock_mgr_discipline_roster(group_ref) THEN
                 RAISE EXCEPTION 'MGR discipline Group roster is busy' USING ERRCODE = '55P03';
             END IF;
             SELECT coalesce(fence_order, 0) INTO cutoff FROM {_SEAL}
@@ -544,7 +549,7 @@ def _governance() -> None:
                         RAISE EXCEPTION 'MGR discipline Group authority is unavailable' USING ERRCODE = '23514';
                     END IF;
                 ELSE
-                    IF NOT uvse_try_lock_group_mgr_penalty_policy(case_row.group_id) THEN
+                    IF NOT uvse_try_lock_mgr_discipline_roster(case_row.group_id) THEN
                         RAISE EXCEPTION 'MGR discipline roster seal is busy' USING ERRCODE = '55P03';
                     END IF;
                     checked_at := clock_timestamp();
@@ -628,6 +633,7 @@ def downgrade() -> None:
         op.execute(f"DROP FUNCTION {name} CASCADE")
     for table in (_DECISION, _VOTE, _RESPONSE, _NOTICE, _CASE):
         op.drop_table(table)
+    op.execute("DROP FUNCTION uvse_try_lock_mgr_discipline_roster(uuid)")
     op.execute(f"DROP SEQUENCE {_FENCE}")
     previous, operator, terminal = _notice_expression()[1:-1].rpartition(" OR ")
     if not operator or terminal != f"((notice_kind)::text = '{_KIND}'::text)":

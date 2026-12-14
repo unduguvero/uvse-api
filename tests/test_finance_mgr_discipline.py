@@ -77,12 +77,21 @@ def discipline_case(
     setup: Setup,
     group_waiver: GroupFixture,
     pg_engine: Engine,
+    request: pytest.FixtureRequest,
 ) -> DisciplineFixture:
     group = group_waiver
     subject = group.beneficiary
     app = setup.client.app
     assert isinstance(app, FastAPI)
     app.include_router(router, prefix="/api/v1")
+    populate_before_upgrade = getattr(request, "param", False) is True
+    if populate_before_upgrade:
+        config = migration_config()
+        revision = ScriptDirectory.from_config(config).get_revision("0119_mgr_discipline")
+        assert revision is not None and isinstance(revision.down_revision, str)
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, revision.down_revision)
     with Session(pg_engine) as session, session.begin():
         program_id = _program(session, group).id
         session.add(
@@ -157,9 +166,15 @@ def discipline_case(
                 current_rotation_strikes(session, program_id=program_id, member_id=subject[1])
                 == position
             )
-            recorded = session.scalars(select(MerryGoRoundDisciplineCase)).all()
-            assert len(recorded) == int(position == 3)
+            if not populate_before_upgrade:
+                recorded = session.scalars(select(MerryGoRoundDisciplineCase)).all()
+                assert len(recorded) == int(position == 3)
             _close_turn(session, turn)
+    if populate_before_upgrade:
+        config = migration_config()
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
     with Session(pg_engine) as session, session.begin():
         case = session.scalars(select(MerryGoRoundDisciplineCase)).one()
         assert [case.strike_one_id, case.strike_two_id, case.strike_three_id] == obligations
@@ -319,7 +334,7 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         }
     with Session(pg_engine) as blocker, blocker.begin():
         assert blocker.scalar(
-            text("SELECT uvse_try_lock_group_mgr_penalty_policy(:group_id)"),
+            text("SELECT uvse_try_lock_mgr_discipline_roster(:group_id)"),
             {"group_id": group.group_id},
         )
         deferred = setup.client.post(
@@ -447,6 +462,7 @@ def test_private_response_and_unanimous_independent_future_exclusion(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("discipline_case", [True], indirect=True)
 def test_notice_immutability_deadline_refusal_and_evidence_downgrade_guard(
     setup: Setup,
     pg_engine: Engine,

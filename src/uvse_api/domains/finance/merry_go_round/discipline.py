@@ -74,6 +74,16 @@ def pending_discipline_case(session: Session, *, program_id: UUID, member_id: UU
     )
 
 
+def try_lock_discipline_roster(session: Session, group_id: UUID) -> bool:
+    """Serialize CBO decisions and roster sealing without waiting on other Group work."""
+    return (
+        session.scalar(
+            text("SELECT uvse_try_lock_mgr_discipline_roster(:group_id)"), {"group_id": group_id}
+        )
+        is True
+    )
+
+
 def rotation_discipline_exclusions(
     session: Session, *, group_id: UUID, program_id: UUID, rotation_number: int
 ) -> set[UUID]:
