@@ -1648,7 +1648,7 @@
       "test_references": [
         "tests/test_finance_fixed_deposits.py::test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once"
       ],
-      "recipient_channel_policy": "review_required"
+      "recipient_channel_policy": "The fixed-deposit worker writes one Client inbox item for the original deposit owner. The notice, ledger settlement and fenced job completion commit together and share the exact maturity audit. The in-app text contains no amount or destination."
     },
     {
       "action": "finance.savings.fixed_deposit_rollover_authorized",

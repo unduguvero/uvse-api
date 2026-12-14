@@ -12,11 +12,16 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.community import SqlMemberIdentityEligibility
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import get_settings
+from uvse_api.domains.audit.contracts import get_audit_reference
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.savings.fixed_deposit_models import FinanceFixedDeposit
 from uvse_api.domains.finance.savings.fixed_deposits import (
     FIXED_DEPOSIT_MATURITY_JOB,
     settle_fixed_deposit_maturity,
 )
+from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.notifications.contracts import NotificationEvent
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.jobs.service import JobLease, claim_jobs, execute_job, retry_job
@@ -47,6 +52,22 @@ def _settle_job(
             raise ValueError("finance_fixed_deposit_job_invalid")
     if deposit.maturity_journal_id is None:
         raise ValueError("finance_fixed_deposit_settlement_pending")
+    journal = session.get(FinanceJournalBatch, deposit.maturity_journal_id)
+    audit = get_audit_reference(session, journal.audit_record_id) if journal is not None else None
+    if audit is None:
+        raise RuntimeError("finance_fixed_deposit_maturity_audit_unavailable")
+    NotificationInboxService(session).enqueue(
+        NotificationEvent(
+            event_id=audit.id,
+            recipient_id=deposit.owner_identity_id,
+            audience=Audience.CLIENT,
+            notice_kind="finance.savings.fixed_deposit_matured",
+            resource_type="finance_fixed_deposit",
+            resource_id=deposit.id,
+            organization_id=audit.scope_id,
+        ),
+        audit_record_id=audit.id,
+    )
     return "finance_journal_batch", deposit.maturity_journal_id
 
 

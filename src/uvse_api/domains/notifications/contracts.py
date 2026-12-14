@@ -321,6 +321,11 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Contribution received",
         "Your contribution payment was posted and applied to its obligation.",
     ),
+    "finance.savings.fixed_deposit_matured": NotificationCopy(
+        "finance",
+        "Fixed deposit matured",
+        "Your fixed deposit term has ended. Open savings to see how it was settled.",
+    ),
     "finance.contribution.goal_withdrawal_posted": NotificationCopy(
         "finance",
         "Goal withdrawal posted",

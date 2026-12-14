@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
 from time import monotonic, sleep
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text, update
@@ -40,6 +40,8 @@ from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
@@ -65,7 +67,7 @@ def test_sandbox_fixed_deposit_quote_uses_exact_actual_days_interest_and_limits(
 
 @pytest.mark.postgres
 def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, owner, membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="fixed-deposit-owner@example.test"
@@ -150,6 +152,27 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         assert wallet is not None
         wallet.state = "active"
 
+    notice_query = select(NotificationInboxItem).where(
+        NotificationInboxItem.resource_id == deposit_id,
+        NotificationInboxItem.notice_kind == "finance.savings.fixed_deposit_matured",
+    )
+
+    def unavailable_inbox(*args: object, **kwargs: object) -> UUID:
+        raise RuntimeError("synthetic inbox failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(NotificationInboxService, "enqueue", unavailable_inbox)
+        assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=retry_at) == 1
+    with Session(pg_engine) as session:
+        term = session.get(FinanceFixedDeposit, deposit_id)
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert term is not None and term.maturity_journal_id is None
+        assert balance is not None and balance.posted_minor == 25_000
+        assert session.scalar(notice_query) is None
+        job = session.scalars(select(DurableJob).where(DurableJob.subject_id == deposit_id)).one()
+        assert job.status == "pending" and job.last_error_code == "handler_failed"
+        retry_at = job.next_attempt_at
+
     def retry_maturity(_: int) -> int:
         return dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=retry_at)
 
@@ -160,6 +183,10 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         maturity = session.get(FinanceFixedDeposit, deposit_id)
         assert maturity is not None and maturity.maturity_journal_id is not None
         assert maturity.matured_at == retry_at
+        notice = session.scalars(notice_query).one()
+        journal = session.get(FinanceJournalBatch, maturity.maturity_journal_id)
+        assert journal is not None and notice.audit_record_id == journal.audit_record_id
+        assert notice.recipient_id == owner and notice.audience == "client"
         assert (
             settle_fixed_deposit_maturity(
                 session,
