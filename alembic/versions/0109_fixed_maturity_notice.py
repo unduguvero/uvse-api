@@ -6,7 +6,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0109_fixed_deposit_maturity_notice"
+revision: str = "0109_fixed_maturity_notice"
 down_revision: str | None = "0107_mgr_voluntary_exit"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

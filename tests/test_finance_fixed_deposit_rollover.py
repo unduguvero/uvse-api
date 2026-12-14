@@ -170,6 +170,14 @@ def test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term(
         == consent.json()
     )
 
+    with (
+        pytest.raises(RuntimeError, match="rollover evidence must be retained"),
+        pg_engine.begin() as connection,
+    ):
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0104_grow_eligibility_rules")
+
     with Session(pg_engine) as session, session.begin():
         source = session.get(FinanceFixedDeposit, deposit.deposit_id)
         assert source is not None
@@ -255,7 +263,7 @@ def test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term(
         assert session.scalar(select(func.count()).select_from(FinanceFixedDeposit)) == 2
 
     with (
-        pytest.raises(RuntimeError, match="rollover evidence must be retained"),
+        pytest.raises(RuntimeError, match="maturity inbox history prevents downgrade"),
         pg_engine.begin() as connection,
     ):
         config = migration_config()
