@@ -39,6 +39,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     approve_contribution_payout,
     approve_contribution_refund,
     ensure_branch_escrow,
+    has_personal_goal_capacity,
     personal_goal_withdrawal_year,
     post_contribution_payment,
     reconcile_contribution_cycle,
@@ -2882,6 +2883,11 @@ def propose_program(
         if body.due_at <= _now(workflow):
             raise JourneyError("contribution_deadline_invalid", 422)
         if body.program_type == "personal_goal":
+            limit = workflow.settings.finance_max_open_personal_goals
+            if limit is not None and not has_personal_goal_capacity(
+                workflow.session, owner_id=actor.user_id, limit=limit
+            ):
+                raise JourneyError("personal_goal_creation_limit_reached", 409)
             owner_type = "member"
             owner_identity_id = actor.user_id
             owner_organization_id = None

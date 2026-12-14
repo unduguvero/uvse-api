@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -63,6 +63,27 @@ from uvse_api.infrastructure.outbox.service import enqueue
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
 PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
+
+
+def has_personal_goal_capacity(session: Session, *, owner_id: UUID, limit: int) -> bool:
+    """Serialize goal creation across the member's scopes until the caller commits."""
+    require_transaction(session)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"),
+        {"owner": f"finance:personal-goal-capacity:{owner_id}"},
+    )
+    program = ContributionProgram
+    open_count = session.execute(
+        select(func.count())
+        .select_from(program)
+        .where(
+            program.owner_type == "member",
+            program.owner_identity_id == owner_id,
+            program.program_type == "personal_goal",
+            program.state.not_in(("completed", "cancelled", "declined")),
+        )
+    ).scalar_one()
+    return open_count < limit
 
 
 def _has_approved_closeout(session: Session, cycle_id: UUID) -> bool:
