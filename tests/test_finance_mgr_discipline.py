@@ -32,6 +32,7 @@ from uvse_api.api.journeys.finance_mgr_discipline_worker import (
     run_mgr_discipline_notices,
 )
 from uvse_api.api.journeys.finance_mgr_recovery_notice_worker import run_mgr_recovery_notices
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -247,6 +248,25 @@ def test_private_response_and_unanimous_independent_future_exclusion(
     assert setup.client.get(group_queue, headers=group.outsider[0]).status_code == 404
     assert setup.client.get(cbo_queue, headers=setup.admin_headers).status_code == 404
 
+    assert (
+        setup.client.get(f"{member_path}/group-review", headers=group.proposer[0]).status_code
+        == 404
+    )
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    ancestor, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    with Session(pg_engine) as session, session.begin():
+        public_audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.review_scope_audit",
+            resource_type="test_public_resource",
+            scope_id=group.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        ).id
+
     member_headers = _key(subject)
     response = setup.client.post(
         f"{member_path}/response",
@@ -271,6 +291,28 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         ).status_code
         == 409
     )
+
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    other_substitute = setup.client.get(f"{member_path}/group-review", headers=group.observer[0])
+    assert other_substitute.status_code == 200 and other_substitute.json()["response"]
+    for reader in (admin, ancestor, setup.admin_headers):
+        audit = setup.client.get(
+            "/api/v1/admin/audit",
+            headers=reader,
+            params={"organization_id": str(group.group_id), "limit": 1},
+        )
+        assert audit.status_code == 200, audit.text
+        assert [row["id"] for row in audit.json()["events"]] == [str(public_audit)]
+        assert str(case.case_id) not in audit.text
+        assert str(subject[1]) not in audit.text
+    with Session(pg_engine) as session:
+        stored = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.resource_id == case.case_id,
+                AuditRecord.action == "finance.contribution.mgr.discipline.response",
+            )
+        ).one()
+        assert stored.actor_id == subject[1]
 
     for eligible in (group.proposer, group.replacement_one):
         queue = setup.client.get(group_queue, headers=eligible[0], params={"limit": 1})
@@ -321,14 +363,45 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         ).status_code
         == 409
     )
-    for office, member in (
-        ("chairperson", group.proposer),
-        ("secretary", group.replacement_one),
-        ("treasurer", group.treasurer),
-    ):
-        result = vote(member, office)
-        assert result.status_code == 200, result.text
-    assert result.json()["state"] == "cbo_review"
+    chair = vote(group.proposer, "chairperson")
+    assert chair.status_code == 200, chair.text
+    assert chair.json() == {"case_id": str(case.case_id), "state": "group_review"}
+    secretary_headers = _key(group.replacement_one)
+    secretary = setup.client.post(
+        f"{member_path}/group-review/vote",
+        headers=secretary_headers,
+        json={"office": "secretary", "approve": True},
+    )
+    assert secretary.status_code == 200, secretary.text
+    assert secretary.json() == {"case_id": str(case.case_id), "state": "group_review"}
+    for member in (group.observer, group.replacement_one):
+        inaccessible = setup.client.get(f"{member_path}/group-review", headers=member[0])
+        assert inaccessible.status_code == 404
+        assert "chance to be heard" not in inaccessible.text
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    result = vote(group.treasurer, "treasurer")
+    assert result.status_code == 200, result.text
+    assert result.json() == {"case_id": str(case.case_id), "state": "cbo_review"}
+    cbo_detail = setup.client.get(admin_path, headers=admin)
+    assert cbo_detail.status_code == 200 and cbo_detail.json()["response"]
+    expire_admin, expire_assignment = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.scalar(
+                select(MerryGoRoundDisciplineCase.id)
+                .where(MerryGoRoundDisciplineCase.id == case.case_id)
+                .with_for_update(key_share=True)
+            )
+            waiting_detail = executor.submit(setup.client.get, admin_path, headers=expire_admin)
+            _wait_for_backend_lock(pg_engine, pid)
+            login = blocker.scalars(
+                select(IdentitySession).where(IdentitySession.assignment_id == expire_assignment)
+            ).one()
+            login.expires_at = datetime.now(UTC) - timedelta(milliseconds=1)
+        assert waiting_detail.result(timeout=10).status_code == 401
 
     pending_admin = setup.client.get(cbo_queue, headers=admin)
     assert pending_admin.status_code == 200, pending_admin.text
@@ -436,7 +509,27 @@ def test_private_response_and_unanimous_independent_future_exclusion(
                 )
         decision = waiting.result(timeout=10)
     assert decision.status_code == 200, decision.text
-    assert decision.json()["state"] == "confirmed"
+    assert decision.json() == {"case_id": str(case.case_id), "state": "confirmed"}
+    assert setup.client.get(admin_path, headers=admin).status_code == 404
+    assert (
+        setup.client.get(f"{member_path}/group-review", headers=group.treasurer[0]).status_code
+        == 404
+    )
+    owner_read = setup.client.get(notice_path, headers=subject[0])
+    assert owner_read.status_code == 200
+    assert owner_read.json()["response"] == "I request a chance to be heard."
+    for replay in (
+        setup.client.post(
+            f"{admin_path}/decision", headers=decision_headers, json={"confirm": True}
+        ),
+        setup.client.post(
+            f"{member_path}/group-review/vote",
+            headers=secretary_headers,
+            json={"office": "secretary", "approve": True},
+        ),
+    ):
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == {"case_id": str(case.case_id), "state": "confirmed"}
     assert setup.client.get(cbo_queue, headers=admin).json()["items"] == []
     with pytest.raises(
         IntegrityError, match="MGR future roster includes a member with confirmed exclusion"

@@ -88,6 +88,22 @@ class DisciplineDecisionRequest(Contract):
     confirm: Annotated[bool, Field(strict=True)]
 
 
+DisciplineState = Literal[
+    "awaiting_notice",
+    "response_window",
+    "group_review",
+    "cbo_review",
+    "group_refused",
+    "cbo_refused",
+    "confirmed",
+]
+
+
+class DisciplineReviewReceipt(Contract):
+    case_id: UUID
+    state: DisciplineState
+
+
 class DisciplineView(Contract):
     case_id: UUID
     program_id: UUID
@@ -95,15 +111,7 @@ class DisciplineView(Contract):
     member_id: UUID
     rotation_number: int
     strike_count: Literal[3] = 3
-    state: Literal[
-        "awaiting_notice",
-        "response_window",
-        "group_review",
-        "cbo_review",
-        "group_refused",
-        "cbo_refused",
-        "confirmed",
-    ]
+    state: DisciplineState
     notice_available_at: datetime | None
     response_due_at: datetime | None
     response: str | None
@@ -334,15 +342,12 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
         for vote in votes
         if vote.approved and current_discipline_vote(session, vote, authority.checked_at)
     ]
-    state: Literal[
-        "awaiting_notice",
-        "response_window",
-        "group_review",
-        "cbo_review",
-        "group_refused",
-        "cbo_refused",
-        "confirmed",
-    ]
+    conflicts = GroupDecisionConflicts(context.workflow.person_links, (case.member_id,))
+    independent = not any(
+        conflicts.same_person(first.voter_id, second.voter_id)
+        for first, second in combinations(votes, 2)
+    )
+    state: DisciplineState
     if decision is not None:
         state = "confirmed" if decision.confirmed else "cbo_refused"
     elif any(not vote.approved for vote in votes):
@@ -351,10 +356,16 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
         state = "awaiting_notice"
     elif response is None and authority.checked_at < deadline:
         state = "response_window"
-    elif len(approved) < 3:
+    elif len(approved) < 3 or not independent:
         state = "group_review"
     else:
         state = "cbo_review"
+    occupied = {ExecutiveOffice(vote.office) for vote in votes}
+    can_vote = (
+        state == "group_review"
+        and authority.eligible_seats
+        and not any(conflicts.same_person(vote.voter_id, context.actor.user_id) for vote in votes)
+    )
     return DisciplineView(
         case_id=case.id,
         program_id=case.program_id,
@@ -367,36 +378,47 @@ def _status(context: _Context, authority: _Authority) -> DisciplineView:
         response=response.statement if response is not None else None,
         approved_offices=approved,
         eligible_offices=[
-            office
-            for office in authority.eligible_seats
-            if state == "group_review" and office not in approved
+            office for office in authority.eligible_seats if can_vote and office not in occupied
         ],
     )
 
 
-def _run(
+def _read_detail(context: _Context) -> DisciplineView:
+    details = _status(context, _check_authority(context, write=False))
+    if (
+        context.mode == "group"
+        and not details.eligible_offices
+        or context.mode == "cbo"
+        and details.state != "cbo_review"
+    ):
+        raise _unavailable()
+    return details
+
+
+def _run[T](
     request: Request,
     response: Response,
     case_id: UUID,
     mode: Literal["member", "group", "cbo"],
     *,
-    effect: Callable[[_Context], DisciplineView] | None = None,
+    effect: Callable[[_Context], T],
+    write: bool = False,
     inbox: bool = False,
-) -> DisciplineView | JSONResponse:
+) -> T | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
 
-    def run(session: Session) -> DisciplineView | JSONResponse:
+    def run(session: Session) -> T | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.ADMIN if mode == "cbo" else Audience.CLIENT, business=True)
         if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
             raise _unavailable()
         workflow.budget(
-            "mgr_discipline_write" if effect is not None else "mgr_discipline_read",
+            "mgr_discipline_write" if write else "mgr_discipline_read",
             str(actor.user_id),
-            limit=20 if effect is not None else 60,
+            limit=20 if write else 60,
         )
 
-        def action() -> DisciplineView:
+        def action() -> T:
             target = case_id
             if inbox:
                 resolved = session.scalar(
@@ -408,9 +430,7 @@ def _run(
                     raise _unavailable()
                 target = resolved
             context = _load_context(workflow, actor, target, mode)
-            if effect is not None:
-                return effect(context)
-            return _status(context, _check_authority(context, write=False))
+            return effect(context)
 
         return command(request, session, action)
 
@@ -470,14 +490,14 @@ def _write(
 def resolve_mgr_discipline_notice(
     request: Request, response: Response, notice_id: UUID
 ) -> DisciplineView | JSONResponse:
-    return _run(request, response, notice_id, "member", inbox=True)
+    return _run(request, response, notice_id, "member", effect=_read_detail, inbox=True)
 
 
 @router.get(_CLIENT, response_model=DisciplineView)
 def read_mgr_discipline_case(
     request: Request, response: Response, case_id: UUID
 ) -> DisciplineView | JSONResponse:
-    return _run(request, response, case_id, "member")
+    return _run(request, response, case_id, "member", effect=_read_detail)
 
 
 @router.post(_CLIENT + "/response", response_model=DisciplineView)
@@ -505,37 +525,30 @@ def submit_mgr_discipline_response(
 
         return _write(context, idempotency_key, body, operation)
 
-    return _run(request, response, case_id, "member", effect=effect)
+    return _run(request, response, case_id, "member", effect=effect, write=True)
 
 
 @router.get(_CLIENT + "/group-review", response_model=DisciplineView)
 def read_mgr_discipline_group(
     request: Request, response: Response, case_id: UUID
 ) -> DisciplineView | JSONResponse:
-    return _run(request, response, case_id, "group")
+    return _run(request, response, case_id, "group", effect=_read_detail)
 
 
-@router.post(_CLIENT + "/group-review/vote", response_model=DisciplineView)
+@router.post(_CLIENT + "/group-review/vote", response_model=DisciplineReviewReceipt)
 def submit_mgr_discipline_vote(
     request: Request,
     response: Response,
     case_id: UUID,
     body: DisciplineVoteRequest,
     idempotency_key: IdempotencyKey,
-) -> DisciplineView | JSONResponse:
-    def effect(context: _Context) -> DisciplineView:
+) -> DisciplineReviewReceipt | JSONResponse:
+    def effect(context: _Context) -> DisciplineReviewReceipt:
         def operation(authority: _Authority, view: DisciplineView) -> None:
             seat = authority.eligible_seats.get(body.office)
-            conflicts = GroupDecisionConflicts(
-                context.workflow.person_links, (context.case.member_id,)
-            )
             if seat is None:
                 raise _unavailable()
-            if view.state != "group_review" or any(
-                vote.office == body.office
-                or conflicts.same_person(vote.voter_id, context.actor.user_id)
-                for vote in context.votes
-            ):
+            if body.office not in view.eligible_offices:
                 raise JourneyError("mgr_discipline_vote_unavailable", 409)
             event = "group_approved" if body.approve else "group_refused"
             context.workflow.session.add(
@@ -553,35 +566,30 @@ def submit_mgr_discipline_vote(
                 )
             )
 
-        return _write(context, idempotency_key, body, operation)
+        view = _write(context, idempotency_key, body, operation)
+        return DisciplineReviewReceipt(case_id=view.case_id, state=view.state)
 
-    return _run(request, response, case_id, "group", effect=effect)
+    return _run(request, response, case_id, "group", effect=effect, write=True)
 
 
 @router.get(_ADMIN, response_model=DisciplineView)
 def read_mgr_discipline_cbo(
     request: Request, response: Response, case_id: UUID
 ) -> DisciplineView | JSONResponse:
-    return _run(request, response, case_id, "cbo")
+    return _run(request, response, case_id, "cbo", effect=_read_detail)
 
 
-@router.post(_ADMIN + "/decision", response_model=DisciplineView)
+@router.post(_ADMIN + "/decision", response_model=DisciplineReviewReceipt)
 def submit_mgr_discipline_decision(
     request: Request,
     response: Response,
     case_id: UUID,
     body: DisciplineDecisionRequest,
     idempotency_key: IdempotencyKey,
-) -> DisciplineView | JSONResponse:
-    def effect(context: _Context) -> DisciplineView:
+) -> DisciplineReviewReceipt | JSONResponse:
+    def effect(context: _Context) -> DisciplineReviewReceipt:
         def operation(authority: _Authority, view: DisciplineView) -> None:
-            conflicts = GroupDecisionConflicts(
-                context.workflow.person_links, (context.case.member_id,)
-            )
-            if view.state != "cbo_review" or any(
-                conflicts.same_person(first.voter_id, second.voter_id)
-                for first, second in combinations(context.votes, 2)
-            ):
+            if view.state != "cbo_review":
                 raise JourneyError("mgr_discipline_group_unanimity_required", 409)
             if not try_lock_discipline_roster(context.workflow.session, context.case.group_id):
                 raise JourneyError("mgr_discipline_roster_busy", 409)
@@ -596,9 +604,10 @@ def submit_mgr_discipline_decision(
                 )
             )
 
-        return _write(context, idempotency_key, body, operation)
+        view = _write(context, idempotency_key, body, operation)
+        return DisciplineReviewReceipt(case_id=view.case_id, state=view.state)
 
-    return _run(request, response, case_id, "cbo", effect=effect)
+    return _run(request, response, case_id, "cbo", effect=effect, write=True)
 
 
 def _queue_scope(

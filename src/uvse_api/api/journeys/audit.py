@@ -13,6 +13,7 @@ from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import command, execute
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.merry_go_round.discipline_models import DISCIPLINE_RESOURCE
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 
 router = APIRouter(
@@ -88,7 +89,10 @@ def list_audit(
                 raise PermissionError("audit_access_denied")
             rows = session.scalars(
                 select(AuditRecord)
-                .where(AuditRecord.scope_id == scope.organization_id)
+                .where(
+                    AuditRecord.scope_id == scope.organization_id,
+                    AuditRecord.resource_type != DISCIPLINE_RESOURCE,
+                )
                 .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
                 .limit(limit)
             )
