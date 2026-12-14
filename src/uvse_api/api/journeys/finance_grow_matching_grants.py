@@ -660,6 +660,8 @@ def settle_matching_grant(
                 resource_type="finance_grow_matching_claim",
                 resource_id=claim.id,
             )
+            if _matching_authority(workflow, actor, program, claim, verification) != grant:
+                raise JourneyError("grow_matching_sponsor_authority_denied", 403)
             return _view(approval, posting, _catalogue_now(workflow))
 
         return command(request, session, settle)
