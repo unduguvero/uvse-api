@@ -3358,6 +3358,69 @@
         "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
       ],
       "recipient_channel_policy": "Only currently authorized source reviewers can respond. Review evidence and internal outbox commit together."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_ended",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/organization_wallet_funding.py",
+          "function": "terminate_wallet_funding",
+          "line": 35,
+          "actor_type": "'system' if actor_id is None else 'user'",
+          "actor_id": "actor_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "request.id",
+          "scope_id": "request.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_org_wallet_savings_policy_drift_and_expiry_release_reservations",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "Cancellation, rejection or expiry retains the exact audit and releases the source reservation. No provider or email is called."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 475,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row_id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "The scoped executive receives the exact request receipt. The audit and internal outbox link the terms, approval policy and source reservation."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_reviewed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 779,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "Current independent source reviewers can decide. Review evidence and the internal outbox commit together."
     }
   ],
   "dynamic_call_sites": [

@@ -29,7 +29,7 @@ from uvse_api.domains.finance.savings.organization_funding_models import (
     ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
 )
 from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
-    OrganizationSavingsWalletFunding,
+    OrganizationSavingsWalletMovement,
 )
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
@@ -174,12 +174,13 @@ def _remaining_wallet_debit_limits(
     penalty_usage = select(
         penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
     ).where(penalty.source_wallet_id == source.id, penalty.posted_at >= month)
-    savings = OrganizationSavingsWalletFunding
+    savings = OrganizationSavingsWalletMovement
     savings_reserved = savings.state == "pending"
     savings_usage = select(
         savings.amount_minor, savings.finalized_at, savings_reserved.label("reserved")
     ).where(
-        savings.source_wallet_id == source.id,
+        savings.wallet_id == source.id,
+        savings.movement == "funding",
         or_(savings_reserved, (savings.state == "posted") & (savings.finalized_at >= month)),
     )
     if exclude_savings_funding_id is not None:

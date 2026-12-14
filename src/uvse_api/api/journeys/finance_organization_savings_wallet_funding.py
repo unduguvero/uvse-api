@@ -1,4 +1,4 @@
-"""Governed same-organization transfers from general wallets into collective savings."""
+"""Governed transfers between an organization’s general wallet and collective savings."""
 
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -41,13 +41,15 @@ from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy, Fina
 from uvse_api.domains.finance.policies.service import ApprovalTierValue, required_source_approvals
 from uvse_api.domains.finance.savings.organization_wallet_funding import (
     FUNDING_RESOURCE,
+    organization_withdrawal_capacity,
     terminate_wallet_funding,
 )
 from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
     ORGANIZATION_SAVINGS_FUNDING_HOLD,
     ORGANIZATION_SAVINGS_FUNDING_SOURCE,
-    OrganizationSavingsWalletFunding,
-    OrganizationSavingsWalletFundingDecision,
+    ORGANIZATION_SAVINGS_WITHDRAWAL_SOURCE,
+    OrganizationSavingsWalletMovement,
+    OrganizationSavingsWalletMovementDecision,
 )
 from uvse_api.domains.finance.savings.service import (
     ensure_organization_savings_account,
@@ -71,12 +73,13 @@ from uvse_api.infrastructure.idempotency.service import (
 from uvse_api.infrastructure.outbox.service import enqueue
 
 router = APIRouter(
-    tags=["Collective savings organization funding"],
+    tags=["Collective savings wallet transfers"],
     responses={status: {"model": ErrorResponse} for status in (401, 403, 404, 409, 422, 429, 503)},
 )
-_PATH = "/finance/organization-savings/{organization_id}/funding-requests"
+_PATH = "/finance/organization-savings/{organization_id}/{movement}-requests"
 _CLIENT = "/client" + _PATH
 _ADMIN = "/admin" + _PATH
+type SavingsMovement = Literal["funding", "withdrawal"]
 type FundingState = Literal["pending", "posted", "declined", "cancelled", "expired"]
 
 
@@ -90,6 +93,7 @@ class FundingView(Contract):
     amount_minor: str
     currency: Literal["KES"] = "KES"
     state: FundingState
+    movement: SavingsMovement
     terms_sha256: str
     required_approvals: int
     completed_approvals: int
@@ -278,8 +282,8 @@ def _debit_admission(
 
 def _decisions(
     session: Session, request_id: UUID
-) -> list[OrganizationSavingsWalletFundingDecision]:
-    decision = OrganizationSavingsWalletFundingDecision
+) -> list[OrganizationSavingsWalletMovementDecision]:
+    decision = OrganizationSavingsWalletMovementDecision
     return list(
         session.scalars(
             select(decision).where(decision.request_id == request_id).order_by(decision.id)
@@ -288,13 +292,15 @@ def _decisions(
 
 
 def _view(
-    row: OrganizationSavingsWalletFunding, decisions: list[OrganizationSavingsWalletFundingDecision]
+    row: OrganizationSavingsWalletMovement,
+    decisions: list[OrganizationSavingsWalletMovementDecision],
 ) -> FundingView:
     return FundingView(
         request_id=row.id,
         organization_id=row.organization_id,
         amount_minor=str(row.amount_minor),
         state=cast(FundingState, row.state),
+        movement=cast(SavingsMovement, row.movement),
         terms_sha256=row.terms_sha256,
         required_approvals=row.required_approvals,
         completed_approvals=sum(decision.decision == "approved" for decision in decisions),
@@ -305,17 +311,22 @@ def _view(
 
 
 def _request(
-    session: Session, organization_id: UUID, request_id: UUID, *, lock: bool
-) -> OrganizationSavingsWalletFunding:
+    session: Session,
+    organization_id: UUID,
+    request_id: UUID,
+    movement: SavingsMovement,
+    *,
+    lock: bool,
+) -> OrganizationSavingsWalletMovement:
     row = session.get(
-        OrganizationSavingsWalletFunding, request_id, with_for_update=lock, populate_existing=True
+        OrganizationSavingsWalletMovement, request_id, with_for_update=lock, populate_existing=True
     )
-    if row is None or row.organization_id != organization_id:
+    if row is None or row.organization_id != organization_id or row.movement != movement:
         raise JourneyError("finance_org_savings_funding_not_found", 404)
     return row
 
 
-def _hash(row: OrganizationSavingsWalletFunding) -> str:
+def _hash(row: OrganizationSavingsWalletMovement) -> str:
     return sha256(
         "\0".join(
             str(part)
@@ -324,8 +335,9 @@ def _hash(row: OrganizationSavingsWalletFunding) -> str:
                 row.id,
                 row.organization_id,
                 row.organization_kind,
-                row.source_wallet_id,
-                row.source_ledger_id,
+                row.movement,
+                row.wallet_id,
+                row.wallet_ledger_id,
                 row.savings_account_id,
                 row.savings_ledger_id,
                 row.requester_id,
@@ -335,7 +347,7 @@ def _hash(row: OrganizationSavingsWalletFunding) -> str:
                 row.approval_policy_id,
                 row.debit_limit_policy_id or "",
                 row.required_approvals,
-                row.hold_id,
+                row.hold_id or "",
             )
         ).encode("ascii")
     ).hexdigest()
@@ -344,6 +356,7 @@ def _hash(row: OrganizationSavingsWalletFunding) -> str:
 @router.post(_CLIENT, response_model=FundingView, status_code=201)
 def request_organization_wallet_funding(
     organization_id: UUID,
+    movement: SavingsMovement,
     body: PersonalSavingsMovementRequest,
     key: IdempotencyKey,
     request: Request,
@@ -402,31 +415,48 @@ def request_organization_wallet_funding(
                     authority=workflow.organizations,
                     organization_id=organization_id,
                 )
-                _require_credit_capacity(current, scope, body.amount_minor)
-                limit_policy = _debit_admission(workflow, source, body.amount_minor)
+                limit_policy = None
+                if movement == "funding":
+                    _require_credit_capacity(current, scope, body.amount_minor)
+                    limit_policy = _debit_admission(workflow, source, body.amount_minor)
+                else:
+                    _lock_transfer_ledgers(
+                        current, source.ledger_account_id, destination.ledger_account_id
+                    )
+                    _require_withdrawal_capacity(current, destination.id, body.amount_minor)
                 _mfa(workflow, actor)
                 if _executive(workflow, actor, scope) != appointment:
                     raise JourneyError("finance_executive_required", 403)
                 row_id = uuid4()
                 now = _now(current)
                 expires = now + timedelta(seconds=policy.approval_ttl_seconds)
-                try:
-                    hold = create_hold(
-                        current,
-                        wallet_id=source.id,
-                        source_type=ORGANIZATION_SAVINGS_FUNDING_HOLD,
-                        source_id=row_id,
-                        amount_minor=body.amount_minor,
-                        expires_at=expires,
-                    )
-                except ValueError as error:
-                    raise JourneyError("finance_insufficient_available_funds", 409) from error
-                row = OrganizationSavingsWalletFunding(
+                hold_id = None
+                if movement == "funding":
+                    try:
+                        hold = create_hold(
+                            current,
+                            wallet_id=source.id,
+                            source_type=ORGANIZATION_SAVINGS_FUNDING_HOLD,
+                            source_id=row_id,
+                            amount_minor=body.amount_minor,
+                            expires_at=expires,
+                        )
+                    except ValueError as error:
+                        code = str(error)
+                        raise JourneyError(
+                            code
+                            if code == "finance_insufficient_available_funds"
+                            else "finance_org_savings_funding_hold_unavailable",
+                            409,
+                        ) from error
+                    hold_id = hold.id
+                row = OrganizationSavingsWalletMovement(
                     id=row_id,
                     organization_id=organization_id,
                     organization_kind=scope.kind.value,
-                    source_wallet_id=source.id,
-                    source_ledger_id=source.ledger_account_id,
+                    movement=movement,
+                    wallet_id=source.id,
+                    wallet_ledger_id=source.ledger_account_id,
                     savings_account_id=destination.id,
                     savings_ledger_id=destination.ledger_account_id,
                     requester_id=actor.user_id,
@@ -438,7 +468,7 @@ def request_organization_wallet_funding(
                     required_approvals=required,
                     created_at=now,
                     expires_at=expires,
-                    hold_id=hold.id,
+                    hold_id=hold_id,
                     state="pending",
                 )
                 row.terms_sha256 = _hash(row)
@@ -446,7 +476,7 @@ def request_organization_wallet_funding(
                     current,
                     actor_type="user",
                     actor_id=actor.user_id,
-                    action="finance.savings.organization.wallet_funding_requested",
+                    action="finance.savings.organization.wallet_movement_requested",
                     resource_type=FUNDING_RESOURCE,
                     resource_id=row_id,
                     scope_id=organization_id,
@@ -455,7 +485,7 @@ def request_organization_wallet_funding(
                     details={
                         "terms_sha256": f"sha256:{row.terms_sha256}",
                         "amount_minor": row.amount_minor,
-                        "source_wallet_id": str(source.id),
+                        "purpose": movement,
                         "state": "pending",
                     },
                 )
@@ -475,11 +505,12 @@ def request_organization_wallet_funding(
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
-                    operation="finance.savings.organization.wallet_funding.request",
+                    operation="finance.savings.organization.wallet_movement.request",
                     key=key,
                     payload={
                         "organization_id": str(organization_id),
                         "appointment_id": str(appointment.id),
+                        "movement": movement,
                         "amount_minor": body.amount_minor,
                     },
                     command=persist,
@@ -488,7 +519,7 @@ def request_organization_wallet_funding(
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             result = FundingView.model_validate(stored.body)
             return _view(
-                _request(session, organization_id, result.request_id, lock=False),
+                _request(session, organization_id, result.request_id, movement, lock=False),
                 _decisions(session, result.request_id),
             )
 
@@ -509,7 +540,7 @@ def _require_credit_capacity(session: Session, scope: OrganizationScope, amount:
 def _requester_current(
     workflow: RequestWorkflow,
     scope: OrganizationScope,
-    row: OrganizationSavingsWalletFunding,
+    row: OrganizationSavingsWalletMovement,
 ) -> bool:
     now = _now(workflow.session)
     member = workflow.organizations.membership(
@@ -533,8 +564,8 @@ def _requester_current(
 
 def _active_prior_decisions(
     workflow: RequestWorkflow,
-    row: OrganizationSavingsWalletFunding,
-    choices: list[OrganizationSavingsWalletFundingDecision],
+    row: OrganizationSavingsWalletMovement,
+    choices: list[OrganizationSavingsWalletMovementDecision],
     scope: OrganizationScope,
 ) -> None:
     now = _now(workflow.session)
@@ -556,40 +587,63 @@ def _active_prior_decisions(
         accepted.append(choice.reviewer_id)
 
 
-def _post_funding(
+def _lock_transfer_ledgers(session: Session, wallet_ledger: UUID, savings_ledger: UUID) -> None:
+    list(
+        session.scalars(
+            select(FinanceAccount.id)
+            .where(FinanceAccount.id.in_((wallet_ledger, savings_ledger)))
+            .order_by(FinanceAccount.id)
+            .with_for_update()
+        )
+    )
+
+
+def _require_withdrawal_capacity(
+    session: Session,
+    account_id: UUID,
+    amount: int,
+    *,
+    except_id: UUID | None = None,
+) -> None:
+    try:
+        available = organization_withdrawal_capacity(session, account_id, except_id=except_id)
+    except ValueError as error:
+        raise JourneyError("finance_organization_savings_reconciliation_required", 409) from error
+    if available < amount:
+        raise JourneyError("finance_organization_savings_unencumbered_balance_required", 409)
+
+
+def _post_wallet_movement(
     workflow: RequestWorkflow,
     actor: AuthenticatedActor,
     scope: OrganizationScope,
-    row: OrganizationSavingsWalletFunding,
-    choices: list[OrganizationSavingsWalletFundingDecision],
+    row: OrganizationSavingsWalletMovement,
+    choices: list[OrganizationSavingsWalletMovementDecision],
 ) -> None:
     session = workflow.session
-    source = _wallet(session, scope, expected_id=row.source_wallet_id)
+    source = _wallet(session, scope, expected_id=row.wallet_id)
     destination = ensure_organization_savings_account(
         session,
         authority=workflow.organizations,
         organization_id=row.organization_id,
     )
     if (source.ledger_account_id, destination.id, destination.ledger_account_id) != (
-        row.source_ledger_id,
+        row.wallet_ledger_id,
         row.savings_account_id,
         row.savings_ledger_id,
     ):
         raise JourneyError("finance_organization_savings_reconciliation_required", 409)
-    list(
-        session.scalars(
-            select(FinanceAccount.id)
-            .where(FinanceAccount.id.in_((row.source_ledger_id, row.savings_ledger_id)))
-            .order_by(FinanceAccount.id)
-            .with_for_update()
-        )
-    )
-    _require_credit_capacity(session, scope, row.amount_minor)
-    if (
-        _debit_admission(workflow, source, row.amount_minor, except_id=row.id)
-        != row.debit_limit_policy_id
-    ):
-        raise JourneyError("finance_org_savings_funding_policy_changed", 409)
+    _lock_transfer_ledgers(session, row.wallet_ledger_id, row.savings_ledger_id)
+    funding = row.movement == "funding"
+    if funding:
+        _require_credit_capacity(session, scope, row.amount_minor)
+        if (
+            _debit_admission(workflow, source, row.amount_minor, except_id=row.id)
+            != row.debit_limit_policy_id
+        ):
+            raise JourneyError("finance_org_savings_funding_policy_changed", 409)
+    else:
+        _require_withdrawal_capacity(session, destination.id, row.amount_minor, except_id=row.id)
     _active_prior_decisions(workflow, row, choices, scope)
     if not _requester_current(workflow, scope, row):
         raise JourneyError("finance_org_savings_funding_requester_stale", 409)
@@ -597,23 +651,32 @@ def _post_funding(
     now = _now(session)
     if now >= row.expires_at:
         raise JourneyError("finance_org_savings_funding_expired", 409)
-    hold = session.get(FinanceHold, row.hold_id, populate_existing=True)
-    if (
-        hold is None
-        or hold.wallet_id != source.id
-        or hold.amount_minor != row.amount_minor
-        or hold.source_id != row.id
-        or hold.source_type != ORGANIZATION_SAVINGS_FUNDING_HOLD
-        or hold.state != "active"
-        or hold.expires_at != row.expires_at
-        or not consume_hold(session, hold_id=row.hold_id)
-    ):
-        raise JourneyError("finance_org_savings_funding_hold_unavailable", 409)
+    journal_source = (
+        ORGANIZATION_SAVINGS_FUNDING_SOURCE if funding else ORGANIZATION_SAVINGS_WITHDRAWAL_SOURCE
+    )
+    debit, credit = (
+        (row.wallet_ledger_id, row.savings_ledger_id)
+        if funding
+        else (row.savings_ledger_id, row.wallet_ledger_id)
+    )
+    if funding:
+        hold = session.get(FinanceHold, row.hold_id, populate_existing=True)
+        if (
+            hold is None
+            or hold.wallet_id != source.id
+            or hold.amount_minor != row.amount_minor
+            or hold.source_id != row.id
+            or hold.source_type != ORGANIZATION_SAVINGS_FUNDING_HOLD
+            or hold.state != "active"
+            or hold.expires_at != row.expires_at
+            or not consume_hold(session, hold_id=hold.id)
+        ):
+            raise JourneyError("finance_org_savings_funding_hold_unavailable", 409)
     audit = append_audit(
         session,
         actor_type="user",
         actor_id=actor.user_id,
-        action="finance.savings.organization.wallet_funded",
+        action=journal_source,
         resource_type=FUNDING_RESOURCE,
         resource_id=row.id,
         scope_id=row.organization_id,
@@ -627,13 +690,13 @@ def _post_funding(
     )
     journal = post_journal(
         session,
-        source_type=ORGANIZATION_SAVINGS_FUNDING_SOURCE,
+        source_type=journal_source,
         source_id=row.id,
         audit_record_id=audit.id,
         posted_at=now,
         lines=(
-            JournalLine(row.source_ledger_id, "debit", row.amount_minor),
-            JournalLine(row.savings_ledger_id, "credit", row.amount_minor),
+            JournalLine(debit, "debit", row.amount_minor),
+            JournalLine(credit, "credit", row.amount_minor),
         ),
     )
     _mfa(workflow, actor)
@@ -657,6 +720,7 @@ def _post_funding(
 @router.post(f"{_ADMIN}/{{funding_id}}/decisions", response_model=FundingView)
 def review_organization_wallet_funding(
     organization_id: UUID,
+    movement: SavingsMovement,
     funding_id: UUID,
     body: FundingDecision,
     key: IdempotencyKey,
@@ -671,7 +735,7 @@ def review_organization_wallet_funding(
         def operate() -> FundingView:
             actor = _actor(workflow, Audience.ADMIN)
             hint = _reviewer(workflow, actor, organization_id, lock=False)
-            row = _request(session, organization_id, funding_id, lock=True)
+            row = _request(session, organization_id, funding_id, movement, lock=True)
             choices = _decisions(session, row.id)
             workflow.person_links.lock_identities(
                 {actor.user_id, row.requester_id, *(d.reviewer_id for d in choices)}
@@ -716,7 +780,7 @@ def review_organization_wallet_funding(
                     current,
                     actor_type="user",
                     actor_id=actor.user_id,
-                    action="finance.savings.organization.wallet_funding_reviewed",
+                    action="finance.savings.organization.wallet_movement_reviewed",
                     resource_type=FUNDING_RESOURCE,
                     resource_id=row.id,
                     scope_id=row.organization_id,
@@ -728,7 +792,7 @@ def review_organization_wallet_funding(
                         "state": state,
                     },
                 )
-                decision = OrganizationSavingsWalletFundingDecision(
+                decision = OrganizationSavingsWalletMovementDecision(
                     id=uuid4(),
                     request_id=row.id,
                     reviewer_id=actor.user_id,
@@ -750,7 +814,7 @@ def review_organization_wallet_funding(
                         actor_id=actor.user_id,
                     )
                 elif len(reviewed) == row.required_approvals:
-                    _post_funding(workflow, actor, reviewer.scope, row, reviewed)
+                    _post_wallet_movement(workflow, actor, reviewer.scope, row, reviewed)
                 enqueue(
                     current,
                     audit=audit,
@@ -764,7 +828,7 @@ def review_organization_wallet_funding(
                 execute_once(
                     session,
                     principal_id=actor.user_id,
-                    operation="finance.savings.organization.wallet_funding.review",
+                    operation="finance.savings.organization.wallet_movement.review",
                     key=key,
                     payload={
                         "request_id": str(funding_id),
@@ -789,6 +853,7 @@ def review_organization_wallet_funding(
 @router.get(_ADMIN, response_model=FundingQueue)
 def list_organization_wallet_funding(
     organization_id: UUID,
+    movement: SavingsMovement,
     request: Request,
     response: Response,
     after: UUID | None = None,
@@ -802,10 +867,10 @@ def list_organization_wallet_funding(
         def read() -> FundingQueue:
             actor = _actor(workflow, Audience.ADMIN)
             _reviewer(workflow, actor, organization_id, lock=True)
-            model = OrganizationSavingsWalletFunding
+            model = OrganizationSavingsWalletMovement
             statement = (
                 select(model)
-                .where(model.organization_id == organization_id)
+                .where(model.organization_id == organization_id, model.movement == movement)
                 .order_by(model.id)
                 .limit(limit + 1)
             )
@@ -826,6 +891,7 @@ def list_organization_wallet_funding(
 @router.post(f"{_CLIENT}/{{funding_id}}/cancel", response_model=FundingView)
 def read_or_cancel_own_wallet_funding(
     organization_id: UUID,
+    movement: SavingsMovement,
     funding_id: UUID,
     request: Request,
     response: Response,
@@ -838,7 +904,7 @@ def read_or_cancel_own_wallet_funding(
         def operate() -> FundingView:
             actor = _actor(workflow, Audience.CLIENT)
             writing = request.method == "POST"
-            row = _request(session, organization_id, funding_id, lock=writing)
+            row = _request(session, organization_id, funding_id, movement, lock=writing)
             if row.requester_id != actor.user_id:
                 raise JourneyError("finance_org_savings_funding_not_found", 404)
             if writing:

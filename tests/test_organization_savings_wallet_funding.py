@@ -13,14 +13,16 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_collective_goal_plans import Case, _case
 from test_finance_lending_api import _add_recent_totp_proof
+from test_merry_go_round_reversal import _funded_turn
 from test_organization_savings_member_funding import _historical_credit
-from test_signup_http import Setup, kyc_reviewer
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.models import MerryGoRoundObligationAllocation
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
-from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
@@ -30,8 +32,8 @@ from uvse_api.domains.finance.savings.organization_wallet_funding import (
     expire_org_savings_wallet_funding,
 )
 from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
-    OrganizationSavingsWalletFunding,
-    OrganizationSavingsWalletFundingDecision,
+    OrganizationSavingsWalletMovement,
+    OrganizationSavingsWalletMovementDecision,
 )
 from uvse_api.domains.finance.savings.service import ensure_organization_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
@@ -233,13 +235,13 @@ def test_same_organization_wallet_funding_uses_thresholds_holds_and_limits(
     assert member_statement.status_code == 200, member_statement.text
     assert member_statement.json()["posted_minor"] == ("1750" if kind == "cbo" else "1500")
     with Session(pg_engine) as session:
-        row = session.get_one(OrganizationSavingsWalletFunding, UUID(str(created["request_id"])))
+        row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(created["request_id"])))
         assert session.get_one(FinanceHold, row.hold_id).state == "consumed"
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (2500, 0)
         assert (
             session.scalar(
-                select(func.count()).select_from(OrganizationSavingsWalletFundingDecision)
+                select(func.count()).select_from(OrganizationSavingsWalletMovementDecision)
             )
             == 2
         )
@@ -260,7 +262,7 @@ def test_same_organization_wallet_funding_uses_thresholds_holds_and_limits(
             )
         )
         assert entries == {
-            (row.source_ledger_id, "debit", 1500),
+            (row.wallet_ledger_id, "debit", 1500),
             (row.savings_ledger_id, "credit", 1500),
         }
     with (
@@ -317,7 +319,249 @@ def test_org_wallet_savings_policy_drift_and_expiry_release_reservations(
     own = setup.client.get(f"{client}/{created['request_id']}", headers=case.proposer[0])
     assert own.status_code == 200 and own.json()["state"] == "expired"
     with Session(pg_engine) as session:
-        row = session.get_one(OrganizationSavingsWalletFunding, UUID(str(created["request_id"])))
+        row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(created["request_id"])))
         assert session.get_one(FinanceHold, row.hold_id).state == "expired"
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (4000, 0)
+
+
+def _review(setup: Setup, admin: str, case: Case, request: dict[str, object]) -> dict[str, object]:
+    reply = setup.client.post(
+        f"{admin}/{request['request_id']}/decisions",
+        headers=_headers(case.reviewer),
+        json={"terms_sha256": request["terms_sha256"], "approve": True},
+    )
+    assert reply.status_code == 200, reply.text
+    body: dict[str, object] = reply.json()
+    return body
+
+
+def _reverse_protected_mgr_turn(setup: Setup, engine: Engine, cycle_id: UUID) -> None:
+    opener, _ = kyc_reviewer(
+        engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    group, _ = kyc_reviewer(
+        engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    branch, _ = kyc_reviewer(
+        engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    root = "/api/v1/admin/grow"
+    opened = setup.client.post(
+        f"{root}/merry-go-round-cycles/{cycle_id}/reversal-cases",
+        json={"reason_code": "approved_cancellation"},
+        headers=_headers(opener),
+    )
+    assert opened.status_code == 200, opened.text
+    case = opened.json()
+    for side, actor in (("group", group), ("branch", branch)):
+        result = setup.client.post(
+            f"{root}/merry-go-round-reversal-cases/{case['case_id']}/approve/{side}",
+            json={"snapshot_digest": case["snapshot_digest"]},
+            headers=_headers(actor),
+        )
+        assert result.status_code == 200, result.text
+    assert result.json()["state"] == "posted", result.text
+
+
+@pytest.mark.parametrize("kind", ["group", "cbo"])
+def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    case, wallet_id, funding_client, funding_admin = _fund_group_wallet(
+        setup, pg_engine, monkeypatch, kind=kind
+    )
+    _policy(pg_engine)
+    _limits(pg_engine, organization_limit=1400)
+    mgr_cycle_id = _funded_turn(setup, pg_engine, complete=False)[0] if kind == "cbo" else None
+    protected_minor = 250 if kind == "cbo" else 0
+    with Session(pg_engine) as session, session.begin():
+        if mgr_cycle_id is not None:
+            allocation = session.scalars(
+                select(MerryGoRoundObligationAllocation).where(
+                    MerryGoRoundObligationAllocation.cycle_id == mgr_cycle_id
+                )
+            ).one()
+            protected_minor += allocation.cbo_savings_minor
+        payer_wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=case.proposer[1], amount_minor=500
+        )
+    funded = _review(setup, funding_admin, case, _request(setup, funding_client, case, 1000))
+    assert funded["state"] == "posted"
+    root = funding_client.removesuffix("/funding-requests")
+    terms = setup.client.get(f"{root}/member-funding", headers=case.proposer[0])
+    assert terms.status_code == 200, terms.text
+    contribution = setup.client.post(
+        f"{root}/member-contributions",
+        headers=_headers(case.proposer[0]),
+        json={
+            "amount_minor": 300,
+            "wallet_pin": "123456",
+            "accepts_organization_ownership": True,
+            "disclosure_sha256": terms.json()["disclosure_sha256"],
+        },
+    )
+    assert contribution.status_code == 201, contribution.text
+    client = f"{root}/withdrawal-requests"
+    admin = funding_admin.replace("funding-requests", "withdrawal-requests")
+    too_much = setup.client.post(
+        client,
+        headers=_headers(case.proposer[0]),
+        json={"amount_minor": 1301, "wallet_pin": "123456"},
+    )
+    assert too_much.status_code == 409 and too_much.json()["error"]["code"] == (
+        "finance_organization_savings_unencumbered_balance_required"
+    )
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        jobs = [
+            threads.submit(
+                setup.client.post,
+                client,
+                headers=_headers(case.proposer[0]),
+                json={"amount_minor": 1300, "wallet_pin": "123456"},
+            )
+            for _ in range(2)
+        ]
+        results = [job.result(timeout=12) for job in jobs]
+    assert sorted(reply.status_code for reply in results) == [201, 409]
+    first = next(reply.json() for reply in results if reply.status_code == 201)
+    cancelled = setup.client.post(
+        f"{client}/{first['request_id']}/cancel",
+        headers=case.proposer[0],
+    )
+    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+    reserved = _request(setup, client, case, 1300)
+    assert reserved["state"] == "pending" and reserved["movement"] == "withdrawal"
+    conflict = setup.client.post(
+        client,
+        headers=_headers(case.proposer[0]),
+        json={"amount_minor": 1, "wallet_pin": "123456"},
+    )
+    assert conflict.status_code == 409
+    with Session(pg_engine) as session:
+        row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(reserved["request_id"])))
+        assert row.hold_id is None and row.debit_limit_policy_id is None
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 3000
+    review_path = f"{admin}/{reserved['request_id']}/decisions"
+    review_body = {"terms_sha256": reserved["terms_sha256"], "approve": True}
+    _add_recent_totp_proof(pg_engine, case.wrong_reviewer)
+    assert (
+        setup.client.post(
+            review_path, headers=_headers(case.wrong_reviewer), json=review_body
+        ).status_code
+        == 403
+    )
+    review_key = _headers(case.reviewer)
+    review = setup.client.post(review_path, headers=review_key, json=review_body)
+    assert review.status_code == 200, review.text
+    posted = review.json()
+    assert posted["state"] == "posted"
+    assert setup.client.post(review_path, headers=review_key, json=review_body).json() == posted
+    receipt_id = contribution.json()["contribution_id"]
+    own_receipt = setup.client.get(
+        f"{root}/member-contributions/{receipt_id}", headers=case.proposer[0]
+    )
+    assert own_receipt.json() == contribution.json()
+    statement = setup.client.get(
+        f"/api/v1/admin/finance/organizations/{case.organization_id}/savings", headers=case.reviewer
+    )
+    assert statement.status_code == 200, statement.text
+    assert statement.json()["posted_minor"] == str(protected_minor)
+    assert str(case.proposer[1]) not in statement.text
+    with Session(pg_engine) as session:
+        row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(reserved["request_id"])))
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 4300
+        assert session.get_one(FinanceWalletBalance, payer_wallet_id).posted_minor == 200
+        entries = set(
+            session.execute(
+                select(
+                    FinanceJournalEntry.account_id,
+                    FinanceJournalEntry.direction,
+                    FinanceJournalEntry.amount_minor,
+                ).where(FinanceJournalEntry.journal_batch_id == row.journal_id)
+            )
+        )
+        assert entries == {
+            (row.savings_ledger_id, "debit", 1300),
+            (row.wallet_ledger_id, "credit", 1300),
+        }
+    if mgr_cycle_id is not None:
+        _reverse_protected_mgr_turn(setup, pg_engine, mgr_cycle_id)
+        final_statement = setup.client.get(
+            f"/api/v1/admin/finance/organizations/{case.organization_id}/savings",
+            headers=case.reviewer,
+        )
+        assert final_statement.json()["posted_minor"] == "250"
+    after_post = setup.client.post(
+        client,
+        headers=_headers(case.proposer[0]),
+        json={"amount_minor": 1, "wallet_pin": "123456"},
+    )
+    assert after_post.status_code == 409 and after_post.json()["error"]["code"] == (
+        "finance_organization_savings_unencumbered_balance_required"
+    )
+    assert _request(setup, funding_client, case, 400)["state"] == "pending"
+    cap_exhausted = setup.client.post(
+        funding_client,
+        headers=_headers(case.proposer[0]),
+        json={"amount_minor": 1, "wallet_pin": "123456"},
+    )
+    assert cap_exhausted.status_code == 409
+    assert cap_exhausted.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+
+
+def test_unknown_savings_debit_blocks_withdrawal_settlement(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, wallet_id, funding_client, funding_admin = _fund_group_wallet(
+        setup, pg_engine, monkeypatch, kind="cbo"
+    )
+    _policy(pg_engine)
+    funded = _review(setup, funding_admin, case, _request(setup, funding_client, case, 1000))
+    client = funding_client.replace("funding-requests", "withdrawal-requests")
+    admin = funding_admin.replace("funding-requests", "withdrawal-requests")
+    pending = _request(setup, client, case, 100)
+    with Session(pg_engine) as session, session.begin():
+        movement = session.get_one(
+            OrganizationSavingsWalletMovement, UUID(str(funded["request_id"]))
+        )
+        unrelated = ensure_account(
+            session,
+            code="test:savings:unrelated",
+            name="Unknown savings history",
+            account_type="liability",
+            normal_side="credit",
+        )
+        reference = uuid4()
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.collective.savings",
+            resource_type="finance_savings_account",
+            request_id=reference,
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.collective.savings",
+            source_id=reference,
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(movement.savings_ledger_id, "debit", 1),
+                JournalLine(unrelated, "credit", 1),
+            ),
+        )
+    result = setup.client.post(
+        f"{admin}/{pending['request_id']}/decisions",
+        headers=_headers(case.reviewer),
+        json={"terms_sha256": pending["terms_sha256"], "approve": True},
+    )
+    assert result.status_code == 409, result.text
+    assert result.json()["error"]["code"] == "finance_organization_savings_reconciliation_required"
+    own = setup.client.get(f"{client}/{pending['request_id']}", headers=case.proposer[0])
+    assert own.json()["state"] == "pending" and own.json()["completed_approvals"] == 0
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 3000

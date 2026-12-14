@@ -44,6 +44,9 @@ from uvse_api.domains.finance.merry_go_round.reversal_models import (
 )
 from uvse_api.domains.finance.merry_go_round.service import require_current_turn_for_refund
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
+from uvse_api.domains.finance.savings.organization_wallet_funding import (
+    proven_ordinary_withdrawal_batches,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
@@ -392,7 +395,7 @@ def _lock_and_prove_accounts(
         )
     # Pooled credits have no per-obligation spend allocation. A positive net balance
     # alone cannot establish that an unattributed debit spared the selected credits.
-    already_reversed = set(
+    attributed_debits = set(
         session.scalars(
             select(MerryGoRoundAllocationReversal.journal_batch_id)
             .join(
@@ -410,8 +413,14 @@ def _lock_and_prove_accounts(
             )
         )
     )
+    for account in savings:
+        attributed_debits.update(
+            proven_ordinary_withdrawal_batches(
+                session, savings_id=account.id, ledger_id=account.ledger_account_id
+            )
+        )
     _require_debits_attributed(
-        session, split_account_ids, already_reversed, "unencumbered_balance_unproved"
+        session, split_account_ids, attributed_debits, "unencumbered_balance_unproved"
     )
     unsplit_minor = sum(p.amount_minor for p in funds.payments) - sum(
         row.amount_minor for row in funds.splits

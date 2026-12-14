@@ -1,4 +1,4 @@
-"""Hold and independently approve exact organization savings wallet funding."""
+"""Reserve and independently approve same-organization savings wallet movements."""
 
 from collections.abc import Sequence
 from uuid import UUID
@@ -12,10 +12,11 @@ down_revision: str | None = "0134_org_savings_member_funding"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_REQUEST = "uvse_finance_org_savings_wallet_funding"
-_DECISION = "uvse_finance_org_savings_wallet_funding_decision"
+_REQUEST = "uvse_finance_org_savings_wallet_movement"
+_DECISION = "uvse_finance_org_savings_wallet_movement_decision"
 _SOURCE = "finance.savings.organization.wallet_funded"
-_AUDIT = "finance_org_savings_wallet_funding"
+_WITHDRAWAL = "finance.savings.organization.wallet_withdrawn"
+_AUDIT = "finance_org_savings_wallet_movement"
 
 
 def _fk(name: str, target: str, *, nullable: bool = False) -> sa.Column[UUID]:
@@ -28,8 +29,9 @@ def upgrade() -> None:
         sa.Column("id", sa.Uuid(), primary_key=True),
         _fk("organization_id", "uvse_organization.id"),
         sa.Column("organization_kind", sa.String(16), nullable=False),
-        _fk("source_wallet_id", "uvse_finance_wallet.id"),
-        _fk("source_ledger_id", "uvse_finance_account.id"),
+        sa.Column("movement", sa.String(16), nullable=False),
+        _fk("wallet_id", "uvse_finance_wallet.id"),
+        _fk("wallet_ledger_id", "uvse_finance_account.id"),
         _fk("savings_account_id", "uvse_finance_savings_account.id"),
         _fk("savings_ledger_id", "uvse_finance_account.id"),
         _fk("requester_id", "uvse_identity.id"),
@@ -42,13 +44,18 @@ def upgrade() -> None:
         sa.Column("terms_sha256", sa.String(64), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
-        _fk("hold_id", "uvse_finance_hold.id"),
+        _fk("hold_id", "uvse_finance_hold.id", nullable=True),
         _fk("request_audit_id", "uvse_audit_record.id"),
         sa.Column("state", sa.String(16), nullable=False),
         _fk("final_audit_id", "uvse_audit_record.id", nullable=True),
         _fk("journal_id", "uvse_finance_journal_batch.id", nullable=True),
         sa.Column("finalized_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("organization_kind IN ('group','cbo')", name="scope"),
+        sa.CheckConstraint(
+            "(movement = 'funding' AND hold_id IS NOT NULL) OR "
+            "(movement = 'withdrawal' AND hold_id IS NULL AND debit_limit_policy_id IS NULL)",
+            name="movement",
+        ),
         sa.CheckConstraint("amount_minor > 0", name="amount"),
         sa.CheckConstraint("required_approvals BETWEEN 1 AND 11", name="approval_count"),
         sa.CheckConstraint("terms_sha256 ~ '^[a-f0-9]{64}$'", name="terms_digest"),
@@ -69,9 +76,12 @@ def upgrade() -> None:
     )
     op.create_index("ix_org_savings_wallet_funding_due", _REQUEST, ["state", "expires_at"])
     op.create_index(
+        "ix_org_savings_wallet_custody", _REQUEST, ["savings_account_id", "state", "movement"]
+    )
+    op.create_index(
         "ix_org_savings_wallet_funding_usage",
         _REQUEST,
-        ["source_wallet_id", "state", "finalized_at"],
+        ["wallet_id", "state", "finalized_at"],
     )
     op.create_table(
         _DECISION,
@@ -100,11 +110,11 @@ def upgrade() -> None:
             SELECT encode(sha256(decode(array_to_string(
                 ARRAY(SELECT encode(convert_to(part, 'UTF8'), 'hex') FROM unnest(ARRAY[
                     'uvse.org.savings.wallet-funding.v1', funding.id::text, funding.organization_id::text,
-                    funding.organization_kind, funding.source_wallet_id::text, funding.source_ledger_id::text,
+                    funding.organization_kind, funding.movement, funding.wallet_id::text, funding.wallet_ledger_id::text,
                     funding.savings_account_id::text, funding.savings_ledger_id::text, funding.requester_id::text,
                     funding.membership_id::text, funding.appointment_id::text, funding.amount_minor::text,
                     funding.approval_policy_id::text, coalesce(funding.debit_limit_policy_id::text, ''),
-                    funding.required_approvals::text, funding.hold_id::text
+                    funding.required_approvals::text, coalesce(funding.hold_id::text, '')
                 ]) part), '00'
             ), 'hex')), 'hex')
         $$;
@@ -121,14 +131,14 @@ def upgrade() -> None:
                     WHEN 'group' THEN owner.parent_id ELSE owner.id END
                 JOIN uvse_organization branch ON branch.id = cbo.parent_id
                 JOIN uvse_organization foundation ON foundation.id = branch.parent_id
-                WHERE wallet.id = funding.source_wallet_id AND wallet.organization_id = funding.organization_id
+                WHERE wallet.id = funding.wallet_id AND wallet.organization_id = funding.organization_id
                   AND wallet.organization_kind = funding.organization_kind AND wallet.identity_id IS NULL
                   AND owner.kind = funding.organization_kind AND owner.state = 'active'
                   AND cbo.kind = 'cbo' AND cbo.state = 'active'
                   AND branch.kind = 'branch' AND branch.state = 'active'
                   AND foundation.kind = 'foundation' AND foundation.state = 'active'
                   AND wallet.state = 'active' AND wallet.currency = 'KES' AND wallet.purpose = 'general'
-                  AND source.id = funding.source_ledger_id
+                  AND source.id = funding.wallet_ledger_id
                   AND source.code = concat_ws(chr(58), 'wallet', 'organization', funding.organization_id::text, 'general')
                   AND source.account_type = 'liability' AND source.normal_side = 'credit'
                   AND source.currency = 'KES' AND source.state = 'active'
@@ -185,9 +195,11 @@ def upgrade() -> None:
                       SELECT max(tier.additional_approvals) FROM uvse_finance_approval_tier tier
                       WHERE tier.policy_id = policy.id AND tier.minimum_amount_minor <= funding.amount_minor
                   ), 0)
-                  AND funding.debit_limit_policy_id IS NOT DISTINCT FROM (
-                      SELECT debit.id FROM uvse_finance_debit_limit_policy debit
-                      WHERE debit.published_at IS NOT NULL ORDER BY debit.version DESC LIMIT 1
+                  AND (
+                      funding.movement = 'withdrawal' OR funding.debit_limit_policy_id IS NOT DISTINCT FROM (
+                          SELECT debit.id FROM uvse_finance_debit_limit_policy debit
+                          WHERE debit.published_at IS NOT NULL ORDER BY debit.version DESC LIMIT 1
+                      )
                   )
             )
         $$;
@@ -216,14 +228,129 @@ def upgrade() -> None:
                 SELECT 1 FROM uvse_finance_journal_batch batch
                 JOIN uvse_finance_journal_entry source ON source.journal_batch_id = batch.id
                 JOIN uvse_finance_journal_entry savings ON savings.journal_batch_id = batch.id
-                WHERE batch.id = funding.journal_id AND batch.source_type = '{_SOURCE}'
+                WHERE batch.id = funding.journal_id AND batch.source_type =
+                    CASE funding.movement WHEN 'funding' THEN '{_SOURCE}' ELSE '{_WITHDRAWAL}' END
                   AND batch.source_id = funding.id AND batch.audit_record_id = funding.final_audit_id
                   AND batch.posted_at = funding.finalized_at AND batch.state = 'posted'
-                  AND source.account_id = funding.source_ledger_id AND source.direction = 'debit'
-                  AND savings.account_id = funding.savings_ledger_id AND savings.direction = 'credit'
+                  AND source.direction = 'debit' AND savings.direction = 'credit'
+                  AND source.account_id = CASE funding.movement WHEN 'funding' THEN funding.wallet_ledger_id ELSE funding.savings_ledger_id END
+                  AND savings.account_id = CASE funding.movement WHEN 'funding' THEN funding.savings_ledger_id ELSE funding.wallet_ledger_id END
                   AND source.amount_minor = funding.amount_minor AND savings.amount_minor = funding.amount_minor
                   AND (SELECT count(*) FROM uvse_finance_journal_entry line WHERE line.journal_batch_id = batch.id) = 2
             )
+        $$;
+
+
+        -- Member and wallet credits form the ordinary balance. Every other credit is protected.
+        -- A confirmed MGR inverse reduces protected custody only. Unknown debits quarantine the account.
+        CREATE FUNCTION uvse_org_savings_withdrawal_capacity(
+            savings_ref uuid, excluding_request uuid, ignoring_journal uuid
+        ) RETURNS numeric LANGUAGE sql STABLE AS $$
+            WITH custody AS (
+                SELECT id, owner_organization_id, owner_organization_kind, ledger_account_id
+                FROM uvse_finance_savings_account WHERE id = savings_ref
+            ),
+            booked AS (
+                SELECT
+                    coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'credit'), 0) AS credits,
+                    coalesce(sum(line.amount_minor) FILTER (WHERE line.direction = 'debit'), 0) AS debits
+                FROM custody
+                JOIN uvse_finance_journal_entry line ON line.account_id = custody.ledger_account_id
+                WHERE line.journal_batch_id IS DISTINCT FROM ignoring_journal
+            ),
+            member_evidence AS (
+                SELECT receipt.amount_minor,
+                    receipt.organization_id = custody.owner_organization_id
+                    AND EXISTS (
+                        SELECT 1 FROM uvse_finance_journal_batch journal
+                        JOIN uvse_audit_record audit ON audit.id = receipt.audit_id
+                        JOIN uvse_finance_journal_entry source ON source.journal_batch_id = journal.id
+                        JOIN uvse_finance_account payer ON payer.id = source.account_id
+                        JOIN uvse_finance_journal_entry destination ON destination.journal_batch_id = journal.id
+                        WHERE journal.id = receipt.journal_batch_id
+                          AND journal.source_type = 'finance.savings.organization.member_funded'
+                          AND journal.source_id = receipt.id AND journal.state = 'posted'
+                          AND journal.posted_at = receipt.posted_at AND journal.audit_record_id = audit.id
+                          AND audit.action = journal.source_type AND audit.outcome = 'success'
+                          AND audit.actor_type = 'user' AND audit.actor_id = receipt.payer_id
+                          AND audit.resource_type = 'finance_organization_savings_member_contribution'
+                          AND audit.resource_id = receipt.id AND audit.scope_id = receipt.organization_id
+                          AND audit.details->'amount_minor' = to_jsonb(receipt.amount_minor)
+                          AND audit.details->>'source_wallet_id' = receipt.source_wallet_id::text
+                          AND audit.details->>'terms_sha256' = 'sha256:' || receipt.disclosure_sha256
+                          AND payer.code = concat_ws(chr(58), 'wallet', 'identity', receipt.payer_id::text, 'personal')
+                          AND payer.account_type = 'liability' AND payer.normal_side = 'credit' AND payer.currency = 'KES'
+                          AND source.direction = 'debit' AND source.amount_minor = receipt.amount_minor
+                          AND destination.account_id = custody.ledger_account_id AND destination.direction = 'credit'
+                          AND destination.amount_minor = receipt.amount_minor
+                          AND (SELECT count(*) FROM uvse_finance_journal_entry
+                               WHERE journal_batch_id = journal.id) = 2
+                    ) AS valid
+                FROM custody
+                JOIN uvse_finance_organization_savings_member_funding receipt ON receipt.savings_account_id = custody.id
+            ),
+            member_credits AS (
+                SELECT coalesce(sum(amount_minor), 0) AS total,
+                       count(*) FILTER (WHERE valid IS DISTINCT FROM true) AS invalid
+                FROM member_evidence
+            ),
+            owned AS (
+                SELECT coalesce(sum(move.amount_minor) FILTER (WHERE move.movement = 'funding'), 0) AS funded,
+                       coalesce(sum(move.amount_minor) FILTER (WHERE move.movement = 'withdrawal'), 0) AS withdrawn,
+                       count(*) FILTER (WHERE move.organization_id <> custody.owner_organization_id
+                          OR move.organization_kind <> custody.owner_organization_kind
+                          OR move.savings_ledger_id <> custody.ledger_account_id
+                          OR NOT uvse_org_savings_wallet_exact_journal(move)) AS invalid
+                FROM custody
+                JOIN {_REQUEST} move ON move.savings_account_id = custody.id AND move.state = 'posted'
+            ),
+            mgr_inverses AS (
+                SELECT coalesce(sum(original.cbo_savings_minor), 0) AS total
+                FROM custody
+                JOIN uvse_finance_merry_go_round_obligation_allocation original
+                    ON original.cbo_savings_account_id = custody.ledger_account_id
+                   AND original.cbo_organization_id = custody.owner_organization_id
+                JOIN uvse_finance_mgr_allocation_reversal inverse ON inverse.allocation_id = original.id
+                JOIN uvse_finance_mgr_reversal_case reversal ON reversal.id = inverse.case_id
+                JOIN uvse_finance_journal_batch journal ON journal.id = inverse.journal_batch_id
+                JOIN uvse_finance_journal_batch allocation ON allocation.id = original.journal_batch_id
+                WHERE custody.owner_organization_kind = 'cbo'
+                  AND journal.id IS DISTINCT FROM ignoring_journal
+                  AND reversal.state = 'posted' AND reversal.cycle_id = original.cycle_id
+                  AND journal.state = 'posted' AND journal.source_type = 'finance.contribution.merry_go_round_reversal'
+                  AND journal.source_id = original.id AND journal.audit_record_id = reversal.posted_audit_id
+                  AND allocation.state = 'posted' AND allocation.source_type = 'finance.contribution.merry_go_round_allocation'
+                  AND allocation.source_id = original.id AND allocation.audit_record_id = original.audit_record_id
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = allocation.id) = 4
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = journal.id) = 4
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = allocation.id
+                       AND account_id = custody.ledger_account_id AND direction = 'credit'
+                       AND amount_minor = original.cbo_savings_minor) = 1
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = allocation.id
+                       AND account_id = custody.ledger_account_id) = 1
+                  AND NOT EXISTS (
+                      (SELECT account_id, direction, amount_minor FROM uvse_finance_journal_entry
+                       WHERE journal_batch_id = journal.id)
+                      EXCEPT ALL
+                      (SELECT account_id, CASE direction WHEN 'debit' THEN 'credit' ELSE 'debit' END, amount_minor
+                       FROM uvse_finance_journal_entry WHERE journal_batch_id = allocation.id)
+                  )
+            ),
+            reserved AS (
+                SELECT coalesce(sum(amount_minor), 0) AS total FROM {_REQUEST}
+                WHERE savings_account_id = savings_ref AND movement = 'withdrawal'
+                  AND state = 'pending' AND id IS DISTINCT FROM excluding_request
+            )
+            SELECT greatest(0, least(
+                member_credits.total + owned.funded - owned.withdrawn, booked.credits - booked.debits
+            ) - reserved.total)
+            FROM custody CROSS JOIN booked CROSS JOIN member_credits CROSS JOIN owned
+                CROSS JOIN mgr_inverses CROSS JOIN reserved
+            WHERE member_credits.invalid = 0 AND owned.invalid = 0
+              AND booked.debits = owned.withdrawn + mgr_inverses.total
+              AND member_credits.total + owned.funded >= owned.withdrawn
+              AND booked.credits >= member_credits.total + owned.funded + mgr_inverses.total
+              AND booked.credits - booked.debits BETWEEN 0 AND 9223372036854775807
         $$;
         """
     )
@@ -241,16 +368,27 @@ def upgrade() -> None:
             IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
                 RAISE EXCEPTION 'Organization savings funding requires current wallet visibility' USING ERRCODE = '23514';
             END IF;
-            SELECT * INTO hold FROM uvse_finance_hold WHERE id = NEW.hold_id FOR SHARE;
-            checked_at := clock_timestamp();
-            IF hold.source_type IS DISTINCT FROM 'finance.savings.organization.funding'
-                OR hold.source_id IS DISTINCT FROM NEW.id OR hold.wallet_id IS DISTINCT FROM NEW.source_wallet_id
-                OR hold.amount_minor IS DISTINCT FROM NEW.amount_minor OR hold.expires_at IS DISTINCT FROM NEW.expires_at
-            THEN
-                RAISE EXCEPTION 'Organization savings funding requires its exact wallet hold' USING ERRCODE = '23514';
+            IF NEW.movement = 'funding' THEN
+                SELECT * INTO hold FROM uvse_finance_hold WHERE id = NEW.hold_id FOR SHARE;
+                IF hold.source_type IS DISTINCT FROM 'finance.savings.organization.funding'
+                    OR hold.source_id IS DISTINCT FROM NEW.id OR hold.wallet_id IS DISTINCT FROM NEW.wallet_id
+                    OR hold.amount_minor IS DISTINCT FROM NEW.amount_minor OR hold.expires_at IS DISTINCT FROM NEW.expires_at
+                THEN
+                    RAISE EXCEPTION 'Organization savings funding requires its exact wallet hold' USING ERRCODE = '23514';
+                END IF;
+            ELSIF TG_OP = 'INSERT' OR NEW.state = 'posted' THEN
+                PERFORM id FROM uvse_finance_account
+                WHERE id IN (NEW.wallet_ledger_id, NEW.savings_ledger_id) ORDER BY id FOR UPDATE;
+                IF coalesce(uvse_org_savings_withdrawal_capacity(
+                    NEW.savings_account_id, NEW.id, NEW.journal_id
+                ), -1) < NEW.amount_minor THEN
+                    RAISE EXCEPTION 'Organization savings withdrawal requires proven unencumbered ordinary credits'
+                        USING ERRCODE = '23514';
+                END IF;
             END IF;
+            checked_at := clock_timestamp();
             IF TG_OP = 'INSERT' THEN
-                IF NEW.state <> 'pending' OR hold.state <> 'active'
+                IF NEW.state <> 'pending' OR (NEW.movement = 'funding' AND hold.state <> 'active')
                     OR NEW.created_at > checked_at OR NEW.expires_at <= checked_at
                     OR NEW.terms_sha256 IS DISTINCT FROM uvse_org_savings_wallet_funding_terms(NEW)
                     OR NOT uvse_org_savings_wallet_funding_policy(NEW, checked_at)
@@ -258,7 +396,7 @@ def upgrade() -> None:
                     OR NOT uvse_org_savings_wallet_funding_executive(NEW, checked_at)
                     OR NOT EXISTS (
                         SELECT 1 FROM uvse_audit_record request_audit WHERE request_audit.id = NEW.request_audit_id
-                          AND request_audit.action = 'finance.savings.organization.wallet_funding_requested'
+                          AND request_audit.action = 'finance.savings.organization.wallet_movement_requested'
                           AND request_audit.actor_type = 'user' AND request_audit.actor_id = NEW.requester_id
                           AND request_audit.resource_type = '{_AUDIT}' AND request_audit.resource_id = NEW.id
                           AND request_audit.scope_id = NEW.organization_id AND request_audit.outcome = 'success'
@@ -288,11 +426,11 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Organization savings funding requires exact final audit evidence' USING ERRCODE = '23514';
             END IF;
             IF NEW.state <> 'posted' THEN
-                IF audit.action <> 'finance.savings.organization.wallet_funding_ended'
+                IF audit.action <> 'finance.savings.organization.wallet_movement_ended'
                     OR (NEW.state = 'expired' AND (
-                        hold.state <> 'expired' OR checked_at < NEW.expires_at
+                        (NEW.movement = 'funding' AND hold.state <> 'expired') OR checked_at < NEW.expires_at
                     ))
-                    OR (NEW.state IN ('cancelled', 'declined') AND hold.state <> 'released')
+                    OR (NEW.movement = 'funding' AND NEW.state IN ('cancelled', 'declined') AND hold.state <> 'released')
                     OR (NEW.state = 'cancelled' AND audit.actor_id IS DISTINCT FROM NEW.requester_id)
                     OR (NEW.state = 'declined' AND NOT EXISTS (
                         SELECT 1 FROM {_DECISION} veto WHERE veto.request_id = NEW.id
@@ -305,16 +443,17 @@ def upgrade() -> None:
                 RETURN NEW;
             END IF;
 
-            IF hold.state <> 'consumed' OR checked_at >= NEW.expires_at
+            IF (NEW.movement = 'funding' AND hold.state <> 'consumed') OR checked_at >= NEW.expires_at
                 OR NOT uvse_org_savings_wallet_funding_policy(NEW, checked_at)
                 OR NOT uvse_org_savings_wallet_funding_accounts(NEW)
                 OR NOT uvse_org_savings_wallet_funding_executive(NEW, checked_at)
                 OR NOT uvse_org_savings_wallet_exact_journal(NEW)
-                OR NOT (
+                OR (NEW.movement = 'funding' AND NOT (
                     SELECT coalesce(sum(CASE WHEN line.direction = 'credit' THEN line.amount_minor ELSE -line.amount_minor END), 0)
                     FROM uvse_finance_journal_entry line WHERE line.account_id = NEW.savings_ledger_id
-                ) BETWEEN NEW.amount_minor AND 9223372036854775807
-                OR audit.action <> '{_SOURCE}' OR audit.actor_type <> 'user'
+                ) BETWEEN NEW.amount_minor AND 9223372036854775807)
+                OR audit.action <> (CASE NEW.movement WHEN 'funding' THEN '{_SOURCE}' ELSE '{_WITHDRAWAL}' END)
+                OR audit.actor_type <> 'user'
                 OR audit.details->'amount_minor' IS DISTINCT FROM to_jsonb(NEW.amount_minor)
                 OR (SELECT count(*) FROM {_DECISION} decision
                     WHERE decision.request_id = NEW.id AND decision.decision = 'approved') <> NEW.required_approvals
@@ -358,7 +497,7 @@ def upgrade() -> None:
                 )
                 OR NOT EXISTS (
                     SELECT 1 FROM uvse_audit_record audit WHERE audit.id = NEW.audit_id
-                      AND audit.action = 'finance.savings.organization.wallet_funding_reviewed'
+                      AND audit.action = 'finance.savings.organization.wallet_movement_reviewed'
                       AND audit.actor_type = 'user' AND audit.actor_id = NEW.reviewer_id
                       AND audit.resource_type = '{_AUDIT}' AND audit.resource_id = funding.id
                       AND audit.scope_id = funding.organization_id AND audit.outcome = 'success'
@@ -383,7 +522,7 @@ def upgrade() -> None:
             ELSE
                 SELECT * INTO STRICT batch FROM uvse_finance_journal_batch WHERE id = NEW.journal_batch_id;
             END IF;
-            IF batch.source_type = '{_SOURCE}' AND NOT EXISTS (
+            IF batch.source_type IN ('{_SOURCE}', '{_WITHDRAWAL}') AND NOT EXISTS (
                 SELECT 1 FROM {_REQUEST} funding WHERE funding.journal_id = batch.id
                   AND funding.state = 'posted' AND uvse_org_savings_wallet_exact_journal(funding)
             ) THEN
@@ -410,7 +549,7 @@ def upgrade() -> None:
     op.execute(
         "CREATE CONSTRAINT TRIGGER org_savings_wallet_funding_batch_proof AFTER INSERT "
         "ON uvse_finance_journal_batch DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
-        f"WHEN (NEW.source_type = '{_SOURCE}') EXECUTE FUNCTION uvse_guard_org_savings_wallet_funding_journal()"
+        f"WHEN (NEW.source_type IN ('{_SOURCE}', '{_WITHDRAWAL}')) EXECUTE FUNCTION uvse_guard_org_savings_wallet_funding_journal()"
     )
     op.execute(
         "CREATE CONSTRAINT TRIGGER org_savings_wallet_funding_entry_proof AFTER INSERT "
@@ -433,6 +572,7 @@ def downgrade() -> None:
         op.execute(f"DROP TRIGGER {table}_guard ON {table}")
         op.execute(f"DROP TRIGGER {table}_retain ON {table}")
         op.execute(f"DROP FUNCTION {guard}()")
+    op.execute("DROP FUNCTION uvse_org_savings_withdrawal_capacity(uuid, uuid, uuid)")
     op.execute(f"DROP FUNCTION uvse_org_savings_wallet_exact_journal({_REQUEST})")
     op.execute(
         f"DROP FUNCTION uvse_org_savings_funding_live_reviewer({_DECISION}, {_REQUEST}, timestamptz)"
