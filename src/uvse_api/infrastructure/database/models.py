@@ -133,6 +133,11 @@ from uvse_api.domains.finance.programs.contribution_schedule_models import (
     FinanceGrowContributionObligation,
     FinanceGrowContributionSchedule,
 )
+from uvse_api.domains.finance.programs.matching_models import (
+    GrowMatchingClaim,
+    GrowMatchingMilestone,
+    GrowMatchingVerification,
+)
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
     FinanceGrowProgramEnrollment,
@@ -338,6 +343,9 @@ __all__ = [
     "FinanceGrowContributionObligation",
     "FinanceGrowContributionSchedule",
     "FinanceGrowProgram",
+    "GrowMatchingClaim",
+    "GrowMatchingMilestone",
+    "GrowMatchingVerification",
     "FinanceGrowProgramEnrollment",
     "FinanceGrowProgramProposal",
     "FinanceGrowProgramTermsAcceptance",

@@ -46,6 +46,7 @@ from uvse_api.api.journeys.finance_group_penalty_waivers import (
 from uvse_api.api.journeys.finance_grow_contribution_mandates import (
     router as finance_grow_contribution_mandates_router,
 )
+from uvse_api.api.journeys.finance_grow_matching import router as finance_grow_matching_router
 from uvse_api.api.journeys.finance_grow_program_catalogue import (
     router as finance_grow_program_catalogue_router,
 )
@@ -133,6 +134,7 @@ api_router.include_router(finance_share_capital_router)
 api_router.include_router(finance_deposits_router)
 api_router.include_router(finance_eligibility_router)
 api_router.include_router(finance_grow_program_catalogue_router)
+api_router.include_router(finance_grow_matching_router)
 api_router.include_router(finance_grow_contribution_mandates_router)
 api_router.include_router(finance_investment_catalogue_router)
 api_router.include_router(finance_loan_products_router)

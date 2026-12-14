@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 149,
-  "literal_call_site_count": 165,
+  "literal_action_count": 152,
+  "literal_call_site_count": 168,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1355,6 +1355,66 @@
         "tests/test_grow_contribution_mandates.py::test_legacy_unsupported_schedules_are_retained_without_starving_due_work"
       ],
       "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
+      "action": "finance.grow.matching.claim_submitted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "persist",
+          "line": 398,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim_id",
+          "scope_id": "member.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "Only the enrolled Client and the exact eligible CBO verifier can read this private claim. General audit reads omit the resource. No notice, charge or payment is triggered."
+    },
+    {
+      "action": "finance.grow.matching.claim_verified",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "verify",
+          "line": 589,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "row.id",
+          "scope_id": "row.review_cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+    },
+    {
+      "action": "finance.grow.matching.milestone_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "approve",
+          "line": 248,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_milestone'",
+          "resource_id": "milestone_id",
+          "scope_id": "sponsor.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "A current Admin of the publishing Branch or Foundation receives the exact versioned milestone receipt. The audit retains the scope and digest without private member evidence."
     },
     {
       "action": "finance.grow.program_catalogue.draft_created",
