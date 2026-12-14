@@ -131,25 +131,34 @@ def settle_welfare_use(
             proposal, fund = _proposal_and_fund(workflow, group_id, proposal_id, lock=True)
             record = session.get(WelfareUseCase, case_id)
             if record is None or record.fund_id != proposal.id:
+                workflow.person_links.lock_identities((actor.user_id,))
+                _review_authority(workflow, actor, proposal, lock=True)
                 raise JourneyError("finance_welfare_use_not_found", 404)
+            choices = _decisions(session, case_id)
+            interested = {record.requester_id, proposal.proposer_id, proposal.beneficiary_id}
+            workflow.person_links.lock_identities(
+                {*interested, actor.user_id, *(decision.reviewer_id for decision in choices)}
+            )
+            if _review_authority(workflow, actor, proposal, lock=True) != authority:
+                raise JourneyError("finance_welfare_settlement_authority_required", 403)
+            conflicts = GroupDecisionConflicts(workflow.person_links, interested)
+            if conflicts.interested(actor.user_id):
+                raise JourneyError("finance_welfare_review_independence_required", 403)
             if record.case_sha256 != body.case_sha256:
                 raise JourneyError("finance_welfare_use_revision_conflict", 409)
             approved = {
                 decision.side: decision
-                for decision in _decisions(session, case_id)
+                for decision in choices
                 if decision.decision == "approved" and decision.case_sha256 == record.case_sha256
             }
             branch = approved.get("branch")
             cbo = approved.get("cbo")
+            if branch is not None and (
+                branch.reviewer_id != actor.user_id or branch.reviewer_assignment_id != authority[1]
+            ):
+                raise JourneyError("finance_welfare_settlement_authority_required", 403)
             if branch is None or cbo is None:
                 raise JourneyError("finance_welfare_dual_approval_required", 409)
-            if branch.reviewer_id != actor.user_id or branch.reviewer_assignment_id != authority[1]:
-                raise JourneyError("finance_welfare_settlement_authority_required", 403)
-            interested = {record.requester_id, proposal.proposer_id, proposal.beneficiary_id}
-            workflow.person_links.lock_identities(
-                {*interested, branch.reviewer_id, cbo.reviewer_id}
-            )
-            conflicts = GroupDecisionConflicts(workflow.person_links, interested)
 
             def require_live_authority(*, new_payment: bool) -> None:
                 if (
@@ -181,8 +190,6 @@ def settle_welfare_use(
                         proposal.cbo_id,
                     ):
                         raise JourneyError("finance_welfare_review_stale", 409)
-
-            require_live_authority(new_payment=False)
 
             def persist(current: Session) -> StoredResult:
                 posted = current.get(WelfareSettlement, case_id)

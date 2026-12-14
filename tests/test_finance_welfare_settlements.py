@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
 from test_finance_welfare_uses import _admin, _body, _open
-from test_signup_http import Setup, _fund_synthetic_personal_wallet
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
 from alembic import command
@@ -133,6 +133,19 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
     assert setup.client.get(path, headers=leader).json()["target_met"] is True
     first, first_data = _make_case(setup, path, leader, 600)
     _approve(setup, first, first_data, cbo)
+    without_mfa, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+    )
+    denied_digest = setup.client.post(
+        f"{first}/settlement",
+        json={"case_sha256": "0" * 64},
+        headers=_key(without_mfa),
+    )
+    assert denied_digest.status_code == 403
+    assert denied_digest.json()["error"]["code"] == "mfa_recent_proof_required"
     pending = setup.client.post(f"{first}/settlement", json=first_data, headers=_key(branch))
     assert pending.status_code == 409
     assert pending.json()["error"]["code"] == "finance_welfare_dual_approval_required"
