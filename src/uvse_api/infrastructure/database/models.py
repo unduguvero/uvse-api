@@ -55,6 +55,7 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
+    MerryGoRoundVoluntaryExit,
 )
 from uvse_api.domains.finance.merry_go_round.reversal_models import (
     MerryGoRoundAllocationReversal,
@@ -303,4 +304,5 @@ __all__ = [
     "MerryGoRoundReversalApproval",
     "MerryGoRoundReversalCase",
     "MerryGoRoundRound",
+    "MerryGoRoundVoluntaryExit",
 ]

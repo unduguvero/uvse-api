@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_contribution_programs import _admin_scope, _business_member, _now
+from uvse_api.api.journeys.finance_group_penalties import member_has_unsettled_program_penalty
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     MGR_MAX_TARGET_MINOR,
     MGR_ROSTER_CAPACITY,
@@ -27,11 +28,14 @@ from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     mgr_enrollment_sandbox_enabled,
 )
 from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
+    MerryGoRoundVoluntaryExit,
 )
+from uvse_api.domains.finance.merry_go_round.service import rotation_is_settled_for_exit
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
 from uvse_api.infrastructure.idempotency.service import (
@@ -39,6 +43,7 @@ from uvse_api.infrastructure.idempotency.service import (
     StoredResult,
     execute_once,
 )
+from uvse_api.infrastructure.outbox.service import enqueue
 
 router = APIRouter(
     tags=["Merry-go-round enrollment"],
@@ -47,6 +52,7 @@ router = APIRouter(
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 TermsDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _CLIENT_PATH = "/client/grow/merry-go-rounds/{program_id}/next-rotation-enrollment"
+_EXIT_PATH = "/client/grow/merry-go-rounds/{program_id}/voluntary-exit"
 _ADMIN_PATH = "/admin/grow/merry-go-rounds/{program_id}/next-rotation-enrollments"
 
 
@@ -67,6 +73,17 @@ class EnrollmentDecision(Contract):
     decision: Literal["approve", "decline"]
     expected_revision: Annotated[int, Field(ge=1)]
     terms_digest: TermsDigest
+
+
+class VoluntaryExitRequest(Contract):
+    completed_rotation: Annotated[int, Field(ge=1)]
+
+
+class VoluntaryExitView(Contract):
+    exit_id: UUID
+    program_id: UUID
+    effective_rotation: int
+    exited_at: datetime
 
 
 class EnrollmentView(Contract):
@@ -341,6 +358,116 @@ def request_next_rotation_enrollment(
             )
 
         return command(request, session, request_join)
+
+    return execute(request, run)
+
+
+@router.post(_EXIT_PATH, response_model=VoluntaryExitView)
+def record_voluntary_exit(
+    program_id: UUID, body: VoluntaryExitRequest, request: Request, idempotency_key: IdempotencyKey
+) -> VoluntaryExitView | JSONResponse:
+    def run(session: Session) -> VoluntaryExitView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def request_exit() -> VoluntaryExitView:
+            actor, membership = _business_member(workflow)
+            if not mgr_enrollment_sandbox_enabled(workflow.settings):
+                raise JourneyError("merry_go_round_exit_sandbox_unavailable", 503)
+            program = _program(session, program_id, write=True)
+            _client_scope(membership, program)
+
+            def persist() -> VoluntaryExitView:
+                lock_enrollment_members(
+                    session, membership_ids=[membership.id], identity_ids=[actor.user_id]
+                )
+                _current_actor, current_membership = _business_member(workflow)
+                _client_scope(current_membership, program)
+                if current_membership.id != membership.id:
+                    raise JourneyError("merry_go_round_unavailable", 404)
+                recipient = session.scalar(
+                    select(MerryGoRoundRecipient).where(
+                        MerryGoRoundRecipient.program_id == program.id,
+                        MerryGoRoundRecipient.rotation_number == body.completed_rotation,
+                        MerryGoRoundRecipient.membership_id == membership.id,
+                        MerryGoRoundRecipient.identity_id == actor.user_id,
+                    )
+                )
+                if recipient is None:
+                    raise JourneyError("merry_go_round_recipient_unavailable", 404)
+                departure = session.scalar(
+                    select(MerryGoRoundVoluntaryExit).where(
+                        MerryGoRoundVoluntaryExit.recipient_id == recipient.id
+                    )
+                )
+                if departure is None:
+                    now = _now(workflow)
+                    if (
+                        program.state not in {"active", "paused"}
+                        or current_rotation_number(session, program.id) != body.completed_rotation
+                        or not rotation_is_settled_for_exit(session, program_id=program.id)
+                    ):
+                        raise JourneyError("merry_go_round_exit_unsettled_rotation", 409)
+                    if member_has_unsettled_program_penalty(
+                        session, program_id=program.id, member_id=actor.user_id, now=now
+                    ):
+                        raise JourneyError("merry_go_round_exit_unsettled_penalty", 409)
+                    exit_id = uuid4()
+                    audit = append_audit(
+                        session,
+                        actor_type="user",
+                        actor_id=actor.user_id,
+                        action="finance.contribution.merry_go_round_voluntary_exit",
+                        resource_type="finance_merry_go_round_exit",
+                        resource_id=exit_id,
+                        scope_id=program.scope_organization_id,
+                        request_id=workflow.request_id,
+                        outcome="success",
+                        details={"rotation_number": body.completed_rotation + 1},
+                    )
+                    departure = MerryGoRoundVoluntaryExit(
+                        id=exit_id,
+                        program_id=program.id,
+                        recipient_id=recipient.id,
+                        audit_record_id=audit.id,
+                        exited_at=now,
+                    )
+                    session.add(departure)
+                    enqueue(
+                        session,
+                        audit=audit,
+                        event_type=audit.action,
+                        resource_type="finance_merry_go_round_exit",
+                        resource_id=exit_id,
+                    )
+                return VoluntaryExitView(
+                    exit_id=departure.id,
+                    program_id=program.id,
+                    effective_rotation=body.completed_rotation + 1,
+                    exited_at=departure.exited_at,
+                )
+
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation="finance.mgr.voluntary_exit",
+                    key=idempotency_key,
+                    payload={
+                        "program_id": str(program.id),
+                        "membership_id": str(membership.id),
+                        **body.model_dump(mode="json"),
+                    },
+                    command=lambda _current: StoredResult(200, persist().model_dump(mode="json")),
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            _current_actor, current_membership = _business_member(workflow)
+            _client_scope(current_membership, program)
+            if current_membership.id != membership.id:
+                raise JourneyError("merry_go_round_unavailable", 404)
+            return VoluntaryExitView.model_validate(result.body)
+
+        return command(request, session, request_exit)
 
     return execute(request, run)
 

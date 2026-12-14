@@ -100,6 +100,32 @@ class MerryGoRoundRound(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class MerryGoRoundVoluntaryExit(Base):
+    """Immutable member decision to leave after a fully settled rotation."""
+
+    __tablename__ = "uvse_finance_merry_go_round_exit"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["program_id", "recipient_id"],
+            [
+                "uvse_finance_merry_go_round_recipient.program_id",
+                "uvse_finance_merry_go_round_recipient.id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("recipient_id", name="uq_mgr_exit_recipient"),
+        UniqueConstraint("audit_record_id", name="uq_mgr_exit_audit"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    program_id: Mapped[UUID]
+    recipient_id: Mapped[UUID]
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    exited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class MerryGoRoundEnrollment(Base):
     """A member's version-bound consent and review for one future rotation."""
 

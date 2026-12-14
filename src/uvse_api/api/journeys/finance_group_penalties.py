@@ -2,7 +2,7 @@
 
 import argparse
 from datetime import datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, Engine, ScalarSelect, and_, case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,7 +20,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
     ContributionRefund,
 )
-from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
+from uvse_api.domains.finance.contributions.models import (
+    FinanceGroupPenaltyAssessment,
+    FinanceGroupPenaltyPayment,
+)
 from uvse_api.domains.finance.contributions.service import calculate_late_penalty_minor
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRound
@@ -92,6 +95,46 @@ def _own_paid_at_deadline() -> ScalarSelect[int]:
         )
         .scalar_subquery()
     )
+
+
+def member_has_unsettled_program_penalty(
+    session: Session, *, program_id: UUID, member_id: UUID, now: datetime
+) -> bool:
+    """Include an overdue obligation even if its assessment job has not run."""
+    enrollment = ContributionCycleParticipation
+    assessment = FinanceGroupPenaltyAssessment
+    payment = FinanceGroupPenaltyPayment
+    cycle = ContributionCycle
+    participation = ContributionParticipation
+    program = ContributionProgram
+    unsettled = (
+        select(enrollment.id)
+        .join(participation, participation.id == enrollment.participation_id)
+        .join(cycle, cycle.id == enrollment.cycle_id)
+        .join(program, program.id == cycle.program_id)
+        .outerjoin(assessment, assessment.cycle_participation_id == enrollment.id)
+        .outerjoin(payment, payment.assessment_id == assessment.cycle_participation_id)
+        .where(
+            program.id == program_id,
+            participation.program_id == program.id,
+            participation.identity_id == member_id,
+            or_(
+                and_(
+                    assessment.cycle_participation_id.is_not(None), payment.assessment_id.is_(None)
+                ),
+                and_(
+                    assessment.cycle_participation_id.is_(None),
+                    enrollment.state == "enrolled",
+                    cycle.state.in_(_CYCLE_STATES),
+                    cycle.due_at < now,
+                    group_penalty_cycle_has_opened(),
+                    enrollment.assigned_minor > _own_paid_at_deadline(),
+                ),
+            ),
+        )
+        .exists()
+    )
+    return bool(session.scalar(select(unsettled)))
 
 
 def materialize_group_penalty_assessments(session: Session, *, now: datetime, limit: int) -> int:

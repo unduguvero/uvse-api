@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -13,8 +13,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
+    ContributionRefund,
     MerryGoRoundObligationAllocation,
 )
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
@@ -155,6 +157,83 @@ def latest_rotation_is_complete(session: Session, *, program_id: UUID) -> bool:
         .limit(1)
     )
     return incomplete_recipient is None
+
+
+def rotation_is_settled_for_exit(session: Session, *, program_id: UUID) -> bool:
+    """Require recorded payouts or refunds for every earlier turn."""
+    if has_unsettled_turns(session, program_id=program_id) or not latest_rotation_is_complete(
+        session, program_id=program_id
+    ):
+        return False
+    cycle = ContributionCycle
+    turn = MerryGoRoundRound
+    recipient = MerryGoRoundRecipient
+    payout = ContributionPayout
+    payment = ContributionPaymentAllocation
+    refund = ContributionRefund
+    batch = FinanceJournalBatch
+    issued_payout = (
+        select(payout.id)
+        .join(batch, batch.id == payout.journal_batch_id)
+        .where(
+            payout.cycle_id == cycle.id,
+            payout.state == "posted",
+            payout.beneficiary_identity_id == recipient.identity_id,
+            payout.beneficiary_organization_id.is_(None),
+            batch.source_type == "finance.contribution.payout",
+            batch.source_id == payout.id,
+        )
+        .exists()
+    )
+    posted_refund = (
+        select(refund.id)
+        .join(batch, batch.id == refund.journal_batch_id)
+        .where(
+            refund.payment_allocation_id == payment.id,
+            refund.state == "posted",
+            refund.amount_minor == payment.amount_minor,
+            refund.destination_wallet_id == payment.source_wallet_id,
+            batch.source_type == "finance.contribution.refund",
+            batch.source_id == refund.id,
+        )
+        .correlate(payment)
+        .exists()
+    )
+    unpaid_refund = (
+        select(payment.id)
+        .where(
+            payment.cycle_id == cycle.id,
+            or_(payment.refunded_minor != payment.amount_minor, ~posted_refund),
+        )
+        .exists()
+    )
+    collected_from_payments = (
+        select(func.coalesce(func.sum(payment.amount_minor), 0))
+        .where(payment.cycle_id == cycle.id)
+        .scalar_subquery()
+    )
+    missing_settlement = (
+        select(turn.id)
+        .join(cycle, cycle.id == turn.cycle_id)
+        .join(recipient, recipient.id == turn.recipient_id)
+        .where(
+            turn.program_id == program_id,
+            or_(
+                cycle.program_id != program_id,
+                and_(turn.state == "completed", or_(cycle.state != "completed", ~issued_payout)),
+                and_(
+                    turn.state == "cancelled",
+                    or_(
+                        cycle.state.not_in(("cancelled", "expired")),
+                        cycle.collected_minor != collected_from_payments,
+                        unpaid_refund,
+                    ),
+                ),
+            ),
+        )
+        .exists()
+    )
+    return not session.scalar(select(missing_settlement))
 
 
 def require_current_turn_for_refund(session: Session, *, cycle: ContributionCycle) -> None:

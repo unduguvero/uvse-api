@@ -9,7 +9,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import Settings
@@ -27,6 +27,7 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
+    MerryGoRoundVoluntaryExit,
 )
 from uvse_api.domains.finance.policies.eligibility import (
     MemberEligibilityStatus,
@@ -109,7 +110,11 @@ def current_rotation_cursor(session: Session, program_id: UUID) -> RotationCurso
             (membership_id, identity_id)
             for membership_id, identity_id in session.execute(
                 select(recipient.membership_id, recipient.identity_id).where(
-                    recipient.program_id == program_id, recipient.rotation_number == number - 1
+                    recipient.program_id == program_id,
+                    recipient.rotation_number == number - 1,
+                    ~select(MerryGoRoundVoluntaryExit.id)
+                    .where(MerryGoRoundVoluntaryExit.recipient_id == recipient.id)
+                    .exists(),
                 )
             )
         }
@@ -185,19 +190,47 @@ def enrollment_terms(
 def has_other_active_rotation(
     session: Session, *, member_identity_ids: Sequence[UUID], program_id: UUID
 ) -> bool:
+    recipient = MerryGoRoundRecipient
+    departed = aliased(MerryGoRoundRecipient)
+    effective_exit = (
+        select(MerryGoRoundVoluntaryExit.id)
+        .join(departed, departed.id == MerryGoRoundVoluntaryExit.recipient_id)
+        .where(
+            departed.program_id == recipient.program_id,
+            departed.identity_id == recipient.identity_id,
+            departed.rotation_number >= recipient.rotation_number,
+        )
+        .correlate(recipient)
+        .exists()
+    )
     return (
         session.scalar(
-            select(MerryGoRoundRecipient.program_id)
-            .join(ContributionProgram, ContributionProgram.id == MerryGoRoundRecipient.program_id)
+            select(recipient.program_id)
+            .join(ContributionProgram, ContributionProgram.id == recipient.program_id)
             .where(
-                MerryGoRoundRecipient.identity_id.in_(member_identity_ids),
+                recipient.identity_id.in_(member_identity_ids),
                 ContributionProgram.id != program_id,
                 ContributionProgram.program_type == "merry_go_round",
                 ContributionProgram.state.in_(("approved", "active", "paused")),
+                ~effective_exit,
             )
             .limit(1)
         )
         is not None
+    )
+
+
+def departed_member_ids(session: Session, *, program_id: UUID, before_rotation: int) -> set[UUID]:
+    recipient = MerryGoRoundRecipient
+    return set(
+        session.scalars(
+            select(recipient.identity_id)
+            .join(MerryGoRoundVoluntaryExit, MerryGoRoundVoluntaryExit.recipient_id == recipient.id)
+            .where(
+                recipient.program_id == program_id,
+                recipient.rotation_number < before_rotation,
+            )
+        )
     )
 
 
@@ -311,6 +344,15 @@ def _stale_enrollment(
     enrollment.stale_reason = reason
     enrollment.state = "stale"
     enrollment.revision += 1
+
+
+def close_underfilled_enrollments(
+    session: Session, *, group_id: UUID, candidates: Sequence[MerryGoRoundEnrollment]
+) -> None:
+    for enrollment in candidates:
+        _stale_enrollment(
+            session, enrollment=enrollment, group_id=group_id, reason="roster_unavailable"
+        )
 
 
 def approved_enrollments(

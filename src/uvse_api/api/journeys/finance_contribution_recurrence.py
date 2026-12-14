@@ -10,7 +10,9 @@ from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     apply_approved_enrollments,
     approved_enrollments,
+    close_underfilled_enrollments,
     current_rotation_cursor,
+    departed_member_ids,
     first_rotation_turn_is_eligible,
     lock_enrollment_members,
 )
@@ -25,13 +27,17 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
     MerryGoRoundRound,
+    MerryGoRoundVoluntaryExit,
 )
 from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
     generate_merry_go_round_order,
     membership_order_digest,
 )
-from uvse_api.domains.finance.merry_go_round.service import is_unfunded_missed_turn
+from uvse_api.domains.finance.merry_go_round.service import (
+    is_unfunded_missed_turn,
+    rotation_is_settled_for_exit,
+)
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -164,7 +170,7 @@ def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
         .correlate(MerryGoRoundEnrollment)
         .exists()
     )
-    return ~(
+    has_open_enrollment = (
         select(MerryGoRoundEnrollment.id)
         .where(
             MerryGoRoundEnrollment.program_id == ContributionProgram.id,
@@ -175,6 +181,47 @@ def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
         )
         .correlate(ContributionProgram)
         .exists()
+    )
+    signed_exit = (
+        select(MerryGoRoundVoluntaryExit.id)
+        .where(MerryGoRoundVoluntaryExit.program_id == ContributionProgram.id)
+        .correlate(ContributionProgram)
+        .exists()
+    )
+    return ~(has_open_enrollment | signed_exit)
+
+
+def _close_underfilled_rotation(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    candidates: list[MerryGoRoundEnrollment],
+) -> None:
+    if rotation_is_settled_for_exit(session, program_id=program.id):
+        close_underfilled_enrollments(
+            session, group_id=program.scope_organization_id, candidates=candidates
+        )
+        program.state = "completed"
+    else:
+        program.state = "paused"
+    program.version += 1
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.contribution.merry_go_round_roster_below_minimum",
+        resource_type="finance_contribution_program",
+        resource_id=program.id,
+        scope_id=program.scope_organization_id,
+        request_id=uuid4(),
+        outcome="success",
+        details={"state": program.state, "version": program.version},
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="finance_contribution_program",
+        resource_id=program.id,
     )
 
 
@@ -325,6 +372,15 @@ def prepare_recurring_cycles(
             if program.program_type == "merry_go_round"
             else None
         )
+        departed = (
+            departed_member_ids(
+                session,
+                program_id=program.id,
+                before_rotation=cursor.number + int(cursor.next_recipient is None),
+            )
+            if cursor is not None and mgr_enrollment_enabled
+            else set()
+        )
         candidates = (
             approved_enrollments(session, program_id=program.id, rotation_number=cursor.number + 1)
             if mgr_enrollment_enabled
@@ -353,25 +409,26 @@ def prepare_recurring_cycles(
                 .where(
                     ContributionParticipation.program_id == program.id,
                     _eligible_participant(program.scope_organization_id, eligibility_now),
+                    ContributionParticipation.identity_id.not_in(departed) if departed else true(),
                 )
                 .order_by(ContributionParticipation.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             ).unique()
         )
-        if not participation_rows:
+        if not participation_rows and not departed:
             continue
         target_minor = sum(row.assigned_minor or 0 for row in participation_rows)
-        if target_minor <= 0:
+        if target_minor <= 0 and not departed:
             continue
         next_cycle_id = uuid4()
         next_recipient = cursor.next_recipient if cursor is not None else None
         if cursor is not None:
-            roster = cursor.roster
+            roster = [row for row in cursor.roster if row.identity_id not in departed]
             participant_ids = {row.identity_id for row in participation_rows}
             roster_identities = {row.identity_id for row in roster}
             if (
-                len(roster_identities) < 2
+                len(cursor.roster) < 2
                 or len(roster_identities) != len(roster)
                 or participant_ids != roster_identities
             ):
@@ -407,16 +464,25 @@ def prepare_recurring_cycles(
                 rotation_number = cursor.number + 1
                 identity_by_membership = {row.membership_id: row.identity_id for row in roster}
                 reviewer_by_membership = {row.membership_id: row.approved_by for row in roster}
-                additions = apply_approved_enrollments(
-                    session,
-                    program=program,
-                    roster=roster,
-                    candidates=candidates,
-                    rotation_number=rotation_number,
-                    new_cycle_id=next_cycle_id,
-                    prior_target_minor=target_minor,
-                    now=eligibility_now,
-                )
+                additions: list[tuple[MerryGoRoundEnrollment, ContributionParticipation]] = []
+                if candidates:
+                    with session.begin_nested() as admission:
+                        additions = apply_approved_enrollments(
+                            session,
+                            program=program,
+                            roster=roster,
+                            candidates=candidates,
+                            rotation_number=rotation_number,
+                            new_cycle_id=next_cycle_id,
+                            prior_target_minor=target_minor,
+                            now=eligibility_now,
+                        )
+                        if len(roster) + len(additions) < 2:
+                            admission.rollback()
+                            additions = []
+                if len(roster) + len(additions) < 2:
+                    _close_underfilled_rotation(session, program=program, candidates=candidates)
+                    continue
                 for enrollment, participation in additions:
                     if enrollment.reviewer_id is None:
                         raise RuntimeError("merry_go_round_enrollment_reviewer_unavailable")
