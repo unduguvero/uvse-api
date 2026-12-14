@@ -180,6 +180,18 @@ def _require_operator(
             raise JourneyError("finance_provider_statement_intake_unavailable", 503)
 
 
+def _retain_operator_authority(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, *, write: bool = False
+) -> None:
+    # For writes, the initial MFA check already holds the identity exclusively.
+    # This check binds the selected session and grant after the operation's waits.
+    try:
+        workflow.session_view(actor)
+    except PermissionError:
+        raise JourneyError("finance_provider_statement_access_denied", 403) from None
+    _require_operator(workflow, actor, write=write)
+
+
 def _batch_fields() -> Select[FinanceProviderStatementBatch, int, str, UUID | None]:
     line_count = (
         select(func.count())
@@ -326,6 +338,7 @@ def ingest_provider_statement(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            _retain_operator_authority(workflow, actor, write=True)
             return ProviderStatementBatchView.model_validate(stored.body)
 
         return command(request, session, import_command)
@@ -362,6 +375,7 @@ def read_provider_statement_batches(
                     FinanceProviderStatementBatch.id.desc(),
                 ).limit(limit + 1)
             ).all()
+            _retain_operator_authority(workflow, actor)
             return ProviderStatementBatchPage(
                 items=[_batch_view(row, count, status) for row, count, status, _ in rows[:limit]],
                 next_before=rows[limit - 1][0].id if len(rows) > limit else None,
@@ -393,6 +407,7 @@ def read_provider_statement_findings(
             batch, count, status, run_id = result
             view = _batch_view(batch, count, status)
             if run_id is None:
+                _retain_operator_authority(workflow, actor)
                 return ProviderStatementFindingsPage(
                     batch=view, run_id=None, items=[], next_before=None
                 )
@@ -421,6 +436,7 @@ def read_provider_statement_findings(
             items = [
                 provider_finding_view(row, number, suffix) for row, number, suffix in rows[:limit]
             ]
+            _retain_operator_authority(workflow, actor)
             return ProviderStatementFindingsPage(
                 batch=view,
                 run_id=run_id,

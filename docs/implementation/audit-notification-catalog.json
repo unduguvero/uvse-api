@@ -1496,7 +1496,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 279,
+          "line": 291,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -1536,7 +1536,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_cases.py",
           "function": "mutate",
-          "line": 240,
+          "line": 242,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement_case'",
