@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionPaymentAllocation,
+    ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
     MerryGoRoundObligationAllocation,
@@ -186,6 +187,9 @@ def is_unfunded_missed_turn(
             or_(
                 select(ContributionPaymentAllocation.id)
                 .where(ContributionPaymentAllocation.cycle_id == cycle.id)
+                .exists(),
+                select(ContributionPaymentCommand.id)
+                .where(ContributionPaymentCommand.cycle_id == cycle.id)
                 .exists(),
                 select(MerryGoRoundObligationAllocation.id)
                 .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)

@@ -10351,12 +10351,20 @@ def test_group_executive_can_propose_a_rotation_scheme(
         assert program is not None and program.state == "paused"
         paused_version = program.version
 
+    missed_restart_headers = {**group_admin, "Idempotency-Key": token_urlsafe(24)}
     restart_missed = setup.client.post(
         f"/api/v1/admin/grow/merry-go-rounds/{missed_program_id}/restart",
-        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        headers=missed_restart_headers,
         json={"expected_program_version": paused_version},
     )
     assert restart_missed.status_code == 200, restart_missed.text
+    replay_missed = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{missed_program_id}/restart",
+        headers=missed_restart_headers,
+        json={"expected_program_version": paused_version},
+    )
+    assert replay_missed.status_code == 200, replay_missed.text
+    assert replay_missed.json() == restart_missed.json()
     with Session(pg_engine) as session, session.begin():
         assert (
             prepare_recurring_cycles(session, protector=setup.crypto, now=missed_due, limit=10) == 1
