@@ -1,0 +1,672 @@
+"""Governed, exact pre-payout MGR corrections in the sandbox."""
+
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from typing import Literal
+from uuid import UUID, uuid4
+
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionEscrowAccount,
+    ContributionPaymentAllocation,
+    ContributionPayout,
+    ContributionProgram,
+    ContributionRefund,
+    MerryGoRoundObligationAllocation,
+)
+from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
+from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
+from uvse_api.domains.finance.merry_go_round.reversal_ledger import (
+    INVERSE_ALLOCATION_SOURCE,
+    inverse_allocation_lines,
+    refund_lines,
+    require_exact_journal,
+)
+from uvse_api.domains.finance.merry_go_round.reversal_models import (
+    MerryGoRoundAllocationReversal,
+    MerryGoRoundReversalApproval,
+    MerryGoRoundReversalCase,
+)
+from uvse_api.domains.finance.merry_go_round.service import require_current_turn_for_refund
+from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.organizations.contracts import (
+    AssignmentSnapshot,
+    OrganizationAuthority,
+    OrganizationKind,
+    ScopedRole,
+)
+from uvse_api.infrastructure.database.transactions import require_transaction
+from uvse_api.infrastructure.outbox.service import enqueue
+
+Side = Literal["group", "branch"]
+Reason = Literal["approved_cancellation"]
+CurrentAuthority = Callable[[str, UUID], AssignmentSnapshot]
+ApproverIsActive = Callable[[UUID], bool]
+LockPeople = Callable[[tuple[UUID, ...]], None]
+SamePerson = Callable[[UUID, UUID], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    program: ContributionProgram
+    cycle: ContributionCycle
+    group_id: UUID
+    cbo_id: UUID
+    branch_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedFunds:
+    payments: tuple[ContributionPaymentAllocation, ...]
+    splits: tuple[MerryGoRoundObligationAllocation, ...]
+
+    def digest(self, turn: Turn) -> str:
+        evidence = [
+            f"{turn.cycle.id}:{turn.cycle.version}:{turn.cycle.state}:{turn.program.version}",
+            *(
+                f"payment:{p.id}:{p.journal_batch_id}:{p.amount_minor}:{p.refunded_minor}"
+                for p in self.payments
+            ),
+            *(f"split:{a.id}:{a.journal_batch_id}:{a.amount_minor}" for a in self.splits),
+        ]
+        return sha256("\n".join(evidence).encode()).hexdigest()
+
+
+def _locked_turn(session: Session, cycle_id: UUID, authority: OrganizationAuthority) -> Turn:
+    require_transaction(session)
+    program_id = session.scalar(
+        select(ContributionCycle.program_id).where(ContributionCycle.id == cycle_id)
+    )
+    program = session.scalar(
+        select(ContributionProgram)
+        .where(ContributionProgram.id == program_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    cycle = session.scalar(
+        select(ContributionCycle)
+        .where(ContributionCycle.id == cycle_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        program is None
+        or cycle is None
+        or program.program_type != "merry_go_round"
+        or program.owner_type != "organization"
+        or program.owner_organization_id != program.scope_organization_id
+        or cycle.program_id != program.id
+    ):
+        raise ValueError("mgr_reversal_unavailable")
+    group = authority.scope(program.scope_organization_id, lock=True)
+    if group is None or group.kind is not OrganizationKind.GROUP or len(group.ancestry) != 4:
+        raise ValueError("mgr_reversal_unavailable")
+    return Turn(program, cycle, group.organization_id, group.ancestry[1], group.ancestry[2])
+
+
+def _selected_funds(session: Session, cycle_id: UUID) -> SelectedFunds:
+    payments = tuple(
+        session.scalars(
+            select(ContributionPaymentAllocation)
+            .where(ContributionPaymentAllocation.cycle_id == cycle_id)
+            .order_by(ContributionPaymentAllocation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+    splits = tuple(
+        session.scalars(
+            select(MerryGoRoundObligationAllocation)
+            .where(MerryGoRoundObligationAllocation.cycle_id == cycle_id)
+            .order_by(MerryGoRoundObligationAllocation.id)
+        )
+    )
+    return SelectedFunds(payments, splits)
+
+
+def _require_assignment(assignment: AssignmentSnapshot, side: str, scope_id: UUID) -> None:
+    expected = ScopedRole.GROUP_LEADER if side == "group" else ScopedRole.BRANCH_ADMIN
+    if assignment.scope.organization_id != scope_id or assignment.role is not expected:
+        raise PermissionError("mgr_reversal_scope")
+
+
+def _record_event(
+    session: Session,
+    *,
+    action: str,
+    case_id: UUID,
+    group_id: UUID,
+    actor_id: UUID,
+    request_id: UUID,
+    details: dict[str, str | int | bool | None],
+) -> UUID:
+    audit = append_audit(
+        session,
+        actor_type="user",
+        actor_id=actor_id,
+        action=action,
+        resource_type="merry_go_round_reversal",
+        resource_id=case_id,
+        scope_id=group_id,
+        request_id=request_id,
+        outcome="success",
+        details=details,
+    )
+    enqueue(
+        session,
+        audit=audit,
+        event_type=audit.action,
+        resource_type="merry_go_round_reversal",
+        resource_id=case_id,
+    )
+    return audit.id
+
+
+def request_reversal(
+    session: Session,
+    *,
+    cycle_id: UUID,
+    reason: Reason,
+    authority: OrganizationAuthority,
+    current_authority: CurrentAuthority,
+    request_id: UUID,
+) -> MerryGoRoundReversalCase:
+    turn = _locked_turn(session, cycle_id, authority)
+    actor = current_authority("group", turn.group_id)
+    _require_assignment(actor, "group", turn.group_id)
+    funds = _selected_funds(session, cycle_id)
+    case_id = uuid4()
+    digest = funds.digest(turn)
+    audit_id = _record_event(
+        session,
+        action="finance.contribution.mgr_reversal_requested",
+        case_id=case_id,
+        group_id=turn.group_id,
+        actor_id=actor.user_id,
+        request_id=request_id,
+        details={"state": "pending", "reason_code": reason, "source_content_hash": digest},
+    )
+    row = MerryGoRoundReversalCase(
+        id=case_id,
+        cycle_id=cycle_id,
+        group_id=turn.group_id,
+        branch_id=turn.branch_id,
+        reason_code=reason,
+        amount_minor=sum(payment.amount_minor for payment in funds.payments),
+        snapshot_digest=digest,
+        opened_audit_id=audit_id,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def read_reversal(
+    session: Session, *, case_id: UUID, side: Side, current_authority: CurrentAuthority
+) -> MerryGoRoundReversalCase:
+    row = session.get(MerryGoRoundReversalCase, case_id, populate_existing=True)
+    if row is None:
+        raise ValueError("mgr_reversal_unavailable")
+    scope_id = row.group_id if side == "group" else row.branch_id
+    _require_assignment(current_authority(side, scope_id), side, scope_id)
+    return row
+
+
+def _independent(
+    approvers: tuple[UUID, ...],
+    interested: set[UUID],
+    *,
+    lock_people: LockPeople,
+    same_person: SamePerson,
+) -> None:
+    lock_people(tuple(sorted({*approvers, *interested})))
+    if any(
+        reviewer == other or same_person(reviewer, other)
+        for index, reviewer in enumerate(approvers)
+        for other in (*approvers[index + 1 :], *sorted(interested))
+    ):
+        raise PermissionError("mgr_reversal_independent_approver_required")
+
+
+def _require_debits_attributed(
+    session: Session, account_ids: set[UUID], allowed_batches: set[UUID], reason: str
+) -> None:
+    if not account_ids:
+        return
+    debit = session.scalar(
+        select(FinanceJournalEntry.id)
+        .where(
+            FinanceJournalEntry.account_id.in_(account_ids),
+            FinanceJournalEntry.direction == "debit",
+            FinanceJournalEntry.journal_batch_id.not_in(allowed_batches),
+        )
+        .limit(1)
+    )
+    if debit is not None:
+        raise ValueError(reason)
+
+
+def _require_balances(session: Session, required: Counter[UUID]) -> None:
+    rows = session.execute(
+        select(
+            FinanceJournalEntry.account_id,
+            func.sum(
+                case(
+                    (FinanceJournalEntry.direction == "credit", FinanceJournalEntry.amount_minor),
+                    else_=-FinanceJournalEntry.amount_minor,
+                )
+            ),
+        )
+        .where(FinanceJournalEntry.account_id.in_(list(required)))
+        .group_by(FinanceJournalEntry.account_id)
+    )
+    balances = dict(rows.tuples())
+    if any(balances.get(account_id, 0) < amount for account_id, amount in required.items()):
+        raise ValueError("unencumbered_balance_unproved")
+
+
+def _lock_and_prove_accounts(
+    session: Session,
+    *,
+    turn: Turn,
+    escrow: ContributionEscrowAccount,
+    funds: SelectedFunds,
+) -> dict[UUID, FinanceWallet]:
+    savings_ids = {row.cbo_savings_account_id for row in funds.splits}
+    savings = list(
+        session.scalars(
+            select(FinanceSavingsAccount)
+            .where(
+                FinanceSavingsAccount.ledger_account_id.in_(savings_ids),
+                FinanceSavingsAccount.owner_organization_id == turn.cbo_id,
+                FinanceSavingsAccount.owner_organization_kind == "cbo",
+                FinanceSavingsAccount.purpose == "cbo_savings",
+                FinanceSavingsAccount.state == "active",
+            )
+            .order_by(FinanceSavingsAccount.id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    )
+    if len(savings) != len(savings_ids):
+        raise ValueError("unencumbered_balance_unproved")
+
+    source_ids = {payment.source_wallet_id for payment in funds.payments}
+    original_wallet_accounts = dict(
+        session.execute(
+            select(FinanceWallet.id, FinanceWallet.ledger_account_id)
+            .where(FinanceWallet.id.in_(source_ids))
+        ).tuples()
+    )
+    required: Counter[UUID] = Counter()
+    for allocation in funds.splits:
+        for line in inverse_allocation_lines(allocation, escrow.ledger_account_id):
+            if line.direction == "debit":
+                required[line.account_id] += line.amount_minor
+    split_account_ids = set(required)
+    liability_ids = {*split_account_ids, escrow.ledger_account_id}
+    all_account_ids = {*liability_ids, *original_wallet_accounts.values()}
+    accounts = list(
+        session.scalars(
+            select(FinanceAccount)
+            .where(FinanceAccount.id.in_(all_account_ids))
+            .order_by(FinanceAccount.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+    if len(accounts) != len(all_account_ids) or any(
+        row.state != "active" or row.currency != "KES" or row.normal_side != "credit"
+        or row.account_type != "liability"
+        for row in accounts
+    ):
+        raise ValueError("account_unavailable")
+
+    wallets = {
+        row.id: row
+        for row in session.scalars(
+            select(FinanceWallet)
+            .where(FinanceWallet.ledger_account_id.in_(all_account_ids))
+            .order_by(FinanceWallet.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    }
+    if set(wallets) != source_ids or any(
+        row.ledger_account_id in liability_ids
+        or row.ledger_account_id != original_wallet_accounts.get(row.id)
+        or row.state != "active"
+        or row.purpose != "personal"
+        or row.currency != "KES"
+        for row in wallets.values()
+    ):
+        raise ValueError("original_wallet_unavailable")
+    # Keep the ledger's account, wallet, balance lock order across every batch.
+    session.scalars(
+        select(FinanceWalletBalance)
+        .where(FinanceWalletBalance.wallet_id.in_(source_ids))
+        .order_by(FinanceWalletBalance.wallet_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+
+    for payment in funds.payments:
+        wallet = wallets[payment.source_wallet_id]
+        if (
+            payment.escrow_account_id != escrow.id
+            or payment.program_id != turn.program.id
+            or payment.payer_identity_id != wallet.identity_id
+            or payment.currency != "KES"
+            or payment.refunded_minor != 0
+        ):
+            raise ValueError("payment_attribution_unproved")
+        require_exact_journal(
+            session,
+            batch_id=payment.journal_batch_id,
+            source_type="finance.contribution.payment",
+            source_id=payment.payment_command_id,
+            lines=(
+                JournalLine(wallet.ledger_account_id, "debit", payment.amount_minor),
+                JournalLine(escrow.ledger_account_id, "credit", payment.amount_minor),
+            ),
+        )
+    # Pooled credits have no per-obligation spend allocation. A positive net balance
+    # alone cannot establish that an unattributed debit spared the selected credits.
+    already_reversed = set(
+        session.scalars(
+            select(MerryGoRoundAllocationReversal.journal_batch_id)
+            .join(
+                MerryGoRoundReversalCase,
+                MerryGoRoundReversalCase.id == MerryGoRoundAllocationReversal.case_id,
+            )
+            .join(
+                FinanceJournalEntry,
+                FinanceJournalEntry.journal_batch_id == MerryGoRoundAllocationReversal.journal_batch_id,
+            )
+            .where(
+                MerryGoRoundReversalCase.state == "posted",
+                FinanceJournalEntry.account_id.in_(split_account_ids),
+            )
+        )
+    )
+    _require_debits_attributed(
+        session, split_account_ids, already_reversed, "unencumbered_balance_unproved"
+    )
+    unsplit_minor = sum(p.amount_minor for p in funds.payments) - sum(
+        row.amount_minor for row in funds.splits
+    )
+    if unsplit_minor:
+        _require_debits_attributed(
+            session, {escrow.ledger_account_id}, {row.journal_batch_id for row in funds.splits},
+            "escrow_attribution_unproved",
+        )
+        required[escrow.ledger_account_id] = unsplit_minor
+    _require_balances(session, required)
+    return wallets
+
+
+def _post_settlement(
+    session: Session,
+    *,
+    turn: Turn,
+    row: MerryGoRoundReversalCase,
+    funds: SelectedFunds,
+    approvals: dict[str, MerryGoRoundReversalApproval],
+    actor_id: UUID,
+    authority: OrganizationAuthority,
+    request_id: UUID,
+) -> None:
+    cycle = turn.cycle
+    payout = session.scalar(
+        select(ContributionPayout)
+        .where(ContributionPayout.cycle_id == cycle.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if payout is not None:
+        if payout.state == "posted" or payout.journal_batch_id is not None or payout.posted_at:
+            raise ValueError("payout_already_issued")
+        if payout.state != "rejected":
+            raise ValueError("existing_payout_review")
+    require_current_turn_for_refund(session, cycle=cycle)
+    round_row = session.scalar(
+        select(MerryGoRoundRound)
+        .where(MerryGoRoundRound.cycle_id == cycle.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id, populate_existing=True)
+    if (
+        round_row is None
+        or round_row.state not in {"collecting", "release_pending"}
+        or cycle.state not in {"active", "end_requested", "refund_pending", "release_pending", "expired"}
+        or turn.program.state not in {"active", "paused"}
+        or escrow is None
+        or escrow.state != "active"
+        or escrow.branch_organization_id != turn.branch_id
+    ):
+        raise ValueError("turn_unavailable_for_settlement")
+    if not funds.splits:
+        raise ValueError("no_split_funds")
+    if session.scalar(
+        select(ContributionRefund.id)
+        .where(ContributionRefund.payment_allocation_id.in_([p.id for p in funds.payments]))
+        .limit(1)
+    ) is not None:
+        raise ValueError("existing_refund_review")
+    if funds.digest(turn) != row.snapshot_digest:
+        raise ValueError("settlement_evidence_changed")
+    if any(
+        allocation.branch_organization_id != turn.branch_id
+        or allocation.cbo_organization_id != turn.cbo_id
+        for allocation in funds.splits
+    ):
+        raise ValueError("allocation_scope_changed")
+    wallets = _lock_and_prove_accounts(session, turn=turn, escrow=escrow, funds=funds)
+    reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+
+    audit_id = _record_event(
+        session,
+        action="finance.contribution.mgr_reversal_posted",
+        case_id=row.id,
+        group_id=turn.group_id,
+        actor_id=actor_id,
+        request_id=request_id,
+        details={"state": "posted", "amount_minor": cycle.collected_minor},
+    )
+    posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
+    for allocation in funds.splits:
+        batch_id = post_journal(
+            session,
+            source_type=INVERSE_ALLOCATION_SOURCE,
+            source_id=allocation.id,
+            audit_record_id=audit_id,
+            lines=inverse_allocation_lines(allocation, escrow.ledger_account_id),
+            posted_at=posted_at,
+        )
+        session.add(
+            MerryGoRoundAllocationReversal(
+                allocation_id=allocation.id, case_id=row.id, journal_batch_id=batch_id
+            )
+        )
+    for payment in funds.payments:
+        refund_id = uuid4()
+        batch_id = post_journal(
+            session,
+            source_type="finance.contribution.refund",
+            source_id=refund_id,
+            audit_record_id=audit_id,
+            lines=refund_lines(
+                payment, escrow.ledger_account_id, wallets[payment.source_wallet_id].ledger_account_id
+            ),
+            posted_at=posted_at,
+        )
+        session.add(
+            ContributionRefund(
+                id=refund_id,
+                payment_allocation_id=payment.id,
+                destination_wallet_id=payment.source_wallet_id,
+                amount_minor=payment.amount_minor,
+                branch_approved_by=approvals["branch"].identity_id,
+                owner_approved_by=approvals["group"].identity_id,
+                state="posted",
+                posted_at=posted_at,
+                journal_batch_id=batch_id,
+            )
+        )
+        payment.refunded_minor = payment.amount_minor
+    cycle.state = "cancelled"
+    cycle.ended_at = posted_at
+    cycle.version += 1
+    round_row.state = "cancelled"
+    round_row.completed_at = posted_at
+    if turn.program.state == "active":
+        turn.program.state = "paused"
+        turn.program.version += 1
+    row.state = "posted"
+    row.blocker = None
+    row.posted_at = posted_at
+    row.posted_audit_id = audit_id
+    session.flush()
+    reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+
+
+def approve_reversal(
+    session: Session,
+    *,
+    case_id: UUID,
+    side: Side,
+    expected_digest: str,
+    authority: OrganizationAuthority,
+    current_authority: CurrentAuthority,
+    approver_is_active: ApproverIsActive,
+    lock_people: LockPeople,
+    same_person: SamePerson,
+    now: Callable[[], datetime],
+    request_id: UUID,
+) -> MerryGoRoundReversalCase:
+    cycle_id = session.scalar(
+        select(MerryGoRoundReversalCase.cycle_id).where(MerryGoRoundReversalCase.id == case_id)
+    )
+    if cycle_id is None:
+        raise ValueError("mgr_reversal_unavailable")
+    turn = _locked_turn(session, cycle_id, authority)
+    row = session.scalar(
+        select(MerryGoRoundReversalCase)
+        .where(MerryGoRoundReversalCase.id == case_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.group_id != turn.group_id or row.branch_id != turn.branch_id:
+        raise ValueError("mgr_reversal_unavailable")
+    scope_id = turn.group_id if side == "group" else turn.branch_id
+    actor = current_authority(side, scope_id)
+    _require_assignment(actor, side, scope_id)
+    if expected_digest != row.snapshot_digest:
+        raise ValueError("mgr_reversal_snapshot_conflict")
+    approvals = {
+        approval.side: approval
+        for approval in session.scalars(
+            select(MerryGoRoundReversalApproval)
+            .where(MerryGoRoundReversalApproval.case_id == row.id)
+        )
+    }
+    prior = approvals.get(side)
+    if prior is not None and (prior.identity_id != actor.user_id or prior.assignment_id != actor.id):
+        raise PermissionError("mgr_reversal_approval_already_recorded")
+    if row.state == "posted":
+        return row
+
+    funds = _selected_funds(session, cycle_id)
+    scheduled_recipient = session.scalar(
+        select(MerryGoRoundRecipient.identity_id)
+        .join(MerryGoRoundRound, MerryGoRoundRound.recipient_id == MerryGoRoundRecipient.id)
+        .where(MerryGoRoundRound.cycle_id == cycle_id)
+    )
+    interested = {payment.payer_identity_id for payment in funds.payments}
+    if scheduled_recipient is not None:
+        interested.add(scheduled_recipient)
+    other_approvers = tuple(
+        approval.identity_id for key, approval in sorted(approvals.items()) if key != side
+    )
+    _independent(
+        (actor.user_id, *other_approvers), interested, lock_people=lock_people,
+        same_person=same_person,
+    )
+    if prior is None:
+        audit_id = _record_event(
+            session,
+            action="finance.contribution.mgr_reversal_approved",
+            case_id=row.id,
+            group_id=turn.group_id,
+            actor_id=actor.user_id,
+            request_id=request_id,
+            details={"state": "approved", "source_content_hash": row.snapshot_digest},
+        )
+        approval = MerryGoRoundReversalApproval(
+            case_id=row.id, side=side, identity_id=actor.user_id, assignment_id=actor.id, audit_id=audit_id
+        )
+        session.add(approval)
+        approvals[side] = approval
+    if len(approvals) < 2:
+        return row
+    session.flush()
+    try:
+        with session.begin_nested():
+            for approval_side, approval in sorted(approvals.items()):
+                assignment = authority.assignment(
+                    approval.assignment_id, approval.identity_id, now=now(), lock=True
+                )
+                if assignment is None or not approver_is_active(approval.identity_id):
+                    raise ValueError("approval_authority_changed")
+                assignment_scope = turn.group_id if approval_side == "group" else turn.branch_id
+                _require_assignment(assignment, approval_side, assignment_scope)
+            _post_settlement(
+                session, turn=turn, row=row, funds=funds, approvals=approvals,
+                actor_id=actor.user_id, authority=authority, request_id=request_id,
+            )
+    except (PermissionError, ValueError) as failure:
+        blocker = str(failure)
+        row.blocker = _BLOCKER_CODE.get(blocker, "settlement_proof_failed")
+        _record_event(
+            session,
+            action="finance.contribution.mgr_reversal_blocked",
+            case_id=row.id,
+            group_id=turn.group_id,
+            actor_id=actor.user_id,
+            request_id=request_id,
+            details={"state": "pending", "reason_code": row.blocker},
+        )
+    session.flush()
+    return row
+
+
+_BLOCKER_CODE = {
+    "approval_authority_changed": "approval_authority_changed",
+    "mgr_reversal_scope": "approval_authority_changed",
+    "account_unavailable": "account_unavailable",
+    "allocation_scope_changed": "allocation_scope_changed",
+    "escrow_attribution_unproved": "escrow_attribution_unproved",
+    "existing_payout_review": "existing_payout_review",
+    "existing_refund_review": "existing_refund_review",
+    "finance_insufficient_available_funds": "unencumbered_balance_unproved",
+    "finance_wallet_unavailable": "original_wallet_unavailable",
+    "merry_go_round_superseded_settlement_required": "superseded_turn",
+    "no_split_funds": "no_split_funds",
+    "original_wallet_unavailable": "original_wallet_unavailable",
+    "payment_attribution_unproved": "payment_attribution_unproved",
+    "payout_already_issued": "payout_already_issued",
+    "settlement_evidence_changed": "settlement_evidence_changed",
+    "turn_unavailable_for_settlement": "turn_unavailable_for_settlement",
+    "unencumbered_balance_unproved": "unencumbered_balance_unproved",
+}

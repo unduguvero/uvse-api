@@ -14,6 +14,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.merry_go_round.reversal_models import (
+    MerryGoRoundAllocationReversal,
+    MerryGoRoundReversalCase,
+)
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
@@ -54,6 +58,16 @@ class ShareCapitalAggregate:
 class ShareCapitalBranchPosition:
     branch_organization_id: UUID
     position: ShareCapitalPosition
+
+
+def _unreversed_mgr_allocation():
+    return ~select(MerryGoRoundAllocationReversal.allocation_id).join(
+        MerryGoRoundReversalCase,
+        MerryGoRoundReversalCase.id == MerryGoRoundAllocationReversal.case_id,
+    ).where(
+        MerryGoRoundAllocationReversal.allocation_id == MerryGoRoundObligationAllocation.id,
+        MerryGoRoundReversalCase.state == "posted",
+    ).exists()
 
 
 def read_share_capital_aggregate(
@@ -97,7 +111,7 @@ def read_share_capital_aggregate(
     mgr_statement = select(
         MerryGoRoundObligationAllocation.member_identity_id,
         func.sum(MerryGoRoundObligationAllocation.share_capital_minor),
-    ).where(mgr_scope_column == organization_id)
+    ).where(mgr_scope_column == organization_id, _unreversed_mgr_allocation())
     if organization_kind is OrganizationKind.GROUP:
         mgr_statement = mgr_statement.join(
             ContributionProgram,
@@ -237,7 +251,10 @@ def read_member_share_capital_history(
             MerryGoRoundObligationAllocation.branch_organization_id,
             func.sum(MerryGoRoundObligationAllocation.share_capital_minor),
         )
-        .where(MerryGoRoundObligationAllocation.member_identity_id == member_identity_id)
+        .where(
+            MerryGoRoundObligationAllocation.member_identity_id == member_identity_id,
+            _unreversed_mgr_allocation(),
+        )
         .group_by(MerryGoRoundObligationAllocation.branch_organization_id)
     )
     account_prefix = "finance:mgr:share:"

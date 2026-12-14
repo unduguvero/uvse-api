@@ -46,6 +46,16 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
 )
+from uvse_api.domains.finance.merry_go_round.reversal_ledger import (
+    INVERSE_ALLOCATION_SOURCE,
+    inverse_allocation_lines,
+    require_exact_journal,
+    require_exact_refund,
+)
+from uvse_api.domains.finance.merry_go_round.reversal_models import (
+    MerryGoRoundAllocationReversal,
+    MerryGoRoundReversalCase,
+)
 from uvse_api.domains.finance.merry_go_round.service import (
     cancel_round_after_refunds,
     collecting_round_destination,
@@ -970,8 +980,21 @@ def _reconcile_merry_go_round_allocations(
     allocations: list[MerryGoRoundObligationAllocation],
     payout: ContributionPayout | None,
     authority: OrganizationAuthority | None,
-) -> tuple[int, int]:
+    escrow: ContributionEscrowAccount,
+) -> tuple[int, set[UUID]]:
     """Validate each funded obligation split and the isolated cycle-pot ledger."""
+    reversal = session.scalar(
+        select(MerryGoRoundReversalCase).where(
+            MerryGoRoundReversalCase.cycle_id == cycle.id,
+            MerryGoRoundReversalCase.state == "posted",
+        )
+    )
+    inverse_journals: set[UUID] = set()
+    if reversal is not None:
+        inverse_journals = _reconcile_merry_go_round_reversal(
+            session, reversal=reversal, cycle=cycle, program=program, escrow=escrow,
+            payments=payments, refunds=refunds, allocations=allocations, payout=payout,
+        )
     participants = list(
         session.execute(
             select(ContributionCycleParticipation, ContributionParticipation)
@@ -1062,8 +1085,10 @@ def _reconcile_merry_go_round_allocations(
             )
             != split_merry_go_round_minor(assigned)
             or paid != assigned
-            or refunded != 0
-            or refund_records_by_participation.get(participation.id, 0) > 0
+            or (
+                reversal is None
+                and (refunded != 0 or refund_records_by_participation.get(participation.id, 0) > 0)
+            )
         ):
             raise ValueError("merry_go_round_allocation_obligation_mismatch")
 
@@ -1143,7 +1168,7 @@ def _reconcile_merry_go_round_allocations(
         if participation_id not in participation_by_id:
             raise ValueError("merry_go_round_allocation_participation_mismatch")
 
-    allocated_minor = sum(row.amount_minor for row in allocations)
+    allocated_minor = sum(row.amount_minor for row in allocations) if reversal is None else 0
     net_collected_minor = cycle.collected_minor - sum(
         row.amount_minor for row in refunds if row.state == "posted"
     )
@@ -1170,10 +1195,10 @@ def _reconcile_merry_go_round_allocations(
             cycle.collected_minor >= cycle.target_minor and cycle.collected_minor > 0
         ):
             raise ValueError("merry_go_round_cycle_pot_mismatch")
-        return allocated_minor, 0
+        return allocated_minor, inverse_journals
 
     pot_account_id = next(iter(pot_account_ids))
-    expected_pot_minor = sum(row.cycle_pot_minor for row in allocations)
+    expected_pot_minor = sum(row.cycle_pot_minor for row in allocations) if reversal is None else 0
     if payout is not None and payout.state == "posted":
         if payout.amount_minor != expected_pot_minor or payout.journal_batch_id is None:
             raise ValueError("merry_go_round_payout_journal_mismatch")
@@ -1231,7 +1256,67 @@ def _reconcile_merry_go_round_allocations(
     )
     if int(pot_balance or 0) != expected_pot_minor:
         raise ValueError("merry_go_round_cycle_pot_mismatch")
-    return allocated_minor, int(pot_balance or 0)
+    return allocated_minor, inverse_journals
+
+
+def _reconcile_merry_go_round_reversal(
+    session: Session,
+    *,
+    reversal: MerryGoRoundReversalCase,
+    cycle: ContributionCycle,
+    program: ContributionProgram,
+    escrow: ContributionEscrowAccount,
+    payments: list[ContributionPaymentAllocation],
+    refunds: list[ContributionRefund],
+    allocations: list[MerryGoRoundObligationAllocation],
+    payout: ContributionPayout | None,
+) -> set[UUID]:
+    if (
+        cycle.state != "cancelled"
+        or reversal.group_id != program.scope_organization_id
+        or reversal.branch_id != escrow.branch_organization_id
+        or reversal.posted_at is None
+        or reversal.posted_at != cycle.ended_at
+        or reversal.posted_audit_id is None
+        or not allocations
+        or (payout is not None and (payout.state != "rejected" or payout.journal_batch_id is not None))
+    ):
+        raise ValueError("mgr_reversal_reconciliation_mismatch")
+    by_allocation = {
+        row.allocation_id: row.journal_batch_id
+        for row in session.scalars(
+            select(MerryGoRoundAllocationReversal).where(
+                MerryGoRoundAllocationReversal.case_id == reversal.id
+            )
+        )
+    }
+    by_payment = {refund.payment_allocation_id: refund for refund in refunds}
+    if set(by_allocation) != {row.id for row in allocations} or set(by_payment) != {
+        payment.id for payment in payments
+    }:
+        raise ValueError("mgr_reversal_reconciliation_mismatch")
+    for allocation in allocations:
+        require_exact_journal(
+            session,
+            batch_id=by_allocation[allocation.id],
+            source_type=INVERSE_ALLOCATION_SOURCE,
+            source_id=allocation.id,
+            audit_id=reversal.posted_audit_id,
+            lines=inverse_allocation_lines(allocation, escrow.ledger_account_id),
+        )
+    for payment in payments:
+        wallet = session.get(FinanceWallet, payment.source_wallet_id)
+        if wallet is None:
+            raise ValueError("mgr_reversal_reconciliation_mismatch")
+        require_exact_refund(
+            session,
+            refund=by_payment[payment.id],
+            payment=payment,
+            escrow_ledger_id=escrow.ledger_account_id,
+            wallet_ledger_id=wallet.ledger_account_id,
+            audit_id=reversal.posted_audit_id,
+        )
+    return set(by_allocation.values())
 
 
 def reconcile_contribution_cycle(
@@ -1308,8 +1393,9 @@ def reconcile_contribution_cycle(
         raise ValueError("contribution_cycle_collection_mismatch")
 
     allocated_minor = 0
+    inverse_journals: set[UUID] = set()
     if program.program_type == "merry_go_round":
-        allocated_minor, _ = _reconcile_merry_go_round_allocations(
+        allocated_minor, inverse_journals = _reconcile_merry_go_round_allocations(
             session,
             cycle=cycle,
             program=program,
@@ -1318,6 +1404,7 @@ def reconcile_contribution_cycle(
             allocations=obligation_allocations,
             payout=payout,
             authority=authority,
+            escrow=escrow,
         )
     elif obligation_allocations:
         raise ValueError("contribution_cycle_journal_mismatch")
@@ -1330,6 +1417,7 @@ def reconcile_contribution_cycle(
     )
     batches.update(row.journal_batch_id for row in goal_withdrawals)
     batches.update(row.journal_batch_id for row in obligation_allocations)
+    batches.update(inverse_journals)
     if (
         program.program_type != "merry_go_round"
         and payout is not None
