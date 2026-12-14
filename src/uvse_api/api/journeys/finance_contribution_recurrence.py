@@ -30,6 +30,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionParticipation,
     ContributionProgram,
 )
+from uvse_api.domains.finance.contributions.group_penalty_policy import (
+    try_lock_group_penalty_policy,
+)
+from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -393,15 +397,6 @@ def prepare_recurring_cycles(
             if program.program_type == "merry_go_round"
             else None
         )
-        departed = (
-            departed_member_ids(
-                session,
-                program_id=program.id,
-                before_rotation=cursor.number + int(cursor.next_recipient is None),
-            )
-            if cursor is not None and mgr_enrollment_enabled
-            else set()
-        )
         candidates = (
             approved_enrollments(session, program_id=program.id, rotation_number=cursor.number + 1)
             if mgr_enrollment_enabled
@@ -432,6 +427,31 @@ def prepare_recurring_cycles(
             )
             clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             eligibility_now = max(now, clock)
+        rotation_number = (
+            cursor.number + int(cursor.next_recipient is None) if cursor is not None else 0
+        )
+        ineligible = (
+            departed_member_ids(
+                session,
+                program_id=program.id,
+                before_rotation=rotation_number,
+            )
+            if cursor is not None and mgr_enrollment_enabled
+            else set()
+        )
+        if cursor is not None and rotation_number > 0:
+            if cursor.next_recipient is None and not try_lock_group_penalty_policy(
+                session, program.scope_organization_id
+            ):
+                continue
+            ineligible.update(
+                rotation_discipline_exclusions(
+                    session,
+                    group_id=program.scope_organization_id,
+                    program_id=program.id,
+                    rotation_number=rotation_number,
+                )
+            )
         participation_rows = list(
             session.scalars(
                 select(ContributionParticipation)
@@ -440,26 +460,28 @@ def prepare_recurring_cycles(
                 .where(
                     ContributionParticipation.program_id == program.id,
                     _eligible_participant(program.scope_organization_id, eligibility_now),
-                    ContributionParticipation.identity_id.not_in(departed) if departed else true(),
+                    ContributionParticipation.identity_id.not_in(ineligible)
+                    if ineligible
+                    else true(),
                 )
                 .order_by(ContributionParticipation.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             ).unique()
         )
-        if not participation_rows and not departed:
+        if not participation_rows and not ineligible:
             continue
         target_minor = (
             current_amount * len(participation_rows)
             if current_amount is not None
             else sum(row.assigned_minor or 0 for row in participation_rows)
         )
-        if target_minor <= 0 and not departed:
+        if target_minor <= 0 and not ineligible:
             continue
         next_cycle_id = uuid4()
         next_recipient = cursor.next_recipient if cursor is not None else None
         if cursor is not None:
-            roster = [row for row in cursor.roster if row.identity_id not in departed]
+            roster = [row for row in cursor.roster if row.identity_id not in ineligible]
             participant_ids = {row.identity_id for row in participation_rows}
             roster_identities = {row.identity_id for row in roster}
             if (

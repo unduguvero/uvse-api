@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -31,6 +31,10 @@ from uvse_api.api.journeys.finance_merry_go_round_terms import router as merry_g
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
+from uvse_api.domains.finance.contributions.group_penalty_policy import (
+    try_lock_group_penalty_policy,
+)
+from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -209,7 +213,12 @@ def _enrollment_once(
 
 
 def _eligible_join(
-    session: Session, *, program: ContributionProgram, membership_id: UUID, identity_id: UUID
+    session: Session,
+    *,
+    program: ContributionProgram,
+    membership_id: UUID,
+    identity_id: UUID,
+    rotation_number: int,
 ) -> datetime:
     lock_enrollment_members(session, membership_ids=[membership_id], identity_ids=[identity_id])
     now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
@@ -240,6 +249,15 @@ def _eligible_join(
         is not None
     ):
         raise JourneyError("merry_go_round_already_enrolled", 409)
+    if not try_lock_group_penalty_policy(session, program.scope_organization_id):
+        raise JourneyError("mgr_discipline_roster_busy", 409)
+    if identity_id in rotation_discipline_exclusions(
+        session,
+        group_id=program.scope_organization_id,
+        program_id=program.id,
+        rotation_number=rotation_number,
+    ):
+        raise JourneyError("merry_go_round_participant_unavailable", 409)
     signed_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     return signed_at
 
@@ -305,7 +323,11 @@ def request_next_rotation_enrollment(
                 ):
                     raise JourneyError("merry_go_round_enrollment_terms_conflict", 409)
                 now = _eligible_join(
-                    session, program=program, membership_id=membership.id, identity_id=actor.user_id
+                    session,
+                    program=program,
+                    membership_id=membership.id,
+                    identity_id=actor.user_id,
+                    rotation_number=terms.rotation_number,
                 )
                 existing = session.scalar(
                     select(MerryGoRoundEnrollment).where(
@@ -578,6 +600,7 @@ def review_next_rotation_enrollment(
                         program=program,
                         membership_id=enrollment.membership_id,
                         identity_id=enrollment.identity_id,
+                        rotation_number=terms.rotation_number,
                     )
                     _require_roster_room(session, program.id, terms)
                 _admin_scope(workflow, actor, program.scope_organization_id)
@@ -618,12 +641,19 @@ def review_next_rotation_enrollment(
 
 
 def _require_roster_room(session: Session, program_id: UUID, terms: EnrollmentTerms) -> None:
+    excluded = rotation_discipline_exclusions(
+        session,
+        group_id=terms.group_id,
+        program_id=program_id,
+        rotation_number=terms.rotation_number,
+    )
     previous_count = session.execute(
         select(func.count())
         .select_from(MerryGoRoundRecipient)
         .where(
             MerryGoRoundRecipient.program_id == program_id,
             MerryGoRoundRecipient.rotation_number == terms.rotation_number - 1,
+            MerryGoRoundRecipient.identity_id.not_in(excluded) if excluded else true(),
         )
     ).scalar_one()
     approved_count = session.execute(
@@ -633,6 +663,7 @@ def _require_roster_room(session: Session, program_id: UUID, terms: EnrollmentTe
             MerryGoRoundEnrollment.program_id == program_id,
             MerryGoRoundEnrollment.rotation_number == terms.rotation_number,
             MerryGoRoundEnrollment.state == "approved",
+            MerryGoRoundEnrollment.identity_id.not_in(excluded) if excluded else true(),
         )
     ).scalar_one()
     prospective_count = previous_count + approved_count + 1

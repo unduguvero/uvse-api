@@ -1,5 +1,6 @@
 """Disposable PostgreSQL tests from three actual recoveries to discipline review."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
@@ -17,10 +18,12 @@ from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_mgr_recovery_attempt import _dispatch, _grant, _synthetic_committed_grace
+from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
 from alembic import command
+from uvse_api.api.journeys.finance_contribution_recurrence import prepare_recurring_cycles
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
 from uvse_api.api.journeys.finance_mgr_discipline import router
 from uvse_api.api.journeys.finance_mgr_discipline_worker import (
@@ -40,8 +43,8 @@ from uvse_api.domains.finance.contribution_programs.service import ensure_branch
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.merry_go_round.discipline import (
-    future_rotation_discipline_exclusions,
     pending_discipline_case,
+    rotation_discipline_exclusions,
 )
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
@@ -108,6 +111,7 @@ def discipline_case(
         plan = session.get(ContributionProgram, program_id)
         assert plan is not None
         plan.state = "active"
+        plan.approved_by = group.proposer[1]
         create_hold(
             session,
             wallet_id=group.wallet_id,
@@ -263,6 +267,7 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         assert result.status_code == 200, result.text
     assert result.json()["state"] == "cbo_review"
 
+    decision_headers = {**admin, "Idempotency-Key": token_urlsafe(24)}
     with Session(pg_engine) as session, session.begin():
         for position, member in enumerate((group.replacement_two, subject, group.observer), 1):
             session.add(
@@ -277,32 +282,159 @@ def test_private_response_and_unanimous_independent_future_exclusion(
                 )
             )
         session.flush()
-        _turn(session, group, case.program_id, rotation=2, position=1, cycle_number=4)
-        assert (
-            current_rotation_strikes(session, program_id=case.program_id, member_id=case.member_id)
-            == 0
-        )
+        for position in (1, 2, 3):
+            turn = _turn(
+                session,
+                group,
+                case.program_id,
+                rotation=2,
+                position=position,
+                cycle_number=3 + position,
+            )
+            assert (
+                current_rotation_strikes(
+                    session, program_id=case.program_id, member_id=case.member_id
+                )
+                == 0
+            )
+            cycle = session.get(ContributionCycle, turn.cycle_id)
+            assert cycle is not None
+            cycle.target_minor = 150_000
+            cycle.escrow_account_id = ensure_branch_escrow(
+                session,
+                authority=SqlOrganizationAuthority(session),
+                branch_organization_id=setup.branch_id,
+            ).id
+            _close_turn(session, turn)
         assert pending_discipline_case(
             session, program_id=case.program_id, member_id=case.member_id
         )
-    decision = setup.client.post(
-        f"{admin_path}/decision",
-        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
-        json={"confirm": True},
-    )
+        deferred = setup.client.post(
+            f"{admin_path}/decision", headers=decision_headers, json={"confirm": True}
+        )
+        assert deferred.status_code == 409, deferred.text
+        assert deferred.json()["error"]["code"] in {
+            "mgr_discipline_scope_busy",
+            "mgr_discipline_roster_busy",
+        }
+    with Session(pg_engine) as blocker, blocker.begin():
+        assert blocker.scalar(
+            text("SELECT uvse_try_lock_group_mgr_penalty_policy(:group_id)"),
+            {"group_id": group.group_id},
+        )
+        deferred = setup.client.post(
+            f"{admin_path}/decision", headers=decision_headers, json={"confirm": True}
+        )
+        assert deferred.status_code == 409, deferred.text
+        assert deferred.json()["error"]["code"] == "mgr_discipline_roster_busy"
+
+    # Suspend the real CBO request after it acquires the Group fence but before it commits.
+    gate = 83_649_216
+    with Session(pg_engine) as session, session.begin():
+        session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_mgr_discipline_decision_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.action = 'finance.contribution.mgr.discipline.cbo_confirmed' THEN
+                    PERFORM pg_advisory_xact_lock({gate});
+                END IF;
+                RETURN NEW;
+            END
+            $$;
+            CREATE TRIGGER uvse_test_mgr_discipline_decision_wait BEFORE INSERT ON uvse_audit_record
+            FOR EACH ROW EXECUTE FUNCTION uvse_test_mgr_discipline_decision_wait();
+        """)
+        )
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(select(func.pg_advisory_xact_lock(gate)))
+            waiting = executor.submit(
+                setup.client.post,
+                f"{admin_path}/decision",
+                headers=decision_headers,
+                json={"confirm": True},
+            )
+            _wait_for_backend_lock(pg_engine, pid)
+            with Session(pg_engine) as session, session.begin():
+                assert (
+                    prepare_recurring_cycles(
+                        session,
+                        protector=setup.crypto,
+                        now=datetime.now(UTC),
+                        mgr_enrollment_enabled=True,
+                    )
+                    == 0
+                )
+        decision = waiting.result(timeout=10)
     assert decision.status_code == 200, decision.text
     assert decision.json()["state"] == "confirmed"
-    with Session(pg_engine) as session:
+    with pytest.raises(
+        IntegrityError, match="MGR future roster includes a member with confirmed exclusion"
+    ):
+        with Session(pg_engine) as session, session.begin():
+            session.add(
+                MerryGoRoundRecipient(
+                    program_id=case.program_id,
+                    rotation_number=3,
+                    position=1,
+                    membership_id=subject[2],
+                    identity_id=subject[1],
+                    approved_by=group.proposer[1],
+                    approved_at=datetime.now(UTC),
+                )
+            )
+            session.flush()
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            prepare_recurring_cycles(
+                session, protector=setup.crypto, now=datetime.now(UTC), mgr_enrollment_enabled=True
+            )
+            == 1
+        )
+        next_members = set(
+            session.scalars(
+                select(MerryGoRoundRecipient.identity_id).where(
+                    MerryGoRoundRecipient.program_id == case.program_id,
+                    MerryGoRoundRecipient.rotation_number == 3,
+                )
+            )
+        )
+        assert next_members == {group.observer[1], group.replacement_two[1]}
+        obligation_members = set(
+            session.scalars(
+                select(ContributionParticipation.identity_id)
+                .join(ContributionCycleParticipation)
+                .join(ContributionCycle)
+                .where(
+                    ContributionCycle.program_id == case.program_id,
+                    ContributionCycle.cycle_number == 7,
+                )
+            )
+        )
+        assert obligation_members == next_members
+        old_obligations = session.scalar(
+            select(func.count())
+            .select_from(ContributionCycleParticipation)
+            .join(ContributionCycle)
+            .join(ContributionParticipation)
+            .where(
+                ContributionCycle.program_id == case.program_id,
+                ContributionCycle.cycle_number <= 6,
+                ContributionParticipation.identity_id == case.member_id,
+            )
+        )
+        assert old_obligations == 6
         assert not pending_discipline_case(
             session, program_id=case.program_id, member_id=case.member_id
         )
         assert (
-            future_rotation_discipline_exclusions(
+            rotation_discipline_exclusions(
                 session, group_id=group.group_id, program_id=case.program_id, rotation_number=2
             )
             == set()
         )
-        assert future_rotation_discipline_exclusions(
+        assert rotation_discipline_exclusions(
             session, group_id=group.group_id, program_id=case.program_id, rotation_number=3
         ) == {case.member_id}
         membership = session.get(Membership, subject[2])
@@ -377,7 +509,7 @@ def test_notice_immutability_deadline_refusal_and_evidence_downgrade_guard(
         assert not pending_discipline_case(
             session, program_id=case.program_id, member_id=case.member_id
         )
-        assert not future_rotation_discipline_exclusions(
+        assert not rotation_discipline_exclusions(
             session, group_id=group_waiver.group_id, program_id=case.program_id, rotation_number=2
         )
         assert _journals(session) == case.journal_count

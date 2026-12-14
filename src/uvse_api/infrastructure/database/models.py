@@ -80,6 +80,7 @@ from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineDecision,
     MerryGoRoundDisciplineNotice,
     MerryGoRoundDisciplineResponse,
+    MerryGoRoundDisciplineRosterSeal,
     MerryGoRoundDisciplineVote,
 )
 from uvse_api.domains.finance.merry_go_round.models import (
@@ -360,6 +361,7 @@ __all__ = [
     "MerryGoRoundDisciplineDecision",
     "MerryGoRoundDisciplineNotice",
     "MerryGoRoundDisciplineResponse",
+    "MerryGoRoundDisciplineRosterSeal",
     "MerryGoRoundDisciplineVote",
     "MerryGoRoundRecoveryAttempt",
     "MerryGoRoundRecoveryMandate",

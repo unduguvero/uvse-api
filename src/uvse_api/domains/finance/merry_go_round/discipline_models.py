@@ -4,9 +4,11 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -141,7 +143,10 @@ class MerryGoRoundDisciplineVote(Base):
 
 class MerryGoRoundDisciplineDecision(Base):
     __tablename__ = "uvse_finance_mgr_discipline_decision"
-    __table_args__ = (UniqueConstraint("audit_id", name="uq_mgr_discipline_decision_audit"),)
+    __table_args__ = (
+        UniqueConstraint("audit_id", name="uq_mgr_discipline_decision_audit"),
+        CheckConstraint("fence_order > 0", name="fence_order"),
+    )
 
     case_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_finance_mgr_discipline_case.id", ondelete="RESTRICT"), primary_key=True
@@ -151,7 +156,24 @@ class MerryGoRoundDisciplineDecision(Base):
         ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")
     )
     confirmed: Mapped[bool] = mapped_column(Boolean)
+    fence_order: Mapped[int] = mapped_column(BigInteger, server_default=FetchedValue())
     decided_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("clock_timestamp()")
     )
     audit_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"))
+
+
+class MerryGoRoundDisciplineRosterSeal(Base):
+    """Order a newly issued roster against confirmed Group discipline decisions."""
+
+    __tablename__ = "uvse_finance_mgr_discipline_roster_seal"
+    __table_args__ = (
+        CheckConstraint("rotation_number > 0", name="rotation"),
+        CheckConstraint("fence_order IS NULL OR fence_order > 0", name="fence_order"),
+    )
+
+    program_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_program.id", ondelete="RESTRICT"), primary_key=True
+    )
+    rotation_number: Mapped[int] = mapped_column(primary_key=True)
+    fence_order: Mapped[int | None] = mapped_column(BigInteger)

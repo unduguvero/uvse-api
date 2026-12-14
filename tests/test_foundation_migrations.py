@@ -180,6 +180,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_mgr_discipline_decision",
         "uvse_finance_mgr_discipline_notice",
         "uvse_finance_mgr_discipline_response",
+        "uvse_finance_mgr_discipline_roster_seal",
         "uvse_finance_mgr_discipline_vote",
         "uvse_finance_mgr_recovery_attempt",
         "uvse_finance_mgr_recovery_mandate",

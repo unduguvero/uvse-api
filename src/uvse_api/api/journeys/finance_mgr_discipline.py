@@ -24,6 +24,9 @@ from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
+from uvse_api.domains.finance.contributions.group_penalty_policy import (
+    try_lock_group_penalty_policy,
+)
 from uvse_api.domains.finance.merry_go_round.discipline import (
     current_discipline_vote,
     discipline_grace,
@@ -569,6 +572,8 @@ def submit_mgr_discipline_decision(
                 for first, second in combinations(context.votes, 2)
             ):
                 raise JourneyError("mgr_discipline_group_unanimity_required", 409)
+            if not try_lock_group_penalty_policy(context.workflow.session, context.case.group_id):
+                raise JourneyError("mgr_discipline_roster_busy", 409)
             event = "cbo_confirmed" if body.confirm else "cbo_refused"
             context.workflow.session.add(
                 Decision(

@@ -23,6 +23,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionParticipation,
     ContributionProgram,
 )
+from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundEnrollment,
     MerryGoRoundRecipient,
@@ -468,12 +469,20 @@ def apply_approved_enrollments(
     except ValueError:
         terms = None
     roster_ids = {member.identity_id for member in roster}
+    excluded = rotation_discipline_exclusions(
+        session,
+        group_id=program.scope_organization_id,
+        program_id=program.id,
+        rotation_number=rotation_number,
+    )
     additions: list[tuple[MerryGoRoundEnrollment, ContributionParticipation]] = []
     target_minor = prior_target_minor
     for candidate in candidates:
         reason: str | None
         if terms is None or candidate.terms_digest != terms.digest:
             reason = "terms_changed"
+        elif candidate.identity_id in excluded:
+            reason = "member_ineligible"
         elif (
             candidate.identity_id in roster_ids
             or len(roster) + len(additions) >= MGR_ROSTER_CAPACITY

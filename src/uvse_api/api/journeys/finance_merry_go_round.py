@@ -40,7 +40,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
+from uvse_api.domains.finance.contributions.group_penalty_policy import (
+    try_lock_group_penalty_policy,
+)
 from uvse_api.domains.finance.contributions.service import MERRY_GO_ROUND_MIN_SPLIT_MINOR
+from uvse_api.domains.finance.merry_go_round.discipline import rotation_discipline_exclusions
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
@@ -399,6 +403,15 @@ def approve_merry_go_round(
                     authority=workflow.organizations,
                     branch_organization_id=branch_id,
                 )
+                if not try_lock_group_penalty_policy(session, scope.organization_id):
+                    raise JourneyError("mgr_discipline_roster_busy", 409)
+                if rotation_discipline_exclusions(
+                    session,
+                    group_id=scope.organization_id,
+                    program_id=program.id,
+                    rotation_number=1,
+                ).intersection(participant_identity_ids):
+                    raise JourneyError("merry_go_round_participant_unavailable", 409)
                 program.proposed_target_minor = per_member_minor
                 program.approved_by = actor.user_id
                 program.approved_at = now
@@ -1325,23 +1338,17 @@ def _merry_go_round_lifecycle(
                     raise JourneyError("merry_go_round_rotation_incomplete", 409)
 
                 rotation = current_rotation_cursor(session, program.id)
-                departed = departed_member_ids(
-                    session,
-                    program_id=program.id,
-                    before_rotation=rotation.number + int(rotation.next_recipient is None),
+                next_rotation = rotation.number + int(rotation.next_recipient is None)
+                ineligible = departed_member_ids(
+                    session, program_id=program.id, before_rotation=next_rotation
                 )
                 member_identity_ids = [
                     member.identity_id
                     for member in rotation.roster
-                    if member.identity_id not in departed
+                    if member.identity_id not in ineligible
                 ]
                 if action == "restart":
-                    if len(member_identity_ids) < 2 and (
-                        not departed
-                        or not rotation_is_settled_for_exit(session, program_id=program.id)
-                    ):
-                        raise JourneyError("merry_go_round_roster_unavailable", 409)
-                    locked_identity_ids = list(
+                    locked_identity_ids = set(
                         session.scalars(
                             select(Identity.id)
                             .where(
@@ -1352,7 +1359,29 @@ def _merry_go_round_lifecycle(
                             .with_for_update()
                         )
                     )
-                    if set(locked_identity_ids) != set(member_identity_ids):
+                    if rotation.next_recipient is None and not try_lock_group_penalty_policy(
+                        session, scope.organization_id
+                    ):
+                        raise JourneyError("mgr_discipline_roster_busy", 409)
+                    ineligible.update(
+                        rotation_discipline_exclusions(
+                            session,
+                            group_id=scope.organization_id,
+                            program_id=program.id,
+                            rotation_number=next_rotation,
+                        )
+                    )
+                    member_identity_ids = [
+                        identity_id
+                        for identity_id in member_identity_ids
+                        if identity_id not in ineligible
+                    ]
+                    if len(member_identity_ids) < 2 and (
+                        not ineligible
+                        or not rotation_is_settled_for_exit(session, program_id=program.id)
+                    ):
+                        raise JourneyError("merry_go_round_roster_unavailable", 409)
+                    if not set(member_identity_ids).issubset(locked_identity_ids):
                         raise JourneyError("merry_go_round_participant_unavailable", 409)
                     _ensure_no_other_active_rotation(
                         session,

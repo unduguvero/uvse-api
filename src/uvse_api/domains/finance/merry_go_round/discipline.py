@@ -74,26 +74,19 @@ def pending_discipline_case(session: Session, *, program_id: UUID, member_id: UU
     )
 
 
-def future_rotation_discipline_exclusions(
+def rotation_discipline_exclusions(
     session: Session, *, group_id: UUID, program_id: UUID, rotation_number: int
 ) -> set[UUID]:
-    """Resolve confirmed exclusions for an unsealed roster within the exact Group."""
+    """Use the exclusions effective when this roster sealed, or at present if unsealed."""
     if rotation_number < 1:
         raise ValueError("mgr_rotation_invalid")
     return set(
         session.scalars(
             text("""
-        SELECT DISTINCT case_row.member_id
-        FROM uvse_finance_mgr_discipline_case case_row
-        JOIN uvse_finance_mgr_discipline_decision decision ON decision.case_id = case_row.id AND decision.confirmed
-        JOIN uvse_finance_contribution_program program ON program.id = :program_id
-            AND program.program_type = 'merry_go_round' AND program.scope_organization_id = case_row.group_id
-        WHERE case_row.group_id = :group_id
-            AND (case_row.program_id <> program.id OR case_row.rotation_number < :rotation)
-            AND NOT EXISTS (
-                SELECT 1 FROM uvse_finance_merry_go_round_recipient recipient
-                WHERE recipient.program_id = program.id AND recipient.rotation_number = :rotation
-            )
+        SELECT uvse_mgr_discipline_exclusions(:group_id, :program_id, :rotation, (
+            SELECT coalesce(seal.fence_order, 0) FROM uvse_finance_mgr_discipline_roster_seal seal
+            WHERE seal.program_id = :program_id AND seal.rotation_number = :rotation
+        ))
     """),
             {"group_id": group_id, "program_id": program_id, "rotation": rotation_number},
         )
