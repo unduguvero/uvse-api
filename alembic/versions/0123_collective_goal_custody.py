@@ -48,6 +48,16 @@ def upgrade() -> None:
             ["id", "user_id"],
             ondelete="RESTRICT",
         )
+        audit_column = f"{side}_approval_audit_id"
+        op.add_column(_REFUND, sa.Column(audit_column, UUID(as_uuid=True)))
+        op.create_foreign_key(
+            f"fk_uvse_contribution_refund_{side}_audit",
+            _REFUND,
+            "uvse_audit_record",
+            [audit_column],
+            ["id"],
+            ondelete="RESTRICT",
+        )
     op.execute("""
         CREATE FUNCTION uvse_collective_custody_escrow_guard() RETURNS trigger AS $$
         BEGIN
@@ -173,21 +183,95 @@ def upgrade() -> None:
         $$ LANGUAGE plpgsql
     """)
     op.execute("""
+        CREATE FUNCTION uvse_collective_refund_approval_digest(
+            refund_id uuid, approval_side text, assignment_id uuid, actor_id uuid
+        ) RETURNS text LANGUAGE sql STABLE AS $$
+            SELECT 'sha256:' || encode(sha256(
+                convert_to('uvse.collective.refund.authority.v2', 'UTF8')
+                || uuid_send(refund.id) || uuid_send(payment.id) || uuid_send(payment.payment_command_id)
+                || uuid_send(payment.cycle_id) || uuid_send(payment.program_id)
+                || uuid_send(payment.payer_identity_id) || uuid_send(payment.source_wallet_id)
+                || uuid_send(payment.escrow_account_id) || uuid_send(payment.journal_batch_id)
+                || uuid_send(refund.destination_wallet_id)
+                || int8send(payment.amount_minor) || int8send(refund.amount_minor)
+                || uuid_send(assignment_id) || uuid_send(actor_id)
+                || uuid_send(CASE WHEN approval_side = 'branch_custodian' THEN custody.branch_organization_id
+                                  ELSE program.owner_organization_id END)
+                || convert_to(approval_side, 'UTF8')
+            ), 'hex')
+            FROM uvse_finance_contribution_refund refund
+            JOIN uvse_finance_contribution_payment_allocation payment ON payment.id = refund.payment_allocation_id
+            JOIN uvse_finance_contribution_cycle cycle ON cycle.id = payment.cycle_id
+            JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+            JOIN uvse_finance_contribution_escrow custody ON custody.id = cycle.escrow_account_id
+            WHERE refund.id = refund_id AND program.program_type = 'organization_goal'
+              AND approval_side IN ('branch_custodian', 'owner_admin')
+              AND refund.destination_wallet_id = payment.source_wallet_id
+              AND payment.escrow_account_id = custody.id AND payment.program_id = program.id
+        $$;
+    """)
+    op.execute("""
+        CREATE FUNCTION uvse_collective_refund_approval_matches(
+            refund_id uuid, approval_side text
+        ) RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_refund refund
+                JOIN uvse_finance_contribution_payment_allocation payment ON payment.id = refund.payment_allocation_id
+                JOIN uvse_finance_contribution_program program ON program.id = payment.program_id
+                JOIN uvse_audit_record audit ON audit.id =
+                    CASE WHEN approval_side = 'branch_custodian' THEN refund.branch_approval_audit_id
+                         ELSE refund.owner_approval_audit_id END
+                WHERE refund.id = refund_id AND audit.outcome = 'success' AND audit.actor_type = 'user'
+                  AND audit.actor_id = CASE WHEN approval_side = 'branch_custodian' THEN refund.branch_approved_by
+                                            ELSE refund.owner_approved_by END
+                  AND audit.scope_id = program.scope_organization_id
+                  AND audit.resource_type = 'contribution_cycle' AND audit.resource_id = payment.cycle_id
+                  AND (
+                      audit.action = 'finance.contribution.refund_approved'
+                      OR (audit.action = 'finance.contribution.refund_posted' AND refund.state = 'posted'
+                          AND EXISTS (
+                              SELECT 1 FROM uvse_finance_journal_batch batch
+                              WHERE batch.id = refund.journal_batch_id AND batch.audit_record_id = audit.id
+                                AND batch.source_id = refund.id AND batch.source_type = 'finance.contribution.refund'
+                          ))
+                  )
+                  AND audit.details->>'terms_sha256' = uvse_collective_refund_approval_digest(
+                      refund.id, approval_side,
+                      CASE WHEN approval_side = 'branch_custodian' THEN refund.branch_approval_assignment_id
+                           ELSE refund.owner_approval_assignment_id END,
+                      audit.actor_id
+                  )
+            )
+        $$;
+    """)
+    op.execute("""
         CREATE FUNCTION uvse_collective_custody_refund_guard() RETURNS trigger AS $$
         DECLARE
             owner_org uuid;
             branch_org uuid;
             checked_at timestamptz;
+            recorded uvse_finance_contribution_refund%ROWTYPE;
         BEGIN
-            IF TG_OP <> 'INSERT' AND OLD.state = 'posted' AND EXISTS (
-                SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
-                JOIN uvse_finance_contribution_program p ON p.id = payment.program_id
-                WHERE payment.id = OLD.payment_allocation_id AND p.program_type = 'organization_goal'
+            IF TG_OP <> 'INSERT' AND (
+                OLD.branch_approval_audit_id IS NOT NULL OR OLD.owner_approval_audit_id IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
+                    JOIN uvse_finance_contribution_cycle cycle ON cycle.id = payment.cycle_id
+                    JOIN uvse_finance_contribution_program p ON p.id = cycle.program_id
+                    WHERE payment.id = OLD.payment_allocation_id AND p.program_type = 'organization_goal'
+                )
             ) THEN
-                IF TG_OP = 'DELETE' OR OLD IS DISTINCT FROM NEW THEN
-                    RAISE EXCEPTION 'Collective refund history is immutable' USING ERRCODE = '23514';
+                IF OLD.state = 'posted' THEN
+                    IF TG_OP = 'DELETE' OR OLD IS DISTINCT FROM NEW THEN
+                        RAISE EXCEPTION 'Collective refund history is immutable' USING ERRCODE = '23514';
+                    END IF;
+                    RETURN NEW;
                 END IF;
-                RETURN NEW;
+                IF TG_OP = 'UPDATE' AND ROW(OLD.payment_allocation_id, OLD.destination_wallet_id, OLD.amount_minor)
+                    IS DISTINCT FROM ROW(NEW.payment_allocation_id, NEW.destination_wallet_id, NEW.amount_minor)
+                THEN
+                    RAISE EXCEPTION 'Collective refund approval audit does not match its authority'
+                        USING ERRCODE = '23514';
+                END IF;
             END IF;
             IF TG_OP = 'DELETE' THEN
                 RETURN OLD;
@@ -198,7 +282,39 @@ def upgrade() -> None:
               JOIN uvse_finance_contribution_program p ON p.id = c.program_id
               JOIN uvse_finance_contribution_escrow escrow ON escrow.id = c.escrow_account_id
               WHERE payment.id = NEW.payment_allocation_id AND p.program_type = 'organization_goal';
-            IF owner_org IS NULL OR NEW.state <> 'posted' THEN
+            IF owner_org IS NULL THEN
+                IF NEW.branch_approval_audit_id IS NOT NULL OR NEW.owner_approval_audit_id IS NOT NULL THEN
+                    RAISE EXCEPTION 'Collective refund approval audit does not match its authority'
+                        USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END IF;
+            -- Read the settled row because a command can flush before its audit is appended.
+            SELECT * INTO recorded FROM uvse_finance_contribution_refund WHERE id = NEW.id;
+            IF NOT FOUND THEN
+                RETURN NEW;
+            END IF;
+            IF (recorded.branch_approval_audit_id IS NOT NULL AND
+                NOT uvse_collective_refund_approval_matches(NEW.id, 'branch_custodian'))
+               OR (recorded.owner_approval_audit_id IS NOT NULL AND
+                   NOT uvse_collective_refund_approval_matches(NEW.id, 'owner_admin'))
+               OR (TG_OP = 'INSERT' AND
+                   ((recorded.branch_approval_assignment_id IS NOT NULL AND recorded.branch_approval_audit_id IS NULL)
+                    OR (recorded.owner_approval_assignment_id IS NOT NULL AND recorded.owner_approval_audit_id IS NULL)))
+               OR (TG_OP = 'UPDATE' AND
+                   ((recorded.branch_approval_audit_id IS NULL AND
+                     (OLD.branch_approval_audit_id IS NOT NULL OR
+                      recorded.branch_approval_assignment_id IS DISTINCT FROM OLD.branch_approval_assignment_id))
+                     OR (recorded.owner_approval_audit_id IS NULL AND
+                         (OLD.owner_approval_audit_id IS NOT NULL OR
+                          recorded.owner_approval_assignment_id IS DISTINCT FROM OLD.owner_approval_assignment_id))))
+               OR (recorded.state = 'posted' AND
+                   (recorded.branch_approval_audit_id IS NULL OR recorded.owner_approval_audit_id IS NULL))
+            THEN
+                RAISE EXCEPTION 'Collective refund approval audit does not match its authority'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF NEW.state <> 'posted' THEN
                 RETURN NEW;
             END IF;
             IF NEW.posted_at IS NULL THEN
@@ -494,7 +610,11 @@ def downgrade() -> None:
     op.execute(f"DROP TRIGGER collective_custody_command_evidence ON {_COMMAND}")
     op.execute(f"DROP TRIGGER collective_custody_allocation_evidence ON {_ALLOCATION}")
     op.execute("DROP FUNCTION uvse_collective_custody_evidence_guard()")
+    op.execute("DROP FUNCTION uvse_collective_refund_approval_matches(uuid, text)")
+    op.execute("DROP FUNCTION uvse_collective_refund_approval_digest(uuid, text, uuid, uuid)")
     for side in ("branch", "owner"):
+        op.drop_constraint(f"fk_uvse_contribution_refund_{side}_audit", _REFUND, type_="foreignkey")
+        op.drop_column(_REFUND, f"{side}_approval_audit_id")
         op.drop_constraint(
             f"fk_uvse_contribution_refund_{side}_authority", _REFUND, type_="foreignkey"
         )

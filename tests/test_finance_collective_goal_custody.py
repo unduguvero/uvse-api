@@ -695,22 +695,21 @@ def test_collective_goal_refunds_keep_the_exact_original_payer_and_source(
     assert request.status_code == 200, request.text
     [refund] = request.json()
     base = f"/api/v1/admin/grow/contribution-refunds/{refund['record_id']}/approve"
-    approved = setup.client.post(f"{base}/owner_admin", headers=_key(member.reviewer))
-    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
     if legacy:
         with Session(pg_engine) as session, session.begin():
+            # The retained pre-custody record knew only the approver's identity.
             unproven = session.get(ContributionRefund, UUID(refund["record_id"]))
             assert unproven is not None
-            unproven.owner_approval_assignment_id = None
+            unproven.owner_approved_by = member.reviewer_id
+            unproven.state = "approved"
         missing_grant = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
         assert missing_grant.status_code == 409, missing_grant.text
         assert (
             missing_grant.json()["error"]["code"]
             == "finance_collective_refund_prior_approval_stale"
         )
-        resubmitted = setup.client.post(f"{base}/owner_admin", headers=_key(member.reviewer))
-        assert resubmitted.status_code == 200, resubmitted.text
-        assert resubmitted.json()["state"] == "approved"
+    approved = setup.client.post(f"{base}/owner_admin", headers=_key(member.reviewer))
+    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
     posted = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
     assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
     retried = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
@@ -806,6 +805,56 @@ def test_collective_refund_preserves_stale_prior_decision_until_fresh_same_side_
         ).all()
         assert len(audits) == 2
         assert len({row.details["terms_sha256"] for row in audits}) == 2
+
+
+@pytest.mark.postgres
+def test_collective_refund_approval_audit_cannot_be_reused_for_another_valid_grant(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member, cycle, base, branch = _funded_refund_request(setup, pg_engine)
+    alternate, alternate_id = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="custody-alternate-reviewer@example.com",
+    )
+    denied = setup.client.post(f"{base}/owner_admin", headers=_key(alternate))
+    assert denied.status_code == 409, denied.text
+    with Session(pg_engine) as session, session.begin():
+        alternate_grant = session.get(AdminAssignment, alternate_id)
+        refund = session.scalars(select(ContributionRefund)).one()
+        assert alternate_grant is not None and alternate_grant.state == "active"
+        assert refund.owner_approved_by == member.reviewer_id
+        original_audit_id = refund.owner_approval_audit_id
+        assert original_audit_id is not None
+        with pytest.raises(DBAPIError, match="Collective refund approval audit does not match"):
+            with session.begin_nested():
+                session.execute(
+                    update(ContributionRefund)
+                    .where(ContributionRefund.id == refund.id)
+                    .values(
+                        owner_approved_by=alternate_grant.user_id,
+                        owner_approval_assignment_id=alternate_grant.id,
+                    )
+                )
+                session.execute(text("SET CONSTRAINTS collective_custody_refund IMMEDIATE"))
+        with pytest.raises(DBAPIError, match="Collective refund approval audit does not match"):
+            with session.begin_nested():
+                session.execute(
+                    update(ContributionRefund)
+                    .where(ContributionRefund.id == refund.id)
+                    .values(amount_minor=2_999)
+                )
+                session.execute(text("SET CONSTRAINTS collective_custody_refund IMMEDIATE"))
+        assert reconcile_contribution_cycle(session, cycle_id=cycle) == 3_000
+    posted = setup.client.post(f"{base}/branch_custodian", headers=_key(branch))
+    assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
+    with Session(pg_engine) as session, session.begin():
+        refund = session.scalars(select(ContributionRefund)).one()
+        assert refund.owner_approval_audit_id == original_audit_id
+        assert refund.branch_approval_audit_id not in {None, original_audit_id}
+        assert reconcile_contribution_cycle(session, cycle_id=cycle) == 0
 
 
 @pytest.mark.postgres

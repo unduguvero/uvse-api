@@ -740,6 +740,20 @@ class ContributionRefund(Base):
     )
     branch_approval_assignment_id: Mapped[UUID | None]
     owner_approval_assignment_id: Mapped[UUID | None]
+    branch_approval_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_audit_record.id",
+            ondelete="RESTRICT",
+            name="fk_uvse_contribution_refund_branch_audit",
+        )
+    )
+    owner_approval_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_audit_record.id",
+            ondelete="RESTRICT",
+            name="fk_uvse_contribution_refund_owner_audit",
+        )
+    )
     journal_batch_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

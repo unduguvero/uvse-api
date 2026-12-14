@@ -2779,6 +2779,10 @@ def approve_contribution_refund(
     ):
         raise ValueError("contribution_refund_unavailable")
     collective = program.program_type == "organization_goal"
+    if not collective and (
+        refund.branch_approval_audit_id is not None or refund.owner_approval_audit_id is not None
+    ):
+        raise ValueError("finance_collective_refund_original_payment_unverified")
     if collective:
         if lock_collective_actors is None or collective_grant is None:
             raise PermissionError("contribution_refund_access_denied")
@@ -2810,11 +2814,13 @@ def approve_contribution_refund(
         requested_scope_id = branch_scope_id
         target_field = "branch_approved_by"
         assignment_field = "branch_approval_assignment_id"
+        approval_audit_field = "branch_approval_audit_id"
         previous = refund.branch_approved_by
     else:
         requested_scope_id = owner_scope_id
         target_field = "owner_approved_by"
         assignment_field = "owner_approval_assignment_id"
+        approval_audit_field = "owner_approval_audit_id"
         previous = refund.owner_approved_by
     if not authorize(approver_id, approval_side, requested_scope_id):
         raise PermissionError("contribution_refund_access_denied")
@@ -2828,11 +2834,19 @@ def approve_contribution_refund(
             return refund
         raise ValueError("contribution_refund_unavailable")
 
-    def validate_collective_authorities() -> None:
+    def exact_approval(side: str) -> bool:
+        return (
+            session.scalar(select(func.uvse_collective_refund_approval_matches(refund_id, side)))
+            is True
+        )
+
+    def validate_collective_authorities(*, recorded: bool = False) -> None:
         if collective_grant is None or other_scope_id is None or same_human is None:
             raise PermissionError("contribution_refund_access_denied")
         if collective_grant(approver_id, approval_side, requested_scope_id, None) != acting_grant:
             raise PermissionError("contribution_refund_access_denied")
+        if recorded and not exact_approval(approval_side):
+            raise ValueError("finance_collective_refund_prior_approval_stale")
         if other_approver is not None:
             if (
                 other_grant is None
@@ -2840,6 +2854,7 @@ def approve_contribution_refund(
                 or same_human(other_approver)
                 or collective_grant(other_approver, other_side, other_scope_id, other_grant)
                 != other_grant
+                or not exact_approval(other_side)
             ):
                 raise ValueError("finance_collective_refund_prior_approval_stale")
 
@@ -2851,6 +2866,7 @@ def approve_contribution_refund(
             and collective_grant is not None
             and collective_grant(previous, approval_side, requested_scope_id, prior_assignment)
             == prior_assignment
+            and exact_approval(approval_side)
         )
     ):
         if previous != approver_id:
@@ -2901,16 +2917,16 @@ def approve_contribution_refund(
         "state": "posted" if complete else "approved",
     }
     if acting_grant is not None:
-        audit_details["terms_sha256"] = (
-            "sha256:"
-            + hashlib.sha256(
-                b"uvse.collective.refund.authority.v1\0"
-                + refund.id.bytes
-                + acting_grant.bytes
-                + requested_scope_id.bytes
-                + approval_side.encode("ascii")
-            ).hexdigest()
+        digest = session.scalar(
+            select(
+                func.uvse_collective_refund_approval_digest(
+                    refund.id, approval_side, acting_grant, approver_id
+                )
+            )
         )
+        if not isinstance(digest, str):
+            raise ValueError("finance_collective_refund_original_payment_unverified")
+        audit_details["terms_sha256"] = digest
     audit = append_audit(
         session,
         actor_type="user",
@@ -2927,6 +2943,8 @@ def approve_contribution_refund(
         outcome="success",
         details=audit_details,
     )
+    if acting_grant is not None:
+        setattr(refund, approval_audit_field, audit.id)
     enqueue(
         session,
         audit=audit,
@@ -3002,5 +3020,5 @@ def approve_contribution_refund(
         refund.state = "approved"
     session.flush()
     if collective:
-        validate_collective_authorities()
+        validate_collective_authorities(recorded=True)
     return refund
