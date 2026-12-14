@@ -753,8 +753,10 @@ def decide_grow_program_proposal(
             objective=proposal.objective,
             sponsor=proposal.sponsor,
             eligibility=proposal.eligibility,
-            eligibility_rules=grow_program_eligibility_rules_from_storage(
-                proposal.eligibility_rules
+            eligibility_rules=(
+                grow_program_eligibility_rules_from_storage(proposal.eligibility_rules)
+                if proposal.eligibility_rules is not None
+                else None
             ),
             capacity=proposal.capacity,
             enrollment_mode=proposal.enrollment_mode,

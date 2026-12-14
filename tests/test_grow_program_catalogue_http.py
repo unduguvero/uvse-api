@@ -233,10 +233,18 @@ def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_me
         "terms": "Participation terms v1.",
     }
     with Session(pg_engine) as session, session.begin():
+        foreign_foundation = Organization(
+            kind="foundation",
+            name="Unrelated Grow foundation",
+            parent_id=None,
+            parent_kind=None,
+        )
+        session.add(foreign_foundation)
+        session.flush()
         sibling = Organization(
             kind="branch",
             name="Unrelated Grow branch",
-            parent_id=setup.foundation_id,
+            parent_id=foreign_foundation.id,
             parent_kind="foundation",
         )
         session.add(sibling)
@@ -288,8 +296,9 @@ def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_me
     assert published.status_code == 200, published.text
 
     group_member, _ = kyc_reviewer(
-        pg_engine, role="member", organization_id=setup.group_id, kind="group"
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
     )
+    _set_member_group(pg_engine, group_member, cbo_id=setup.cbo_id, group_id=setup.group_id)
     other_cbo_member, _ = kyc_reviewer(
         pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
     )
@@ -388,8 +397,9 @@ def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
         assert version.eligibility_rules == expected_rule
 
     group_member, _ = kyc_reviewer(
-        pg_engine, role="member", organization_id=setup.group_id, kind="group"
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
     )
+    _set_member_group(pg_engine, group_member, cbo_id=setup.cbo_id, group_id=setup.group_id)
     for headers, expected_eligible in ((member, False), (group_member, True)):
         catalogue = setup.client.get("/api/v1/client/grow/program-catalogue", headers=headers)
         assert catalogue.status_code == 200, catalogue.text
@@ -416,6 +426,7 @@ def _published_grow_program(
     *,
     mode: str,
     capacity: int | None,
+    eligibility: str = "Active members of a Foundation community.",
 ) -> tuple[dict[str, str], str]:
     admin, _ = kyc_reviewer(
         pg_engine,
@@ -429,7 +440,7 @@ def _published_grow_program(
         "objective": "Support member-led local businesses.",
         "sponsor": "Foundation Grow team",
         "scope_organization_id": str(setup.foundation_id),
-        "eligibility": "Active members of a Foundation community.",
+        "eligibility": eligibility,
         "capacity": capacity,
         "enrollment_mode": mode,
         "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
@@ -469,6 +480,19 @@ def _membership_id_for(pg_engine: Engine, headers: dict[str, str]):
         )
         assert row is not None and row.membership_id is not None
         return row.membership_id
+
+
+def _set_member_group(
+    pg_engine: Engine, headers: dict[str, str], *, cbo_id: UUID, group_id: UUID
+) -> None:
+    from uvse_api.domains.organizations.models import Membership
+
+    membership_id = _membership_id_for(pg_engine, headers)
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get(Membership, membership_id)
+        assert membership is not None and membership.cbo_id == cbo_id
+        membership.group_id = group_id
+        membership.group_parent_id = cbo_id
 
 
 @pytest.mark.postgres
@@ -829,6 +853,20 @@ def test_cbo_member_proposes_grow_program_for_ancestor_branch_catalogue(
     assert published.json()["state"] == "published"
     assert published.json()["published_program_id"]
     assert published.json()["state_revision"] == 2
+    with pg_engine.connect() as connection:
+        proposal_rules = connection.scalar(
+            text("SELECT eligibility_rules FROM uvse_finance_grow_program_proposal WHERE id = :id"),
+            {"id": proposal["proposal_id"]},
+        )
+        version_rules = connection.scalar(
+            text(
+                "SELECT eligibility_rules FROM uvse_finance_grow_program_version "
+                "WHERE program_id = :id"
+            ),
+            {"id": published.json()["published_program_id"]},
+        )
+    assert proposal_rules is None
+    assert version_rules is None
     replay_decision = setup.client.post(
         f"/api/v1/admin/grow/program-catalogue/proposals/{proposal['proposal_id']}/decision",
         headers={**branch_admin, "Idempotency-Key": decision_key},
@@ -1121,6 +1159,121 @@ def test_grow_terms_acceptance_binds_member_to_exact_immutable_version(
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0082_grow_program_proposals")
+    with pg_engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == migration_head()
+        )
+
+
+@pytest.mark.postgres
+def test_grow_eligibility_migration_preserves_populated_legacy_null_rules(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from conftest import migration_config, migration_head
+
+    from alembic import command
+    from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
+
+    _, program_id = _published_grow_program(
+        setup,
+        pg_engine,
+        mode="open",
+        capacity=None,
+        eligibility="Only participants whose prose matches a named cohort.",
+    )
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    catalogue_url = "/api/v1/client/grow/program-catalogue"
+    before = setup.client.get(catalogue_url, headers=member)
+    assert before.status_code == 200, before.text
+    before_item = next(item for item in before.json()["items"] if item["program_id"] == program_id)
+    assert before_item["member_eligible"] is True
+    assert before_item["member_eligibility_reason"] == "active_member_in_publisher_scope"
+
+    with Session(pg_engine) as session:
+        version = session.scalar(
+            select(FinanceGrowProgramVersion).where(
+                FinanceGrowProgramVersion.program_id == UUID(program_id)
+            )
+        )
+        assert version is not None and version.eligibility_rules is None
+
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0103_mgr_cent_rounding")
+    with pg_engine.connect() as connection:
+        column_count = connection.scalar(
+            text(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND column_name = 'eligibility_rules' "
+                "AND table_name IN ("
+                "'uvse_finance_grow_program_version', 'uvse_finance_grow_program_proposal')"
+            )
+        )
+    assert column_count == 0
+
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    with Session(pg_engine) as session:
+        version = session.scalar(
+            select(FinanceGrowProgramVersion).where(
+                FinanceGrowProgramVersion.program_id == UUID(program_id)
+            )
+        )
+        assert version is not None and version.eligibility_rules is None
+    assert migration_head() == "0104_grow_eligibility_rules"
+
+    after = setup.client.get(catalogue_url, headers=member)
+    assert after.status_code == 200, after.text
+    after_item = next(item for item in after.json()["items"] if item["program_id"] == program_id)
+    assert after_item["member_eligible"] is True
+    assert after_item["member_eligibility_reason"] == "active_member_in_publisher_scope"
+
+
+@pytest.mark.postgres
+def test_grow_eligibility_migration_refuses_to_drop_nonnull_rules(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from conftest import migration_config, migration_head
+
+    from alembic import command
+
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    body = {
+        "title": "Explicit current-scope Grow program",
+        "objective": "Publish an explicit current-scope rule.",
+        "sponsor": "Foundation Grow team",
+        "scope_organization_id": str(setup.foundation_id),
+        "eligibility": "Active members in the Foundation.",
+        "eligibility_rules": {"eligible_organization_ids": []},
+        "capacity": None,
+        "enrollment_mode": "open",
+        "enrollment_opens_at": (now + timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly cohort sessions.",
+        "budget_minor": None,
+        "benefits": "Business mentoring.",
+        "terms": "Participation terms v1.",
+    }
+    created = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json=body,
+    )
+    assert created.status_code == 201, created.text
+
+    with pytest.raises(DBAPIError, match="Grow program eligibility rules must be retained"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0103_mgr_cent_rounding")
     with pg_engine.connect() as connection:
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version")) == migration_head()
