@@ -344,32 +344,39 @@ def _direct_obligation(
     engine: Engine, grant: _ScheduledGrant, *, audit_count: int = 1, audit_amount: int = 1500
 ) -> None:
     with Session(engine) as session, session.begin():
-        mandate = session.get(FinanceGrowContributionMandate, grant.mandate_id)
-        assert mandate is not None
-        obligation_id = uuid4()
-        audit = append_audit(
-            session,
-            actor_type="system",
-            action="finance.grow.contribution_installment_due",
-            resource_type="finance_grow_contribution_obligation",
-            resource_id=obligation_id,
-            scope_id=grant.program_id,
-            request_id=uuid4(),
-            outcome="success",
-            details={"count": audit_count, "amount_minor": audit_amount},
+        _insert_obligation(session, grant, audit_count=audit_count, audit_amount=audit_amount)
+
+
+def _insert_obligation(
+    session: Session, grant: _ScheduledGrant, *, audit_count: int = 1, audit_amount: int = 1500
+) -> None:
+    mandate = session.get(FinanceGrowContributionMandate, grant.mandate_id)
+    assert mandate is not None
+    obligation_id = uuid4()
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.grow.contribution_installment_due",
+        resource_type="finance_grow_contribution_obligation",
+        resource_id=obligation_id,
+        scope_id=grant.program_id,
+        request_id=uuid4(),
+        outcome="success",
+        details={"count": audit_count, "amount_minor": audit_amount},
+    )
+    session.add(
+        FinanceGrowContributionObligation(
+            id=obligation_id,
+            mandate_id=grant.mandate_id,
+            enrollment_id=mandate.enrollment_id,
+            installment=1,
+            amount_minor=1500,
+            due_at=grant.due,
+            recorded_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+            audit_id=audit.id,
         )
-        session.add(
-            FinanceGrowContributionObligation(
-                id=obligation_id,
-                mandate_id=grant.mandate_id,
-                enrollment_id=mandate.enrollment_id,
-                installment=1,
-                amount_minor=1500,
-                due_at=grant.due,
-                recorded_at=session.execute(select(func.clock_timestamp())).scalar_one(),
-                audit_id=audit.id,
-            )
-        )
+    )
+    session.flush()
 
 
 @pytest.mark.postgres
@@ -419,20 +426,26 @@ def test_obligation_db_guard_rejects_wrong_audit_revocation_and_racing_publicati
     assert setup.client.delete(path, headers=revoked.headers).status_code == 200
     with pytest.raises(DBAPIError, match=error):
         _direct_obligation(pg_engine, revoked)
-    with ThreadPoolExecutor(max_workers=1) as worker, Session(pg_engine) as publisher:
-        with publisher.begin():
-            pid = publisher.execute(select(func.pg_backend_pid())).scalar_one()
-            publish_grow_program_version(
-                publisher,
-                program_id=superseded.program_id,
-                expected_version=2,
-                actor_id=admin_id,
-                request_id=uuid4(),
-            )
-            attempted = worker.submit(_direct_obligation, pg_engine, superseded)
-            _wait_for_backend_lock(pg_engine, pid)
-        with pytest.raises(DBAPIError, match=error):
-            attempted.result(timeout=10)
+    with Session(pg_engine.execution_options(isolation_level="REPEATABLE READ")) as stale:
+        with stale.begin():
+            assert stale.get(FinanceGrowProgram, superseded.program_id) is not None
+            with ThreadPoolExecutor(max_workers=1) as worker, Session(pg_engine) as publisher:
+                with publisher.begin():
+                    pid = publisher.execute(select(func.pg_backend_pid())).scalar_one()
+                    publish_grow_program_version(
+                        publisher,
+                        program_id=superseded.program_id,
+                        expected_version=2,
+                        actor_id=admin_id,
+                        request_id=uuid4(),
+                    )
+                    attempted = worker.submit(_direct_obligation, pg_engine, superseded)
+                    _wait_for_backend_lock(pg_engine, pid)
+                with pytest.raises(DBAPIError, match=error):
+                    attempted.result(timeout=10)
+            with pytest.raises(DBAPIError) as conflict, stale.begin_nested():
+                _insert_obligation(stale, superseded)
+            assert getattr(conflict.value.orig, "sqlstate", None) == "40001"
     with Session(pg_engine) as session:
         assert not session.scalars(select(FinanceGrowContributionObligation)).all()
 

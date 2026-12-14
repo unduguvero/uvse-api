@@ -186,6 +186,8 @@ def upgrade() -> None:
         CREATE FUNCTION uvse_lock_grow_program_publication() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             PERFORM id FROM uvse_finance_grow_program WHERE id = NEW.program_id FOR UPDATE NOWAIT;
+            -- Write a new row version so a prior repeatable-read snapshot cannot lock stale terms.
+            UPDATE uvse_finance_grow_program SET created_at = created_at WHERE id = NEW.program_id;
             RETURN NEW;
         END;
         $$;
