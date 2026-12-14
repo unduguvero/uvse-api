@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, StrictInt, StringConstraints, model_validator
+from pydantic import Field, JsonValue, StrictInt, StringConstraints, model_validator
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,12 @@ from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.programs.contracts import GrowProgramContent
+from uvse_api.domains.finance.programs.contracts import (
+    GrowProgramContent,
+    GrowProgramEligibilityRules,
+    evaluate_grow_program_membership_eligibility,
+    grow_program_eligibility_rules_from_storage,
+)
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
     FinanceGrowProgramEnrollment,
@@ -57,6 +62,18 @@ router = APIRouter(
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 
 
+class GrowProgramEligibilityRulesRequest(Contract):
+    eligible_organization_ids: Annotated[list[UUID], Field(max_length=500)] = Field(
+        default_factory=list
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_organizations(self) -> "GrowProgramEligibilityRulesRequest":
+        if len(set(self.eligible_organization_ids)) != len(self.eligible_organization_ids):
+            raise ValueError("grow_program_eligibility_rules_duplicate_organization")
+        return self
+
+
 class GrowProgramCatalogueContentRequest(Contract):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     objective: Annotated[
@@ -66,6 +83,7 @@ class GrowProgramCatalogueContentRequest(Contract):
     eligibility: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
     ]
+    eligibility_rules: GrowProgramEligibilityRulesRequest | None = None
     capacity: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)] | None = None
     enrollment_mode: Literal["open", "invitation", "approval"]
     enrollment_opens_at: datetime
@@ -102,6 +120,11 @@ class GrowProgramCatalogueContentRequest(Contract):
             objective=self.objective,
             sponsor=self.sponsor,
             eligibility=self.eligibility,
+            eligibility_rules=(
+                GrowProgramEligibilityRules(tuple(self.eligibility_rules.eligible_organization_ids))
+                if self.eligibility_rules is not None
+                else None
+            ),
             capacity=self.capacity,
             enrollment_mode=self.enrollment_mode,
             enrollment_opens_at=self.enrollment_opens_at,
@@ -111,6 +134,13 @@ class GrowProgramCatalogueContentRequest(Contract):
             benefits=self.benefits,
             terms=self.terms,
         )
+
+
+def _grow_content_payload(body: GrowProgramCatalogueContentRequest) -> dict[str, JsonValue]:
+    payload = body.model_dump(mode="json")
+    if "eligibility_rules" not in body.model_fields_set:
+        payload.pop("eligibility_rules", None)
+    return payload
 
 
 class GrowProgramCatalogueCreateRequest(GrowProgramCatalogueContentRequest):
@@ -173,6 +203,8 @@ class GrowProgramCatalogueView(Contract):
     state: Literal["draft", "published"]
     created_at: datetime
     published_at: datetime | None
+    member_eligible: bool | None = None
+    member_eligibility_reason: str | None = None
 
 
 class GrowProgramCataloguePage(Contract):
@@ -244,8 +276,23 @@ class GrowProgramEnrollmentPage(Contract):
 
 
 def _view(
-    program: FinanceGrowProgram, version: FinanceGrowProgramVersion
+    program: FinanceGrowProgram,
+    version: FinanceGrowProgramVersion,
+    membership: MembershipSnapshot | None = None,
 ) -> GrowProgramCatalogueView:
+    member_eligible: bool | None = None
+    member_eligibility_reason: str | None = None
+    if membership is not None:
+        try:
+            member_eligible, member_eligibility_reason = (
+                evaluate_grow_program_membership_eligibility(
+                    publisher_organization_id=program.publisher_organization_id,
+                    membership=membership,
+                    stored_rules=version.eligibility_rules,
+                )
+            )
+        except ValueError:
+            raise JourneyError("grow_program_eligibility_rules_invalid", 503) from None
     return GrowProgramCatalogueView(
         program_id=program.id,
         version_id=version.id,
@@ -268,6 +315,8 @@ def _view(
         state=cast(Literal["draft", "published"], version.state),
         created_at=version.created_at,
         published_at=version.published_at,
+        member_eligible=member_eligible,
+        member_eligibility_reason=member_eligibility_reason,
     )
 
 
@@ -429,10 +478,60 @@ def _current_grow_membership(
     return membership
 
 
+def _lock_current_membership_scope(
+    workflow: CompletionWorkflow, membership: MembershipSnapshot
+) -> MembershipSnapshot:
+    scope = workflow.organizations.scope(membership.scope.organization_id, lock=True)
+    if (
+        scope is None
+        or scope.organization_id != (membership.group_id or membership.cbo_id)
+        or membership.cbo_id not in scope.ancestry
+        or (membership.group_id is not None and scope.kind is not OrganizationKind.GROUP)
+        or (membership.group_id is None and scope.kind is not OrganizationKind.CBO)
+    ):
+        raise JourneyError("grow_program_catalogue_membership_required", 403)
+    return MembershipSnapshot(
+        id=membership.id,
+        user_id=membership.user_id,
+        cbo_id=membership.cbo_id,
+        group_id=membership.group_id,
+        scope=scope,
+    )
+
+
+def _validate_grow_eligibility_scope(
+    workflow: CompletionWorkflow,
+    publisher_organization_id: UUID,
+    rules: GrowProgramEligibilityRules | None,
+) -> None:
+    if rules is None:
+        return
+    for organization_id in rules.eligible_organization_ids:
+        allowed_scope = workflow.organizations.scope(organization_id, lock=True)
+        if (
+            allowed_scope is None
+            or allowed_scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+            or publisher_organization_id not in allowed_scope.ancestry
+        ):
+            raise JourneyError("grow_program_eligibility_scope_invalid", 422)
+
+
+def _validate_stored_grow_eligibility_scope(
+    workflow: CompletionWorkflow,
+    publisher_organization_id: UUID,
+    stored_rules: object,
+) -> None:
+    try:
+        rules = grow_program_eligibility_rules_from_storage(stored_rules)
+    except ValueError:
+        raise JourneyError("grow_program_eligibility_rules_invalid", 503) from None
+    _validate_grow_eligibility_scope(workflow, publisher_organization_id, rules)
+
+
 def _require_grow_program_member(
     workflow: CompletionWorkflow, actor: AuthenticatedActor, program: FinanceGrowProgram
 ) -> MembershipSnapshot:
-    membership = _current_grow_membership(workflow, actor)
+    membership = _lock_current_membership_scope(workflow, _current_grow_membership(workflow, actor))
     visible_scope_ids = set(membership.scope.ancestry) | {membership.scope.organization_id}
     if program.publisher_organization_id not in visible_scope_ids:
         raise JourneyError("grow_program_enrollment_scope_unavailable", 404)
@@ -442,8 +541,8 @@ def _require_grow_program_member(
 def _grow_proposal_scopes(
     workflow: CompletionWorkflow, actor: AuthenticatedActor, publisher_organization_id: UUID
 ) -> tuple[MembershipSnapshot, OrganizationScope, OrganizationScope]:
-    membership = _current_grow_membership(workflow, actor)
-    proposer_scope = workflow.organizations.scope(membership.scope.organization_id, lock=True)
+    membership = _lock_current_membership_scope(workflow, _current_grow_membership(workflow, actor))
+    proposer_scope = membership.scope
     if proposer_scope is None or proposer_scope.kind not in {
         OrganizationKind.CBO,
         OrganizationKind.GROUP,
@@ -480,6 +579,9 @@ def _raise_program_error(error: ValueError) -> NoReturn:
         "grow_program_enrollment_decision_invalid": 422,
         "grow_program_catalogue_membership_required": 403,
         "grow_program_enrollment_scope_unavailable": 404,
+        "grow_program_eligibility_scope_invalid": 422,
+        "grow_program_member_not_eligible": 403,
+        "grow_program_eligibility_rules_invalid": 503,
         "grow_program_capacity_full": 409,
         "finance_clock_unavailable": 503,
         "grow_program_proposal_not_found": 404,
@@ -514,26 +616,30 @@ def create_grow_program_catalogue_draft(
 
         def create() -> GrowProgramCatalogueView:
             scope = _require_catalogue_admin_scope(workflow, actor, body.scope_organization_id)
+            content = body.content()
+
+            def persist() -> StoredResult:
+                _validate_grow_eligibility_scope(
+                    workflow, scope.organization_id, content.eligibility_rules
+                )
+                program, version = create_grow_program_draft(
+                    session,
+                    publisher_organization_id=scope.organization_id,
+                    publisher_organization_kind=scope.kind.value,
+                    actor_id=actor.user_id,
+                    content=content,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(201, _view(program, version).model_dump(mode="json"))
+
             try:
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation="finance.grow.program_catalogue.create",
                     key=idempotency_key,
-                    payload=body.model_dump(mode="json"),
-                    command=lambda _current: StoredResult(
-                        201,
-                        _view(
-                            *create_grow_program_draft(
-                                session,
-                                publisher_organization_id=scope.organization_id,
-                                publisher_organization_kind=scope.kind.value,
-                                actor_id=actor.user_id,
-                                content=body.content(),
-                                request_id=workflow.request_id,
-                            )
-                        ).model_dump(mode="json"),
-                    ),
+                    payload=_grow_content_payload(body),
+                    command=lambda _current: persist(),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
@@ -604,6 +710,24 @@ def decide_admin_grow_program_proposal(
             if proposal is None:
                 raise JourneyError("grow_program_proposal_not_found", 404)
             _require_catalogue_admin_scope(workflow, actor, proposal.publisher_organization_id)
+
+            def persist() -> StoredResult:
+                if body.decision == "publish":
+                    _validate_stored_grow_eligibility_scope(
+                        workflow, proposal.publisher_organization_id, proposal.eligibility_rules
+                    )
+                result = decide_grow_program_proposal(
+                    session,
+                    proposal_id=proposal_id,
+                    expected_revision=body.expected_version,
+                    decision=body.decision,
+                    decline_reason=body.reason,
+                    actor_id=actor.user_id,
+                    now=_catalogue_now(workflow),
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(200, _proposal_view(result).model_dump(mode="json"))
+
             try:
                 stored = execute_once(
                     session,
@@ -614,21 +738,7 @@ def decide_admin_grow_program_proposal(
                         "proposal_id": str(proposal_id),
                         **body.model_dump(mode="json"),
                     },
-                    command=lambda _current: StoredResult(
-                        200,
-                        _proposal_view(
-                            decide_grow_program_proposal(
-                                session,
-                                proposal_id=proposal_id,
-                                expected_revision=body.expected_version,
-                                decision=body.decision,
-                                decline_reason=body.reason,
-                                actor_id=actor.user_id,
-                                now=_catalogue_now(workflow),
-                                request_id=workflow.request_id,
-                            )
-                        ).model_dump(mode="json"),
-                    ),
+                    command=lambda _current: persist(),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
@@ -660,28 +770,31 @@ def create_grow_program_catalogue_revision(
             program = session.get(FinanceGrowProgram, program_id, populate_existing=True)
             if program is None:
                 raise JourneyError("grow_program_catalogue_not_found", 404)
-            _require_program_admin_scope(workflow, actor, program)
+            scope = _require_program_admin_scope(workflow, actor, program)
+            content = body.content()
+
+            def persist() -> StoredResult:
+                _validate_grow_eligibility_scope(
+                    workflow, scope.organization_id, content.eligibility_rules
+                )
+                version = create_grow_program_revision(
+                    session,
+                    program_id=program_id,
+                    expected_version=body.expected_version,
+                    actor_id=actor.user_id,
+                    content=content,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(201, _view(program, version).model_dump(mode="json"))
+
             try:
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation="finance.grow.program_catalogue.revision.create",
                     key=idempotency_key,
-                    payload={"program_id": str(program_id), **body.model_dump(mode="json")},
-                    command=lambda _current: StoredResult(
-                        201,
-                        _view(
-                            program,
-                            create_grow_program_revision(
-                                session,
-                                program_id=program_id,
-                                expected_version=body.expected_version,
-                                actor_id=actor.user_id,
-                                content=body.content(),
-                                request_id=workflow.request_id,
-                            ),
-                        ).model_dump(mode="json"),
-                    ),
+                    payload={"program_id": str(program_id), **_grow_content_payload(body)},
+                    command=lambda _current: persist(),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
@@ -713,6 +826,30 @@ def publish_grow_program_catalogue_draft(
             if program is None:
                 raise JourneyError("grow_program_catalogue_not_found", 404)
             _require_program_admin_scope(workflow, actor, program)
+
+            def persist() -> StoredResult:
+                candidate = session.scalar(
+                    select(FinanceGrowProgramVersion)
+                    .where(
+                        FinanceGrowProgramVersion.program_id == program_id,
+                        FinanceGrowProgramVersion.version == body.expected_version,
+                    )
+                    .with_for_update(read=True)
+                    .execution_options(populate_existing=True)
+                )
+                if candidate is not None:
+                    _validate_stored_grow_eligibility_scope(
+                        workflow, program.publisher_organization_id, candidate.eligibility_rules
+                    )
+                published_program, version = publish_grow_program_version(
+                    session,
+                    program_id=program_id,
+                    expected_version=body.expected_version,
+                    actor_id=actor.user_id,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(200, _view(published_program, version).model_dump(mode="json"))
+
             try:
                 stored = execute_once(
                     session,
@@ -720,18 +857,7 @@ def publish_grow_program_catalogue_draft(
                     operation="finance.grow.program_catalogue.publish",
                     key=idempotency_key,
                     payload={"program_id": str(program_id), **body.model_dump(mode="json")},
-                    command=lambda _current: StoredResult(
-                        200,
-                        _view(
-                            *publish_grow_program_version(
-                                session,
-                                program_id=program_id,
-                                expected_version=body.expected_version,
-                                actor_id=actor.user_id,
-                                request_id=workflow.request_id,
-                            )
-                        ).model_dump(mode="json"),
-                    ),
+                    command=lambda _current: persist(),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
@@ -779,12 +905,13 @@ def list_client_grow_program_catalogue(
         def read() -> GrowProgramCataloguePage:
             actor = workflow.actor(Audience.CLIENT, business=True)
             now = _catalogue_now(workflow)
-            membership = workflow.organizations.current_membership(actor.user_id, now=now)
+            membership = workflow.organizations.current_membership(
+                actor.user_id, now=now, lock=True
+            )
             if membership is None:
                 raise JourneyError("grow_program_catalogue_membership_required", 403)
-            member_scope = workflow.organizations.scope(membership.group_id or membership.cbo_id)
-            if member_scope is None:
-                raise JourneyError("grow_program_catalogue_scope_unavailable", 409)
+            membership = _lock_current_membership_scope(workflow, membership)
+            member_scope = membership.scope
             visible_scope_ids = set(member_scope.ancestry) | {member_scope.organization_id}
             latest_published = (
                 select(
@@ -816,7 +943,7 @@ def list_client_grow_program_catalogue(
                 .limit(limit)
             ).all()
             return GrowProgramCataloguePage(
-                items=[_view(program, version) for program, version in rows]
+                items=[_view(program, version, membership) for program, version in rows]
             )
 
         return command(request, session, read)
@@ -842,29 +969,33 @@ def submit_client_grow_program_proposal(
             membership, proposer_scope, publisher_scope = _grow_proposal_scopes(
                 workflow, actor, body.publisher_organization_id
             )
+            content = body.content()
+
+            def persist() -> StoredResult:
+                _validate_grow_eligibility_scope(
+                    workflow, publisher_scope.organization_id, content.eligibility_rules
+                )
+                proposal = submit_grow_program_proposal(
+                    session,
+                    proposer_organization_id=proposer_scope.organization_id,
+                    proposer_organization_kind=proposer_scope.kind.value,
+                    publisher_organization_id=publisher_scope.organization_id,
+                    publisher_organization_kind=publisher_scope.kind.value,
+                    proposer_identity_id=actor.user_id,
+                    membership_id=membership.id,
+                    content=content,
+                    request_id=workflow.request_id,
+                )
+                return StoredResult(201, _proposal_view(proposal).model_dump(mode="json"))
+
             try:
                 stored = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation="finance.grow.program_proposal.submit",
                     key=idempotency_key,
-                    payload=body.model_dump(mode="json"),
-                    command=lambda _current: StoredResult(
-                        201,
-                        _proposal_view(
-                            submit_grow_program_proposal(
-                                session,
-                                proposer_organization_id=proposer_scope.organization_id,
-                                proposer_organization_kind=proposer_scope.kind.value,
-                                publisher_organization_id=publisher_scope.organization_id,
-                                publisher_organization_kind=publisher_scope.kind.value,
-                                proposer_identity_id=actor.user_id,
-                                membership_id=membership.id,
-                                content=body.content(),
-                                request_id=workflow.request_id,
-                            )
-                        ).model_dump(mode="json"),
-                    ),
+                    payload=_grow_content_payload(body),
+                    command=lambda _current: persist(),
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
@@ -946,6 +1077,7 @@ def enroll_client_in_grow_program(
                             program_id=program.id,
                             identity_id=actor.user_id,
                             membership_id=membership.id,
+                            membership=membership,
                             actor_id=actor.user_id,
                             request_id=workflow.request_id,
                         )
@@ -1087,7 +1219,10 @@ def invite_member_to_grow_program(
             if target_ref is not None
             else None
         )
-        if target is None or program.publisher_organization_id not in {
+        if target is None:
+            raise JourneyError("grow_program_enrollment_scope_unavailable", 404)
+        target = _lock_current_membership_scope(workflow, target)
+        if program.publisher_organization_id not in {
             *target.scope.ancestry,
             target.scope.organization_id,
         }:
@@ -1110,6 +1245,7 @@ def invite_member_to_grow_program(
                             program_id=program_id,
                             identity_id=target.user_id,
                             membership_id=membership_id,
+                            membership=target,
                             actor_id=actor.user_id,
                             request_id=workflow.request_id,
                         )
@@ -1210,7 +1346,10 @@ def decide_admin_grow_program_participation(
                 now=_catalogue_now(workflow),
                 lock=True,
             )
-            if member is None or program.publisher_organization_id not in {
+            if member is None:
+                raise JourneyError("grow_program_enrollment_scope_unavailable", 404)
+            member = _lock_current_membership_scope(workflow, member)
+            if program.publisher_organization_id not in {
                 *member.scope.ancestry,
                 member.scope.organization_id,
             }:
@@ -1231,6 +1370,7 @@ def decide_admin_grow_program_participation(
                             session,
                             program_id=program_id,
                             membership_id=membership_id,
+                            membership=member,
                             actor_id=actor.user_id,
                             decision=body.decision,
                             request_id=workflow.request_id,

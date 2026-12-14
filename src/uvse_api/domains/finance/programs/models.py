@@ -14,6 +14,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -64,6 +65,15 @@ class FinanceGrowProgramVersion(Base):
         CheckConstraint("capacity IS NULL OR capacity > 0", name="capacity"),
         CheckConstraint("budget_minor IS NULL OR budget_minor >= 0", name="budget"),
         CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(
+            "eligibility_rules IS NULL OR ("
+            "jsonb_typeof(eligibility_rules) = 'object' AND "
+            "eligibility_rules ? 'eligible_organization_ids' AND "
+            "eligibility_rules - 'eligible_organization_ids' = '{}'::jsonb AND "
+            "jsonb_typeof(eligibility_rules -> 'eligible_organization_ids') = 'array'"
+            ")",
+            name="eligibility_rules_shape",
+        ),
         CheckConstraint(
             "enrollment_mode IN ('open','invitation','approval')", name="enrollment_mode"
         ),
@@ -121,6 +131,7 @@ class FinanceGrowProgramVersion(Base):
     objective: Mapped[str] = mapped_column(String(2000))
     sponsor: Mapped[str] = mapped_column(String(160))
     eligibility: Mapped[str] = mapped_column(String(2000))
+    eligibility_rules: Mapped[dict[str, list[str]] | None] = mapped_column(JSONB)
     capacity: Mapped[int | None] = mapped_column(Integer)
     enrollment_mode: Mapped[str] = mapped_column(String(16))
     enrollment_opens_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -256,6 +267,15 @@ class FinanceGrowProgramProposal(Base):
         CheckConstraint("budget_minor IS NULL OR budget_minor >= 0", name="budget"),
         CheckConstraint("currency = 'KES'", name="currency"),
         CheckConstraint(
+            "eligibility_rules IS NULL OR ("
+            "jsonb_typeof(eligibility_rules) = 'object' AND "
+            "eligibility_rules ? 'eligible_organization_ids' AND "
+            "eligibility_rules - 'eligible_organization_ids' = '{}'::jsonb AND "
+            "jsonb_typeof(eligibility_rules -> 'eligible_organization_ids') = 'array'"
+            ")",
+            name="eligibility_rules_shape",
+        ),
+        CheckConstraint(
             "enrollment_mode IN ('open','invitation','approval')", name="enrollment_mode"
         ),
         CheckConstraint("enrollment_opens_at < enrollment_closes_at", name="enrollment_window"),
@@ -349,6 +369,7 @@ class FinanceGrowProgramProposal(Base):
     objective: Mapped[str] = mapped_column(String(2000))
     sponsor: Mapped[str] = mapped_column(String(160))
     eligibility: Mapped[str] = mapped_column(String(2000))
+    eligibility_rules: Mapped[dict[str, list[str]] | None] = mapped_column(JSONB)
     capacity: Mapped[int | None] = mapped_column(Integer)
     enrollment_mode: Mapped[str] = mapped_column(String(16))
     enrollment_opens_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

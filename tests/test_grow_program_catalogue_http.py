@@ -203,6 +203,213 @@ def test_branch_program_catalogue_authority_is_bound_to_its_branch(
     assert denied.status_code == 403, denied.text
 
 
+@pytest.mark.postgres
+def test_grow_catalogue_reports_private_cohort_eligibility_and_blocks_outside_members(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.organizations.models import Organization
+
+    admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    now = datetime.now(UTC)
+    body = {
+        "title": "Group enterprise cohort",
+        "objective": "Support members in the selected Group.",
+        "sponsor": "Foundation Grow team",
+        "scope_organization_id": str(setup.foundation_id),
+        "eligibility": "Active members of the selected Group.",
+        "eligibility_rules": {"eligible_organization_ids": [str(setup.group_id)]},
+        "capacity": None,
+        "enrollment_mode": "open",
+        "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly cohort sessions.",
+        "budget_minor": None,
+        "benefits": "Business mentoring.",
+        "terms": "Participation terms v1.",
+    }
+    with Session(pg_engine) as session, session.begin():
+        sibling = Organization(
+            kind="branch",
+            name="Unrelated Grow branch",
+            parent_id=setup.foundation_id,
+            parent_kind="foundation",
+        )
+        session.add(sibling)
+        session.flush()
+        foreign_cbo = Organization(
+            kind="cbo",
+            name="Unrelated Grow CBO",
+            parent_id=sibling.id,
+            parent_kind="branch",
+        )
+        session.add(foreign_cbo)
+        session.flush()
+        foreign_cbo_id = foreign_cbo.id
+
+    foreign_cohort = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            **body,
+            "eligibility_rules": {"eligible_organization_ids": [str(foreign_cbo_id)]},
+        },
+    )
+    assert foreign_cohort.status_code == 422, foreign_cohort.text
+    arbitrary_rule = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            **body,
+            "eligibility_rules": {
+                "eligible_organization_ids": [str(setup.group_id)],
+                "expression": "true",
+            },
+        },
+    )
+    assert arbitrary_rule.status_code == 422, arbitrary_rule.text
+
+    created = setup.client.post(
+        "/api/v1/admin/grow/program-catalogue",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json=body,
+    )
+    assert created.status_code == 201, created.text
+    program_id = created.json()["program_id"]
+    published = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/{program_id}/publish",
+        headers={**admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1},
+    )
+    assert published.status_code == 200, published.text
+
+    group_member, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.group_id, kind="group"
+    )
+    other_cbo_member, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo"
+    )
+    group_catalogue = setup.client.get(
+        "/api/v1/client/grow/program-catalogue", headers=group_member
+    )
+    other_catalogue = setup.client.get(
+        "/api/v1/client/grow/program-catalogue", headers=other_cbo_member
+    )
+    assert group_catalogue.status_code == other_catalogue.status_code == 200
+    group_item = next(
+        item for item in group_catalogue.json()["items"] if item["program_id"] == program_id
+    )
+    other_item = next(
+        item for item in other_catalogue.json()["items"] if item["program_id"] == program_id
+    )
+    assert group_item["member_eligible"] is True
+    assert group_item["member_eligibility_reason"] == "member_in_allowed_cohort"
+    assert other_item["member_eligible"] is False
+    assert other_item["member_eligibility_reason"] == "member_not_in_allowed_cohort"
+    assert "eligibility_rules" not in group_item
+    assert str(setup.group_id) not in str(other_item)
+
+    denied = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**other_cbo_member, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "grow_program_member_not_eligible"
+
+    enrolled = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**group_member, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert enrolled.status_code == 201, enrolled.text
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 0
+
+
+@pytest.mark.postgres
+def test_grow_proposal_publishes_and_applies_its_exact_cohort_rule(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member, _ = kyc_reviewer(pg_engine, role="member", organization_id=setup.cbo_id, kind="cbo")
+    branch_admin, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    now = datetime.now(UTC)
+    proposal_body = {
+        "publisher_organization_id": str(setup.branch_id),
+        "title": "Selected Group enterprise cohort",
+        "objective": "Support selected Group participants.",
+        "sponsor": "CBO member committee",
+        "eligibility": "Active members in the selected Group.",
+        "eligibility_rules": {"eligible_organization_ids": [str(setup.group_id)]},
+        "capacity": 10,
+        "enrollment_mode": "approval",
+        "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
+        "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+        "schedule": "Monthly sessions.",
+        "budget_minor": None,
+        "benefits": "Business mentoring.",
+        "terms": "Participation terms v1.",
+    }
+    submitted = setup.client.post(
+        "/api/v1/client/grow/program-catalogue/proposals",
+        headers={**member, "Idempotency-Key": token_urlsafe(24)},
+        json=proposal_body,
+    )
+    assert submitted.status_code == 201, submitted.text
+    proposal_id = submitted.json()["proposal_id"]
+
+    published = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/proposals/{proposal_id}/decision",
+        headers={**branch_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 1, "decision": "publish"},
+    )
+    assert published.status_code == 200, published.text
+    program_id = published.json()["published_program_id"]
+
+    from uvse_api.domains.finance.programs.models import (
+        FinanceGrowProgramProposal,
+        FinanceGrowProgramVersion,
+    )
+
+    with Session(pg_engine) as session:
+        proposal = session.get(FinanceGrowProgramProposal, UUID(proposal_id))
+        version = session.scalar(
+            select(FinanceGrowProgramVersion).where(
+                FinanceGrowProgramVersion.program_id == UUID(program_id)
+            )
+        )
+        assert proposal is not None and version is not None
+        expected_rule = {"eligible_organization_ids": [str(setup.group_id)]}
+        assert proposal.eligibility_rules == expected_rule
+        assert version.eligibility_rules == expected_rule
+
+    group_member, _ = kyc_reviewer(
+        pg_engine, role="member", organization_id=setup.group_id, kind="group"
+    )
+    for headers, expected_eligible in ((member, False), (group_member, True)):
+        catalogue = setup.client.get("/api/v1/client/grow/program-catalogue", headers=headers)
+        assert catalogue.status_code == 200, catalogue.text
+        item = next(item for item in catalogue.json()["items"] if item["program_id"] == program_id)
+        assert item["member_eligible"] is expected_eligible
+        assert "eligibility_rules" not in item
+
+    outside_request = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**member, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert outside_request.status_code == 403, outside_request.text
+    inside_request = setup.client.post(
+        f"/api/v1/client/grow/program-catalogue/{program_id}/enroll",
+        headers={**group_member, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert inside_request.status_code == 201, inside_request.text
+    assert inside_request.json()["state"] == "requested"
+
+
 def _published_grow_program(
     setup: Setup,
     pg_engine: Engine,
