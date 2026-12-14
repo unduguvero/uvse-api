@@ -239,6 +239,7 @@ def test_empty_grow_catalogue_migration_downgrades_and_reupgrades(pg_engine: Eng
         command.downgrade(config, "0079_finance_cbo_subscriptions")
         assert not inspect(connection).has_table("uvse_finance_grow_program")
         assert not inspect(connection).has_table("uvse_finance_grow_program_enrollment")
+        assert not inspect(connection).has_table("uvse_finance_grow_contribution_mandate")
         assert not inspect(connection).has_table("uvse_finance_grow_program_proposal")
         assert not inspect(connection).has_table("uvse_finance_grow_program_terms_acceptance")
         assert not inspect(connection).has_table("uvse_finance_grow_program_version")

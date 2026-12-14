@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 138,
   "literal_call_site_count": 154,
-  "dynamic_call_site_count": 55,
+  "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1302,7 +1302,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "_create_version",
-          "line": 40,
+          "line": 41,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1322,7 +1322,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "publish_grow_program_version",
-          "line": 201,
+          "line": 205,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1342,7 +1342,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "submit_grow_program_proposal",
-          "line": 659,
+          "line": 663,
           "actor_type": "'user'",
           "actor_id": "proposer_identity_id",
           "resource_type": "'finance_grow_program_proposal'",
@@ -1362,7 +1362,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "accept_grow_program_terms",
-          "line": 875,
+          "line": 887,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_terms_acceptance'",
@@ -3039,6 +3039,18 @@
       "action_expression": "f'finance.contribution.mgr.{action}'"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
+      "function": "_record_effect",
+      "line": 130,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "mandate_id",
+      "scope_id": "program_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
       "line": 1395,
@@ -3341,7 +3353,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "_audit_grow_enrollment",
-      "line": 314,
+      "line": 318,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_enrollment'",
@@ -3353,7 +3365,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "decide_grow_program_proposal",
-      "line": 792,
+      "line": 802,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_proposal'",
@@ -3520,6 +3532,15 @@
     }
   ],
   "dynamic_action_policies": [
+    {
+      "action_family": "finance.grow.program_contribution_mandate.{authorized,revoked}",
+      "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
+      "function": "_record_effect",
+      "recipient_channel_policy": "The authenticated owner receives the private mandate receipt. Authorization and revocation append scoped audit and reference-only outbox evidence without sending email or moving funds.",
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof"
+      ]
+    },
     {
       "action_family": "finance.contribution.merry_go_round.enrollment.{requested,approved,declined,applied,stale}",
       "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",

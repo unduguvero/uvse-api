@@ -5,7 +5,6 @@ from hmac import digest
 from secrets import token_urlsafe
 
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -14,7 +13,6 @@ from test_grow_program_catalogue_http import _published_grow_program
 from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
-from uvse_api.api.journeys.finance_grow_contribution_mandates import router
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
@@ -28,9 +26,6 @@ def _key(headers: dict[str, str]) -> dict[str, str]:
 def test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof(
     setup: Setup, pg_engine: Engine
 ) -> None:
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    app.include_router(router, prefix="/api/v1")
     _, program_id = _published_grow_program(
         setup,
         pg_engine,

@@ -83,6 +83,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_cbo_subscription_obligation",
             "uvse_finance_cbo_subscription_payment",
             "uvse_finance_cbo_subscription_receipt",
+            "uvse_finance_grow_contribution_mandate",
             "uvse_finance_grow_program",
             "uvse_finance_grow_program_enrollment",
             "uvse_finance_grow_program_proposal",
