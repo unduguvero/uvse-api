@@ -267,7 +267,8 @@ def upgrade() -> None:
         "EXECUTE FUNCTION uvse_collective_installment_batch_guard()"
     )
     op.execute(
-        f"CREATE TRIGGER collective_installment_refund_fence BEFORE INSERT ON {_REFUND} "
+        "CREATE TRIGGER collective_installment_refund_fence "
+        f"BEFORE INSERT OR UPDATE OF payment_allocation_id ON {_REFUND} "
         "FOR EACH ROW EXECUTE FUNCTION uvse_collective_installment_refund_fence()"
     )
 

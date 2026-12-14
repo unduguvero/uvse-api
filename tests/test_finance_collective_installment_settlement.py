@@ -478,6 +478,61 @@ def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
             )
         )
         session.flush()
+
+    # A pending refund from an ordinary wallet-funded goal cannot be moved onto
+    # an already disbursed collective contribution by changing its source row.
+    personal = setup.client.post(
+        "/api/v1/client/grow/contribution-programs",
+        headers=_key(funded.case.proposer[0]),
+        json={
+            "program_type": "personal_goal",
+            "scope_organization_id": str(funded.case.organization_id),
+            "title": "Unrelated personal goal",
+            "target_minor": "10000",
+            "due_at": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+        },
+    )
+    assert personal.status_code == 201, personal.text
+    goal = personal.json()["program_id"]
+    approved_personal = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{goal}/approve",
+        headers=_key(funded.case.reviewer),
+    )
+    assert approved_personal.status_code == 200, approved_personal.text
+    generic = replace(
+        funded,
+        cycle_id=UUID(approved_personal.json()["cycle_id"]),
+        participation_id=UUID(approved_personal.json()["participation_id"]),
+    )
+    _fund(setup, generic, 1000)
+    with Session(pg_engine) as session, session.begin():
+        generic_payment = session.scalars(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.cycle_id == generic.cycle_id
+            )
+        ).one()
+        pending = ContributionRefund(
+            payment_allocation_id=generic_payment.id,
+            destination_wallet_id=generic_payment.source_wallet_id,
+            amount_minor=generic_payment.amount_minor,
+            state="pending_approval",
+        )
+        session.add(pending)
+        session.flush()
+        pending_id = pending.id
+    with (
+        pytest.raises(DBAPIError, match="case-specific settlement"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        collective = session.scalars(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.cycle_id == funded.cycle_id
+            )
+        ).one()
+        pending = session.get_one(ContributionRefund, pending_id)
+        pending.payment_allocation_id = collective.id
+        session.flush()
     with (
         pytest.raises(DBAPIError, match="settlement is immutable"),
         pg_engine.begin() as connection,
