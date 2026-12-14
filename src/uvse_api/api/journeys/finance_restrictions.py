@@ -16,10 +16,12 @@ from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.compliance.kyc.contracts import KycStatus
 from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+from uvse_api.domains.finance.policies.debit_limits import lock_member_wallet_for_movement
 from uvse_api.domains.finance.policies.eligibility import (
     MemberEligibilityStatus,
     evaluate_member_eligibility,
 )
+from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
 
@@ -70,7 +72,7 @@ def member_eligibility_for_membership(
     workflow: CompletionWorkflow,
     membership: MembershipSnapshot,
     *,
-    now: datetime,
+    now: datetime | None,
     lock: bool = False,
 ) -> SelectedMemberEligibility:
     """Evaluate one already-authorized membership without changing actor capacity."""
@@ -87,6 +89,8 @@ def member_eligibility_for_membership(
         raise JourneyError("finance_eligibility_scope_unavailable", 503)
     try:
         kyc = read_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
+        if now is None:
+            now = workflow.session.execute(select(func.clock_timestamp())).scalar_one()
         status = evaluate_member_eligibility(
             workflow.session,
             membership=membership,
@@ -100,6 +104,43 @@ def member_eligibility_for_membership(
     except ValueError:
         raise JourneyError("finance_eligibility_state_unavailable", 503) from None
     return SelectedMemberEligibility(branch_id, membership, status)
+
+
+def revalidate_member_movement_scope(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    expected: MembershipSnapshot,
+) -> MembershipSnapshot:
+    if not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    now: datetime = workflow.session.execute(select(func.clock_timestamp())).scalar_one()
+    current = _selected_member_scope(workflow, actor, now, lock=True)
+    if current.id != expected.id or current.scope.ancestry != expected.scope.ancestry:
+        raise JourneyError("finance_wallet_scope_denied", 403)
+    return current
+
+
+def admit_member_wallet_movement(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    expected: MembershipSnapshot,
+) -> tuple[FinanceWallet, SelectedMemberEligibility]:
+    """Authorize a new movement against the member and policy after wallet lock waits."""
+    try:
+        wallet = lock_member_wallet_for_movement(workflow.session, actor.user_id)
+    except ValueError as error:
+        if str(error) != "finance_wallet_unavailable":
+            raise
+        raise JourneyError("finance_wallet_unavailable", 409) from None
+    membership = revalidate_member_movement_scope(workflow, actor, expected)
+    eligibility = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
+    if eligibility.status.restricted:
+        raise JourneyError(
+            "finance_member_restricted",
+            403,
+            blockers=list(eligibility.status.pending_requirements),
+        )
+    return wallet, eligibility
 
 
 def eligibility_response(

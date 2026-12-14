@@ -36,6 +36,31 @@ def lock_wallet_debit_admission(session: Session, wallet_id: UUID) -> None:
     )
 
 
+def lock_member_wallet_for_movement(session: Session, identity_id: UUID) -> FinanceWallet:
+    """Acquire debit admission before locking and rechecking the personal wallet row."""
+    require_transaction(session)
+    wallet_scope = (
+        FinanceWallet.identity_id == identity_id,
+        FinanceWallet.organization_id.is_(None),
+        FinanceWallet.purpose == "personal",
+        FinanceWallet.state == "active",
+        FinanceWallet.currency == "KES",
+    )
+    wallet_id = session.scalar(select(FinanceWallet.id).where(*wallet_scope))
+    if wallet_id is None:
+        raise ValueError("finance_wallet_unavailable")
+    lock_wallet_debit_admission(session, wallet_id)
+    wallet = session.scalar(
+        select(FinanceWallet)
+        .where(FinanceWallet.id == wallet_id, *wallet_scope)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if wallet is None:
+        raise ValueError("finance_wallet_unavailable")
+    return wallet
+
+
 def active_debit_limit_policy(session: Session) -> FinanceDebitLimitPolicy | None:
     return session.scalar(
         select(FinanceDebitLimitPolicy)

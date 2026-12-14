@@ -13,7 +13,10 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_restrictions import (
+    admit_member_wallet_movement,
+    revalidate_member_movement_scope,
+)
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
@@ -216,21 +219,14 @@ def fund_member_fixed_deposit(
             ):
                 return error_response(request, JourneyError("wallet_pin_invalid", 422))
             now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
-            membership = _selected_member_scope(workflow, actor, now, lock=True)
+            membership = _selected_member_scope(workflow, actor, now)
 
             def persist(current: Session) -> StoredResult:
-                eligibility = member_eligibility_for_membership(
-                    workflow, membership, now=now, lock=True
-                )
-                if eligibility.status.restricted:
-                    raise JourneyError(
-                        "finance_member_restricted",
-                        403,
-                        blockers=list(eligibility.status.pending_requirements),
-                    )
+                wallet, eligibility = admit_member_wallet_movement(workflow, actor, membership)
                 deposit = fund_fixed_deposit(
                     current,
-                    membership=membership,
+                    membership=eligibility.membership,
+                    wallet=wallet,
                     principal_minor=body.principal_minor,
                     reviewed_terms_digest=body.terms_digest,
                     environment=workflow.settings.environment,
@@ -255,6 +251,7 @@ def fund_member_fixed_deposit(
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             except ValueError as error:
                 _raise_fixed_deposit_error(error)
+            revalidate_member_movement_scope(workflow, actor, membership)
             return FixedDepositView.model_validate(stored.body)
 
         return command(request, session, charge)

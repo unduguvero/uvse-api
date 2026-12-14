@@ -17,14 +17,13 @@ from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account,
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
-    lock_wallet_debit_admission,
+    lock_member_wallet_for_movement,
 )
 from uvse_api.domains.finance.share_capital.models import (
     SHARE_CAPITAL_PURCHASE_SOURCE,
     SHARE_UNIT_PRICE_MINOR,
     FinanceShareCapitalPurchase,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -313,21 +312,8 @@ def purchase_share_capital(
     ):
         raise ValueError("finance_share_capital_purchase_invalid")
 
-    lock_wallet_debit_admission(session, source_wallet_id)
-    source_wallet = session.scalar(
-        select(FinanceWallet)
-        .where(
-            FinanceWallet.id == source_wallet_id,
-            FinanceWallet.identity_id == actor_identity_id,
-            FinanceWallet.organization_id.is_(None),
-            FinanceWallet.purpose == "personal",
-            FinanceWallet.state == "active",
-            FinanceWallet.currency == "KES",
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if source_wallet is None:
+    source_wallet = lock_member_wallet_for_movement(session, actor_identity_id)
+    if source_wallet.id != source_wallet_id:
         raise ValueError("finance_wallet_unavailable")
 
     amount_minor = units * SHARE_UNIT_PRICE_MINOR

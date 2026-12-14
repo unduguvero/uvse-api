@@ -31,12 +31,13 @@ def fund_fixed_deposit(
     session: Session,
     *,
     membership: MembershipSnapshot,
+    wallet: FinanceWallet,
     principal_minor: int,
     reviewed_terms_digest: str,
     environment: str,
     request_id: UUID,
 ) -> FinanceFixedDeposit:
-    """Pin reviewed terms and debit a member's wallet once within the caller's command."""
+    """Pin reviewed terms and debit the wallet locked by the caller."""
     require_transaction(session)
     if environment not in {"staging", "test"}:
         raise ValueError("finance_fixed_deposit_sandbox_unavailable")
@@ -44,23 +45,7 @@ def fund_fixed_deposit(
     if reviewed_terms_digest != quote.terms_digest:
         raise ValueError("finance_fixed_deposit_terms_changed")
 
-    wallet_id = session.scalar(
-        select(FinanceWallet.id).where(
-            FinanceWallet.identity_id == membership.user_id,
-            FinanceWallet.state == "active",
-            FinanceWallet.purpose == "personal",
-        )
-    )
-    if wallet_id is None:
-        raise ValueError("finance_wallet_unavailable")
-    lock_wallet_debit_admission(session, wallet_id)
-    wallet = session.scalar(
-        select(FinanceWallet)
-        .where(FinanceWallet.id == wallet_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if wallet is None or wallet.state != "active" or wallet.currency != "KES":
+    if not wallet.is_active_personal_for(membership.user_id):
         raise ValueError("finance_wallet_unavailable")
 
     deposit_id = uuid4()

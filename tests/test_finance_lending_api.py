@@ -21,9 +21,9 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanApplication,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.policies.debit_limits import lock_member_wallet_for_movement
 from uvse_api.domains.finance.savings.personal import move_personal_savings
 from uvse_api.domains.finance.share_capital.service import purchase_share_capital
-from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import Membership
@@ -485,11 +485,12 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
             membership_id, borrower_id, now=now, lock=True
         )
         assert membership is not None
+        wallet = lock_member_wallet_for_movement(session, borrower_id)
         purchase_share_capital(
             session,
             membership=membership,
             branch_organization_id=setup.branch_id,
-            source_wallet_id=ensure_personal_wallet(session, identity_id=borrower_id).id,
+            source_wallet_id=wallet.id,
             units=2,
             environment="test",
             actor_identity_id=borrower_id,
@@ -498,6 +499,7 @@ def test_borrower_collateral_preview_uses_reconciled_branch_shares(
         move_personal_savings(
             session,
             membership=membership,
+            wallet=wallet,
             amount_minor=20_000,
             movement="funding",
             environment="test",

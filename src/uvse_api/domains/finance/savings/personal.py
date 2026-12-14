@@ -16,10 +16,7 @@ from uvse_api.domains.finance.ledger.models import (
 )
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.policies.debit_limits import (
-    authorize_wallet_debit,
-    lock_wallet_debit_admission,
-)
+from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
 from uvse_api.domains.finance.savings.models import (
     PERSONAL_SAVINGS_FUNDING_SOURCE,
     PERSONAL_SAVINGS_WITHDRAWAL_SOURCE,
@@ -159,34 +156,20 @@ def move_personal_savings(
     session: Session,
     *,
     membership: MembershipSnapshot,
+    wallet: FinanceWallet,
     amount_minor: int,
     movement: SavingsMovement,
     environment: str,
     request_id: UUID,
 ) -> tuple[PersonalSavingsPosition, PersonalSavingsReceipt]:
+    """Move principal using the member wallet locked by the caller."""
     require_transaction(session)
     if environment not in {"staging", "test"}:
         raise ValueError("finance_personal_savings_sandbox_unavailable")
     if type(amount_minor) is not int or not 0 < amount_minor <= MAX_MINOR_UNITS:
         raise ValueError("finance_personal_savings_amount_invalid")
     owner = membership.user_id
-    wallet_id = session.scalar(
-        select(FinanceWallet.id).where(
-            FinanceWallet.identity_id == owner,
-            FinanceWallet.purpose == "personal",
-            FinanceWallet.state == "active",
-        )
-    )
-    if wallet_id is None:
-        raise ValueError("finance_wallet_unavailable")
-    lock_wallet_debit_admission(session, wallet_id)
-    wallet = session.scalar(
-        select(FinanceWallet)
-        .where(FinanceWallet.id == wallet_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if wallet is None or wallet.state != "active" or wallet.currency != "KES":
+    if not wallet.is_active_personal_for(owner):
         raise ValueError("finance_wallet_unavailable")
     funding = movement == "funding"
     account = (

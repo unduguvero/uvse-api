@@ -1,13 +1,14 @@
 """Pinned fixed-deposit terms and safe sandbox maturity."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
@@ -23,6 +24,10 @@ from uvse_api.api.journeys.finance_fixed_deposit_worker import dispatch_fixed_de
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    lock_member_wallet_for_movement,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.policies.models import FinanceEligibilityPolicy
 from uvse_api.domains.finance.savings.fixed_deposit_models import FinanceFixedDeposit
 from uvse_api.domains.finance.savings.fixed_deposit_policy import quote_sandbox_fixed_deposit
@@ -34,6 +39,7 @@ from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.models import Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
 
@@ -73,10 +79,12 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         membership = SqlOrganizationAuthority(session).membership(membership_id, owner, now=now)
         assert membership is not None
+        wallet = lock_member_wallet_for_movement(session, owner)
         with pytest.raises(ValueError, match="finance_fixed_deposit_terms_changed"):
             fund_fixed_deposit(
                 session,
                 membership=membership,
+                wallet=wallet,
                 principal_minor=100_000,
                 reviewed_terms_digest="0" * 64,
                 environment="test",
@@ -85,6 +93,7 @@ def test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_on
         deposit = fund_fixed_deposit(
             session,
             membership=membership,
+            wallet=wallet,
             principal_minor=100_000,
             reviewed_terms_digest=quote.terms_digest,
             environment="test",
@@ -232,6 +241,171 @@ def test_fixed_deposit_client_quotes_and_funds_exact_terms_for_the_owner(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("movement", "lock_row", "expire_membership"),
+    [
+        ("fixed-deposit", True, False),
+        ("savings-fund", False, False),
+        ("savings-withdraw", True, False),
+        ("share-purchase", False, False),
+        ("share-purchase", False, True),
+    ],
+)
+def test_wallet_movements_revalidate_after_a_postgresql_wallet_lock_wait(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    movement: str,
+    lock_row: bool,
+    expire_membership: bool,
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    headers, owner, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="wallet-wait-test@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + owner.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=owner,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner, amount_minor=300_000
+        )
+    _add_recent_totp_proof(pg_engine, headers)
+    headers = {**headers, "Idempotency-Key": token_urlsafe(24)}
+    finance = "/api/v1/client/finance"
+    operations: dict[str, tuple[str, dict[str, str | int]]] = {
+        "fixed-deposit": (
+            f"{finance}/fixed-deposits/funding",
+            {
+                "principal_minor": 100_000,
+                "terms_digest": quote_sandbox_fixed_deposit(100_000).terms_digest,
+            },
+        ),
+        "savings-fund": (f"{finance}/personal-savings/funding", {"amount_minor": 20_000}),
+        "savings-withdraw": (f"{finance}/personal-savings/withdrawals", {"amount_minor": 2_000}),
+        "share-purchase": (f"{finance}/share-capital/purchases", {"units": 1}),
+    }
+    if movement == "savings-withdraw":
+        funded = setup.client.post(
+            f"{finance}/personal-savings/funding",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"amount_minor": 20_000, "wallet_pin": "123456"},
+        )
+        assert funded.status_code == 201, funded.text
+
+    with Session(pg_engine) as session, session.begin():
+        before = session.execute(select(func.count()).select_from(FinanceJournalBatch)).scalar_one()
+        if expire_membership:
+            expiry: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            expiry += timedelta(seconds=3)
+            membership = session.get(Membership, membership_id)
+            assert membership is not None
+            membership.expires_at = expiry
+        else:
+            expiry = None
+
+    path, body = operations[movement]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            if lock_row:
+                assert blocker.get(FinanceWallet, wallet_id, with_for_update=True) is not None
+            else:
+                lock_wallet_debit_admission(blocker, wallet_id)
+            blocker_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            future = executor.submit(
+                setup.client.post, path, headers=headers, json={**body, "wallet_pin": "123456"}
+            )
+            with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+                deadline = monotonic() + 8
+                while not observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND :blocker = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"blocker": blocker_pid},
+                ):
+                    assert not future.done() and monotonic() < deadline, "wallet wait not observed"
+                    sleep(0.02)
+                if expiry is None:
+                    with Session(pg_engine) as policy_session, policy_session.begin():
+                        published_at = policy_session.execute(
+                            select(func.clock_timestamp())
+                        ).scalar_one()
+                        effective_at = published_at + timedelta(milliseconds=40)
+                        _publish_kyc_requirement(
+                            policy_session,
+                            setup,
+                            published_at=published_at,
+                            notice_effective_at=effective_at,
+                        )
+                else:
+                    assert observer.scalar(select(func.clock_timestamp())) < expiry
+                    effective_at = expiry
+                while observer.scalar(select(func.clock_timestamp())) < effective_at:
+                    assert monotonic() < deadline
+                    sleep(0.02)
+        denied = future.result(timeout=10)
+    assert denied.status_code == 403, denied.text
+    if not expire_membership:
+        assert denied.json()["error"]["code"] == "finance_member_restricted"
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before
+
+
+def _publish_kyc_requirement(
+    session: Session,
+    setup: Setup,
+    *,
+    published_at: datetime,
+    notice_effective_at: datetime,
+) -> None:
+    administrator = session.scalars(
+        select(Identity).where(Identity.email == "admin@example.com")
+    ).one()
+    policy_id = uuid4()
+    audit_ids = []
+    for action in ("draft.created", "published"):
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=administrator.id,
+            action=f"finance.eligibility_policy.{action}",
+            resource_type="finance_eligibility_policy",
+            resource_id=policy_id,
+            scope_id=setup.branch_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        audit_ids.append(audit.id)
+    session.add(
+        FinanceEligibilityPolicy(
+            id=policy_id,
+            branch_organization_id=setup.branch_id,
+            version=1,
+            state="published",
+            kyc_required=True,
+            grace_period_seconds=0,
+            notice_effective_at=notice_effective_at,
+            effective_at=notice_effective_at,
+            published_at=published_at,
+            created_by=administrator.id,
+            created_audit_record_id=audit_ids[0],
+            published_audit_record_id=audit_ids[1],
+        )
+    )
+
+
+@pytest.mark.postgres
 def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_credits_wallet(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -273,6 +447,7 @@ def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_cr
         ),
         (f"{savings}/funding", {"amount_minor": 25_000, "wallet_pin": "123456"}),
         (f"{savings}/withdrawals", {"amount_minor": 5_000, "wallet_pin": "123456"}),
+        ("/api/v1/client/finance/share-capital/purchases", {"units": 1, "wallet_pin": "123456"}),
     )
     completed = []
     for path, body in operations:
@@ -282,40 +457,12 @@ def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_cr
         completed.append((path, body, request_headers, response.json()))
 
     with Session(pg_engine) as session, session.begin():
-        administrator = session.scalars(
-            select(Identity).where(Identity.email == "admin@example.com")
-        ).one()
         now = session.execute(select(func.clock_timestamp())).scalar_one()
-        policy_id = uuid4()
-        audit_ids = []
-        for action in ("draft.created", "published"):
-            audit = append_audit(
-                session,
-                actor_type="user",
-                actor_id=administrator.id,
-                action=f"finance.eligibility_policy.{action}",
-                resource_type="finance_eligibility_policy",
-                resource_id=policy_id,
-                scope_id=setup.branch_id,
-                request_id=uuid4(),
-                outcome="success",
-            )
-            audit_ids.append(audit.id)
-        session.add(
-            FinanceEligibilityPolicy(
-                id=policy_id,
-                branch_organization_id=setup.branch_id,
-                version=1,
-                state="published",
-                kyc_required=True,
-                grace_period_seconds=86_400,
-                notice_effective_at=now - timedelta(days=2),
-                effective_at=now - timedelta(days=1),
-                published_at=now - timedelta(days=3),
-                created_by=administrator.id,
-                created_audit_record_id=audit_ids[0],
-                published_audit_record_id=audit_ids[1],
-            )
+        _publish_kyc_requirement(
+            session,
+            setup,
+            published_at=now - timedelta(days=2),
+            notice_effective_at=now - timedelta(days=1),
         )
         term = session.scalars(select(FinanceFixedDeposit)).one()
         due = term.matures_at
@@ -330,6 +477,24 @@ def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_cr
         assert replay.status_code == 201, replay.text
         assert replay.json() == receipt
 
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get(FinanceWallet, wallet_id)
+        assert wallet is not None
+        wallet.state = "frozen"
+    for path, body, request_headers, receipt in completed:
+        replay = setup.client.post(path, headers=request_headers, json=body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json() == receipt
+        denied = setup.client.post(
+            path, headers={**headers, "Idempotency-Key": token_urlsafe(24)}, json=body
+        )
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["error"]["code"] == "finance_wallet_unavailable"
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get(FinanceWallet, wallet_id)
+        assert wallet is not None
+        wallet.state = "active"
+
     assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 1
     assert dispatch_fixed_deposit_maturities(pg_engine, environment="test", now=due) == 0
     eligibility = setup.client.get("/api/v1/client/finance/eligibility", headers=headers)
@@ -337,5 +502,5 @@ def test_savings_receipts_replay_after_eligibility_changes_and_maturity_still_cr
     assert eligibility.json()["blockers"] == ["kyc"]
     with Session(pg_engine) as session:
         balance = session.get(FinanceWalletBalance, wallet_id)
-        assert balance is not None and balance.posted_minor == 280_493 and balance.held_minor == 0
-        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 5
+        assert balance is not None and balance.posted_minor == 230_493 and balance.held_minor == 0
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 6
