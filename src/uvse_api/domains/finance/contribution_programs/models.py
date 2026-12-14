@@ -727,7 +727,9 @@ class ContributionGoalException(Base):
             "amount_minor > 0 AND amount_minor <= original_balance_minor", name="amount"
         ),
         CheckConstraint(
-            "kind <> 'close' OR amount_minor = original_balance_minor", name="close_amount"
+            "(kind = 'close' AND amount_minor = original_balance_minor) OR "
+            "(kind = 'withdrawal' AND amount_minor < original_balance_minor)",
+            name="close_amount",
         ),
         CheckConstraint("calendar_year BETWEEN 1900 AND 9999", name="calendar_year"),
         CheckConstraint("length(trim(timezone_name)) BETWEEN 1 AND 64", name="timezone"),

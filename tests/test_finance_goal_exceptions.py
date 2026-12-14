@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from queue import Queue
 from secrets import token_urlsafe
+from threading import Event
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -16,6 +17,7 @@ from conftest import migration_config
 from sqlalchemy import Engine, delete, func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_fixed_deposits import _publish_kyc_requirement
 from test_finance_lending_api import _add_recent_totp_proof
 from test_signup_http import (
     Setup,
@@ -55,7 +57,9 @@ from uvse_api.domains.iam.persons.models import (
 )
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 _ADMIN = "/api/v1/admin/grow/goal-withdrawal-exceptions"
@@ -242,6 +246,7 @@ def test_emergency_withdrawal_and_incomplete_closure_preserve_ordinary_allowance
     assert page.json()["items"] == [request]
     read = setup.client.get(f"{_ADMIN}/{request['case_id']}", headers=goal.branch)
     assert read.status_code == 200, read.text
+    assert read.headers["Cache-Control"] == "no-store"
     assert read.json()["reason"] == "Synthetic emergency medical transport"
     assert setup.client.get(f"{_ADMIN}/{request['case_id']}", headers=goal.cbo).status_code == 404
     scoped_read = setup.client.get(f"{_CLIENT}/{request['case_id']}", headers=goal.owner)
@@ -284,6 +289,25 @@ def test_emergency_withdrawal_and_incomplete_closure_preserve_ordinary_allowance
             session.execute(text("SET CONSTRAINTS uvse_goal_exception_decision_receipt IMMEDIATE"))
     partial = _decide(setup, goal, request)
     assert partial["state"] == "approved" and partial["withdrawal_id"] is not None
+    path = f"{_ADMIN}/{request['case_id']}"
+    original_review = setup.client.get(path, headers=goal.branch)
+    assert original_review.status_code == 200, original_review.text
+    assert original_review.json()["reason"] == read.json()["reason"]
+    owner_review = setup.client.get(f"{_CLIENT}/{request['case_id']}", headers=goal.owner)
+    assert owner_review.status_code == 200, owner_review.text
+    assert owner_review.headers["Cache-Control"] == "no-store"
+    assert owner_review.json()["reason"] == read.json()["reason"]
+    new_reviewer, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="goal-case-terminal-private@example.com",
+    )
+    _add_recent_totp_proof(pg_engine, new_reviewer)
+    hidden = setup.client.get(path, headers=new_reviewer)
+    assert hidden.status_code == 404, hidden.text
+    assert read.json()["reason"] not in hidden.text
 
     invalid_close = setup.client.post(
         f"{goal.cycle_path}/withdrawal-exceptions",
@@ -291,6 +315,16 @@ def test_emergency_withdrawal_and_incomplete_closure_preserve_ordinary_allowance
         json=_propose_body(pg_engine, goal, kind="close", amount=4_999),
     )
     assert invalid_close.status_code == 409, invalid_close.text
+    invalid_withdrawal = setup.client.post(
+        f"{goal.cycle_path}/withdrawal-exceptions",
+        headers=_key(goal.owner),
+        json=_propose_body(pg_engine, goal, kind="withdrawal", amount=5_000),
+    )
+    assert invalid_withdrawal.status_code == 409, invalid_withdrawal.text
+    assert (
+        invalid_withdrawal.json()["error"]["code"]
+        == "finance_goal_exception_explicit_close_required"
+    )
     close = _propose(setup, pg_engine, goal, kind="close", amount=5_000)
     decision = _decide(setup, goal, close)
     assert decision["state"] == "approved" and decision["withdrawal_id"] is not None
@@ -636,6 +670,222 @@ def test_goal_exception_rechecks_approval_expiring_during_wallet_wait(
             )
             is None
         )
+
+
+def _wait_for_lock(engine: Engine, *, worker_pid: int, holder_pid: int) -> None:
+    deadline = monotonic() + 8
+    with Session(engine) as observer:
+        while not observer.scalar(
+            text("SELECT :holder = ANY(pg_blocking_pids(:worker))"),
+            {"holder": holder_pid, "worker": worker_pid},
+        ):
+            assert monotonic() < deadline, "Expected the case operation to wait for the holder"
+            sleep(0.025)
+
+
+@pytest.mark.postgres
+def test_goal_exception_reason_serializes_with_same_admin_approval(
+    setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ordinary(setup, goal)
+    case = _propose(setup, pg_engine, goal, kind="withdrawal", amount=2_000)
+    path = f"{_ADMIN}/{case['case_id']}"
+    body = {"terms_digest": case["terms_digest"], "decision": "approve"}
+    waiting: Queue[int] = Queue()
+    reading: Queue[int] = Queue()
+    release = Event()
+    recent = finance_goal_exceptions._recent_mfa
+    hint = finance_goal_exceptions._branch_assignment_hint
+
+    def pause_read(workflow, actor) -> None:
+        if workflow.request.method == "GET":
+            reading.put(workflow.session.execute(select(func.pg_backend_pid())).scalar_one())
+            assert release.wait(15)
+        recent(workflow, actor)
+
+    def observe_approval(workflow, actor, branch_id):
+        assignment = hint(workflow, actor, branch_id)
+        if workflow.request.method == "POST":
+            waiting.put(workflow.session.execute(select(func.pg_backend_pid())).scalar_one())
+        return assignment
+
+    monkeypatch.setattr(finance_goal_exceptions, "_recent_mfa", pause_read)
+    monkeypatch.setattr(finance_goal_exceptions, "_branch_assignment_hint", observe_approval)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        review = pool.submit(setup.client.get, path, headers=goal.branch)
+        try:
+            reader_pid = reading.get(timeout=8)
+            approve = pool.submit(
+                setup.client.post, f"{path}/decision", headers=_key(goal.branch), json=body
+            )
+            _wait_for_lock(pg_engine, worker_pid=waiting.get(timeout=8), holder_pid=reader_pid)
+        finally:
+            release.set()
+        read_result = review.result(timeout=10)
+        decision = approve.result(timeout=10)
+    assert read_result.status_code == 200, read_result.text
+    assert read_result.json()["state"] == "pending"
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["state"] == "approved"
+
+
+@pytest.mark.postgres
+def test_goal_exception_uses_exact_current_group_and_rechecks_after_scope_wait(
+    setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ordinary(setup, goal)
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get(Membership, goal.membership_id)
+        program = session.get(ContributionProgram, goal.program_id)
+        assert membership is not None and program is not None
+        membership.group_id = setup.group_id
+        membership.group_parent_id = setup.cbo_id
+        program.scope_organization_id = setup.group_id
+    case = _propose(setup, pg_engine, goal, kind="withdrawal", amount=2_000)
+    path = f"{_ADMIN}/{case['case_id']}"
+    assert setup.client.get(_ADMIN, headers=goal.branch).json()["items"] == [case]
+    assert setup.client.get(path, headers=goal.branch).status_code == 200
+    backends: Queue[int] = Queue()
+    hold_scope = finance_goal_exceptions._lock_membership_scope
+
+    def observe_scope(workflow, owner_id, membership_id):
+        backends.put(workflow.session.execute(select(func.pg_backend_pid())).scalar_one())
+        return hold_scope(workflow, owner_id, membership_id)
+
+    monkeypatch.setattr(finance_goal_exceptions, "_lock_membership_scope", observe_scope)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with Session(pg_engine) as blocker, blocker.begin():
+            organization = blocker.get(Organization, setup.group_id, with_for_update=True)
+            assert organization is not None
+            holder_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            review = pool.submit(setup.client.get, path, headers=goal.branch)
+            _wait_for_lock(pg_engine, worker_pid=backends.get(timeout=8), holder_pid=holder_pid)
+            organization.state = "inactive"
+        denied = review.result(timeout=10)
+    assert denied.status_code == 404, denied.text
+    assert "Synthetic emergency medical transport" not in denied.text
+    assert setup.client.get(_ADMIN, headers=goal.branch).json()["items"] == []
+    result = setup.client.post(
+        f"{path}/decision",
+        headers=_key(goal.branch),
+        json={"terms_digest": case["terms_digest"], "decision": "approve"},
+    )
+    assert result.status_code == 404, result.text
+
+    with Session(pg_engine) as session, session.begin():
+        organization = session.get(Organization, setup.group_id)
+        program = session.get(ContributionProgram, goal.program_id)
+        assert organization is not None and program is not None
+        organization.state = "active"
+        program.initiator_identity_id = _session_record(session, goal.branch).user_id
+    assert setup.client.get(_ADMIN, headers=goal.branch).json()["items"] == []
+    assert setup.client.get(path, headers=goal.branch).status_code == 404
+
+
+@pytest.mark.postgres
+def test_goal_exception_rechecks_eligibility_after_notices_and_preserves_authorized_replay(
+    setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ordinary(setup, goal)
+    case = _propose(setup, pg_engine, goal, kind="withdrawal", amount=2_000)
+    path = f"{_ADMIN}/{case['case_id']}/decision"
+    headers = _key(goal.branch)
+    body = {"terms_digest": case["terms_digest"], "decision": "approve"}
+    notify = finance_goal_exceptions._notify
+    staged_receipts: list[UUID] = []
+
+    def restrict_owner(session: Session) -> None:
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        _publish_kyc_requirement(
+            session,
+            setup,
+            published_at=now - timedelta(days=2),
+            notice_effective_at=now - timedelta(days=1),
+        )
+
+    def notify_and_restrict(workflow, **notice) -> None:
+        notify(workflow, **notice)
+        staged_receipts.append(notice["resource_id"])
+        restrict_owner(workflow.session)
+
+    with monkeypatch.context() as late_policy:
+        late_policy.setattr(finance_goal_exceptions, "_notify", notify_and_restrict)
+        denied = setup.client.post(path, headers=headers, json=body)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "finance_member_restricted"
+    (rolled_back_receipt,) = staged_receipts
+    with Session(pg_engine) as session:
+        row = session.get(ContributionGoalException, UUID(case["case_id"]))
+        cycle = session.get(ContributionCycle, goal.cycle_id)
+        balance = session.get(FinanceWalletBalance, goal.wallet_id)
+        assert row is not None and row.state == "pending"
+        assert cycle is not None and cycle.collected_minor == 7_000
+        assert balance is not None and balance.posted_minor == 5_000
+        assert session.get(ContributionGoalWithdrawal, rolled_back_receipt) is None
+        assert (
+            session.scalar(
+                select(NotificationInboxItem.id).where(
+                    NotificationInboxItem.resource_id == rolled_back_receipt
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(IdempotencyRecord.id).where(
+                    IdempotencyRecord.key_digest
+                    == hashlib.sha256(headers["Idempotency-Key"].encode()).hexdigest()
+                )
+            )
+            is None
+        )
+
+    approved = setup.client.post(path, headers=headers, json=body)
+    assert approved.status_code == 200, approved.text
+    another = _propose(setup, pg_engine, goal, kind="withdrawal", amount=1_000)
+    with Session(pg_engine) as session, session.begin():
+        restrict_owner(session)
+    blocked = setup.client.post(
+        f"{_ADMIN}/{another['case_id']}/decision",
+        headers=_key(goal.branch),
+        json={"terms_digest": another["terms_digest"], "decision": "approve"},
+    )
+    assert blocked.status_code == 403, blocked.text
+    replay = setup.client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == approved.json()
+
+
+@pytest.mark.postgres
+def test_goal_exception_cannot_take_over_existing_refund_pending(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> None:
+    _ordinary(setup, goal)
+    case = _propose(setup, pg_engine, goal, kind="close", amount=7_000)
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, goal.cycle_id)
+        assert cycle is not None
+        cycle.state = "refund_pending"
+    propose = setup.client.post(
+        f"{goal.cycle_path}/withdrawal-exceptions",
+        headers=_key(goal.owner),
+        json=_propose_body(pg_engine, goal, kind="close", amount=7_000),
+    )
+    decide = setup.client.post(
+        f"{_ADMIN}/{case['case_id']}/decision",
+        headers=_key(goal.branch),
+        json={"terms_digest": case["terms_digest"], "decision": "approve"},
+    )
+    for denied in (propose, decide):
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["error"]["code"] == "finance_goal_withdrawal_unavailable"
+    with Session(pg_engine) as session:
+        cycle = session.get(ContributionCycle, goal.cycle_id)
+        row = session.get(ContributionGoalException, UUID(case["case_id"]))
+        assert (
+            cycle is not None and cycle.state == "refund_pending" and cycle.collected_minor == 7_000
+        )
+        assert row is not None and row.state == "pending"
 
 
 @pytest.mark.postgres

@@ -86,6 +86,8 @@ def _exception_assets(
         or (kind == "close" and amount_minor != cycle.collected_minor)
     ):
         raise ValueError("finance_goal_exception_amount_unavailable")
+    if kind == "withdrawal" and amount_minor == cycle.collected_minor:
+        raise ValueError("finance_goal_exception_explicit_close_required")
 
     escrow, wallet = _goal_withdrawal_accounts(session, cycle=cycle, member_identity_id=owner_id)
     if escrow.branch_organization_id != branch_id:

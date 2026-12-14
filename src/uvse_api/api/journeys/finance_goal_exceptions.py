@@ -5,11 +5,11 @@ from datetime import datetime
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
 from sqlalchemy import func, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased, defer
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -17,6 +17,7 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     GoalWithdrawalRequest,
     IdempotencyKey,
     _goal_withdrawal_timezone,
+    _member_belongs_to_scope,
     _notify,
     _now,
     _personal_goal_cycle,
@@ -33,10 +34,13 @@ from uvse_api.domains.finance.contribution_programs.goal_exceptions import (
     request_goal_exception,
 )
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
     ContributionGoalException,
     ContributionGoalWithdrawal,
+    ContributionParticipation,
     ContributionProgram,
 )
+from uvse_api.domains.finance.contribution_programs.service import personal_goal_withdrawal_year
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.service import live_session
@@ -135,11 +139,42 @@ def _membership(
     return found
 
 
-def _branch(workflow: CompletionWorkflow, membership: MembershipSnapshot, *, lock: bool) -> UUID:
-    scope = workflow.organizations.scope(membership.cbo_id, lock=lock)
-    if scope is None or scope.kind is not OrganizationKind.CBO or len(scope.ancestry) < 2:
+def _lock_membership_scope(
+    workflow: CompletionWorkflow, owner_id: UUID, membership_id: UUID
+) -> MembershipSnapshot:
+    selected = _membership(workflow, owner_id, membership_id, lock=True)
+    # Membership authority locks the membership only. Hold the selected Group, if
+    # present, and its ancestors. Then recheck membership expiry after the wait.
+    scope = workflow.organizations.scope(selected.scope.organization_id, lock=True)
+    current = _membership(workflow, owner_id, membership_id, lock=False)
+    if scope is None or scope != current.scope:
         raise JourneyError("finance_goal_exception_unavailable", 404)
-    return scope.ancestry[1]
+    return current
+
+
+def _lock_case_identities(
+    session: Session, owner_id: UUID, *, reviewer_id: UUID | None = None
+) -> None:
+    # Person links lock in sorted identity order. MFA needs the reviewer
+    # exclusively, so reserve that lock before locking the case.
+    identities = {owner_id} if reviewer_id is None else {owner_id, reviewer_id}
+    for identity_id in sorted(identities):
+        locked = session.scalar(
+            select(Identity.id)
+            .where(Identity.id == identity_id)
+            .with_for_update(read=identity_id != reviewer_id)
+        )
+        if locked is None:
+            raise JourneyError("finance_goal_exception_unavailable", 404)
+
+
+def _lock_case_program(session: Session, hint: ContributionGoalException) -> None:
+    # Match the settlement lock order when holding the program for a case read.
+    session.scalar(
+        select(ContributionProgram.id)
+        .where(ContributionProgram.id == hint.program_id)
+        .with_for_update(read=True)
+    )
 
 
 def _selected_owner(
@@ -147,8 +182,7 @@ def _selected_owner(
 ) -> MembershipSnapshot:
     if workflow.session_view(actor).membership_id != membership_id:
         raise JourneyError("finance_goal_exception_unavailable", 404)
-    _membership(workflow, actor.user_id, membership_id, lock=True)
-    current = _membership(workflow, actor.user_id, membership_id, lock=False)
+    current = _lock_membership_scope(workflow, actor.user_id, membership_id)
     if workflow.actor(Audience.CLIENT, business=True) != actor:
         raise JourneyError("finance_goal_exception_unavailable", 404)
     return current
@@ -158,24 +192,51 @@ def _case_owner_current(
     workflow: CompletionWorkflow, case: ContributionGoalException, *, lock: bool
 ) -> MembershipSnapshot:
     if lock:
-        _membership(workflow, case.member_identity_id, case.membership_id, lock=True)
-    membership = _membership(workflow, case.member_identity_id, case.membership_id, lock=False)
-    branch_id = _branch(workflow, membership, lock=lock)
+        _lock_membership_scope(workflow, case.member_identity_id, case.membership_id)
     program = workflow.session.get(ContributionProgram, case.program_id, populate_existing=True)
-    owner = workflow.session.get(Identity, case.member_identity_id, populate_existing=True)
-    # A scope lock may have waited past natural membership expiry.
+    cycle = workflow.session.get(ContributionCycle, case.cycle_id, populate_existing=True)
     membership = _membership(workflow, case.member_identity_id, case.membership_id, lock=False)
     if (
         program is None
-        or owner is None
-        or owner.status != "active"
+        or cycle is None
+        or cycle.program_id != program.id
+        or program.program_type != "personal_goal"
+        or program.owner_type != "member"
+        or program.beneficiary_type != "member"
+        or program.initiator_identity_id != case.member_identity_id
         or program.owner_identity_id != case.member_identity_id
-        or program.scope_organization_id not in {membership.cbo_id, membership.group_id}
-        or branch_id != case.branch_id
+        or program.beneficiary_identity_id != case.member_identity_id
+        or membership.scope.ancestry[-2] != case.branch_id
         or membership.scope.organization_id != case.member_scope_id
+        or not _member_belongs_to_scope(
+            workflow,
+            case.member_identity_id,
+            program.scope_organization_id,
+            program_id=program.id,
+            membership_id=case.membership_id,
+        )
     ):
         raise JourneyError("finance_goal_exception_unavailable", 404)
     return membership
+
+
+def _branch_assignment_hint(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, branch_id: UUID
+) -> UUID:
+    identity_session = live_session(workflow.session, actor.session_id)
+    assignment_id = identity_session[0].assignment_id if identity_session is not None else None
+    selected = (
+        workflow.organizations.assignment(assignment_id, actor.user_id, now=_now(workflow))
+        if assignment_id is not None
+        else None
+    )
+    if (
+        selected is None
+        or selected.role is not ScopedRole.BRANCH_ADMIN
+        or selected.scope.organization_id != branch_id
+    ):
+        raise JourneyError("finance_goal_exception_unavailable", 404)
+    return selected.id
 
 
 def _branch_admin(
@@ -372,13 +433,14 @@ def propose_goal_exception(
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
             receipt = GoalExceptionView.model_validate(result.body)
+            hint = _case(session, receipt.case_id)
+            if hint.member_identity_id != actor.user_id or hint.membership_id != membership_id:
+                raise JourneyError("finance_goal_exception_unavailable", 404)
+            _lock_case_program(session, hint)
             row = _case(session, receipt.case_id, lock="read")
             _selected_owner(workflow, actor, membership_id)
-            if row.member_identity_id != actor.user_id or row.membership_id != membership_id:
-                raise JourneyError("finance_goal_exception_unavailable", 404)
-            _case_owner_current(workflow, row, lock=True)
-            _selected_owner(workflow, actor, membership_id)
             _recent_mfa(workflow, actor)
+            _case_owner_current(workflow, row, lock=False)
             return receipt
 
         return command(request, session, run)
@@ -388,19 +450,24 @@ def propose_goal_exception(
 
 @router.get(_CLIENT + "/{case_id}", response_model=GoalExceptionReview)
 def read_owner_goal_exception(
-    case_id: UUID, request: Request
+    case_id: UUID, request: Request, response: Response
 ) -> GoalExceptionReview | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
     def read(session: Session) -> GoalExceptionReview | JSONResponse:
         workflow = CompletionWorkflow(session, request)
         _sandbox(workflow)
         actor = workflow.actor(Audience.CLIENT, business=True)
 
         def run() -> GoalExceptionReview:
-            case = _case(session, case_id, lock="read")
-            if case.member_identity_id != actor.user_id:
+            hint = _case(session, case_id)
+            if hint.member_identity_id != actor.user_id:
                 raise JourneyError("finance_goal_exception_unavailable", 404)
-            _case_owner_current(workflow, case, lock=True)
+            _lock_case_identities(session, actor.user_id)
+            _lock_case_program(session, hint)
+            case = _case(session, case_id, lock="read")
             _selected_owner(workflow, actor, case.membership_id)
+            _case_owner_current(workflow, case, lock=False)
             return _review(session, case)
 
         return command(request, session, run)
@@ -420,25 +487,57 @@ def list_branch_goal_exceptions(
         def run() -> GoalExceptionPage:
             assignment = _branch_admin(workflow, actor)
             case = ContributionGoalException
+            group = aliased(Organization)
+            program = ContributionProgram
+            participating_group = (
+                select(ContributionParticipation.id)
+                .where(
+                    ContributionParticipation.program_id == case.program_id,
+                    ContributionParticipation.target_type == "organization",
+                    ContributionParticipation.organization_id == Membership.group_id,
+                    ContributionParticipation.state == "accepted",
+                )
+                .exists()
+            )
             now = _now(workflow)
             rows = list(
                 session.scalars(
                     select(case)
+                    .options(defer(case.reason))
                     .join(Membership, Membership.id == case.membership_id)
                     .join(Organization, Organization.id == Membership.cbo_id)
-                    .join(ContributionProgram, ContributionProgram.id == case.program_id)
+                    .outerjoin(group, group.id == Membership.group_id)
+                    .join(program, program.id == case.program_id)
+                    .join(ContributionCycle, ContributionCycle.id == case.cycle_id)
                     .join(Identity, Identity.id == case.member_identity_id)
                     .where(
                         case.branch_id == assignment.scope.organization_id,
                         Organization.parent_id == case.branch_id,
+                        Organization.kind == "cbo",
                         Organization.state == "active",
+                        or_(
+                            Membership.group_id.is_(None),
+                            (group.kind == "group")
+                            & (group.state == "active")
+                            & (group.parent_id == Membership.cbo_id),
+                        ),
+                        Membership.user_id == case.member_identity_id,
                         Membership.state == "active",
                         func.coalesce(Membership.group_id, Membership.cbo_id)
                         == case.member_scope_id,
                         Membership.starts_at <= now,
                         or_(Membership.expires_at.is_(None), Membership.expires_at > now),
-                        ContributionProgram.scope_organization_id.in_(
-                            (Membership.cbo_id, Membership.group_id)
+                        ContributionCycle.program_id == program.id,
+                        program.program_type == "personal_goal",
+                        program.owner_type == "member",
+                        program.beneficiary_type == "member",
+                        program.initiator_identity_id == case.member_identity_id,
+                        program.owner_identity_id == case.member_identity_id,
+                        program.beneficiary_identity_id == case.member_identity_id,
+                        or_(
+                            program.scope_organization_id == Membership.group_id,
+                            (program.scope_organization_id == Membership.cbo_id)
+                            & or_(Membership.group_id.is_(None), participating_group),
                         ),
                         Identity.status == "active",
                         case.state == "pending",
@@ -457,8 +556,10 @@ def list_branch_goal_exceptions(
 
 @router.get(_ADMIN + "/{case_id}", response_model=GoalExceptionReview)
 def read_branch_goal_exception(
-    case_id: UUID, request: Request
+    case_id: UUID, request: Request, response: Response
 ) -> GoalExceptionReview | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
     def read(session: Session) -> GoalExceptionReview | JSONResponse:
         workflow = CompletionWorkflow(session, request)
         _sandbox(workflow)
@@ -466,13 +567,20 @@ def read_branch_goal_exception(
 
         def run() -> GoalExceptionReview:
             hint = _case(session, case_id)
-            _branch_admin(workflow, actor, branch_id=hint.branch_id)
-            _recent_mfa(workflow, actor)
+            assignment_id = _branch_assignment_hint(workflow, actor, hint.branch_id)
+            _lock_case_identities(session, hint.member_identity_id, reviewer_id=actor.user_id)
+            _lock_case_program(session, hint)
             case = _case(session, case_id, lock="read")
+            if case.state != "pending" and (
+                case.decided_by != actor.user_id or case.assignment_id != assignment_id
+            ):
+                raise JourneyError("finance_goal_exception_unavailable", 404)
             _case_owner_current(workflow, case, lock=True)
-            _branch_admin(workflow, actor, branch_id=case.branch_id)
+            _branch_admin(workflow, actor, branch_id=case.branch_id, assignment_id=assignment_id)
             _recent_mfa(workflow, actor)
             _independent(workflow, case, actor)
+            _case_owner_current(workflow, case, lock=False)
+            _branch_admin(workflow, actor, branch_id=case.branch_id, assignment_id=assignment_id)
             return _review(session, case)
 
         return command(request, session, run)
@@ -491,46 +599,25 @@ def review_goal_exception(
         workflow.budget("finance_goal_exception_approval", str(actor.user_id), limit=12)
 
         def run() -> GoalExceptionView:
-            identity_session = live_session(session, actor.session_id)
-            assignment_id = (
-                identity_session[0].assignment_id if identity_session is not None else None
-            )
-            if assignment_id is None:
-                raise JourneyError("finance_goal_exception_unavailable", 404)
             hint = _case(session, case_id)
-            selected = workflow.organizations.assignment(
-                assignment_id, actor.user_id, now=_now(workflow)
-            )
-            if (
-                selected is None
-                or selected.role is not ScopedRole.BRANCH_ADMIN
-                or selected.scope.organization_id != hint.branch_id
-            ):
-                raise JourneyError("finance_goal_exception_unavailable", 404)
-            # Identity links take ordered exclusive locks. Shared locks keep the pair stable
-            # while remaining compatible with foreign-key checks on ordinary postings.
-            identities = {hint.member_identity_id, actor.user_id}
-            locked = set(
-                session.scalars(
-                    select(Identity.id)
-                    .where(Identity.id.in_(identities))
-                    .order_by(Identity.id)
-                    .with_for_update(read=True)
-                )
-            )
-            if locked != identities:
-                raise JourneyError("finance_goal_exception_unavailable", 404)
+            assignment_id = _branch_assignment_hint(workflow, actor, hint.branch_id)
+            _lock_case_identities(session, hint.member_identity_id, reviewer_id=actor.user_id)
+            fresh_approval = False
 
-            def recheck_approval(case: ContributionGoalException) -> datetime:
+            def recheck_approval(
+                case: ContributionGoalException, *, check_owner_eligibility: bool
+            ) -> datetime:
+                owner = _case_owner_current(workflow, case, lock=True)
                 _branch_admin(
                     workflow, actor, branch_id=case.branch_id, assignment_id=assignment_id
                 )
-                owner = _case_owner_current(workflow, case, lock=True)
+                _recent_mfa(workflow, actor)
                 _independent(workflow, case, actor)
-                if body.decision == "approve" and case.state == "pending":
+                if check_owner_eligibility:
                     workflow.require_current_legal(case.member_identity_id)
                     if _eligible(workflow, owner) != case.branch_id:
                         raise JourneyError("finance_goal_exception_unavailable", 404)
+                _case_owner_current(workflow, case, lock=False)
                 _branch_admin(
                     workflow, actor, branch_id=case.branch_id, assignment_id=assignment_id
                 )
@@ -538,6 +625,7 @@ def review_goal_exception(
                 return _now(workflow)
 
             def persist(current: Session) -> StoredResult:
+                nonlocal fresh_approval
                 try:
                     program, cycle = lock_goal_cycle(current, hint.cycle_id)
                 except LookupError:
@@ -560,11 +648,14 @@ def review_goal_exception(
                         ),
                         request_id=workflow.request_id,
                         authority=workflow.organizations,
-                        recheck_approval=lambda: recheck_approval(case),
+                        recheck_approval=lambda: recheck_approval(
+                            case, check_owner_eligibility=body.decision == "approve"
+                        ),
                     )
                 except ValueError as error:
                     raise _business_error(error) from None
                 if withdrawal is not None:
+                    fresh_approval = True
                     _notify(
                         workflow,
                         recipient_id=case.member_identity_id,
@@ -597,10 +688,19 @@ def review_goal_exception(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            _lock_case_program(session, hint)
             case = _case(session, case_id, lock="read")
-            recheck_approval(case)
             if case.decided_by != actor.user_id or case.assignment_id != assignment_id:
                 raise JourneyError("finance_goal_exception_unavailable", 404)
+            clock = recheck_approval(case, check_owner_eligibility=fresh_approval)
+            if fresh_approval and (
+                case.timezone_name != _goal_withdrawal_timezone()
+                or case.calendar_year
+                != personal_goal_withdrawal_year(
+                    session, now=clock, timezone_name=case.timezone_name
+                )
+            ):
+                raise JourneyError("finance_goal_exception_terms_changed", 409)
             # Execute the deferred proof inside the command savepoint before returning a receipt.
             session.execute(
                 text(

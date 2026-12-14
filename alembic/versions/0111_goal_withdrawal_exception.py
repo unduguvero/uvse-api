@@ -101,7 +101,8 @@ def upgrade() -> None:
             name=op.f(f"ck_{_CASE}_amount"),
         ),
         sa.CheckConstraint(
-            "kind <> 'close' OR amount_minor = original_balance_minor",
+            "(kind = 'close' AND amount_minor = original_balance_minor) OR "
+            "(kind = 'withdrawal' AND amount_minor < original_balance_minor)",
             name=op.f(f"ck_{_CASE}_close_amount"),
         ),
         sa.CheckConstraint(
