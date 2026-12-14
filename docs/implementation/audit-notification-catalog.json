@@ -2005,7 +2005,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "operate",
-          "line": 387,
+          "line": 422,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund'",
@@ -2025,7 +2025,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 243,
+          "line": 263,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",
@@ -2038,6 +2038,48 @@
         "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
       ],
       "recipient_channel_policy": "The selected Group Leader receives the private proposal receipt after recent TOTP. The general audit record identifies the proposal and submitting actor without the beneficiary or evidence details. No member notice or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.use.decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
+          "function": "operate",
+          "line": 465,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record.id",
+          "scope_id": "proposal.cbo_id if side == 'cbo' else proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_every_payout_requires_two_independent_exact_approvals",
+        "tests/test_finance_welfare_uses.py::test_welfare_reservation_serializes_and_linked_reviewers_cannot_fill_both_roles"
+      ],
+      "recipient_channel_policy": "The selected CBO or Branch Admin receives their private decision receipt. The immutable audit binds the exact terms, approval side and assignment. Both independent approvals are required. No disbursement or email is triggered."
+    },
+    {
+      "action": "finance.welfare.use.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
+          "function": "persist",
+          "line": 306,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_every_payout_requires_two_independent_exact_approvals",
+        "tests/test_finance_welfare_uses.py::test_welfare_closed_balance_requires_disclosed_residual_case_and_both_decisions"
+      ],
+      "recipient_channel_policy": "Exact Group Leader creates a private case against the restricted liability. The audit binds the case and assignment and is excluded from general staff audit reads. No notification or money movement is triggered."
     },
     {
       "action": "finance.withdrawal.dispatch_started",

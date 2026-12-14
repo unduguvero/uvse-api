@@ -177,6 +177,11 @@ from uvse_api.domains.finance.wallets.models import (
     FinanceWithdrawalDestination,
 )
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
+from uvse_api.domains.finance.welfare.use_models import (
+    WelfareResidualTerms,
+    WelfareUseCase,
+    WelfareUseDecision,
+)
 from uvse_api.domains.iam.authentication.models import LoginChallenge
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
@@ -285,6 +290,9 @@ __all__ = [
     "FinanceWallet",
     "WelfareFundProposal",
     "WelfareFund",
+    "WelfareResidualTerms",
+    "WelfareUseCase",
+    "WelfareUseDecision",
     "FinanceWalletBalance",
     "FinanceWithdrawalDestination",
     "FinanceHold",

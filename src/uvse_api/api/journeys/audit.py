@@ -91,7 +91,14 @@ def list_audit(
                 select(AuditRecord)
                 .where(
                     AuditRecord.scope_id == scope.organization_id,
-                    AuditRecord.resource_type != DISCIPLINE_RESOURCE,
+                    AuditRecord.resource_type.not_in(
+                        (
+                            DISCIPLINE_RESOURCE,
+                            "finance_welfare_fund",
+                            "finance_welfare_fund_proposal",
+                            "finance_welfare_use_case",
+                        )
+                    ),
                 )
                 .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
                 .limit(limit)

@@ -50,8 +50,10 @@ _DETAIL_KEYS = {
     "from_role",
     "to_organization_id",
     "to_role",
+    "assignment_id",
 }
 _UUID_DETAIL_KEYS = {
+    "assignment_id",
     "participation_id",
     "from_organization_id",
     "to_organization_id",

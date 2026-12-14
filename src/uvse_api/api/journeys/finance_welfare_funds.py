@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, Field, StrictBool, field_validator
+from pydantic import AwareDatetime, Field, JsonValue, StrictBool, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -20,6 +20,7 @@ from uvse_api.domains.finance.ledger.service import ensure_account
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.welfare.custody import welfare_fund_balance, welfare_fund_ledger_code
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
+from uvse_api.domains.finance.welfare.use_models import WelfareResidualTerms
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -51,6 +52,7 @@ class WelfareFundProposalRequest(Contract):
     target_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
     closes_at: AwareDatetime
     allow_partial_before_target: StrictBool
+    allow_residual_beneficiary_payout: StrictBool = False
     evidence_id: UUID
     evidence_sha256: EvidenceDigest
 
@@ -71,6 +73,7 @@ class WelfareFundProposalView(WelfareFundProposalRequest):
     proposed_at: AwareDatetime
     state: Literal["proposed"] = "proposed"
     residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+    residual_terms_sha256: EvidenceDigest | None = None
 
 
 class WelfareFundView(Contract):
@@ -91,7 +94,7 @@ def _now(session: Session) -> datetime:
     return clock
 
 
-def _view(row: WelfareFundProposal) -> WelfareFundProposalView:
+def _view(row: WelfareFundProposal, residual_digest: str | None = None) -> WelfareFundProposalView:
     return WelfareFundProposalView(
         proposal_id=row.id,
         group_id=row.group_id,
@@ -103,9 +106,11 @@ def _view(row: WelfareFundProposal) -> WelfareFundProposalView:
         target_minor=str(row.target_minor),
         closes_at=row.closes_at,
         allow_partial_before_target=row.allow_partial_before_target,
+        allow_residual_beneficiary_payout=residual_digest is not None,
         evidence_id=row.evidence_id,
         evidence_sha256=row.evidence_sha256,
         terms_sha256=row.terms_sha256,
+        residual_terms_sha256=residual_digest,
         proposed_at=row.proposed_at,
     )
 
@@ -231,6 +236,15 @@ def propose_welfare_fund(
                     )
                 ).encode()
             ).hexdigest()
+            residual_digest = (
+                sha256(
+                    b"uvse.welfare.residual.v1\0"
+                    + exact_digest.encode("ascii")
+                    + b"\0pay_verified_beneficiary"
+                ).hexdigest()
+                if body.allow_residual_beneficiary_payout
+                else None
+            )
 
             def persist(current: Session) -> StoredResult:
                 _beneficiary(workflow, group_id, cbo_id, body)
@@ -240,6 +254,12 @@ def propose_welfare_fund(
                 now = _now(current)
                 if closes <= now:
                     raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                details: dict[str, str | int | bool | None] = {
+                    "purpose": "welfare_fund",
+                    "amount_minor": int(body.target_minor),
+                }
+                if residual_digest is not None:
+                    details["terms_sha256"] = f"sha256:{residual_digest}"
                 audit = append_audit(
                     current,
                     actor_type="user",
@@ -250,7 +270,7 @@ def propose_welfare_fund(
                     scope_id=group_id,
                     request_id=workflow.request_id,
                     outcome="success",
-                    details={"purpose": "welfare_fund", "amount_minor": int(body.target_minor)},
+                    details=details,
                 )
                 proposal = WelfareFundProposal(
                     id=proposal_id,
@@ -273,20 +293,32 @@ def propose_welfare_fund(
                 )
                 current.add(proposal)
                 current.flush()
+                if residual_digest is not None:
+                    current.add(
+                        WelfareResidualTerms(
+                            proposal_id=proposal.id,
+                            disposition="pay_verified_beneficiary",
+                            terms_sha256=residual_digest,
+                        )
+                    )
+                    current.flush()
                 _beneficiary(workflow, group_id, cbo_id, body)
                 if _group_leader(workflow, actor, group_id) != leader:
                     raise JourneyError("finance_welfare_scope_denied", 403)
                 if closes <= _now(current):
                     raise JourneyError("finance_welfare_deadline_elapsed", 422)
-                return StoredResult(201, _view(proposal).model_dump(mode="json"))
+                return StoredResult(201, _view(proposal, residual_digest).model_dump(mode="json"))
 
             try:
+                payload: dict[str, JsonValue] = {"terms_sha256": exact_digest}
+                if residual_digest is not None:
+                    payload["residual_terms_sha256"] = residual_digest
                 result = execute_once(
                     session,
                     principal_id=actor.user_id,
                     operation=f"finance.welfare.fund.propose:{group_id}",
                     key=key,
-                    payload={"terms_sha256": exact_digest},
+                    payload=payload,
                     command=persist,
                 )
             except IdempotencyConflict:
@@ -317,9 +349,12 @@ def read_welfare_fund_proposal(
                     WelfareFundProposal.id == proposal_id, WelfareFundProposal.group_id == group_id
                 )
             )
-            if proposal is None or _group_leader(workflow, actor, group_id) != leader:
+            if proposal is None:
                 raise JourneyError("finance_welfare_proposal_not_found", 404)
-            return _view(proposal)
+            residual = session.get(WelfareResidualTerms, proposal.id)
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_proposal_not_found", 404)
+            return _view(proposal, residual.terms_sha256 if residual else None)
 
         return command(request, session, read)
 
