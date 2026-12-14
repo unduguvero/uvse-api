@@ -48,6 +48,9 @@ class NotificationEvent:
     organization_id: UUID | None = None
 
 
+MGR_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.recovery_notice"
+
+
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "community.assignment.role_changed": NotificationCopy(
         "organization",
@@ -93,6 +96,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "organization",
         "Group transfer declined",
         "Your membership remains in the source Group.",
+        "action_required",
+    ),
+    MGR_RECOVERY_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Overdue merry-go-round contribution",
+        "Your contribution deadline has passed. Review the outstanding amount and any own-wallet recovery authorization. An authorized attempt may begin at least 24 hours after this notice becomes available.",
         "action_required",
     ),
     "finance.contribution.mgr.rotation_terms_acceptance": NotificationCopy(

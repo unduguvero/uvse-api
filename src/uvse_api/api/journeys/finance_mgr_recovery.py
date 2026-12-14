@@ -1,0 +1,443 @@
+"""Review, grant or revoke a sandbox own-wallet recovery mandate."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_fixed_deposits import _FixedDepositPinRequest
+from uvse_api.api.journeys.finance_group_penalty_payments import IdempotencyKey
+from uvse_api.api.journeys.finance_requests import RequestWorkflow
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.merry_go_round.recovery import (
+    RECOVERY_WAIT,
+    RecoveryTerms,
+    lock_recovery_obligation,
+    read_recovery_obligation,
+    recovery_clock,
+    recovery_terms,
+)
+from uvse_api.domains.finance.merry_go_round.recovery_models import (
+    MANDATE_RESOURCE,
+    MerryGoRoundRecoveryMandate,
+    MerryGoRoundRecoveryNotice,
+    MerryGoRoundRecoveryVisibility,
+)
+from uvse_api.domains.finance.policies.debit_limits import lock_member_wallet_for_movement
+from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import Membership
+from uvse_api.infrastructure.idempotency.service import (
+    IdempotencyConflict,
+    StoredResult,
+    execute_once,
+)
+
+_PATH = "/client/grow/merry-go-round/obligations/{obligation_id}/recovery"
+_OPERATION = "finance.contribution.mgr.recovery_mandate"
+router = APIRouter(
+    tags=["MGR recovery authorization"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
+)
+
+
+class RecoveryQuoteRequest(Contract):
+    maximum_minor: Annotated[int, Field(strict=True, gt=0, le=9_000_000_000_000_000)]
+    expires_at: AwareDatetime
+
+
+class RecoveryAuthorizationRequest(RecoveryQuoteRequest, _FixedDepositPinRequest):
+    terms_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    accept_terms: Literal[True]
+
+    @field_validator("accept_terms", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("mgr_recovery_explicit_consent_required")
+        return True
+
+
+class RecoveryRevocationRequest(_FixedDepositPinRequest):
+    terms_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class RecoveryQuoteView(Contract):
+    obligation_id: UUID
+    group_id: UUID
+    wallet_id: UUID
+    currency: Literal["KES"] = "KES"
+    source: Literal["own_wallet"] = "own_wallet"
+    due_at: datetime
+    assigned_minor: str
+    outstanding_minor: str
+    maximum_minor: str
+    eligible_at: datetime
+    expires_at: datetime
+    terms_digest: str
+
+
+class RecoveryMandateView(RecoveryQuoteView):
+    mandate_id: UUID
+    authorized_at: datetime
+    revoked_at: datetime | None
+
+
+class RecoveryReviewView(Contract):
+    obligation_id: UUID
+    inbox_id: UUID
+    due_at: datetime
+    eligible_at: datetime | None
+    outstanding_minor: str | None
+    mandate: RecoveryMandateView | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryContext:
+    workflow: RequestWorkflow
+    actor: AuthenticatedActor
+    notice: MerryGoRoundRecoveryNotice
+    visibility: MerryGoRoundRecoveryVisibility | None
+
+
+def _require_current(context: RecoveryContext) -> datetime:
+    workflow, actor, notice = context.workflow, context.actor, context.notice
+    if workflow.actor(Audience.CLIENT, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+    now = recovery_clock(workflow.session)
+    member = _selected_member_scope(workflow, actor, now)
+    if member.id != notice.membership_id or member.group_id != notice.group_id:
+        raise JourneyError("mgr_recovery_unavailable", 404)
+    return now
+
+
+def _context(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, obligation_id: UUID
+) -> RecoveryContext:
+    session = workflow.session
+    notice = session.get(MerryGoRoundRecoveryNotice, obligation_id)
+    login = session.get(IdentitySession, actor.session_id, populate_existing=True)
+    if (
+        notice is None
+        or notice.member_id != actor.user_id
+        or login is None
+        or login.membership_id != notice.membership_id
+        or not lock_recovery_obligation(session, obligation_id)
+    ):
+        raise JourneyError("mgr_recovery_unavailable", 404)
+    if workflow.organizations.scope(notice.group_id, lock=True) is None:
+        raise JourneyError("mgr_recovery_unavailable", 404)
+    identity = session.scalar(
+        select(Identity.id).where(Identity.id == actor.user_id).with_for_update(skip_locked=True)
+    )
+    membership = session.scalar(
+        select(Membership.id)
+        .where(Membership.id == notice.membership_id)
+        .with_for_update(read=True, skip_locked=True)
+    )
+    if identity is None or membership is None:
+        raise JourneyError("mgr_recovery_scope_busy", 409)
+    context = RecoveryContext(
+        workflow, actor, notice, session.get(MerryGoRoundRecoveryVisibility, obligation_id)
+    )
+    _require_current(context)
+    return context
+
+
+def _request[T](
+    request: Request, obligation_id: UUID, *, effect: Callable[[RecoveryContext], T], write: bool
+) -> T | JSONResponse:
+    def run(session: Session) -> T | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+            raise JourneyError("mgr_recovery_unavailable", 404)
+        workflow.budget(
+            "mgr_recovery_write" if write else "mgr_recovery_read",
+            str(actor.user_id),
+            limit=10 if write else 30,
+        )
+        return command(request, session, lambda: effect(_context(workflow, actor, obligation_id)))
+
+    return execute(request, run)
+
+
+def _quote(context: RecoveryContext, body: RecoveryQuoteRequest) -> RecoveryTerms:
+    if context.visibility is None:
+        raise JourneyError("mgr_recovery_notice_pending", 409)
+    session = context.workflow.session
+    try:
+        wallet = lock_member_wallet_for_movement(session, context.actor.user_id)
+    except ValueError:
+        raise JourneyError("finance_wallet_unavailable", 409) from None
+    now = _require_current(context)
+    obligation = read_recovery_obligation(session, context.notice.obligation_id)
+    if obligation is None or now >= body.expires_at:
+        raise JourneyError("mgr_recovery_terms_changed", 409)
+    try:
+        return recovery_terms(
+            context.notice,
+            context.visibility,
+            obligation,
+            wallet_id=wallet.id,
+            maximum_minor=body.maximum_minor,
+            expires_at=body.expires_at,
+        )
+    except ValueError as error:
+        raise JourneyError(str(error), 409) from None
+
+
+def _quote_view(terms: RecoveryTerms) -> RecoveryQuoteView:
+    return RecoveryQuoteView(
+        obligation_id=terms.obligation_id,
+        group_id=terms.group_id,
+        wallet_id=terms.wallet_id,
+        due_at=terms.due_at,
+        assigned_minor=str(terms.assigned_minor),
+        outstanding_minor=str(terms.outstanding_minor),
+        maximum_minor=str(terms.maximum_minor),
+        eligible_at=terms.eligible_at,
+        expires_at=terms.expires_at,
+        terms_digest=terms.digest,
+    )
+
+
+def _mandate_view(
+    context: RecoveryContext, mandate: MerryGoRoundRecoveryMandate
+) -> RecoveryMandateView:
+    return RecoveryMandateView(
+        mandate_id=mandate.id,
+        obligation_id=mandate.obligation_id,
+        group_id=context.notice.group_id,
+        wallet_id=mandate.wallet_id,
+        due_at=context.notice.due_at,
+        assigned_minor=str(mandate.assigned_minor),
+        outstanding_minor=str(mandate.outstanding_minor),
+        maximum_minor=str(mandate.maximum_minor),
+        eligible_at=mandate.eligible_at,
+        expires_at=mandate.expires_at,
+        terms_digest=mandate.terms_digest,
+        authorized_at=mandate.authorized_at,
+        revoked_at=mandate.revoked_at,
+    )
+
+
+def _pin(context: RecoveryContext, body: _FixedDepositPinRequest) -> bool:
+    if not context.workflow.mfa.require_recent(context.actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    return context.workflow.pin.verify(
+        context.actor,
+        pin=body.wallet_pin.get_secret_value(),
+        request_id=context.workflow.request_id,
+    )
+
+
+def _audit(
+    context: RecoveryContext,
+    mandate: MerryGoRoundRecoveryMandate,
+    action: Literal["authorized", "revoked"],
+) -> UUID:
+    audit = append_audit(
+        context.workflow.session,
+        actor_type="user",
+        actor_id=context.actor.user_id,
+        action=f"{_OPERATION}_{action}",
+        resource_type=MANDATE_RESOURCE,
+        resource_id=mandate.id,
+        scope_id=context.notice.group_id,
+        request_id=context.workflow.request_id,
+        outcome="success",
+        details={
+            "amount_minor": mandate.maximum_minor,
+            "terms_sha256": f"sha256:{mandate.terms_digest}",
+        },
+    )
+    return audit.id
+
+
+def _once(
+    context: RecoveryContext,
+    *,
+    key: str,
+    action: str,
+    payload: dict[str, str],
+    persist: Callable[[Session], StoredResult],
+) -> RecoveryMandateView:
+    try:
+        stored = execute_once(
+            context.workflow.session,
+            principal_id=context.actor.user_id,
+            operation=f"{_OPERATION}.{action}",
+            key=key,
+            payload={
+                "obligation_id": str(context.notice.obligation_id),
+                "membership_id": str(context.notice.membership_id),
+                **payload,
+            },
+            command=persist,
+        )
+    except IdempotencyConflict:
+        raise JourneyError("idempotency_payload_conflict", 409) from None
+    _require_current(context)
+    return RecoveryMandateView.model_validate(stored.body)
+
+
+@router.get(_PATH, response_model=RecoveryReviewView)
+def read_mgr_recovery(
+    obligation_id: UUID, request: Request, response: Response
+) -> RecoveryReviewView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def review(context: RecoveryContext) -> RecoveryReviewView:
+        session = context.workflow.session
+        obligation = read_recovery_obligation(session, obligation_id)
+        mandate = session.scalar(
+            select(MerryGoRoundRecoveryMandate)
+            .where(
+                MerryGoRoundRecoveryMandate.obligation_id == obligation_id,
+                MerryGoRoundRecoveryMandate.revoked_at.is_(None),
+                MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
+            )
+            .order_by(MerryGoRoundRecoveryMandate.authorized_at.desc())
+            .limit(1)
+        )
+        return RecoveryReviewView(
+            obligation_id=obligation_id,
+            inbox_id=context.notice.inbox_id,
+            due_at=context.notice.due_at,
+            eligible_at=context.visibility.observed_at + RECOVERY_WAIT
+            if context.visibility
+            else None,
+            outstanding_minor=str(obligation.outstanding_minor) if obligation else None,
+            mandate=_mandate_view(context, mandate) if mandate else None,
+        )
+
+    return _request(request, obligation_id, effect=review, write=False)
+
+
+@router.post(f"{_PATH}/quote", response_model=RecoveryQuoteView)
+def quote_mgr_recovery(
+    obligation_id: UUID, body: RecoveryQuoteRequest, request: Request
+) -> RecoveryQuoteView | JSONResponse:
+    return _request(
+        request,
+        obligation_id,
+        effect=lambda context: _quote_view(_quote(context, body)),
+        write=False,
+    )
+
+
+@router.post(f"{_PATH}/mandate", response_model=RecoveryMandateView, status_code=201)
+def authorize_mgr_recovery(
+    obligation_id: UUID,
+    body: RecoveryAuthorizationRequest,
+    key: IdempotencyKey,
+    request: Request,
+) -> RecoveryMandateView | JSONResponse:
+    def authorize(context: RecoveryContext) -> RecoveryMandateView | JSONResponse:
+        if not _pin(context, body):
+            return error_response(request, JourneyError("wallet_pin_invalid", 422))
+
+        def persist(session: Session) -> StoredResult:
+            terms = _quote(context, body)
+            if terms.digest != body.terms_digest:
+                raise JourneyError("mgr_recovery_terms_changed", 409)
+            if (
+                session.scalar(
+                    select(MerryGoRoundRecoveryMandate.id)
+                    .where(
+                        MerryGoRoundRecoveryMandate.obligation_id == obligation_id,
+                        MerryGoRoundRecoveryMandate.revoked_at.is_(None),
+                        MerryGoRoundRecoveryMandate.expires_at > recovery_clock(session),
+                    )
+                    .limit(1)
+                )
+                is not None
+            ):
+                raise JourneyError("mgr_recovery_mandate_exists", 409)
+            mandate = MerryGoRoundRecoveryMandate(
+                id=uuid4(),
+                obligation_id=obligation_id,
+                wallet_id=terms.wallet_id,
+                member_id=terms.member_id,
+                assigned_minor=terms.assigned_minor,
+                outstanding_minor=terms.outstanding_minor,
+                maximum_minor=terms.maximum_minor,
+                eligible_at=terms.eligible_at,
+                expires_at=terms.expires_at,
+                terms_digest=terms.digest,
+            )
+            mandate.authorization_audit_id = _audit(context, mandate, "authorized")
+            session.add(mandate)
+            session.flush()
+            return StoredResult(201, _mandate_view(context, mandate).model_dump(mode="json"))
+
+        return _once(
+            context,
+            key=key,
+            action="authorize",
+            payload={
+                "terms_digest": body.terms_digest,
+                "maximum_minor": str(body.maximum_minor),
+                "expires_at": body.expires_at.astimezone(UTC).isoformat(timespec="microseconds"),
+            },
+            persist=persist,
+        )
+
+    return _request(request, obligation_id, effect=authorize, write=True)
+
+
+@router.post(f"{_PATH}/mandates/{{mandate_id}}/revoke", response_model=RecoveryMandateView)
+def revoke_mgr_recovery(
+    obligation_id: UUID,
+    mandate_id: UUID,
+    body: RecoveryRevocationRequest,
+    key: IdempotencyKey,
+    request: Request,
+) -> RecoveryMandateView | JSONResponse:
+    def revoke(context: RecoveryContext) -> RecoveryMandateView | JSONResponse:
+        session = context.workflow.session
+        mandate = session.get(
+            MerryGoRoundRecoveryMandate, mandate_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            mandate is None
+            or mandate.obligation_id != obligation_id
+            or mandate.member_id != context.actor.user_id
+        ):
+            raise JourneyError("mgr_recovery_unavailable", 404)
+        if mandate.terms_digest != body.terms_digest:
+            raise JourneyError("mgr_recovery_terms_changed", 409)
+        if not _pin(context, body):
+            return error_response(request, JourneyError("wallet_pin_invalid", 422))
+
+        def persist(current: Session) -> StoredResult:
+            now = _require_current(context)
+            if mandate.revoked_at is None:
+                mandate.revocation_audit_id = _audit(context, mandate, "revoked")
+                mandate.revoked_at = now
+                current.flush()
+                current.refresh(mandate)
+            return StoredResult(200, _mandate_view(context, mandate).model_dump(mode="json"))
+
+        return _once(
+            context,
+            key=key,
+            action="revoke",
+            payload={"mandate_id": str(mandate_id), "terms_digest": body.terms_digest},
+            persist=persist,
+        )
+
+    return _request(request, obligation_id, effect=revoke, write=True)
