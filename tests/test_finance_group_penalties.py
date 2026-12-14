@@ -2,13 +2,23 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from hmac import digest
+from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
 from conftest import migration_config
-from sqlalchemy import func, select, text
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_finance_fixed_deposits import _publish_kyc_requirement
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
+from test_signup_http import setup as setup
 
 from alembic import command
 from uvse_api.domains.audit.contracts import append_audit
@@ -26,7 +36,7 @@ from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.service import create_identity
-from uvse_api.domains.organizations.models import Organization
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -351,6 +361,126 @@ def test_missed_start_never_creates_or_collects_a_group_penalty(pg_engine) -> No
 
 
 @pytest.mark.postgres
+def test_restricted_member_can_settle_an_existing_penalty_only_in_the_sandbox(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uvse_api.api.journeys import application, finance_requests
+    from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+
+    monkeypatch.setattr(finance_requests, "get_settings", lambda: application.get_settings())
+    headers, member_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="penalty-existing-obligation@example.test", group_id=setup.group_id
+    )
+    _, peer_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="penalty-existing-peer@example.test", group_id=setup.group_id
+    )
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=member_id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=member_id, amount_minor=25_000
+        )
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=member_id,
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Restricted member existing penalty",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="active",
+        )
+        session.add(program)
+        session.flush()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=program.version,
+            target_minor=100_000,
+            state="active",
+            starts_at=now - timedelta(days=7),
+            due_at=now - timedelta(days=2),
+        )
+        session.add(cycle)
+        session.flush()
+        assignments = {}
+        for identity_id in (member_id, peer_id):
+            participation = ContributionParticipation(
+                program_id=program.id,
+                target_type="member",
+                identity_id=identity_id,
+                state="approved",
+                assigned_minor=50_000,
+            )
+            session.add(participation)
+            session.flush()
+            assignment = ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participation.id,
+                assigned_minor=50_000,
+            )
+            session.add(assignment)
+            session.flush()
+            assignments[identity_id] = assignment.id
+        _publish_kyc_requirement(
+            session,
+            setup,
+            published_at=now - timedelta(days=2),
+            notice_effective_at=now - timedelta(days=1),
+        )
+    assert run_group_penalty_assessments(pg_engine) == 2
+    _add_recent_totp_proof(pg_engine, headers)
+    headers = {**headers, "Idempotency-Key": token_urlsafe(24)}
+    body = {"wallet_pin": "123456"}
+    denied_new = setup.client.post(
+        "/api/v1/client/finance/personal-savings/funding",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json={**body, "amount_minor": 1_000},
+    )
+    assert denied_new.status_code == 403, denied_new.text
+    assert denied_new.json()["error"]["code"] == "finance_member_restricted"
+
+    path = "/api/v1/client/finance/group-penalties"
+    own_payment = f"{path}/{assignments[member_id]}/pay"
+    with monkeypatch.context() as hosted:
+        hosted_settings = application.get_settings().model_copy(
+            update={"environment": "staging", "database_url": None}
+        )
+        hosted.setattr(application, "get_settings", lambda: hosted_settings)
+        rejected = setup.client.post(own_payment, headers=headers, json=body)
+    assert rejected.status_code == 503, rejected.text
+    denied_other = setup.client.post(
+        f"{path}/{assignments[peer_id]}/pay",
+        headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+        json=body,
+    )
+    assert denied_other.status_code == 404, denied_other.text
+    paid = setup.client.post(own_payment, headers=headers, json=body)
+    assert paid.status_code == 201, paid.text
+    assert paid.json()["amount_minor"] == "10000"
+    assert setup.client.post(own_payment, headers=headers, json=body).json() == paid.json()
+    with Session(pg_engine) as session:
+        balance = session.get(FinanceWalletBalance, wallet_id)
+        assert balance is not None and balance.posted_minor == 15_000
+
+
+@pytest.mark.postgres
 def test_payment_credits_exact_group_general_funds_once_and_denies_other_member(pg_engine) -> None:
     from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
     from uvse_api.api.journeys.finance_group_penalty_payments import pay_group_penalty
@@ -370,7 +500,17 @@ def test_payment_credits_exact_group_general_funds_once_and_denies_other_member(
     with Session(pg_engine) as session, session.begin():
         group = SqlOrganizationAuthority(session).scope(group_id)
         assert group is not None
-        member = MembershipSnapshot(uuid4(), member_id, group.ancestry[1], group_id, group)
+        membership = Membership(
+            user_id=member_id,
+            cbo_id=group.ancestry[1],
+            group_id=group_id,
+            group_parent_id=group.ancestry[1],
+            starts_at=datetime.now(UTC) - timedelta(days=7),
+            state="active",
+        )
+        session.add(membership)
+        session.flush()
+        member = MembershipSnapshot(membership.id, member_id, group.ancestry[1], group_id, group)
         other = MembershipSnapshot(uuid4(), other_id, group.ancestry[1], group_id, group)
         source = ensure_personal_wallet(session, identity_id=member_id)
         source_id = source.id

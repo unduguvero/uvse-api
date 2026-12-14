@@ -14,7 +14,7 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_group_penalties import group_penalty_cycle_has_opened
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -112,7 +112,8 @@ def pay_group_penalty(
     now = _clock(session)
     if assessment.assessed_at > now:
         raise JourneyError("finance_group_penalty_assessment_not_effective", 409)
-    scope = SqlOrganizationAuthority(session).scope(assessment.group_id, lock=True)
+    authority = SqlOrganizationAuthority(session)
+    scope = authority.scope(assessment.group_id, lock=True)
     if (
         scope is None
         or scope.kind is not OrganizationKind.GROUP
@@ -162,6 +163,11 @@ def pay_group_penalty(
     limit_policy_id = authorize_wallet_debit(
         session, source=source, total_debit_minor=assessment.amount_minor, environment=environment
     )
+    current_membership = authority.membership(
+        membership.id, membership.user_id, now=_clock(session), lock=True
+    )
+    if current_membership is None or current_membership.scope.foundation_id != scope.foundation_id:
+        raise JourneyError("finance_group_penalty_scope_denied", 403)
     audit = append_audit(
         session,
         actor_type="user",
@@ -313,7 +319,7 @@ def pay_member_group_penalty(
         workflow.budget("finance_group_penalty_payment", str(actor.user_id), limit=5)
 
         def charge() -> GroupPenaltyView | JSONResponse:
-            if workflow.settings.environment not in {"staging", "test"}:
+            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
                 raise JourneyError("finance_group_penalty_payment_unavailable", 503)
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
@@ -323,15 +329,6 @@ def pay_member_group_penalty(
                 return error_response(request, JourneyError("wallet_pin_invalid", 422))
             now = _clock(session)
             membership = _selected_member_scope(workflow, actor, now, lock=True)
-            eligibility = member_eligibility_for_membership(
-                workflow, membership, now=now, lock=True
-            )
-            if eligibility.status.restricted:
-                raise JourneyError(
-                    "finance_member_restricted",
-                    403,
-                    blockers=list(eligibility.status.pending_requirements),
-                )
 
             def persist(current: Session) -> StoredResult:
                 assessment, receipt = pay_group_penalty(
