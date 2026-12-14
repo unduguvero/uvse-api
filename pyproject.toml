@@ -25,6 +25,7 @@ dependencies = [
 [project.scripts]
 uvse-prune-rate-limits = "uvse_api.infrastructure.security.prune:main"
 uvse-dispatch-email = "uvse_api.domains.notifications.delivery.dispatch:main"
+uvse-expire-grow-matching-funding = "uvse_api.api.journeys.finance_grow_matching_budget_expiry:main"
 uvse-expire-finance-requests = "uvse_api.api.journeys.finance_request_expiry_cli:main"
 uvse-dispatch-finance-payouts = "uvse_api.api.journeys.finance_withdrawal_dispatch_cli:main"
 uvse-recover-finance-deposits = "uvse_api.api.journeys.finance_deposit_recovery_cli:main"

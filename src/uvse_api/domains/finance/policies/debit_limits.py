@@ -14,8 +14,13 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
+from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+from uvse_api.domains.finance.programs.matching_budget_models import (
+    GrowMatchingBudgetIntent,
+    GrowMatchingBudgetPosting,
+)
 from uvse_api.domains.finance.programs.savings_funding_models import GROW_SAVINGS_FUNDING_SOURCE
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
@@ -144,6 +149,23 @@ def _remaining_wallet_debit_limits(
             (subscription.state == "settled") & (subscription.settled_at >= month),
         ),
     )
+    budget = GrowMatchingBudgetIntent
+    budget_posting = GrowMatchingBudgetPosting
+    budget_reserved = FinanceHold.state == "active"
+    sponsor_budget_usage = (
+        select(
+            budget.amount_minor,
+            budget_posting.verified_at,
+            budget_reserved.label("reserved"),
+        )
+        .select_from(budget)
+        .join(FinanceHold, FinanceHold.id == budget.hold_id)
+        .outerjoin(budget_posting, budget_posting.intent_id == budget.id)
+        .where(
+            budget.source_wallet_id == source.id,
+            or_(budget_reserved, budget_posting.verified_at >= month),
+        )
+    )
     penalty = FinanceGroupPenaltyPayment
     penalty_usage = select(
         penalty.amount_minor, penalty.posted_at.label("settled_at"), false().label("reserved")
@@ -195,7 +217,7 @@ def _remaining_wallet_debit_limits(
         )
     )
     usage = request_usage.union_all(
-        subscription_usage, penalty_usage, direct_journal_usage
+        subscription_usage, penalty_usage, sponsor_budget_usage, direct_journal_usage
     ).subquery()
     daily_used, monthly_used = session.execute(
         select(

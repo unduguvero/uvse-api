@@ -13,6 +13,7 @@ from uvse_api.core.config import Settings, get_settings
 
 _COMMANDS = (
     "uvse-expire-finance-requests",
+    "uvse-expire-grow-matching-funding",
     "uvse-schedule-contribution-cycles",
     "uvse-schedule-grow-contribution-obligations",
     "uvse-fund-grow-program-savings",
