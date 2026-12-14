@@ -29,8 +29,11 @@ from uvse_api.domains.finance.savings.fixed_deposit_rollover import (
     resolve_rollover,
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
-from uvse_api.domains.iam.identities.models import Identity
-from uvse_api.domains.organizations.contracts import MembershipSnapshot
+from uvse_api.domains.organizations.contracts import (
+    MemberIdentityEligibility,
+    MembershipSnapshot,
+    OrganizationAuthority,
+)
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.jobs.service import enqueue_job
 
@@ -158,6 +161,8 @@ def fund_fixed_deposit(
 def settle_fixed_deposit_maturity(
     session: Session,
     *,
+    identity_eligibility: MemberIdentityEligibility,
+    organizations: OrganizationAuthority,
     deposit_id: UUID,
     now: datetime,
     environment: str,
@@ -179,12 +184,7 @@ def settle_fixed_deposit_maturity(
     if owner_id is None:
         return None
     # Authorize/revoke take identity before term. Use the same order before wallet admission.
-    identity = session.scalar(
-        select(Identity)
-        .where(Identity.id == owner_id)
-        .with_for_update(read=True)
-        .execution_options(populate_existing=True)
-    )
+    active_member = identity_eligibility.is_active_client_member(owner_id, now=now)
     deposit = session.scalar(
         due.with_for_update(skip_locked=True).execution_options(populate_existing=True)
     )
@@ -207,7 +207,29 @@ def settle_fixed_deposit_maturity(
     ):
         raise ValueError("finance_fixed_deposit_original_wallet_unavailable")
 
-    account = session.get(FinanceAccount, deposit.liability_account_id)
+    interest_expense = None
+    account_ids = [deposit.liability_account_id, wallet.ledger_account_id]
+    if deposit.interest_minor > 0:
+        interest_expense = ensure_account(
+            session,
+            code="finance:fixed_deposit:sandbox_interest",
+            name="Sandbox fixed-deposit interest",
+            account_type="expense",
+            normal_side="debit",
+        )
+        account_ids.append(interest_expense)
+    # Use the ledger's lock order before checking the term's funding and renewal eligibility.
+    accounts = {
+        account.id: account
+        for account in session.scalars(
+            select(FinanceAccount)
+            .where(FinanceAccount.id.in_(account_ids))
+            .order_by(FinanceAccount.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    }
+    account = accounts.get(deposit.liability_account_id)
     if (
         account is None
         or account.code != f"finance:fixed_deposit:{deposit.id}"
@@ -232,11 +254,15 @@ def settle_fixed_deposit_maturity(
     renewal_quote: FixedDepositQuote | None = None
     fallback_reason: RolloverReason | None = None
     if pending_rollover is not None:
-        if identity is None:
+        if not active_member:
             fallback_reason = "scope_changed"
         else:
             renewal_quote, fallback_reason = evaluate_rollover(
-                session, deposit=deposit, rollover=pending_rollover, identity=identity, now=now
+                session,
+                deposit=deposit,
+                rollover=pending_rollover,
+                authority=organizations,
+                now=now,
             )
     target_account_id = wallet.ledger_account_id
     renewed_id: UUID | None = None
@@ -266,14 +292,7 @@ def settle_fixed_deposit_maturity(
         JournalLine(account.id, "debit", deposit.principal_minor),
         JournalLine(target_account_id, "credit", amount),
     ]
-    if deposit.interest_minor > 0:
-        interest_expense = ensure_account(
-            session,
-            code="finance:fixed_deposit:sandbox_interest",
-            name="Sandbox fixed-deposit interest",
-            account_type="expense",
-            normal_side="debit",
-        )
+    if interest_expense is not None:
         lines.append(JournalLine(interest_expense, "debit", deposit.interest_minor))
     maturity_journal_id = post_journal(
         session,

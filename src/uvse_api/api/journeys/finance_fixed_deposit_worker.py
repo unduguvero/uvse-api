@@ -9,6 +9,7 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys.community import SqlMemberIdentityEligibility
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import get_settings
 from uvse_api.domains.finance.savings.fixed_deposit_models import FinanceFixedDeposit
@@ -16,6 +17,7 @@ from uvse_api.domains.finance.savings.fixed_deposits import (
     FIXED_DEPOSIT_MATURITY_JOB,
     settle_fixed_deposit_maturity,
 )
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.jobs.service import JobLease, claim_jobs, execute_job, retry_job
 
@@ -32,6 +34,8 @@ def _settle_job(
     clock: datetime = now or session.execute(select(func.clock_timestamp())).scalar_one()
     deposit = settle_fixed_deposit_maturity(
         session,
+        identity_eligibility=SqlMemberIdentityEligibility(session),
+        organizations=SqlOrganizationAuthority(session),
         deposit_id=lease.subject_id,
         now=clock,
         environment=environment,

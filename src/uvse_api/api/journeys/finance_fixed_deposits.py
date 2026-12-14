@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Literal, NoReturn
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, Request
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, StrictBool, StrictInt, StringConstraints, field_validator
 from sqlalchemy import func, select, tuple_
@@ -90,7 +90,9 @@ class FixedDepositTermsView(Contract):
     interest_minor: str
     maturity_amount_minor: str
     early_withdrawal_allowed: Literal[False]
-    maturity_destination: Literal["source_wallet"]
+    maturity_destination: Annotated[
+        Literal["source_wallet"], Field(description="Default when the term has no valid rollover.")
+    ]
     terms_digest: str
 
 
@@ -114,7 +116,10 @@ class FixedDepositRolloverView(Contract):
     state: Literal["available", "closed", "authorized", "revoked", "wallet", "rolled_over"]
     authorization_expires_at: datetime
     offer_digest: str | None
-    next_terms: FixedDepositTermsView | None
+    next_terms: Annotated[
+        FixedDepositTermsView | None,
+        Field(description="Sandbox renewal terms. The new term starts when its renewal settles."),
+    ]
     authorized_at: datetime | None
     resolved_at: datetime | None
     renewed_deposit_id: UUID | None
@@ -366,8 +371,11 @@ def _rollover_view(
 
 @router.get(_ROLLOVER_PATH, response_model=FixedDepositRolloverView)
 def read_member_fixed_deposit_rollover(
-    deposit_id: UUID, request: Request
+    deposit_id: UUID, request: Request, response: Response
 ) -> FixedDepositRolloverView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
     def run(session: Session) -> FixedDepositRolloverView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.CLIENT, business=True)

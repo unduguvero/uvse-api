@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 130,
-  "literal_call_site_count": 146,
-  "dynamic_call_site_count": 40,
+  "literal_action_count": 131,
+  "literal_call_site_count": 147,
+  "dynamic_call_site_count": 41,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1206,7 +1206,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "_create_version",
-          "line": 34,
+          "line": 40,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1226,7 +1226,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "publish_grow_program_version",
-          "line": 194,
+          "line": 201,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1246,7 +1246,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "submit_grow_program_proposal",
-          "line": 581,
+          "line": 659,
           "actor_type": "'user'",
           "actor_id": "proposer_identity_id",
           "resource_type": "'finance_grow_program_proposal'",
@@ -1266,7 +1266,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "accept_grow_program_terms",
-          "line": 791,
+          "line": 875,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_terms_acceptance'",
@@ -1576,7 +1576,7 @@
         {
           "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
           "function": "fund_fixed_deposit",
-          "line": 68,
+          "line": 106,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_fixed_deposit'",
@@ -1596,12 +1596,12 @@
         {
           "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
           "function": "settle_fixed_deposit_maturity",
-          "line": 197,
+          "line": 276,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_fixed_deposit'",
           "resource_id": "deposit.id",
-          "scope_id": null,
+          "scope_id": "pending_rollover.organization_id if pending_rollover is not None and renewed_id is not None else None",
           "outcome": "'success'"
         }
       ],
@@ -1609,6 +1609,27 @@
         "tests/test_finance_fixed_deposits.py::test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once"
       ],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.savings.fixed_deposit_rollover_authorized",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+          "function": "authorize_rollover",
+          "line": 93,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'finance_fixed_deposit'",
+          "resource_id": "deposit.id",
+          "scope_id": "membership.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_fixed_deposit_rollover.py::test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term",
+        "tests/test_finance_fixed_deposit_rollover.py::test_unavailable_rollover_credits_original_wallet_without_a_child"
+      ],
+      "recipient_channel_policy": "The authenticated owner authorizes the term under recent MFA and Wallet PIN. The transaction saves audit evidence and a reference outbox event. The scoped owner reads the durable result."
     },
     {
       "action": "finance.share_capital.direct_purchase_posted",
@@ -3016,7 +3037,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "_audit_grow_enrollment",
-      "line": 283,
+      "line": 314,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_enrollment'",
@@ -3028,7 +3049,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "decide_grow_program_proposal",
-      "line": 708,
+      "line": 792,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_proposal'",
@@ -3036,6 +3057,18 @@
       "scope_id": "proposal.publisher_organization_id",
       "outcome": "'success'",
       "action_expression": "f'finance.grow.program_proposal.{next_state}'"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+      "function": "resolve_rollover",
+      "line": 238,
+      "actor_type": "'user' if actor_id is not None else 'system'",
+      "actor_id": "actor_id",
+      "resource_type": "'finance_fixed_deposit'",
+      "resource_id": "rollover.deposit_id",
+      "scope_id": "rollover.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/domains/finance/savings/personal.py",
@@ -3191,6 +3224,16 @@
       "test_references": [
         "tests/test_merry_go_round_enrollment.py::test_enrollment_seals_only_into_next_rotation_with_durable_consent",
         "tests/test_merry_go_round_enrollment.py::test_two_approved_queues_cannot_commit_one_member_to_two_rotations"
+      ]
+    },
+    {
+      "action_family": "finance.savings.fixed_deposit_rollover_{revoked,wallet,applied}",
+      "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+      "function": "resolve_rollover",
+      "recipient_channel_policy": "The owner revokes the instruction. The sandbox maturity worker resolves any remaining instruction. Both write audit evidence and a reference outbox event in the same transaction. The scoped owner reads the durable result.",
+      "test_references": [
+        "tests/test_finance_fixed_deposit_rollover.py::test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term",
+        "tests/test_finance_fixed_deposit_rollover.py::test_unavailable_rollover_credits_original_wallet_without_a_child"
       ]
     }
   ]

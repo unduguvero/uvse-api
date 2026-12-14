@@ -7,10 +7,8 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.compliance.kyc.contracts import KycStatus
-from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.policies.eligibility import evaluate_member_eligibility
 from uvse_api.domains.finance.savings.fixed_deposit_models import (
@@ -22,9 +20,11 @@ from uvse_api.domains.finance.savings.fixed_deposit_policy import (
     FixedDepositRolloverOffer,
     quote_sandbox_fixed_deposit,
 )
-from uvse_api.domains.iam.identities.models import Identity
-from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
-from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.domains.organizations.contracts import (
+    MembershipSnapshot,
+    OrganizationAuthority,
+    OrganizationKind,
+)
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -60,11 +60,9 @@ def authorized_rollover_offer(
 
 
 def fixed_deposit_funding_scope(session: Session, deposit: FinanceFixedDeposit) -> UUID | None:
-    return session.scalar(
-        select(AuditRecord.scope_id)
-        .join(FinanceJournalBatch, FinanceJournalBatch.audit_record_id == AuditRecord.id)
-        .where(FinanceJournalBatch.id == deposit.funding_journal_id)
-    )
+    funding = session.get(FinanceJournalBatch, deposit.funding_journal_id)
+    audit = get_audit_reference(session, funding.audit_record_id) if funding is not None else None
+    return audit.scope_id if audit is not None else None
 
 
 def authorize_rollover(
@@ -164,7 +162,7 @@ def evaluate_rollover(
     *,
     deposit: FinanceFixedDeposit,
     rollover: FinanceFixedDepositRollover,
-    identity: Identity,
+    authority: OrganizationAuthority,
     now: datetime,
 ) -> tuple[FixedDepositQuote | None, RolloverReason | None]:
     """Return current exact terms or a reason to send the proceeds to the original wallet."""
@@ -178,9 +176,6 @@ def evaluate_rollover(
         or offer.quote.terms_digest != rollover.terms_digest
     ):
         return None, "terms_changed"
-    if identity.status != "active" or identity.activated_at is None:
-        return None, "scope_changed"
-    authority = SqlOrganizationAuthority(session)
     membership = authority.membership(
         deposit.membership_id, deposit.owner_identity_id, now=now, lock=True
     )
@@ -201,11 +196,11 @@ def evaluate_rollover(
         or fixed_deposit_funding_scope(session, deposit) != scope.organization_id
     ):
         return None, "scope_changed"
-    kyc = read_kyc_snapshot(session, deposit.owner_identity_id, lock=True)
+    kyc = get_kyc_snapshot(session, deposit.owner_identity_id, lock=True)
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     now = max(now, clock)
     current = authority.membership(deposit.membership_id, deposit.owner_identity_id, now=now)
-    if current != membership or identity.activated_at > now:
+    if current != membership:
         return None, "scope_changed"
     try:
         eligibility = evaluate_member_eligibility(
@@ -213,7 +208,7 @@ def evaluate_rollover(
             membership=membership,
             branch_organization_id=branch.organization_id,
             kyc_verified_for_scope=(
-                kyc.status is KycStatus.VERIFIED and kyc.organization_id == scope.organization_id
+                kyc.status == "verified" and kyc.organization_id == scope.organization_id
             ),
             now=now,
         )
