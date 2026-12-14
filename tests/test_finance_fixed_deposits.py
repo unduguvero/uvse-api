@@ -302,16 +302,16 @@ def test_wallet_movements_revalidate_after_a_postgresql_wallet_lock_wait(
         )
         assert funded.status_code == 201, funded.text
 
+    expiry: datetime | None = None
     with Session(pg_engine) as session, session.begin():
         before = session.execute(select(func.count()).select_from(FinanceJournalBatch)).scalar_one()
         if expire_membership:
-            expiry: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
-            expiry += timedelta(seconds=3)
+            now = session.scalar(select(func.clock_timestamp()))
+            assert now is not None
+            expiry = now + timedelta(seconds=3)
             membership = session.get(Membership, membership_id)
             assert membership is not None
             membership.expires_at = expiry
-        else:
-            expiry = None
 
     path, body = operations[movement]
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -349,9 +349,14 @@ def test_wallet_movements_revalidate_after_a_postgresql_wallet_lock_wait(
                             notice_effective_at=effective_at,
                         )
                 else:
-                    assert observer.scalar(select(func.clock_timestamp())) < expiry
+                    observed = observer.scalar(select(func.clock_timestamp()))
+                    assert observed is not None and observed < expiry
                     effective_at = expiry
-                while observer.scalar(select(func.clock_timestamp())) < effective_at:
+                while True:
+                    observed = observer.scalar(select(func.clock_timestamp()))
+                    assert observed is not None
+                    if observed >= effective_at:
+                        break
                     assert monotonic() < deadline
                     sleep(0.02)
         denied = future.result(timeout=10)

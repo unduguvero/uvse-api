@@ -91,6 +91,8 @@ def member_eligibility_for_membership(
         kyc = read_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
         if now is None:
             now = workflow.session.execute(select(func.clock_timestamp())).scalar_one()
+            if now is None:
+                raise JourneyError("finance_clock_unavailable", 503)
         status = evaluate_member_eligibility(
             workflow.session,
             membership=membership,
