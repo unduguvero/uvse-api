@@ -8,6 +8,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.script import ScriptDirectory
 from conftest import migration_config
 from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -247,7 +248,13 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
     ):
         config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "-1")
+        settlement_revision = ScriptDirectory.from_config(config).get_revision(
+            "0133_welfare_settlement"
+        )
+        assert settlement_revision is not None and isinstance(
+            settlement_revision.down_revision, str
+        )
+        command.downgrade(config, settlement_revision.down_revision)
 
 
 def _wait_past(engine: Engine, deadline: datetime) -> None:
