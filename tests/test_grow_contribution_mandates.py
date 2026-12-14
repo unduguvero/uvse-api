@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
 from threading import Event
+from time import monotonic, sleep
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -17,6 +18,9 @@ from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_grow_contribution_mandates, finance_requests
+from uvse_api.api.journeys.finance_grow_contribution_schedule_worker import (
+    schedule_grow_contribution_obligations,
+)
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
@@ -25,6 +29,104 @@ from uvse_api.domains.organizations.models import Membership
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
     return {**headers, "Idempotency-Key": token_urlsafe(24)}
+
+
+@pytest.mark.postgres
+def test_due_grow_occurrence_is_recorded_once_and_never_debits_the_wallet(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    member, member_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="recurring-obligation-owner@example.test"
+    )
+    stranger, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="recurring-obligation-stranger@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        pin_digest = digest(
+            b"p" * 64, b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456", "sha256"
+        ).hex()
+        session.add(
+            WalletPin(
+                user_id=member_id,
+                password_hash=hash_password(pin_digest),
+                pepper_version="v1",
+                revision=1,
+                failed_attempts=0,
+            )
+        )
+        wallet_id = ensure_personal_wallet(session, identity_id=member_id).id
+        due = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(seconds=12)
+    _, program_id = _published_grow_program(
+        setup,
+        pg_engine,
+        mode="open",
+        capacity=None,
+        recurring_contribution={
+            "amount_minor": "1500",
+            "frequency": "monthly",
+            "first_due_at": due.isoformat(),
+            "installments": 2,
+        },
+    )
+    _add_recent_totp_proof(pg_engine, member)
+    base = f"/api/v1/client/grow/program-catalogue/{program_id}"
+    enrolled = setup.client.post(f"{base}/enroll", headers=_key(member))
+    assert enrolled.status_code == 201, enrolled.text
+    signed = {
+        "version_id": enrolled.json()["version_id"],
+        "terms_sha256": enrolled.json()["terms_sha256"],
+    }
+    acceptance = setup.client.post(
+        f"{base}/terms/accept", headers=_key(member), json={**signed, "accepted": True}
+    )
+    assert acceptance.status_code == 201, acceptance.text
+    granted = setup.client.post(
+        f"{base}/contribution-mandates",
+        headers=_key(member),
+        json={
+            **signed,
+            "authorize_recurring_debit": True,
+            "wallet_id": str(wallet_id),
+            "wallet_pin": "123456",
+        },
+    )
+    assert granted.status_code == 201, granted.text
+    mandate = granted.json()["mandate_id"]
+    path = f"{base}/contribution-mandates/{mandate}/obligations"
+    assert schedule_grow_contribution_obligations(pg_engine, environment="test") == 0
+    assert setup.client.get(path, headers=member).json()["items"] == []
+    with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        deadline = monotonic() + 15
+        while connection.scalar(select(func.clock_timestamp())) < due:
+            assert monotonic() < deadline
+            sleep(0.05)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(schedule_grow_contribution_obligations, pg_engine, environment="test")
+        second = pool.submit(schedule_grow_contribution_obligations, pg_engine, environment="test")
+        assert sorted((first.result(timeout=10), second.result(timeout=10))) == [0, 1]
+    assert schedule_grow_contribution_obligations(pg_engine, environment="test") == 0
+    page = setup.client.get(path, headers=member)
+    assert page.status_code == 200, page.text
+    (item,) = page.json()["items"]
+    assert item["installment"] == 1 and item["amount_minor"] == "1500"
+    assert datetime.fromisoformat(item["due_at"]) == due
+    assert page.json()["next_after"] is None
+    assert setup.client.get(path, headers=stranger).status_code == 404
+    assert (
+        setup.client.delete(f"{base}/contribution-mandates/{mandate}", headers=member).status_code
+        == 200
+    )
+    assert setup.client.get(path, headers=member).json()["items"] == [item]
+    with pg_engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM uvse_finance_hold")) == 0
+        assert (
+            connection.scalar(
+                text("SELECT count(*) FROM uvse_finance_grow_contribution_obligation")
+            )
+            == 1
+        )
 
 
 @pytest.mark.postgres

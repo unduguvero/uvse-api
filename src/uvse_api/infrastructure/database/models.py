@@ -126,6 +126,10 @@ from uvse_api.domains.finance.policies.models import (
 from uvse_api.domains.finance.programs.contribution_mandate_models import (
     FinanceGrowContributionMandate,
 )
+from uvse_api.domains.finance.programs.contribution_schedule_models import (
+    FinanceGrowContributionObligation,
+    FinanceGrowContributionSchedule,
+)
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
     FinanceGrowProgramEnrollment,
@@ -311,6 +315,8 @@ __all__ = [
     "FinanceCboSubscriptionPayment",
     "FinanceCboSubscriptionReceipt",
     "FinanceGrowContributionMandate",
+    "FinanceGrowContributionObligation",
+    "FinanceGrowContributionSchedule",
     "FinanceGrowProgram",
     "FinanceGrowProgramEnrollment",
     "FinanceGrowProgramProposal",

@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 138,
-  "literal_call_site_count": 154,
+  "literal_action_count": 139,
+  "literal_call_site_count": 155,
   "dynamic_call_site_count": 56,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1295,6 +1295,26 @@
         "tests/test_signup_http.py::test_branch_admin_can_publish_notified_finance_eligibility_policy"
       ],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.grow.contribution_installment_due",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_contribution_schedule_worker.py",
+          "function": "_record_installment",
+          "line": 212,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_obligation'",
+          "resource_id": "obligation_id",
+          "scope_id": "program_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_due_grow_occurrence_is_recorded_once_and_never_debits_the_wallet"
+      ],
+      "recipient_channel_policy": "The sandbox records the scheduled contribution with an internal audit and outbox reference. The authenticated mandate owner can read its exact due occurrence. No wallet debit or email is triggered."
     },
     {
       "action": "finance.grow.program_catalogue.draft_created",
@@ -3041,7 +3061,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
       "function": "_record_effect",
-      "line": 132,
+      "line": 150,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",

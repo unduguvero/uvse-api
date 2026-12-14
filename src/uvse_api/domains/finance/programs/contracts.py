@@ -1,7 +1,8 @@
 """Stable domain inputs for versioned Grow program catalogue content."""
 
+from calendar import monthrange
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal, cast
 from uuid import UUID
@@ -94,6 +95,41 @@ class GrowProgramRecurringContribution:
             or self.first_due_at.utcoffset() is None
         ):
             raise ValueError("grow_program_recurring_terms_invalid")
+        self.due_at(self.installments)
+
+    def due_at(self, installment: int) -> datetime:
+        """Anchor every installment to the same first due date in UTC."""
+        if type(installment) is not int or not 1 <= installment <= self.installments:
+            raise ValueError("grow_program_recurring_installment_invalid")
+        start = self.first_due_at.astimezone(UTC)
+        offset = installment - 1
+        try:
+            if self.frequency == "weekly":
+                return start + timedelta(weeks=offset)
+            year, month = divmod(start.year * 12 + start.month - 1 + offset, 12)
+            month += 1
+            return start.replace(
+                year=year, month=month, day=min(start.day, monthrange(year, month)[1])
+            )
+        except (OverflowError, ValueError):
+            raise ValueError("grow_program_recurring_window_out_of_range") from None
+
+    def first_installment_at_or_after(self, when: datetime) -> int | None:
+        """Skip all dates preceding consent without walking old installments."""
+        if when.utcoffset() is None:
+            raise ValueError("grow_program_recurring_window_requires_timezone")
+        start = self.first_due_at.astimezone(UTC)
+        current = when.astimezone(UTC)
+        if current <= start:
+            return 1
+        if self.frequency == "weekly":
+            offset = (current - start) // timedelta(weeks=1)
+        else:
+            offset = (current.year - start.year) * 12 + current.month - start.month
+        installment = offset + 1
+        if installment <= self.installments and self.due_at(installment) < current:
+            installment += 1
+        return installment if installment <= self.installments else None
 
     def storage(self) -> dict[str, str | int]:
         return {

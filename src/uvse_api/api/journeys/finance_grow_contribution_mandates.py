@@ -5,7 +5,7 @@ from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, StrictBool, StringConstraints
 from sqlalchemy import func, select
@@ -28,6 +28,9 @@ from uvse_api.domains.finance.programs.contracts import (
 )
 from uvse_api.domains.finance.programs.contribution_mandate_models import (
     FinanceGrowContributionMandate,
+)
+from uvse_api.domains.finance.programs.contribution_schedule_models import (
+    FinanceGrowContributionObligation,
 )
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgramEnrollment,
@@ -73,6 +76,19 @@ class GrowContributionMandateView(Contract):
     revoked_at: datetime | None
 
 
+class GrowContributionObligationView(Contract):
+    obligation_id: UUID
+    installment: int
+    amount_minor: str
+    due_at: datetime
+    recorded_at: datetime
+
+
+class GrowContributionObligationPage(Contract):
+    items: list[GrowContributionObligationView]
+    next_after: int | None
+
+
 def _view(row: FinanceGrowContributionMandate) -> GrowContributionMandateView:
     return GrowContributionMandateView(
         mandate_id=row.id,
@@ -102,6 +118,8 @@ def _owned_mandate(
     *,
     lock: bool = False,
 ) -> FinanceGrowContributionMandate:
+    if lock:
+        workflow.session_view(actor)
     query = select(FinanceGrowContributionMandate).where(
         FinanceGrowContributionMandate.id == mandate_id,
         FinanceGrowContributionMandate.program_id == program_id,
@@ -250,6 +268,9 @@ def _grant(
         raise JourneyError("grow_program_contribution_authority_expired", 403)
 
     mandate_id = uuid4()
+    authorized_at = _catalogue_now(workflow)
+    if terms.first_installment_at_or_after(authorized_at) is None:
+        raise JourneyError("grow_program_contribution_window_closed", 409)
     row = FinanceGrowContributionMandate(
         id=mandate_id,
         enrollment_id=enrollment.id,
@@ -262,7 +283,7 @@ def _grant(
         terms_sha256=body.terms_sha256,
         security_version=identity.security_version,
         pin_revision=pin.revision,
-        authorized_at=_catalogue_now(workflow),
+        authorized_at=authorized_at,
         authorized_audit_id=_record_effect(
             workflow, actor, mandate_id=mandate_id, program_id=program_id
         ),
@@ -382,6 +403,52 @@ def read_latest_grow_contribution_mandate(
             if row is None:
                 raise JourneyError("grow_program_contribution_mandate_not_found", 404)
             return _view(row)
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(_PATH + "/{mandate_id}/obligations", response_model=GrowContributionObligationPage)
+def read_grow_contribution_obligations(
+    program_id: UUID,
+    mandate_id: UUID,
+    request: Request,
+    response: Response,
+    after: int = Query(default=0, ge=0, le=2_147_483_647),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> GrowContributionObligationPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> GrowContributionObligationPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+
+        def read() -> GrowContributionObligationPage:
+            actor = _owner(workflow)
+            _owned_mandate(workflow, actor, program_id, mandate_id)
+            obligation = FinanceGrowContributionObligation
+            rows = list(
+                session.scalars(
+                    select(obligation)
+                    .where(obligation.mandate_id == mandate_id, obligation.installment > after)
+                    .order_by(obligation.installment)
+                    .limit(limit + 1)
+                )
+            )
+            workflow.session_view(actor)
+            return GrowContributionObligationPage(
+                items=[
+                    GrowContributionObligationView(
+                        obligation_id=row.id,
+                        installment=row.installment,
+                        amount_minor=str(row.amount_minor),
+                        due_at=row.due_at,
+                        recorded_at=row.recorded_at,
+                    )
+                    for row in rows[:limit]
+                ],
+                next_after=rows[limit - 1].installment if len(rows) > limit else None,
+            )
 
         return command(request, session, read)
 
