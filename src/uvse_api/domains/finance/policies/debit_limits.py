@@ -33,6 +33,11 @@ def lock_debit_limit_policy_publication(session: Session) -> None:
     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LIMIT_POLICY_LOCK})
 
 
+def lock_debit_limit_policy_admission(session: Session) -> None:
+    require_transaction(session)
+    session.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK})
+
+
 def lock_wallet_debit_admission(session: Session, wallet_id: UUID) -> None:
     """Serializes Client admissions before any shared wallet lock is acquired."""
     require_transaction(session)
@@ -93,7 +98,7 @@ def _remaining_wallet_debit_limits(
     require_transaction(session)
     if environment == "production":
         raise ValueError("finance_debit_limit_policy_unavailable")
-    session.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK})
+    lock_debit_limit_policy_admission(session)
     policy = active_debit_limit_policy(session)
     if policy is None:
         if environment == "staging":

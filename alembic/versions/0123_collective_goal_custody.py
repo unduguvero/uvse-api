@@ -16,6 +16,9 @@ _CYCLE = "uvse_finance_contribution_cycle"
 _ACCOUNT = "uvse_finance_account"
 _WALLET = "uvse_finance_wallet"
 _ENTRY = "uvse_finance_journal_entry"
+_REFUND = "uvse_finance_contribution_refund"
+_COMMAND = "uvse_finance_contribution_payment_command"
+_ALLOCATION = "uvse_finance_contribution_payment_allocation"
 _POOL = "uq_uvse_contribution_escrow_branch_pool"
 _BRANCH = "uq_uvse_contribution_escrow_branch"
 _GOAL = "uq_uvse_contribution_escrow_goal"
@@ -34,6 +37,17 @@ def upgrade() -> None:
         postgresql_where=sa.text("goal_program_id IS NULL"),
     )
     op.drop_constraint(_BRANCH, _ESCROW, type_="unique")
+    for side in ("branch", "owner"):
+        column = f"{side}_approval_assignment_id"
+        op.add_column(_REFUND, sa.Column(column, UUID(as_uuid=True)))
+        op.create_foreign_key(
+            f"fk_uvse_contribution_refund_{side}_authority",
+            _REFUND,
+            "uvse_admin_assignment",
+            [column, f"{side}_approved_by"],
+            ["id", "user_id"],
+            ondelete="RESTRICT",
+        )
     op.execute("""
         CREATE FUNCTION uvse_collective_custody_escrow_guard() RETURNS trigger AS $$
         BEGIN
@@ -159,6 +173,176 @@ def upgrade() -> None:
         $$ LANGUAGE plpgsql
     """)
     op.execute("""
+        CREATE FUNCTION uvse_collective_custody_refund_guard() RETURNS trigger AS $$
+        DECLARE
+            owner_org uuid;
+            branch_org uuid;
+            checked_at timestamptz;
+        BEGIN
+            IF TG_OP <> 'INSERT' AND OLD.state = 'posted' AND EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
+                JOIN uvse_finance_contribution_program p ON p.id = payment.program_id
+                WHERE payment.id = OLD.payment_allocation_id AND p.program_type = 'organization_goal'
+            ) THEN
+                IF TG_OP = 'DELETE' OR OLD IS DISTINCT FROM NEW THEN
+                    RAISE EXCEPTION 'Collective refund history is immutable' USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                RETURN OLD;
+            END IF;
+            SELECT p.owner_organization_id, escrow.branch_organization_id INTO owner_org, branch_org
+              FROM uvse_finance_contribution_payment_allocation payment
+              JOIN uvse_finance_contribution_cycle c ON c.id = payment.cycle_id
+              JOIN uvse_finance_contribution_program p ON p.id = c.program_id
+              JOIN uvse_finance_contribution_escrow escrow ON escrow.id = c.escrow_account_id
+              WHERE payment.id = NEW.payment_allocation_id AND p.program_type = 'organization_goal';
+            IF owner_org IS NULL OR NEW.state <> 'posted' THEN
+                RETURN NEW;
+            END IF;
+            checked_at := clock_timestamp();
+            IF NOT EXISTS (
+                SELECT 1 FROM uvse_admin_assignment owner_assignment
+                JOIN uvse_identity owner_identity ON owner_identity.id = owner_assignment.user_id
+                JOIN uvse_organization owner_scope ON owner_scope.id = owner_assignment.organization_id
+                JOIN uvse_organization parent ON parent.id = owner_scope.parent_id
+                JOIN uvse_admin_assignment branch_assignment
+                  ON branch_assignment.id = NEW.branch_approval_assignment_id
+                JOIN uvse_identity branch_identity ON branch_identity.id = branch_assignment.user_id
+                JOIN uvse_organization branch_scope ON branch_scope.id = branch_assignment.organization_id
+                JOIN uvse_organization foundation ON foundation.id = branch_scope.parent_id
+                WHERE owner_assignment.id = NEW.owner_approval_assignment_id
+                  AND owner_scope.id = owner_org AND branch_scope.id = branch_org
+                  AND branch_scope.id = CASE WHEN owner_scope.kind = 'group'
+                                            THEN parent.parent_id ELSE owner_scope.parent_id END
+                  AND owner_assignment.user_id = NEW.owner_approved_by
+                  AND branch_assignment.user_id = NEW.branch_approved_by
+                  AND branch_assignment.user_id <> owner_assignment.user_id
+                  AND owner_identity.status = 'active' AND branch_identity.status = 'active'
+                  AND owner_assignment.state = 'active' AND branch_assignment.state = 'active'
+                  AND owner_assignment.starts_at <= checked_at AND branch_assignment.starts_at <= checked_at
+                  AND (owner_assignment.expires_at IS NULL OR owner_assignment.expires_at > checked_at)
+                  AND (branch_assignment.expires_at IS NULL OR branch_assignment.expires_at > checked_at)
+                  AND owner_scope.state = 'active' AND parent.state = 'active'
+                  AND branch_scope.state = 'active' AND foundation.state = 'active'
+                  AND branch_assignment.role = 'branch_admin'
+                  AND ((owner_scope.kind = 'group' AND owner_assignment.role = 'group_leader')
+                       OR (owner_scope.kind = 'cbo' AND owner_assignment.role = 'cbo_admin'))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_identity_person_binding first_link
+                      JOIN uvse_identity_person_binding second_link USING (person_id)
+                      WHERE first_link.identity_id = owner_identity.id
+                        AND second_link.identity_id = branch_identity.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_identity_person_event first_link
+                      JOIN uvse_identity_person_event second_link USING (person_id)
+                      WHERE first_link.identity_id = owner_identity.id
+                        AND second_link.identity_id = branch_identity.id
+                        AND first_link.event_type = 'linked' AND second_link.event_type = 'linked'
+                  )
+            ) THEN
+                RAISE EXCEPTION 'Collective refund approvals are stale' USING ERRCODE = '23514';
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payment_allocation p
+                JOIN uvse_finance_contribution_payment_command cmd ON cmd.id = p.payment_command_id
+                JOIN uvse_finance_contribution_cycle c ON c.id = p.cycle_id
+                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = c.escrow_account_id
+                JOIN uvse_finance_wallet wallet ON wallet.id = cmd.source_wallet_id
+                JOIN uvse_finance_journal_batch original ON original.id = cmd.journal_batch_id
+                JOIN uvse_finance_journal_batch reversal ON reversal.id = NEW.journal_batch_id
+                JOIN uvse_finance_journal_entry original_debit ON original_debit.journal_batch_id = original.id
+                JOIN uvse_finance_journal_entry original_credit ON original_credit.journal_batch_id = original.id
+                JOIN uvse_finance_journal_entry return_debit ON return_debit.journal_batch_id = reversal.id
+                JOIN uvse_finance_journal_entry return_credit ON return_credit.journal_batch_id = reversal.id
+                WHERE p.id = NEW.payment_allocation_id AND p.escrow_account_id = escrow.id
+                  AND p.program_id = c.program_id AND cmd.cycle_id = c.id
+                  AND cmd.state = 'posted' AND cmd.funding_basis = 'owner_wallet'
+                  AND cmd.participation_id = p.participation_id AND cmd.payer_identity_id = p.payer_identity_id
+                  AND cmd.amount_minor = p.amount_minor AND p.refunded_minor = NEW.amount_minor
+                  AND wallet.id = p.source_wallet_id AND wallet.id = NEW.destination_wallet_id
+                  AND wallet.identity_id = p.payer_identity_id AND wallet.purpose = 'personal'
+                  AND original.id = p.journal_batch_id AND original.source_id = cmd.id
+                  AND original.source_type = 'finance.contribution.payment'
+                  AND original.audit_record_id = cmd.audit_record_id
+                  AND reversal.source_id = NEW.id AND reversal.source_type = 'finance.contribution.refund'
+                  AND original_debit.account_id = wallet.ledger_account_id AND original_debit.direction = 'debit'
+                  AND original_credit.account_id = escrow.ledger_account_id AND original_credit.direction = 'credit'
+                  AND return_debit.account_id = escrow.ledger_account_id AND return_debit.direction = 'debit'
+                  AND return_credit.account_id = wallet.ledger_account_id AND return_credit.direction = 'credit'
+                  AND original_debit.amount_minor = p.amount_minor AND original_credit.amount_minor = p.amount_minor
+                  AND return_debit.amount_minor = NEW.amount_minor AND return_credit.amount_minor = NEW.amount_minor
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = original.id) = 2
+                  AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = reversal.id) = 2
+            ) THEN
+                RAISE EXCEPTION 'Collective refund lacks original-source journal proof' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    op.execute("""
+        CREATE FUNCTION uvse_collective_custody_evidence_guard() RETURNS trigger AS $$
+        DECLARE
+            dedicated boolean;
+        BEGIN
+            IF TG_TABLE_NAME = 'uvse_finance_contribution_payment_command' THEN
+                IF OLD.state = 'posted' AND EXISTS (
+                    SELECT 1 FROM uvse_finance_contribution_cycle c
+                    JOIN uvse_finance_contribution_escrow e ON e.id = c.escrow_account_id
+                    WHERE c.id = OLD.cycle_id AND e.goal_program_id IS NOT NULL
+                ) AND (TG_OP = 'DELETE' OR OLD IS DISTINCT FROM NEW) THEN
+                    RAISE EXCEPTION 'Posted custody command is immutable' USING ERRCODE = '23514';
+                END IF;
+            ELSE
+                SELECT goal_program_id IS NOT NULL INTO dedicated FROM uvse_finance_contribution_escrow
+                    WHERE id = OLD.escrow_account_id;
+                IF dedicated AND (TG_OP = 'DELETE' OR
+                    (to_jsonb(OLD) - 'refunded_minor') IS DISTINCT FROM (to_jsonb(NEW) - 'refunded_minor'))
+                THEN
+                    RAISE EXCEPTION 'Posted custody allocation is immutable' USING ERRCODE = '23514';
+                END IF;
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                RETURN OLD;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    op.execute("""
+        CREATE FUNCTION uvse_collective_custody_refund_counter_guard() RETURNS trigger AS $$
+        BEGIN
+            IF NEW.refunded_minor IS DISTINCT FROM OLD.refunded_minor
+               AND EXISTS (SELECT 1 FROM uvse_finance_contribution_escrow
+                           WHERE id = NEW.escrow_account_id AND goal_program_id IS NOT NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM uvse_finance_contribution_refund refund
+                   JOIN uvse_finance_journal_batch j ON j.id = refund.journal_batch_id
+                   JOIN uvse_finance_contribution_escrow escrow ON escrow.id = NEW.escrow_account_id
+                   JOIN uvse_finance_wallet wallet ON wallet.id = NEW.source_wallet_id
+                   JOIN uvse_finance_journal_entry debit ON debit.journal_batch_id = j.id
+                   JOIN uvse_finance_journal_entry credit ON credit.journal_batch_id = j.id
+                   WHERE refund.payment_allocation_id = NEW.id AND refund.state = 'posted'
+                     AND refund.destination_wallet_id = NEW.source_wallet_id
+                     AND refund.amount_minor = NEW.refunded_minor AND NEW.refunded_minor = NEW.amount_minor
+                     AND j.source_id = refund.id AND j.source_type = 'finance.contribution.refund'
+                     AND OLD.refunded_minor = 0
+                     AND debit.account_id = escrow.ledger_account_id AND debit.direction = 'debit'
+                     AND credit.account_id = wallet.ledger_account_id AND credit.direction = 'credit'
+                     AND debit.amount_minor = NEW.refunded_minor AND credit.amount_minor = NEW.refunded_minor
+                     AND (SELECT count(*) FROM uvse_finance_journal_entry WHERE journal_batch_id = j.id) = 2
+               ) THEN
+                RAISE EXCEPTION 'Collective refund counter requires original-source journal proof'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    op.execute("""
         CREATE FUNCTION uvse_collective_custody_journal_guard() RETURNS trigger AS $$
         DECLARE
             custody_id uuid;
@@ -263,18 +447,38 @@ def upgrade() -> None:
         "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
         "EXECUTE FUNCTION uvse_collective_custody_journal_guard()"
     )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER collective_custody_refund AFTER INSERT OR UPDATE OR DELETE ON {_REFUND} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_collective_custody_refund_guard()"
+    )
+    for role, table in (("command_evidence", _COMMAND), ("allocation_evidence", _ALLOCATION)):
+        op.execute(
+            f"CREATE TRIGGER collective_custody_{role} BEFORE UPDATE OR DELETE ON {table} "
+            "FOR EACH ROW EXECUTE FUNCTION uvse_collective_custody_evidence_guard()"
+        )
+    op.execute(
+        f"CREATE CONSTRAINT TRIGGER collective_custody_refund_counter AFTER UPDATE ON {_ALLOCATION} "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION uvse_collective_custody_refund_counter_guard()"
+    )
 
 
 def downgrade() -> None:
-    op.execute(f"LOCK TABLE {_ESCROW} IN ACCESS EXCLUSIVE MODE")
+    op.execute(f"LOCK TABLE {_REFUND}, {_ESCROW} IN ACCESS EXCLUSIVE MODE")
     op.execute(f"""
         DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM {_ESCROW} WHERE goal_program_id IS NOT NULL) THEN
+            IF EXISTS (SELECT 1 FROM {_ESCROW} WHERE goal_program_id IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM {_REFUND}
+                          WHERE branch_approval_assignment_id IS NOT NULL
+                             OR owner_approval_assignment_id IS NOT NULL) THEN
                 RAISE EXCEPTION 'Collective custody survives downgrade' USING ERRCODE = '55000';
             END IF;
         END $$;
     """)
     for name, table in (
+        ("refund_counter", _ALLOCATION),
+        ("refund", _REFUND),
         ("journal", _ENTRY),
         ("chart", _ACCOUNT),
         ("wallet", _WALLET),
@@ -284,6 +488,14 @@ def downgrade() -> None:
     ):
         op.execute(f"DROP TRIGGER collective_custody_{name} ON {table}")
         op.execute(f"DROP FUNCTION uvse_collective_custody_{name}_guard()")
+    op.execute(f"DROP TRIGGER collective_custody_command_evidence ON {_COMMAND}")
+    op.execute(f"DROP TRIGGER collective_custody_allocation_evidence ON {_ALLOCATION}")
+    op.execute("DROP FUNCTION uvse_collective_custody_evidence_guard()")
+    for side in ("branch", "owner"):
+        op.drop_constraint(
+            f"fk_uvse_contribution_refund_{side}_authority", _REFUND, type_="foreignkey"
+        )
+        op.drop_column(_REFUND, f"{side}_approval_assignment_id")
     op.create_unique_constraint(_BRANCH, _ESCROW, ["branch_organization_id"])
     op.drop_index(_POOL, table_name=_ESCROW)
     op.drop_constraint(_GOAL, _ESCROW, type_="unique")

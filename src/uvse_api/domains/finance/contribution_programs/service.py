@@ -75,6 +75,7 @@ from uvse_api.infrastructure.outbox.service import enqueue
 
 ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
+CollectiveRefundGrant = Callable[[UUID, str, UUID, UUID | None], UUID | None]
 PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
 COLLECTIVE_DISBURSEMENT_REQUIRED = "finance_collective_goal_dedicated_disbursement_required"
 
@@ -310,6 +311,45 @@ class WalletCollectionPayment:
     remaining_minor: int
 
 
+def contribution_payment_receipt(
+    session: Session,
+    *,
+    payer_identity_id: UUID,
+    source_wallet_id: UUID,
+    participation_id: UUID,
+    cycle_id: UUID,
+    amount_minor: int | None,
+    idempotency_key: UUID,
+    allow_receipt: bool = True,
+) -> ContributionPaymentAllocation | None:
+    """Resolve only an exact posted owner-wallet command for an already authorized payer."""
+    command = session.scalar(
+        select(ContributionPaymentCommand).where(
+            ContributionPaymentCommand.payer_identity_id == payer_identity_id,
+            ContributionPaymentCommand.idempotency_key == idempotency_key,
+        )
+    )
+    if command is None:
+        return None
+    allocation = session.scalar(
+        select(ContributionPaymentAllocation).where(
+            ContributionPaymentAllocation.payment_command_id == command.id
+        )
+    )
+    if (
+        not allow_receipt
+        or command.state != "posted"
+        or command.funding_basis != "owner_wallet"
+        or allocation is None
+        or command.cycle_id != cycle_id
+        or command.source_wallet_id != source_wallet_id
+        or command.participation_id != participation_id
+        or command.amount_minor != amount_minor
+    ):
+        raise ValueError("contribution_payment_idempotency_conflict")
+    return allocation
+
+
 def post_contribution_payment(
     session: Session,
     *,
@@ -351,29 +391,18 @@ def post_contribution_payment(
     lock_key = int.from_bytes(hashlib.sha256(lock_material).digest()[:8], "big", signed=True)
     session.execute(select(func.pg_advisory_xact_lock(lock_key)))
 
-    existing = session.scalar(
-        select(ContributionPaymentCommand).where(
-            ContributionPaymentCommand.payer_identity_id == payer_identity_id,
-            ContributionPaymentCommand.idempotency_key == idempotency_key,
-        )
+    existing = contribution_payment_receipt(
+        session,
+        payer_identity_id=payer_identity_id,
+        source_wallet_id=source_wallet_id,
+        participation_id=participation_id,
+        cycle_id=cycle_id,
+        amount_minor=amount_minor,
+        idempotency_key=idempotency_key,
+        allow_receipt=automation is None,
     )
     if existing is not None:
-        allocation = session.scalar(
-            select(ContributionPaymentAllocation).where(
-                ContributionPaymentAllocation.payment_command_id == existing.id
-            )
-        )
-        if (
-            automation is not None
-            or existing.funding_basis != "owner_wallet"
-            or allocation is None
-            or existing.cycle_id != cycle_id
-            or existing.source_wallet_id != source_wallet_id
-            or existing.participation_id != participation_id
-            or existing.amount_minor != amount_minor
-        ):
-            raise ValueError("contribution_payment_idempotency_conflict")
-        return allocation
+        return existing
 
     # Keep the row-lock order aligned with Admin assignment and fixed-total
     # rebalancing: program -> cycle -> participation. Locking participation
@@ -1683,6 +1712,55 @@ def reconcile_contribution_cycle(
     return expected_minor
 
 
+def require_collective_original_payment(
+    session: Session,
+    *,
+    cycle: ContributionCycle,
+    payment: ContributionPaymentAllocation,
+    escrow: ContributionEscrowAccount,
+    wallet: FinanceWallet,
+) -> None:
+    """Tie a collective payer-source refund to its exact original posted wallet debit."""
+    command = session.get(
+        ContributionPaymentCommand, payment.payment_command_id, populate_existing=True
+    )
+    unavailable = "finance_collective_refund_original_payment_unverified"
+    if (
+        command is None
+        or command.state != "posted"
+        or command.funding_basis != "owner_wallet"
+        or command.cycle_id != cycle.id
+        or payment.cycle_id != cycle.id
+        or payment.program_id != cycle.program_id
+        or payment.escrow_account_id != escrow.id
+        or cycle.escrow_account_id != escrow.id
+        or command.participation_id != payment.participation_id
+        or command.payer_identity_id != payment.payer_identity_id
+        or command.payer_identity_id != wallet.identity_id
+        or command.source_wallet_id != payment.source_wallet_id
+        or command.source_wallet_id != wallet.id
+        or command.journal_batch_id != payment.journal_batch_id
+        or command.amount_minor != payment.amount_minor
+        or wallet.organization_id is not None
+        or wallet.purpose != "personal"
+    ):
+        raise ValueError(unavailable)
+    try:
+        require_exact_journal(
+            session,
+            batch_id=payment.journal_batch_id,
+            source_type="finance.contribution.payment",
+            source_id=command.id,
+            audit_id=command.audit_record_id,
+            lines=(
+                JournalLine(wallet.ledger_account_id, "debit", payment.amount_minor),
+                JournalLine(escrow.ledger_account_id, "credit", payment.amount_minor),
+            ),
+        )
+    except ValueError as error:
+        raise ValueError(unavailable) from error
+
+
 class MerryGoRoundRecipientRecoveryFunding(ValueError):
     """A reconciled recipient contribution includes fallback funding."""
 
@@ -2543,6 +2621,17 @@ def request_contribution_refunds(
             .with_for_update()
         )
     )
+    if program.program_type == "organization_goal" and payments:
+        escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
+        if escrow is None:
+            raise ValueError("finance_collective_refund_original_payment_unverified")
+        for payment in payments:
+            wallet = session.get(FinanceWallet, payment.source_wallet_id, populate_existing=True)
+            if wallet is None:
+                raise ValueError("finance_collective_refund_original_payment_unverified")
+            require_collective_original_payment(
+                session, cycle=cycle, payment=payment, escrow=escrow, wallet=wallet
+            )
     if not payments:
         audit = append_audit(
             session,
@@ -2618,6 +2707,8 @@ def approve_contribution_refund(
     same_human: SameHumanCheck | None = None,
     request_id: UUID,
     timezone_name: str | None = None,
+    collective_grant: CollectiveRefundGrant | None = None,
+    lock_collective_actors: Callable[[tuple[UUID, ...]], None] | None = None,
 ) -> ContributionRefund:
     """Return a payer's exact source funds after distinct Branch and owner approvals."""
     require_transaction(session)
@@ -2687,7 +2778,20 @@ def approve_contribution_refund(
         )
     ):
         raise ValueError("contribution_refund_unavailable")
-    if approval_side == "branch_custodian":
+    collective = program.program_type == "organization_goal"
+    if collective:
+        if lock_collective_actors is None or collective_grant is None:
+            raise PermissionError("contribution_refund_access_denied")
+        lock_collective_actors(
+            tuple(
+                actor_id
+                for actor_id in (approver_id, refund.owner_approved_by, refund.branch_approved_by)
+                if actor_id is not None
+            )
+        )
+    branch_scope_id = None
+    owner_scope_id = program.owner_organization_id or program.scope_organization_id
+    if approval_side == "branch_custodian" or collective:
         owner_scope = authority.scope(program.scope_organization_id, lock=True)
         if owner_scope is None:
             raise ValueError("contribution_refund_scope_unavailable")
@@ -2699,20 +2803,56 @@ def approve_contribution_refund(
                 break
         if branch_scope is None:
             raise ValueError("contribution_refund_scope_unavailable")
-        requested_scope_id = branch_scope.organization_id
+        branch_scope_id = branch_scope.organization_id
+    if approval_side == "branch_custodian":
+        if branch_scope_id is None:
+            raise ValueError("contribution_refund_scope_unavailable")
+        requested_scope_id = branch_scope_id
         target_field = "branch_approved_by"
+        assignment_field = "branch_approval_assignment_id"
         previous = refund.branch_approved_by
     else:
-        requested_scope_id = program.owner_organization_id or program.scope_organization_id
+        requested_scope_id = owner_scope_id
         target_field = "owner_approved_by"
+        assignment_field = "owner_approval_assignment_id"
         previous = refund.owner_approved_by
     if not authorize(approver_id, approval_side, requested_scope_id):
         raise PermissionError("contribution_refund_access_denied")
+    acting_grant = None
+    if collective and collective_grant is not None:
+        acting_grant = collective_grant(approver_id, approval_side, requested_scope_id, None)
+        if acting_grant is None:
+            raise PermissionError("contribution_refund_access_denied")
     if refund.state == "posted":
         if previous == approver_id:
             return refund
         raise ValueError("contribution_refund_unavailable")
-    if previous is not None:
+
+    def validate_collective_authorities() -> None:
+        if collective_grant is None or other_scope_id is None or same_human is None:
+            raise PermissionError("contribution_refund_access_denied")
+        if collective_grant(approver_id, approval_side, requested_scope_id, None) != acting_grant:
+            raise PermissionError("contribution_refund_access_denied")
+        if other_approver is not None:
+            if (
+                other_grant is None
+                or other_approver == approver_id
+                or same_human(other_approver)
+                or collective_grant(other_approver, other_side, other_scope_id, other_grant)
+                != other_grant
+            ):
+                raise ValueError("finance_collective_refund_prior_approval_stale")
+
+    prior_assignment: UUID | None = getattr(refund, assignment_field)
+    if previous is not None and (
+        not collective
+        or (
+            prior_assignment is not None
+            and collective_grant is not None
+            and collective_grant(previous, approval_side, requested_scope_id, prior_assignment)
+            == prior_assignment
+        )
+    ):
         if previous != approver_id:
             raise ValueError("contribution_refund_approval_conflict")
         return refund
@@ -2721,10 +2861,34 @@ def approve_contribution_refund(
         if approval_side == "branch_custodian"
         else refund.branch_approved_by
     )
+    other_side = "owner_admin" if approval_side == "branch_custodian" else "branch_custodian"
+    other_scope_id = owner_scope_id if approval_side == "branch_custodian" else branch_scope_id
+    other_grant = (
+        refund.owner_approval_assignment_id
+        if approval_side == "branch_custodian"
+        else refund.branch_approval_assignment_id
+    )
     if other_approver == approver_id or (
         other_approver is not None and same_human is not None and same_human(other_approver)
     ):
         raise PermissionError("contribution_refund_distinct_approver_required")
+    if collective:
+        if other_scope_id is None:
+            raise ValueError("contribution_refund_scope_unavailable")
+        validate_collective_authorities()
+        source_custody = session.get(ContributionEscrowAccount, payment.escrow_account_id)
+        source_wallet = session.scalar(
+            select(FinanceWallet)
+            .where(FinanceWallet.id == payment.source_wallet_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if source_custody is None or source_wallet is None:
+            raise ValueError("finance_collective_refund_original_payment_unverified")
+        require_collective_original_payment(
+            session, cycle=cycle, payment=payment, escrow=source_custody, wallet=source_wallet
+        )
+        setattr(refund, assignment_field, acting_grant)
     if program.program_type == "merry_go_round":
         require_current_turn_for_refund(session, cycle=cycle)
     require_ordinary_incomplete_goal_closeout(
@@ -2732,6 +2896,21 @@ def approve_contribution_refund(
     )
     setattr(refund, target_field, approver_id)
     complete = refund.branch_approved_by is not None and refund.owner_approved_by is not None
+    audit_details: dict[str, str | int | bool | None] = {
+        "purpose": "contribution_refund",
+        "state": "posted" if complete else "approved",
+    }
+    if acting_grant is not None:
+        audit_details["terms_sha256"] = (
+            "sha256:"
+            + hashlib.sha256(
+                b"uvse.collective.refund.authority.v1\0"
+                + refund.id.bytes
+                + acting_grant.bytes
+                + requested_scope_id.bytes
+                + approval_side.encode("ascii")
+            ).hexdigest()
+        )
     audit = append_audit(
         session,
         actor_type="user",
@@ -2746,7 +2925,7 @@ def approve_contribution_refund(
         scope_id=program.scope_organization_id,
         request_id=request_id,
         outcome="success",
-        details={"purpose": "contribution_refund", "state": "posted" if complete else "approved"},
+        details=audit_details,
     )
     enqueue(
         session,
@@ -2821,4 +3000,6 @@ def approve_contribution_refund(
     else:
         refund.state = "approved"
     session.flush()
+    if collective:
+        validate_collective_authorities()
     return refund

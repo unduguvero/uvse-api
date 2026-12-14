@@ -710,6 +710,18 @@ class ContributionRefund(Base):
         ForeignKeyConstraint(
             ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
         ),
+        ForeignKeyConstraint(
+            ["branch_approval_assignment_id", "branch_approved_by"],
+            ["uvse_admin_assignment.id", "uvse_admin_assignment.user_id"],
+            ondelete="RESTRICT",
+            name="fk_uvse_contribution_refund_branch_authority",
+        ),
+        ForeignKeyConstraint(
+            ["owner_approval_assignment_id", "owner_approved_by"],
+            ["uvse_admin_assignment.id", "uvse_admin_assignment.user_id"],
+            ondelete="RESTRICT",
+            name="fk_uvse_contribution_refund_owner_authority",
+        ),
         UniqueConstraint("payment_allocation_id", name="uq_uvse_contribution_refund_allocation"),
     )
 
@@ -726,6 +738,8 @@ class ContributionRefund(Base):
     owner_approved_by: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_identity.id", ondelete="RESTRICT")
     )
+    branch_approval_assignment_id: Mapped[UUID | None]
+    owner_approval_assignment_id: Mapped[UUID | None]
     journal_batch_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

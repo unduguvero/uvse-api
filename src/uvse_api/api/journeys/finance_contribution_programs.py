@@ -28,6 +28,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionEscrowAccount,
     ContributionExtensionRequest,
     ContributionGoalWithdrawal,
     ContributionGoalWithdrawalQuota,
@@ -41,9 +42,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contribution_programs.service import (
     COLLECTIVE_DISBURSEMENT_REQUIRED,
     PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT,
+    CollectiveRefundGrant,
     WalletCollectionPayment,
     approve_contribution_payout,
     approve_contribution_refund,
+    contribution_payment_receipt,
     ensure_branch_escrow,
     ensure_collective_goal_escrow,
     has_personal_goal_capacity,
@@ -53,6 +56,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
     request_contribution_payout,
     request_contribution_refunds,
     request_personal_goal_withdrawal,
+    require_collective_original_payment,
     require_open_personal_goal_withdrawal,
     require_ordinary_incomplete_goal_closeout,
 )
@@ -70,6 +74,7 @@ from uvse_api.domains.finance.merry_go_round.service import (
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
+    lock_debit_limit_policy_admission,
     lock_wallet_debit_admission,
 )
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
@@ -3224,6 +3229,10 @@ def approve_program(
                 audit_id=audit.id,
             )
             session.flush()
+            if program.program_type == "organization_goal":
+                if workflow.actor(Audience.ADMIN, business=True) != actor:
+                    raise JourneyError("authentication_required", 401)
+                _admin_scope(workflow, actor, program.scope_organization_id)
             return _view(program, cycle, participation)
 
         return command(request, session, run)
@@ -3579,7 +3588,9 @@ def pay_contribution(
             if wallet is None:
                 raise JourneyError("personal_wallet_unavailable", 409)
 
-            def current_collective_member(*, lock: bool) -> MembershipSnapshot:
+            def current_collective_member(
+                *, lock: bool, require_mfa: bool = True
+            ) -> MembershipSnapshot:
                 current_actor, current = _business_member(workflow)
                 member_scope = workflow.organizations.scope(
                     current.scope.organization_id, lock=lock
@@ -3609,7 +3620,7 @@ def pay_contribution(
                     )
                 ):
                     raise JourneyError("contribution_participation_unavailable", 404)
-                if not workflow.mfa.require_recent(actor):
+                if require_mfa and not workflow.mfa.require_recent(actor):
                     raise JourneyError("mfa_recent_proof_required", 403)
                 return current
 
@@ -3639,6 +3650,7 @@ def pay_contribution(
                 ):
                     raise JourneyError("finance_collective_goal_custody_unavailable", 403)
                 require_collective_eligibility(payment)
+                lock_debit_limit_policy_admission(session)
                 admitted_at = _now(workflow)
                 policy_id = authorize_wallet_debit(
                     session,
@@ -3740,6 +3752,31 @@ def pay_contribution(
 
             merry_go_round = program.program_type == "merry_go_round"
             if collective:
+                if cycle.escrow_account_id is not None:
+                    custody = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
+                    if custody is not None and custody.goal_program_id is None:
+                        current_collective_member(lock=True, require_mfa=False)
+                        receipt = contribution_payment_receipt(
+                            session,
+                            payer_identity_id=actor.user_id,
+                            source_wallet_id=wallet.id,
+                            participation_id=participation.id,
+                            cycle_id=cycle.id,
+                            amount_minor=_amount(body.amount_minor),
+                            idempotency_key=key,
+                        )
+                        if receipt is None:
+                            raise JourneyError("finance_collective_goal_custody_unavailable", 409)
+                        require_collective_original_payment(
+                            session, cycle=cycle, payment=receipt, escrow=custody, wallet=wallet
+                        )
+                        current_collective_member(lock=True, require_mfa=False)
+                        return CycleCommandView(
+                            cycle_id=cycle.id,
+                            state=cycle.state,
+                            collected_minor=str(cycle.collected_minor),
+                            target_minor=str(cycle.target_minor),
+                        )
                 current_collective_member(lock=False)
                 if body.wallet_pin is None:
                     raise JourneyError("wallet_pin_required", 422)
@@ -3971,6 +4008,46 @@ def _same_verified_person(
     ) is not None or person_links.ever_shared_person(first_identity_id, second_identity_id)
 
 
+def _collective_refund_grant(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor
+) -> CollectiveRefundGrant:
+    def check(user_id: UUID, side: str, scope_id: UUID, assignment_id: UUID | None) -> UUID | None:
+        if assignment_id is None:
+            if workflow.actor(Audience.ADMIN, business=True) != actor or user_id != actor.user_id:
+                raise JourneyError("authentication_required", 401)
+            record = workflow.session.get(IdentitySession, actor.session_id, populate_existing=True)
+            if record is None or record.assignment_id is None:
+                return None
+            assignment_id = record.assignment_id
+        identity = workflow.session.get(Identity, user_id, populate_existing=True)
+        if identity is None or identity.status != "active":
+            return None
+        grant = workflow.organizations.assignment(
+            assignment_id, user_id, now=_now(workflow), lock=True
+        )
+        if grant is None or grant.scope.organization_id != scope_id:
+            return None
+        if side == "branch_custodian":
+            expected = (
+                grant.scope.kind is OrganizationKind.BRANCH
+                and grant.role is ScopedRole.BRANCH_ADMIN
+            )
+        else:
+            expected = (grant.scope.kind, grant.role) in {
+                (OrganizationKind.CBO, ScopedRole.CBO_ADMIN),
+                (OrganizationKind.GROUP, ScopedRole.GROUP_LEADER),
+            }
+        if (
+            not expected
+            or workflow.organizations.assignment(assignment_id, user_id, now=_now(workflow))
+            != grant
+        ):
+            return None
+        return assignment_id
+
+    return check
+
+
 @router.post(
     "/admin/grow/contribution-payouts/{payout_id}/approve/{approval_side}",
     response_model=ApprovalView,
@@ -4127,9 +4204,14 @@ def request_refunds(
                     "contribution_cycle_not_refundable",
                     "contribution_cycle_target_met",
                     "merry_go_round_allocated_obligation_settlement_required",
+                    "finance_collective_refund_original_payment_unverified",
                 }:
                     raise JourneyError(code, 409) from error
                 raise
+            if program.program_type == "organization_goal":
+                if workflow.actor(Audience.ADMIN, business=True) != actor:
+                    raise JourneyError("authentication_required", 401)
+                _admin_scope(workflow, actor, program.scope_organization_id)
             return [ApprovalView(record_id=refund.id, state=refund.state) for refund in refunds]
 
         return command(request, session, run)
@@ -4152,19 +4234,29 @@ def approve_refund(
 
         def run() -> ApprovalView:
             actor = workflow.actor(Audience.ADMIN, business=True)
-            refund = approve_contribution_refund(
-                session,
-                refund_id=refund_id,
-                approver_id=actor.user_id,
-                approval_side=approval_side,
-                authority=workflow.organizations,
-                authorize=_release_authorizer(workflow, actor),
-                same_human=lambda other_id: _same_verified_person(
-                    workflow, actor.user_id, other_id
-                ),
-                request_id=workflow.request_id,
-                timezone_name=get_settings().finance_calendar_timezone,
-            )
+            try:
+                refund = approve_contribution_refund(
+                    session,
+                    refund_id=refund_id,
+                    approver_id=actor.user_id,
+                    approval_side=approval_side,
+                    authority=workflow.organizations,
+                    authorize=_release_authorizer(workflow, actor),
+                    same_human=lambda other_id: _same_verified_person(
+                        workflow, actor.user_id, other_id
+                    ),
+                    request_id=workflow.request_id,
+                    timezone_name=get_settings().finance_calendar_timezone,
+                    collective_grant=_collective_refund_grant(workflow, actor),
+                    lock_collective_actors=workflow.person_links.lock_identities,
+                )
+            except ValueError as error:
+                if str(error) in {
+                    "finance_collective_refund_prior_approval_stale",
+                    "finance_collective_refund_original_payment_unverified",
+                }:
+                    raise JourneyError(str(error), 409) from error
+                raise
             return ApprovalView(record_id=refund.id, state=refund.state)
 
         return command(request, session, run)
