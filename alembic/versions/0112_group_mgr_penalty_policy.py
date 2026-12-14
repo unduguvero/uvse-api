@@ -66,7 +66,7 @@ def upgrade() -> None:
         _fk("audit_record_id", "uvse_audit_record"),
         _member("proposer_id", "fk_penalty_policy_proposer_membership"),
         _check(_PROPOSAL, "prior_version", "from_version >= 1"),
-        _check(_PROPOSAL, "amount", "amount_minor > 0"),
+        _check(_PROPOSAL, "amount", "amount_minor BETWEEN 1 AND 9000000000000000"),
         _check(_PROPOSAL, "digest", "terms_digest ~ '^[a-f0-9]{64}$'"),
         sa.UniqueConstraint("audit_record_id", name="uq_penalty_policy_proposal_audit"),
     )

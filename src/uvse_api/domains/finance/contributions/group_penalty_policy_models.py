@@ -22,7 +22,7 @@ class FinanceGroupPenaltyPolicyProposal(Base):
     __tablename__ = "uvse_finance_group_penalty_policy_proposal"
     __table_args__ = (
         CheckConstraint("from_version >= 1", name="prior_version"),
-        CheckConstraint("amount_minor > 0", name="amount"),
+        CheckConstraint("amount_minor BETWEEN 1 AND 9000000000000000", name="amount"),
         CheckConstraint("terms_digest ~ '^[a-f0-9]{64}$'", name="digest"),
         ForeignKeyConstraint(
             ["membership_id", "proposer_id"],

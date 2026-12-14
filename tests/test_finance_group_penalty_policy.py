@@ -220,6 +220,12 @@ def test_penalty_publication_requires_reserved_distinct_group_seats_and_current_
     assert defaults.json()["version"] == 1 and defaults.json()["amount_minor"] == "10000"
     assert setup.client.get(policy_path, headers=group.outsider[0]).status_code == 404
     assert setup.client.get(policy_path, headers=setup.admin_headers).status_code == 401
+    outside_exact_range = setup.client.post(
+        f"{policy_path}/proposals",
+        headers=_key(group.proposer),
+        json={"expected_version": 1, "amount_minor": 9_000_000_000_000_001},
+    )
+    assert outside_exact_range.status_code == 422
     assert (
         setup.client.post(
             f"{policy_path}/proposals",

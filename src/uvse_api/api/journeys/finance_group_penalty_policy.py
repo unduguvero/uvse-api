@@ -35,7 +35,6 @@ from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
 from uvse_api.domains.finance.contributions.group_penalty_policy_models import (
     FinanceGroupPenaltyPolicyVote as Vote,
 )
-from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.contracts import ExecutiveOffice, MembershipSnapshot
@@ -58,7 +57,8 @@ router = APIRouter(
 
 class ProposeGroupPenaltyPolicy(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1, lt=2_147_483_647)]
-    amount_minor: Annotated[int, Field(strict=True, gt=0, le=MAX_MINOR_UNITS)]
+    # The same exact JSON integer range as the existing penalty-waiver contract.
+    amount_minor: Annotated[int, Field(strict=True, gt=0, le=9_000_000_000_000_000)]
 
 
 class ApproveGroupPenaltyPolicy(Contract):
