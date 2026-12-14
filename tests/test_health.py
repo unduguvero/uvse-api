@@ -1,7 +1,13 @@
 """No external services are required to run smoke tests."""
 
-from fastapi.testclient import TestClient
+from unittest.mock import patch
 
+import pytest
+import redis
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import ArgumentError
+
+from uvse_api.core.config import Settings
 from uvse_api.main import create_app
 
 client = TestClient(create_app())
@@ -11,6 +17,63 @@ def test_liveness() -> None:
     response = client.get("/health/live")
     assert response.status_code == 200
     assert response.json() == {"status": "alive"}
+
+
+@pytest.mark.parametrize("database_url", [None, ""])
+def test_readiness_without_database_skips_dependency_checks(database_url: str | None) -> None:
+    with (
+        patch("uvse_api.api.health.get_settings", return_value=Settings(database_url=database_url)),
+        patch("uvse_api.api.health.get_engine") as get_engine,
+        patch("uvse_api.api.health.redis.Redis.from_url") as redis_from_url,
+    ):
+        response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}
+    assert client.get("/health/live").status_code == 200
+    get_engine.assert_not_called()
+    redis_from_url.assert_not_called()
+
+
+def test_readiness_redacts_database_error(caplog: pytest.LogCaptureFixture) -> None:
+    settings = Settings(database_url="synthetic-invalid-dsn")
+    with (
+        patch("uvse_api.api.health.get_settings", return_value=settings),
+        patch(
+            "uvse_api.api.health.get_engine",
+            side_effect=ArgumentError("invalid database URL: synthetic-invalid-dsn"),
+        ),
+        patch("uvse_api.api.health.redis.Redis.from_url") as redis_from_url,
+    ):
+        response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}
+    assert "synthetic-invalid-dsn" not in caplog.text
+    redis_from_url.assert_not_called()
+
+
+def test_readiness_requires_both_database_and_redis(caplog: pytest.LogCaptureFixture) -> None:
+    settings = Settings(database_url="postgresql+psycopg://db.example/app")
+    with (
+        patch("uvse_api.api.health.get_settings", return_value=settings),
+        patch("uvse_api.api.health.get_engine") as get_engine,
+        patch("uvse_api.api.health.redis.Redis.from_url") as redis_from_url,
+    ):
+        redis_client = redis_from_url.return_value.__enter__.return_value
+        connection = get_engine.return_value.connect.return_value.__enter__.return_value
+        redis_client.ping.return_value = True
+        response = client.get("/health/ready")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ready"}
+        connection.execute.assert_called_once()
+
+        redis_client.ping.side_effect = redis.ConnectionError("synthetic-redis-error")
+        response = client.get("/health/ready")
+        assert response.status_code == 503
+        assert response.json() == {"status": "not_ready"}
+        assert "synthetic-redis-error" not in caplog.text
+        assert client.get("/health/live").status_code == 200
 
 
 def test_domain_catalog_distinguishes_partial_signup_from_deferred_domains() -> None:
