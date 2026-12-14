@@ -266,6 +266,10 @@ def _load_context(
         *(seat.member_user_id for seat in executives),
         *(vote.voter_id for vote in votes),
     }
+    if mode == "cbo":
+        # Independence includes the retained history. A link made through a
+        # different account may not take the reviewer's own identity lock.
+        ids.update(session.scalars(select(Vote.voter_id).where(Vote.case_id == case.id).distinct()))
     memberships = {
         case.membership_id,
         *(seat.membership_id for seat in executives),

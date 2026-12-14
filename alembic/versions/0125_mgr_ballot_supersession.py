@@ -205,10 +205,29 @@ def _replace_governance_trigger(function_name: str) -> None:
 
 def downgrade() -> None:
     op.execute(f"LOCK TABLE {_VOTE} IN ACCESS EXCLUSIVE MODE")
-    if op.get_bind().scalar(
+    connection = op.get_bind()
+    if connection.scalar(
         sa.text(f"SELECT EXISTS (SELECT 1 FROM {_VOTE} WHERE supersedes_audit_id IS NOT NULL)")
     ):
         raise RuntimeError("MGR discipline superseded ballot history prevents downgrade")
+    if connection.scalar(
+        sa.text(f"""
+        SELECT EXISTS (
+            SELECT 1 FROM {_VOTE}
+            WHERE supersedes_audit_id IS NULL
+            GROUP BY case_id, voter_id
+            HAVING count(*) > 1
+        ) OR EXISTS (
+            SELECT 1 FROM {_VOTE}
+            WHERE supersedes_audit_id IS NULL
+            GROUP BY case_id, person_key
+            HAVING count(*) > 1
+        )
+    """)
+    ):
+        raise RuntimeError(
+            "MGR discipline initial ballot history has duplicate voter or person keys and prevents downgrade"
+        )
     _replace_governance_trigger("uvse_guard_mgr_discipline_governance")
     op.execute("DROP FUNCTION uvse_guard_mgr_discipline_current_governance()")
     op.execute(f"DROP FUNCTION uvse_mgr_discipline_reviewer_independent({_CASE}, uuid)")

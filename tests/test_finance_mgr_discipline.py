@@ -62,9 +62,15 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
 )
 from uvse_api.domains.finance.merry_go_round.rotation_terms_models import MerryGoRoundTermsNotice
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership, Organization
+from uvse_api.domains.organizations.models import (
+    AdminAssignment,
+    ExecutiveAppointment,
+    Membership,
+    Organization,
+)
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -1030,6 +1036,55 @@ def test_stale_discipline_ballots_allow_one_current_independent_replacement(
         assert swapped.status_code == 200, swapped.text
     assert setup.client.get(admin_path, headers=admin).status_code == 200
 
+    # An old chair's link through a person already shared with this CBO
+    # reviewer must serialize even though neither is a current Group voter.
+    linked_admin, linked_assignment = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+    )
+    assert linked_assignment is not None
+    _add_recent_totp_proof(pg_engine, linked_admin)
+    with Session(pg_engine) as session, session.begin():
+        assignment = session.get(AdminAssignment, linked_assignment)
+        assert assignment is not None
+        reviewer_person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(reviewer_person)
+        session.flush()
+        shared_person_id = reviewer_person.id
+        session.add_all(
+            IdentityPersonBinding(person_id=shared_person_id, identity_id=identity_id)
+            for identity_id in (assignment.user_id, group.outsider[1])
+        )
+    assert setup.client.get(admin_path, headers=linked_admin).status_code == 200
+    linked_headers = {**linked_admin, "Idempotency-Key": token_urlsafe(24)}
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            SqlPersonLinkAuthority(blocker).lock_identities((group.outsider[1], group.proposer[1]))
+            blocker.add(
+                IdentityPersonBinding(person_id=shared_person_id, identity_id=group.proposer[1])
+            )
+            blocker.flush()
+            during_link = executor.submit(
+                setup.client.post,
+                f"{admin_path}/decision",
+                headers=linked_headers,
+                json={"confirm": True},
+            ).result(timeout=10)
+            assert during_link.status_code == 409, during_link.text
+            assert during_link.json()["error"]["code"] == "mgr_discipline_scope_busy"
+    assert setup.client.get(admin_path, headers=linked_admin).status_code == 404
+    denied_after_link = setup.client.post(
+        f"{admin_path}/decision",
+        headers=linked_headers,
+        json={"confirm": True},
+    )
+    assert denied_after_link.status_code == 404
+    with Session(pg_engine) as session:
+        assert session.get(MerryGoRoundDisciplineDecision, case.case_id) is None
+    assert setup.client.get(admin_path, headers=admin).status_code == 200
+
     # Change the original substitute's verified-person proof while their request
     # is waiting on the case row.
     with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
@@ -1142,3 +1197,100 @@ def test_stale_discipline_ballots_allow_one_current_independent_replacement(
     ):
         config.attributes["connection"] = connection
         command.downgrade(config, revision.down_revision)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("different_identity", [False, True], ids=["same-voter", "shared-person"])
+def test_discipline_downgrade_refuses_incompatible_initial_ballots(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    discipline_case: DisciplineFixture,
+    different_identity: bool,
+) -> None:
+    case = discipline_case
+    group = group_waiver
+    path = f"/api/v1/client/finance/mgr/discipline/{case.case_id}"
+    incoming = group.observer if different_identity else group.proposer
+    if different_identity:
+        _add_recent_totp_proof(pg_engine, incoming[0])
+        with Session(pg_engine) as session, session.begin():
+            shared_person = VerifiedPerson(verification_method="manual_photo_id")
+            session.add(shared_person)
+            session.flush()
+            session.add_all(
+                IdentityPersonBinding(person_id=shared_person.id, identity_id=member[1])
+                for member in (group.proposer, incoming)
+            )
+    assert run_mgr_discipline_notices(pg_engine, environment="test") == (1, 1)
+    answered = setup.client.post(
+        f"{path}/response",
+        headers=_key(group.beneficiary),
+        json={"statement": "Please review."},
+    )
+    assert answered.status_code == 200, answered.text
+    first = setup.client.post(
+        f"{path}/group-review/vote",
+        headers=_key(group.proposer),
+        json={"office": "chairperson", "approve": True},
+    )
+    assert first.status_code == 200, first.text
+
+    with Session(pg_engine) as session, session.begin():
+        old = session.scalars(
+            select(ExecutiveAppointment).where(
+                ExecutiveAppointment.organization_id == group.group_id,
+                ExecutiveAppointment.office.in_(("chairperson", "treasurer")),
+                ExecutiveAppointment.state == "active",
+            )
+        ).all()
+        assert len(old) == 2
+        now = datetime.now(UTC)
+        for seat in old:
+            seat.state = "revoked"
+            seat.revoked_at = now
+            seat.version += 1
+        session.flush()
+        for office, member in (("chairperson", group.replacement_two), ("treasurer", incoming)):
+            session.add(
+                ExecutiveAppointment(
+                    membership_id=member[2],
+                    member_user_id=member[1],
+                    organization_id=group.group_id,
+                    organization_kind="group",
+                    office=office,
+                    state="active",
+                    appointed_by=group.proposer[1],
+                    appointed_at=now,
+                )
+            )
+
+    second = setup.client.post(
+        f"{path}/group-review/vote",
+        headers=_key(incoming),
+        json={"office": "treasurer", "approve": True},
+    )
+    assert second.status_code == 200, second.text
+    with Session(pg_engine) as session:
+        approvals = discipline_votes(session, case.case_id)
+        assert len(approvals) == 2
+        assert all(ballot.supersedes_audit_id is None for ballot in approvals)
+        assert len({ballot.voter_id for ballot in approvals}) == (2 if different_identity else 1)
+        assert len({ballot.person_key for ballot in approvals}) == 1
+        audit_ids = {ballot.audit_id for ballot in approvals}
+        current_revision = session.scalar(text("SELECT version_num FROM alembic_version"))
+
+    config = migration_config()
+    revision = ScriptDirectory.from_config(config).get_revision("0125_mgr_ballot_supersession")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    with (
+        pytest.raises(
+            RuntimeError, match="initial ballot history has duplicate voter or person keys"
+        ),
+        pg_engine.begin() as connection,
+    ):
+        config.attributes["connection"] = connection
+        command.downgrade(config, revision.down_revision)
+    with Session(pg_engine) as session:
+        assert {ballot.audit_id for ballot in discipline_votes(session, case.case_id)} == audit_ids
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == current_revision
