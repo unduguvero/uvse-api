@@ -14814,6 +14814,12 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
     )
     assert approval.status_code == 200, approval.text
 
+    program_id = UUID(proposal.json()["program_id"])
+    if roster_size == 12:
+        _settle_twelve_member_merry_go_round_turn(
+            pg_engine, setup, program_id, UUID(approval.json()["cycle_id"])
+        )
+
     next_order_calls: list[list[UUID]] = []
 
     def next_order(membership_ids: list[UUID]) -> list[UUID]:
@@ -14827,7 +14833,6 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         next_order,
         raising=False,
     )
-    program_id = UUID(proposal.json()["program_id"])
     with Session(pg_engine) as session, session.begin():
         # Drive the scheduler across a whole roster using synthetic completed turns.
         for position, expected_membership in enumerate(initial_order, start=1):
@@ -15007,6 +15012,92 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         admin_positions[roster_size + 1][str(executive_membership_id)]
         == next_order_calls[0].index(executive_membership_id) + 1
     )
+
+
+def _settle_twelve_member_merry_go_round_turn(
+    pg_engine: Engine, setup: Setup, program_id: UUID, cycle_id: UUID
+) -> None:
+    from uvse_api.api.journeys.finance_merry_go_round_payout_worker import (
+        dispatch_merry_go_round_payout_jobs,
+    )
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionParticipation,
+        ContributionPayout,
+        MerryGoRoundObligationAllocation,
+    )
+    from uvse_api.domains.finance.contribution_programs.service import post_contribution_payment
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    with Session(pg_engine) as session, session.begin():
+        participants = list(
+            session.scalars(
+                select(ContributionParticipation)
+                .where(ContributionParticipation.program_id == program_id)
+                .order_by(ContributionParticipation.id)
+            )
+        )
+        assert len(participants) == 12
+        for position, participant in enumerate(participants):
+            assert participant.identity_id is not None
+            wallet_id = _fund_synthetic_personal_wallet(
+                session, identity_id=participant.identity_id, amount_minor=50_000
+            )
+            amounts = (12_500, 37_500) if position == 0 else (50_000,)
+            for amount in amounts:
+                post_contribution_payment(
+                    session,
+                    payer_identity_id=participant.identity_id,
+                    source_wallet_id=wallet_id,
+                    participation_id=participant.id,
+                    cycle_id=cycle_id,
+                    amount_minor=amount,
+                    idempotency_key=uuid4(),
+                    request_id=uuid4(),
+                    authority=SqlOrganizationAuthority(session),
+                )
+                if amount == 12_500:
+                    assert (
+                        session.scalar(
+                            select(MerryGoRoundObligationAllocation.id).where(
+                                MerryGoRoundObligationAllocation.cycle_id == cycle_id
+                            )
+                        )
+                        is None
+                    )
+
+    assert (
+        dispatch_merry_go_round_payout_jobs(
+            pg_engine, setup.crypto, worker_id="test.mgr.twelve-member-payout"
+        )
+        == 1
+    )
+    assert (
+        dispatch_merry_go_round_payout_jobs(
+            pg_engine, setup.crypto, worker_id="test.mgr.twelve-member-replay"
+        )
+        == 0
+    )
+    with Session(pg_engine) as session:
+        allocations = list(
+            session.scalars(
+                select(MerryGoRoundObligationAllocation).where(
+                    MerryGoRoundObligationAllocation.cycle_id == cycle_id
+                )
+            )
+        )
+        assert len(allocations) == 12
+        assert len({row.cycle_pot_account_id for row in allocations}) == 1
+        assert sum(row.share_capital_minor for row in allocations) == 300_000
+        assert sum(row.cbo_savings_minor for row in allocations) == 150_000
+        assert sum(row.cycle_pot_minor for row in allocations) == 150_000
+        payout = session.scalars(
+            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
+        ).one()
+        assert payout.state == "posted" and payout.amount_minor == 150_000
+        assert payout.destination_wallet_id is not None
+        balance = session.get(FinanceWalletBalance, payout.destination_wallet_id)
+        assert balance is not None and balance.posted_minor == 150_000
 
 
 def test_merry_go_round_order_uses_system_random_and_ignores_input_order(
