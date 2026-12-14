@@ -40,6 +40,11 @@ from uvse_api.infrastructure.security.proofs import ProofProtector
 
 _JOB_TYPE = "finance.merry_go_round.payout"
 _SUBJECT_TYPE = "contribution_cycle"
+_PAYOUT_DEPENDENCY_ERRORS = {
+    "contribution_cycle_not_releasable",
+    "merry_go_round_recipient_obligation_unsettled",
+    "merry_go_round_recipient_unavailable",
+}
 
 
 def _enqueue_ready_cycles(session: Session, *, limit: int) -> int:
@@ -302,11 +307,15 @@ def dispatch_merry_go_round_payout_jobs(
                     continue
                 processed += 1
             except ValueError as error:
-                error_code: Literal["dependency_unavailable", "permanent_rejection"] = (
-                    "dependency_unavailable"
-                    if str(error) == "merry_go_round_recipient_unavailable"
-                    else "permanent_rejection"
-                )
+                error_code: Literal[
+                    "dependency_unavailable", "permanent_rejection", "handler_failed"
+                ]
+                if str(error) in _PAYOUT_DEPENDENCY_ERRORS:
+                    error_code = "dependency_unavailable"
+                elif str(error) == "merry_go_round_payout_job_reference_invalid":
+                    error_code = "permanent_rejection"
+                else:
+                    error_code = "handler_failed"
                 retry_job(session, lease, error_code=error_code)
                 processed += 1
             except RuntimeError:

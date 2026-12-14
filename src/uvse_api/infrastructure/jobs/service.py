@@ -154,6 +154,7 @@ def claim_jobs(
         select(DurableJob)
         .where(
             DurableJob.job_type == job_type if job_type is not None else true(),
+            DurableJob.scheduled_at <= clock,
             or_(
                 and_(DurableJob.status == "pending", DurableJob.next_attempt_at <= clock),
                 and_(DurableJob.status == "leased", DurableJob.leased_until <= clock),
@@ -345,7 +346,7 @@ def retry_job(
     backoff_base_seconds: int = 5,
     max_backoff_seconds: int = 3600,
 ) -> bool:
-    """Return a fenced lease to the queue using persisted attempts and bounded delay."""
+    """Delay a retryable lease or dead-letter a permanent or exhausted failure."""
     require_transaction(session)
     if (
         not 1 <= max_attempts <= 100
@@ -358,7 +359,11 @@ def retry_job(
     if locked is None:
         return False
     job, clock = locked
-    job.status = "dead_letter" if job.attempts >= max_attempts else "pending"
+    job.status = (
+        "dead_letter"
+        if error_code == "permanent_rejection" or job.attempts >= max_attempts
+        else "pending"
+    )
     if job.status == "pending":
         exponent = min(job.attempts - 1, 30)
         delay = min(max_backoff_seconds, backoff_base_seconds * (2**exponent))

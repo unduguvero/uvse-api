@@ -8781,6 +8781,7 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         claimed_at = session.scalar(select(func.clock_timestamp()))
         assert claimed_at is not None
         expired_claim_time = claimed_at - timedelta(minutes=2)
+        job.scheduled_at = expired_claim_time - timedelta(seconds=1)
         job.next_attempt_at = expired_claim_time - timedelta(seconds=1)
         leases = claim_jobs(
             session,
@@ -8834,7 +8835,7 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         assert (
             prior_job is not None
             and prior_job.status == "pending"
-            and prior_job.last_error_code == "permanent_rejection"
+            and prior_job.last_error_code == "dependency_unavailable"
         )
         participant_balance = session.get(FinanceWalletBalance, wallet_ids[participant_id])
         assert participant_balance is not None and participant_balance.posted_minor == 25_000
