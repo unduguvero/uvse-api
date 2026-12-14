@@ -55,8 +55,9 @@ from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rot
 from uvse_api.domains.finance.merry_go_round.recovery_attempt_models import (
     MerryGoRoundRecoveryAttempt,
 )
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -194,6 +195,14 @@ def test_private_response_and_unanimous_independent_future_exclusion(
     subject = group.beneficiary
     member_path = f"/api/v1/client/finance/mgr/discipline/{case.case_id}"
     admin_path = f"/api/v1/admin/finance/mgr/discipline/{case.case_id}"
+    group_queue = f"/api/v1/client/finance/groups/{group.group_id}/mgr-discipline"
+    cbo_queue = f"/api/v1/admin/finance/cbos/{setup.cbo_id}/mgr-discipline"
+    case_reference = {
+        "case_id": str(case.case_id),
+        "program_id": str(case.program_id),
+        "group_id": str(group.group_id),
+        "rotation_number": 1,
+    }
     admin, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
     _add_recent_totp_proof(pg_engine, admin)
 
@@ -230,6 +239,14 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         == 409
     )
 
+    for path, headers in ((group_queue, group.proposer[0]), (cbo_queue, admin)):
+        queue = setup.client.get(path, headers=headers)
+        assert queue.status_code == 200, queue.text
+        assert queue.headers["cache-control"] == "no-store"
+        assert queue.json() == {"items": [], "next_cursor": None}
+    assert setup.client.get(group_queue, headers=group.outsider[0]).status_code == 404
+    assert setup.client.get(cbo_queue, headers=setup.admin_headers).status_code == 404
+
     member_headers = _key(subject)
     response = setup.client.post(
         f"{member_path}/response",
@@ -254,6 +271,37 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         ).status_code
         == 409
     )
+
+    for eligible in (group.proposer, group.replacement_one):
+        queue = setup.client.get(group_queue, headers=eligible[0], params={"limit": 1})
+        assert queue.status_code == 200, queue.text
+        assert queue.json() == {"items": [case_reference], "next_cursor": None}
+        after = setup.client.get(
+            group_queue, headers=eligible[0], params={"after": str(case.case_id)}
+        )
+        assert after.status_code == 200 and after.json()["items"] == []
+    assert setup.client.get(group_queue, headers=subject[0]).json()["items"] == []
+
+    # Remove a substitute's session while its queue is waiting on Group ancestry.
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.scalar(
+                select(Organization.id).where(Organization.id == group.group_id).with_for_update()
+            )
+            queued = executor.submit(
+                setup.client.get, group_queue, headers=group.replacement_two[0]
+            )
+            _wait_for_backend_lock(pg_engine, pid)
+            login = blocker.scalars(
+                select(IdentitySession).where(
+                    IdentitySession.user_id == group.replacement_two[1],
+                    IdentitySession.audience == "client",
+                )
+            ).one()
+            login.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        expired = queued.result(timeout=10)
+        assert expired.status_code == 401, expired.text
 
     def vote(member: tuple[dict[str, str], UUID, UUID], office: str):
         return setup.client.post(
@@ -281,6 +329,11 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         result = vote(member, office)
         assert result.status_code == 200, result.text
     assert result.json()["state"] == "cbo_review"
+
+    pending_admin = setup.client.get(cbo_queue, headers=admin)
+    assert pending_admin.status_code == 200, pending_admin.text
+    assert pending_admin.json() == {"items": [case_reference], "next_cursor": None}
+    assert setup.client.get(group_queue, headers=group.proposer[0]).json()["items"] == []
 
     decision_headers = {**admin, "Idempotency-Key": token_urlsafe(24)}
     with Session(pg_engine) as session, session.begin():
@@ -384,6 +437,7 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         decision = waiting.result(timeout=10)
     assert decision.status_code == 200, decision.text
     assert decision.json()["state"] == "confirmed"
+    assert setup.client.get(cbo_queue, headers=admin).json()["items"] == []
     with pytest.raises(
         IntegrityError, match="MGR future roster includes a member with confirmed exclusion"
     ):

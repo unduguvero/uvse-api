@@ -7,7 +7,7 @@ from itertools import combinations
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, StringConstraints
 from sqlalchemy import select
@@ -46,6 +46,7 @@ from uvse_api.domains.finance.merry_go_round.discipline_models import (
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineVote as Vote,
 )
+from uvse_api.domains.finance.merry_go_round.discipline_queue import discipline_review_queue
 from uvse_api.domains.finance.merry_go_round.recovery import recovery_clock
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
@@ -108,6 +109,18 @@ class DisciplineView(Contract):
     response: str | None
     approved_offices: list[ExecutiveOffice]
     eligible_offices: list[ExecutiveOffice]
+
+
+class DisciplineQueueItem(Contract):
+    case_id: UUID
+    program_id: UUID
+    group_id: UUID
+    rotation_number: int
+
+
+class DisciplineQueuePage(Contract):
+    items: list[DisciplineQueueItem]
+    next_cursor: UUID | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,3 +599,158 @@ def submit_mgr_discipline_decision(
         return _write(context, idempotency_key, body, operation)
 
     return _run(request, response, case_id, "cbo", effect=effect)
+
+
+def _queue_scope(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, organization_id: UUID
+) -> UUID:
+    session = workflow.session
+    is_client = actor.audience is Audience.CLIENT
+    hint = session.get(IdentitySession, actor.session_id, populate_existing=True)
+    if hint is None:
+        raise _unavailable()
+    now = recovery_clock(session)
+    if is_client:
+        selected = (
+            workflow.organizations.membership(hint.membership_id, actor.user_id, now=now)
+            if hint.membership_id is not None
+            else None
+        )
+        if (
+            selected is None
+            or selected.id != hint.membership_id
+            or selected.group_id != organization_id
+        ):
+            raise _unavailable()
+    else:
+        assignment_hint = (
+            workflow.organizations.assignment(hint.assignment_id, actor.user_id, now=now)
+            if hint.assignment_id is not None
+            else None
+        )
+        if (
+            assignment_hint is None
+            or assignment_hint.role is not ScopedRole.CBO_ADMIN
+            or assignment_hint.scope.organization_id != organization_id
+        ):
+            raise _unavailable()
+    scope = workflow.organizations.scope(organization_id, lock=True)
+    if scope is None or scope.kind != (
+        OrganizationKind.GROUP if is_client else OrganizationKind.CBO
+    ):
+        raise _unavailable()
+    try:
+        person = session.scalar(
+            select(Identity.id)
+            .where(Identity.id == actor.user_id)
+            .with_for_update(read=True, nowait=True)
+        )
+        login = session.scalar(
+            select(IdentitySession)
+            .where(IdentitySession.id == actor.session_id)
+            .with_for_update(read=True, nowait=True)
+            .execution_options(populate_existing=True)
+        )
+        if person is None or login is None:
+            raise _unavailable()
+        if is_client:
+            record = login.membership_id
+            if record is None or _lock_memberships(session, {record}, nowait=True) != {record}:
+                raise _unavailable()
+        else:
+            record = session.scalar(
+                select(AdminAssignment.id)
+                .where(AdminAssignment.id == login.assignment_id)
+                .with_for_update(read=True, nowait=True)
+            )
+            if record is None:
+                raise _unavailable()
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise JourneyError("mgr_discipline_scope_busy", 409) from None
+    if workflow.actor(actor.audience, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+    now = recovery_clock(session)
+    if is_client:
+        membership = _selected_member_scope(workflow, actor, now)
+        if membership.id != record or membership.group_id != organization_id:
+            raise _unavailable()
+    else:
+        assignment = workflow.organizations.assignment(record, actor.user_id, now=now)
+        resource = ResourceScope(
+            "organization",
+            resource_id=scope.organization_id,
+            organization_id=scope.organization_id,
+            tenant_id=scope.foundation_id,
+        )
+        if (
+            assignment is None
+            or assignment.role is not ScopedRole.CBO_ADMIN
+            or assignment.scope != scope
+            or not workflow.authorizer.authorize(actor, "finance.contribution.manage", resource)
+        ):
+            raise _unavailable()
+    return record
+
+
+def _queue(
+    request: Request,
+    response: Response,
+    organization_id: UUID,
+    audience: Audience,
+    after: UUID | None,
+    limit: int,
+) -> DisciplineQueuePage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> DisciplineQueuePage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(audience, business=True)
+        if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+            raise _unavailable()
+        workflow.budget("mgr_discipline_queue", str(actor.user_id), limit=30)
+
+        def read() -> DisciplineQueuePage:
+            record = _queue_scope(workflow, actor, organization_id)
+            cases = discipline_review_queue(
+                session,
+                actor=actor,
+                organization_id=organization_id,
+                scope_record_id=record,
+                after=after,
+                limit=limit + 1,
+            )
+            return DisciplineQueuePage(
+                items=[
+                    DisciplineQueueItem.model_validate(case, from_attributes=True)
+                    for case in cases[:limit]
+                ],
+                next_cursor=cases[limit - 1].case_id if len(cases) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get("/client/finance/groups/{group_id}/mgr-discipline", response_model=DisciplineQueuePage)
+def list_mgr_discipline_group_cases(
+    request: Request,
+    response: Response,
+    group_id: UUID,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> DisciplineQueuePage | JSONResponse:
+    return _queue(request, response, group_id, Audience.CLIENT, after, limit)
+
+
+@router.get("/admin/finance/cbos/{cbo_id}/mgr-discipline", response_model=DisciplineQueuePage)
+def list_mgr_discipline_cbo_cases(
+    request: Request,
+    response: Response,
+    cbo_id: UUID,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> DisciplineQueuePage | JSONResponse:
+    return _queue(request, response, cbo_id, Audience.ADMIN, after, limit)
