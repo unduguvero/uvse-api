@@ -10,11 +10,19 @@ from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     apply_approved_enrollments,
     approved_enrollments,
+    close_changed_term_enrollments,
     close_underfilled_enrollments,
     current_rotation_cursor,
     departed_member_ids,
     first_rotation_turn_is_eligible,
     lock_enrollment_members,
+)
+from uvse_api.api.journeys.finance_merry_go_round_terms_service import (
+    TermsAuthorityBusy,
+    TermsStaleReason,
+    proposal_for_rotation,
+    resolve_rotation_terms,
+    terms_stale_reason,
 )
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -33,6 +41,11 @@ from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
     generate_merry_go_round_order,
     membership_order_digest,
+)
+from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
+from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
+    MerryGoRoundTermsOutcome,
+    MerryGoRoundTermsProposal,
 )
 from uvse_api.domains.finance.merry_go_round.service import (
     is_unfunded_missed_turn,
@@ -188,7 +201,20 @@ def _mgr_enrollment_admitted(enabled: bool) -> ColumnElement[bool]:
         .correlate(ContributionProgram)
         .exists()
     )
-    return ~(has_open_enrollment | signed_exit)
+    changed_terms = (
+        select(MerryGoRoundTermsProposal.id)
+        .join(
+            MerryGoRoundTermsOutcome,
+            MerryGoRoundTermsOutcome.proposal_id == MerryGoRoundTermsProposal.id,
+        )
+        .where(
+            MerryGoRoundTermsProposal.program_id == ContributionProgram.id,
+            MerryGoRoundTermsOutcome.state == "applied",
+        )
+        .correlate(ContributionProgram)
+        .exists()
+    )
+    return ~(has_open_enrollment | signed_exit | changed_terms)
 
 
 def _close_underfilled_rotation(
@@ -389,6 +415,17 @@ def prepare_recurring_cycles(
             and cursor.next_recipient is None
             else []
         )
+        effective = (
+            effective_rotation_terms(session, program_id=program.id, rotation=cursor.number)
+            if mgr_enrollment_enabled and cursor is not None
+            else None
+        )
+        current_amount = effective[0].amount_minor if effective is not None else None
+        current_cadence = effective[0].recurrence if effective is not None else program.recurrence
+        amendment = None
+        stale_terms: TermsStaleReason | None = None
+        cycle_amount = current_amount
+        cycle_cadence = current_cadence
         eligibility_now = now
         if cursor is not None and candidates:
             lock_enrollment_members(
@@ -418,7 +455,11 @@ def prepare_recurring_cycles(
         )
         if not participation_rows and not departed:
             continue
-        target_minor = sum(row.assigned_minor or 0 for row in participation_rows)
+        target_minor = (
+            current_amount * len(participation_rows)
+            if current_amount is not None
+            else sum(row.assigned_minor or 0 for row in participation_rows)
+        )
         if target_minor <= 0 and not departed:
             continue
         next_cycle_id = uuid4()
@@ -464,6 +505,23 @@ def prepare_recurring_cycles(
                 rotation_number = cursor.number + 1
                 identity_by_membership = {row.membership_id: row.identity_id for row in roster}
                 reviewer_by_membership = {row.membership_id: row.approved_by for row in roster}
+                if mgr_enrollment_enabled:
+                    amendment = proposal_for_rotation(session, program.id, rotation_number)
+                if amendment is not None:
+                    try:
+                        stale_terms = terms_stale_reason(session, amendment, roster)
+                    except TermsAuthorityBusy:
+                        continue
+                    if stale_terms is None:
+                        cycle_amount = amendment.amount_minor
+                        cycle_cadence = amendment.recurrence
+                        target_minor = amendment.amount_minor * len(roster)
+                        close_changed_term_enrollments(
+                            session,
+                            group_id=program.scope_organization_id,
+                            candidates=candidates,
+                        )
+                        candidates = []
                 additions: list[tuple[MerryGoRoundEnrollment, ContributionParticipation]] = []
                 if candidates:
                     with session.begin_nested() as admission:
@@ -481,6 +539,10 @@ def prepare_recurring_cycles(
                             admission.rollback()
                             additions = []
                 if len(roster) + len(additions) < 2:
+                    if amendment is not None:
+                        resolve_rotation_terms(
+                            session, amendment, cycle_id=None, stale_reason="roster_unavailable"
+                        )
                     _close_underfilled_rotation(session, program=program, candidates=candidates)
                     continue
                 for enrollment, participation in additions:
@@ -543,9 +605,11 @@ def prepare_recurring_cycles(
         starts_at, due_at = next_cycle_window(
             previous.starts_at,
             previous.due_at,
-            recurrence=program.recurrence,
+            recurrence=cycle_cadence,
             now=now,
         )
+        if cycle_cadence != current_cadence:
+            due_at = _advance(starts_at, cycle_cadence)
         cycle = ContributionCycle(
             id=next_cycle_id,
             program_id=program.id,
@@ -574,12 +638,22 @@ def prepare_recurring_cycles(
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
                 participation_id=participation.id,
-                assigned_minor=participation.assigned_minor,
+                assigned_minor=cycle_amount
+                if cycle_amount is not None
+                else participation.assigned_minor,
                 state="enrolled",
             )
             for participation in participation_rows
             if participation.assigned_minor is not None
         )
+        if amendment is not None:
+            session.flush()
+            resolve_rotation_terms(
+                session,
+                amendment,
+                cycle_id=cycle.id if stale_terms is None else None,
+                stale_reason=stale_terms,
+            )
         audit = append_audit(
             session,
             actor_type="system",

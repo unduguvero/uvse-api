@@ -29,6 +29,7 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRound,
     MerryGoRoundVoluntaryExit,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
 from uvse_api.domains.finance.policies.eligibility import (
     MemberEligibilityStatus,
     evaluate_member_eligibility,
@@ -151,6 +152,18 @@ def current_rotation_cursor(session: Session, program_id: UUID) -> RotationCurso
 def enrollment_terms(
     session: Session, program: ContributionProgram, rotation_number: int
 ) -> EnrollmentTerms:
+    effective = effective_rotation_terms(session, program_id=program.id, rotation=rotation_number)
+    if effective is not None:
+        proposal, anchor_cycle = effective
+        return EnrollmentTerms(
+            program.id,
+            program.scope_organization_id,
+            rotation_number,
+            anchor_cycle.id,
+            anchor_cycle.program_version,
+            proposal.amount_minor,
+            proposal.recurrence,
+        )
     cycle = session.scalar(
         select(ContributionCycle).where(
             ContributionCycle.program_id == program.id, ContributionCycle.cycle_number == 1
@@ -353,6 +366,13 @@ def close_underfilled_enrollments(
         _stale_enrollment(
             session, enrollment=enrollment, group_id=group_id, reason="roster_unavailable"
         )
+
+
+def close_changed_term_enrollments(
+    session: Session, *, group_id: UUID, candidates: Sequence[MerryGoRoundEnrollment]
+) -> None:
+    for enrollment in candidates:
+        _stale_enrollment(session, enrollment=enrollment, group_id=group_id, reason="terms_changed")
 
 
 def approved_enrollments(

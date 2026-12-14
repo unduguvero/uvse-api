@@ -68,6 +68,12 @@ from uvse_api.domains.finance.merry_go_round.reversal_models import (
     MerryGoRoundReversalApproval,
     MerryGoRoundReversalCase,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
+    MerryGoRoundTermsNotice,
+    MerryGoRoundTermsOutcome,
+    MerryGoRoundTermsProposal,
+    MerryGoRoundTermsVote,
+)
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
@@ -314,5 +320,9 @@ __all__ = [
     "MerryGoRoundReversalApproval",
     "MerryGoRoundReversalCase",
     "MerryGoRoundRound",
+    "MerryGoRoundTermsNotice",
+    "MerryGoRoundTermsOutcome",
+    "MerryGoRoundTermsProposal",
+    "MerryGoRoundTermsVote",
     "MerryGoRoundVoluntaryExit",
 ]

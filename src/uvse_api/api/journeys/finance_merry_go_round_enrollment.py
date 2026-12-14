@@ -27,6 +27,7 @@ from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
     member_enrollment_eligibility,
     mgr_enrollment_sandbox_enabled,
 )
+from uvse_api.api.journeys.finance_merry_go_round_terms import router as merry_go_round_terms_router
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
@@ -49,6 +50,8 @@ router = APIRouter(
     tags=["Merry-go-round enrollment"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
 )
+router.include_router(merry_go_round_terms_router)
+
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 TermsDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _CLIENT_PATH = "/client/grow/merry-go-rounds/{program_id}/next-rotation-enrollment"

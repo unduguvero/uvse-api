@@ -49,6 +49,7 @@ from uvse_api.domains.finance.merry_go_round.order import (
 from uvse_api.domains.finance.merry_go_round.order import (
     generate_merry_go_round_order as _generate_merry_go_round_order,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
 from uvse_api.domains.finance.merry_go_round.service import (
     has_unsettled_turns,
     is_unfunded_missed_turn,
@@ -640,10 +641,20 @@ def get_client_merry_go_round(
                 and remaining_minor is not None
                 and remaining_minor > 0
             )
+            effective = (
+                effective_rotation_terms(
+                    session, program_id=program.id, rotation=recipient.rotation_number
+                )
+                if recipient is not None
+                else None
+            )
             return MerryGoRoundClientStatus(
                 program_id=program.id,
                 title=program.title,
-                recurrence=cast(Literal["weekly", "monthly"], program.recurrence),
+                recurrence=cast(
+                    Literal["weekly", "monthly"],
+                    effective[0].recurrence if effective is not None else program.recurrence,
+                ),
                 program_state=program.state,
                 program_version=program.version,
                 participation_state=participation.state if participation is not None else None,
@@ -812,10 +823,16 @@ def get_admin_merry_go_round(
                         ),
                     )
                 )
+            effective = effective_rotation_terms(
+                session, program_id=program.id, rotation=rotation_number
+            )
             return MerryGoRoundAdminStatus(
                 program_id=program.id,
                 title=program.title,
-                recurrence=cast(Literal["weekly", "monthly"], program.recurrence),
+                recurrence=cast(
+                    Literal["weekly", "monthly"],
+                    effective[0].recurrence if effective is not None else program.recurrence,
+                ),
                 program_state=program.state,
                 program_version=program.version,
                 cycle_number=cycle.cycle_number if cycle is not None else None,

@@ -95,6 +95,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Your membership remains in the source Group.",
         "action_required",
     ),
+    "finance.contribution.mgr.rotation_terms_acceptance": NotificationCopy(
+        "finance",
+        "Review next-rotation terms",
+        "Your Group approved updated contribution terms for the next merry-go-round rotation. Review the amount and frequency before accepting.",
+        "action_required",
+    ),
     "finance.contribution.program_submitted": NotificationCopy(
         "finance",
         "Contribution proposal submitted",
