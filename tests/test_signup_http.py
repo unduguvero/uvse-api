@@ -14720,8 +14720,9 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("roster_size", [2, 12])
 def test_merry_go_round_generates_audited_order_for_each_full_rotation(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, roster_size: int
 ) -> None:
     from uvse_api.api.journeys import finance_contribution_recurrence, finance_merry_go_round
     from uvse_api.domains.audit.records.models import AuditRecord
@@ -14739,12 +14740,16 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         email="finance-mgr-new-rotation-executive@example.com",
         group_id=setup.group_id,
     )
-    participant_headers, _, participant_membership_id = _seed_contribution_client_member(
-        setup,
-        pg_engine,
-        email="finance-mgr-new-rotation-participant@example.com",
-        group_id=setup.group_id,
-    )
+    participant_memberships = [
+        _seed_contribution_client_member(
+            setup,
+            pg_engine,
+            email=f"finance-mgr-new-rotation-participant-{number}@example.com",
+            group_id=setup.group_id,
+        )
+        for number in range(roster_size - 1)
+    ]
+    membership_ids = [executive_membership_id, *(row[2] for row in participant_memberships)]
     group_admin, _ = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -14783,16 +14788,16 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         },
     )
     assert proposal.status_code == 201, proposal.text
-    participation = setup.client.post(
-        f"/api/v1/client/grow/contribution-programs/{proposal.json()['program_id']}"
-        "/participation/request",
-        headers={**participant_headers, "Idempotency-Key": token_urlsafe(24)},
-    )
-    assert participation.status_code == 201, participation.text
+    for participant_headers, _, _ in participant_memberships:
+        participation = setup.client.post(
+            f"/api/v1/client/grow/contribution-programs/{proposal.json()['program_id']}"
+            "/participation/request",
+            headers={**participant_headers, "Idempotency-Key": token_urlsafe(24)},
+        )
+        assert participation.status_code == 201, participation.text
 
-    initial_order = list(
-        reversed(sorted((executive_membership_id, participant_membership_id), key=str))
-    )
+    sorted_memberships = sorted(membership_ids, key=str)
+    initial_order = list(reversed(sorted_memberships))
     monkeypatch.setattr(
         finance_merry_go_round,
         "generate_merry_go_round_order",
@@ -14804,10 +14809,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         json={
             "expected_program_version": proposal.json()["version"],
             "per_member_minor": "50000",
-            "participant_membership_ids": [
-                str(executive_membership_id),
-                str(participant_membership_id),
-            ],
+            "participant_membership_ids": [str(membership_id) for membership_id in membership_ids],
         },
     )
     assert approval.status_code == 200, approval.text
@@ -14827,35 +14829,42 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
     )
     program_id = UUID(proposal.json()["program_id"])
     with Session(pg_engine) as session, session.begin():
-        first_cycle = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
-        first_round = session.get(MerryGoRoundRound, UUID(approval.json()["round_id"]))
-        assert first_cycle is not None and first_round is not None
-        first_cycle.state = "completed"
-        first_round.state = "completed"
-        now = session.execute(select(func.clock_timestamp())).scalar_one()
-        assert (
-            finance_contribution_recurrence.prepare_recurring_cycles(
-                session, protector=setup.crypto, now=now, limit=10
+        # Drive the scheduler across a whole roster using synthetic completed turns.
+        for position, expected_membership in enumerate(initial_order, start=1):
+            cycle, round_row, recipient = session.execute(
+                select(ContributionCycle, MerryGoRoundRound, MerryGoRoundRecipient)
+                .join(MerryGoRoundRound, MerryGoRoundRound.cycle_id == ContributionCycle.id)
+                .join(
+                    MerryGoRoundRecipient,
+                    MerryGoRoundRecipient.id == MerryGoRoundRound.recipient_id,
+                )
+                .where(
+                    ContributionCycle.program_id == program_id,
+                    ContributionCycle.cycle_number == position,
+                )
+            ).one()
+            assert recipient.rotation_number == 1
+            assert recipient.position == position
+            assert recipient.membership_id == expected_membership
+            cycle.state = "completed"
+            round_row.state = "completed"
+            if position < roster_size:
+                now = session.execute(select(func.clock_timestamp())).scalar_one()
+                assert (
+                    finance_contribution_recurrence.prepare_recurring_cycles(
+                        session, protector=setup.crypto, now=now, limit=10
+                    )
+                    == 1
+                )
+        assert next_order_calls == []
+
+        last_recipient = session.scalars(
+            select(MerryGoRoundRecipient).where(
+                MerryGoRoundRecipient.program_id == program_id,
+                MerryGoRoundRecipient.rotation_number == 1,
+                MerryGoRoundRecipient.position == roster_size,
             )
-            == 1
-        )
-        second_cycle = session.scalar(
-            select(ContributionCycle).where(
-                ContributionCycle.program_id == program_id,
-                ContributionCycle.cycle_number == 2,
-            )
-        )
-        assert second_cycle is not None
-        second_round = session.scalar(
-            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == second_cycle.id)
-        )
-        assert second_round is not None
-        second_recipient = session.get(MerryGoRoundRecipient, second_round.recipient_id)
-        assert second_recipient is not None
-        assert getattr(second_recipient, "rotation_number", 1) == 1
-        assert second_recipient.position == 2
-        second_cycle.state = "completed"
-        second_round.state = "completed"
+        ).one()
 
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         with pytest.raises(RuntimeError, match="merry_go_round_rotation_sequence_incomplete"):
@@ -14865,9 +14874,9 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
                         program_id=program_id,
                         rotation_number=2,
                         position=1,
-                        membership_id=second_recipient.membership_id,
-                        identity_id=second_recipient.identity_id,
-                        approved_by=second_recipient.approved_by,
+                        membership_id=last_recipient.membership_id,
+                        identity_id=last_recipient.identity_id,
+                        approved_by=last_recipient.approved_by,
                         approved_at=now,
                     )
                 )
@@ -14881,28 +14890,23 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
             )
             == 1
         )
-        third_cycle = session.scalar(
+        next_cycle = session.scalar(
             select(ContributionCycle).where(
                 ContributionCycle.program_id == program_id,
-                ContributionCycle.cycle_number == 3,
+                ContributionCycle.cycle_number == roster_size + 1,
             )
         )
-        assert third_cycle is not None
-        third_round = session.scalar(
-            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == third_cycle.id)
+        assert next_cycle is not None
+        next_round = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == next_cycle.id)
         )
-        assert third_round is not None
-        third_recipient = session.get(MerryGoRoundRecipient, third_round.recipient_id)
-        assert third_recipient is not None
-        assert getattr(third_recipient, "rotation_number", 0) == 2
-        assert third_recipient.position == 1
-        assert (
-            third_recipient.membership_id
-            == sorted((executive_membership_id, participant_membership_id), key=str)[0]
-        )
-        assert next_order_calls == [
-            sorted((executive_membership_id, participant_membership_id), key=str)
-        ]
+        assert next_round is not None
+        next_recipient = session.get(MerryGoRoundRecipient, next_round.recipient_id)
+        assert next_recipient is not None
+        assert next_recipient.rotation_number == 2
+        assert next_recipient.position == 1
+        assert next_recipient.membership_id == sorted_memberships[0]
+        assert next_order_calls == [sorted_memberships]
         sequence_rows = list(
             session.scalars(
                 select(MerryGoRoundRecipient)
@@ -14920,9 +14924,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
             )
             == 0
         )
-        assert next_order_calls == [
-            sorted((executive_membership_id, participant_membership_id), key=str)
-        ]
+        assert next_order_calls == [sorted_memberships]
         sequence_audit = session.scalar(
             select(AuditRecord).where(
                 AuditRecord.action == "finance.contribution.merry_go_round_sequence_generated",
@@ -14938,7 +14940,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         assert sequence_audit.details["ordered_membership_sequence_sha256"] == (
             membership_order_digest(next_order_calls[0])
         )
-        third_round_id = third_round.id
+        next_round_id = next_round.id
         different_recipient_id = sequence_rows[1].id
         late_insert_values = (
             program_id,
@@ -14966,12 +14968,12 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         with Session(pg_engine) as session, session.begin():
             session.execute(
                 update(MerryGoRoundRound)
-                .where(MerryGoRoundRound.id == third_round_id)
+                .where(MerryGoRoundRound.id == next_round_id)
                 .values(recipient_id=different_recipient_id)
             )
 
     client_history = setup.client.get(
-        f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles",
+        f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles?limit=20",
         headers=executive_headers,
     )
     assert client_history.status_code == 200, client_history.text
@@ -14981,10 +14983,13 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
     }
     assert client_positions[1] == initial_order.index(executive_membership_id) + 1
     assert client_positions[2] == initial_order.index(executive_membership_id) + 1
-    assert client_positions[3] == next_order_calls[0].index(executive_membership_id) + 1
+    assert len(client_positions) == roster_size + 1
+    assert (
+        client_positions[roster_size + 1] == next_order_calls[0].index(executive_membership_id) + 1
+    )
 
     admin_history = setup.client.get(
-        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/cycles",
+        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/cycles?limit=20",
         headers=group_admin,
     )
     assert admin_history.status_code == 200, admin_history.text
@@ -14999,7 +15004,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         == initial_order.index(executive_membership_id) + 1
     )
     assert (
-        admin_positions[3][str(executive_membership_id)]
+        admin_positions[roster_size + 1][str(executive_membership_id)]
         == next_order_calls[0].index(executive_membership_id) + 1
     )
 
