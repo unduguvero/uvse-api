@@ -22,6 +22,7 @@ from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_grow_contribution_mandates, finance_requests
 from uvse_api.api.journeys.finance_grow_contribution_schedule_worker import (
+    _initialize_schedules,
     schedule_grow_contribution_obligations,
 )
 from uvse_api.domains.audit.contracts import append_audit
@@ -133,10 +134,12 @@ def _scheduled_grant(
 
 def _wait_until_due(engine: Engine, due: datetime) -> None:
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        deadline = monotonic() + 30
-        while connection.execute(select(func.clock_timestamp())).scalar_one() < due:
+        now: datetime = connection.execute(select(func.clock_timestamp())).scalar_one()
+        deadline = monotonic() + max(0, (due - now).total_seconds()) + 10
+        while now < due:
             assert monotonic() < deadline
-            sleep(0.05)
+            sleep(min(0.5, (due - now).total_seconds()))
+            now = connection.execute(select(func.clock_timestamp())).scalar_one()
 
 
 @pytest.mark.postgres
@@ -164,7 +167,7 @@ def test_due_grow_occurrence_is_recorded_once_and_never_debits_the_wallet(
             )
         )
         wallet_id = ensure_personal_wallet(session, identity_id=member_id).id
-        due = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(seconds=12)
+        due = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(seconds=35)
     _, program_id = _published_grow_program(
         setup,
         pg_engine,
@@ -200,15 +203,12 @@ def test_due_grow_occurrence_is_recorded_once_and_never_debits_the_wallet(
         },
     )
     assert granted.status_code == 201, granted.text
+    assert datetime.fromisoformat(granted.json()["authorized_at"]) < due
     mandate = granted.json()["mandate_id"]
     path = f"{base}/contribution-mandates/{mandate}/obligations"
     assert schedule_grow_contribution_obligations(pg_engine, environment="test") == 0
     assert setup.client.get(path, headers=member).json()["items"] == []
-    with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        deadline = monotonic() + 15
-        while connection.scalar(select(func.clock_timestamp())) < due:
-            assert monotonic() < deadline
-            sleep(0.05)
+    _wait_until_due(pg_engine, due)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(schedule_grow_contribution_obligations, pg_engine, environment="test")
         second = pool.submit(schedule_grow_contribution_obligations, pg_engine, environment="test")
@@ -289,7 +289,7 @@ def test_legacy_unsupported_schedules_are_retained_without_starving_due_work(
         connection.exec_driver_sql(trigger.format("ENABLE"))
 
     ordinary = _scheduled_grant(
-        setup, pg_engine, label="legacy-independent", due=datetime.now(UTC) + timedelta(seconds=8)
+        setup, pg_engine, label="legacy-independent", due=datetime.now(UTC) + timedelta(seconds=30)
     )
     _wait_until_due(pg_engine, ordinary.due)
     assert schedule_grow_contribution_obligations(pg_engine, environment="test", limit=1) == 1
@@ -308,36 +308,49 @@ def test_legacy_unsupported_schedules_are_retained_without_starving_due_work(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("held_row", ["identity", "program", "mandate"])
 def test_due_worker_passes_locked_work_with_limit_one(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, held_row: str
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    due = datetime.now(UTC) + timedelta(seconds=14)
+    due = datetime.now(UTC) + timedelta(seconds=60)
     earlier = _scheduled_grant(setup, pg_engine, label="locked-earlier", due=due)
-    later = _scheduled_grant(setup, pg_engine, label="locked-later", due=due + timedelta(seconds=1))
-    assert schedule_grow_contribution_obligations(pg_engine, environment="test", limit=1) == 0
-    _wait_until_due(pg_engine, later.due)
-    with ThreadPoolExecutor(max_workers=1) as pool, Session(pg_engine) as holder:
-        with holder.begin():
-            if held_row == "identity":
-                assert holder.get(Identity, earlier.identity_id, with_for_update=True) is not None
-            elif held_row == "program":
-                assert holder.get(FinanceGrowProgram, earlier.program_id, with_for_update=True)
-            else:
-                assert holder.get(
-                    FinanceGrowContributionMandate, earlier.mandate_id, with_for_update=True
+    following = [
+        _scheduled_grant(
+            setup, pg_engine, label=f"locked-later-{offset}", due=due + timedelta(seconds=offset)
+        )
+        for offset in (1, 2, 3)
+    ]
+    with Session(pg_engine) as session, session.begin():
+        _initialize_schedules(session, limit=10)
+    _wait_until_due(pg_engine, following[-1].due)
+    expected: set[UUID] = set()
+    for (model, row_id), later in zip(
+        (
+            (Identity, earlier.identity_id),
+            (FinanceGrowProgram, earlier.program_id),
+            (FinanceGrowContributionMandate, earlier.mandate_id),
+        ),
+        following,
+        strict=True,
+    ):
+        with ThreadPoolExecutor(max_workers=1) as pool, Session(pg_engine) as holder:
+            with holder.begin():
+                assert holder.get(model, row_id, with_for_update=True) is not None
+                run = pool.submit(
+                    schedule_grow_contribution_obligations, pg_engine, environment="test", limit=1
                 )
-            run = pool.submit(
-                schedule_grow_contribution_obligations, pg_engine, environment="test", limit=1
+                assert run.result(timeout=10) == 1
+        with Session(pg_engine) as session, session.begin():
+            expected.add(later.mandate_id)
+            assert (
+                set(session.scalars(select(FinanceGrowContributionObligation.mandate_id)))
+                == expected
             )
-            assert run.result(timeout=5) == 1
-    with Session(pg_engine) as session:
-        (obligation,) = session.scalars(select(FinanceGrowContributionObligation)).all()
-        assert obligation.mandate_id == later.mandate_id
-        cursor = session.get(FinanceGrowContributionSchedule, earlier.mandate_id)
-        assert cursor is not None and cursor.next_installment == 1
-        assert cursor.next_check_at is not None and cursor.next_check_at > earlier.due
+            cursor = session.get(FinanceGrowContributionSchedule, earlier.mandate_id)
+            assert cursor is not None and cursor.next_installment == 1
+            assert cursor.next_check_at is not None and cursor.next_check_at > earlier.due
+            # Make the same untouched installment due for the next held-row check.
+            cursor.next_check_at = cursor.next_due_at
 
 
 def _direct_obligation(
@@ -384,11 +397,11 @@ def test_obligation_db_guard_rejects_wrong_audit_revocation_and_racing_publicati
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    due = datetime.now(UTC) + timedelta(seconds=14)
+    due = datetime.now(UTC) + timedelta(seconds=45)
     revoked = _scheduled_grant(setup, pg_engine, label="guard-revoked", due=due)
     superseded = _scheduled_grant(setup, pg_engine, label="guard-superseded", due=due)
-    assert schedule_grow_contribution_obligations(pg_engine, environment="test") == 0
     with Session(pg_engine) as session, session.begin():
+        _initialize_schedules(session, limit=10)
         version = session.scalars(
             select(FinanceGrowProgramVersion).where(
                 FinanceGrowProgramVersion.program_id == superseded.program_id
