@@ -22,13 +22,23 @@ from uvse_api.core.config import Settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.holds.service import create_hold, release_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
-from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.policies.debit_limits import (
     authorize_wallet_debit,
     lock_member_wallet_for_movement,
 )
 from uvse_api.domains.finance.programs.contracts import GrowProgramContent
+from uvse_api.domains.finance.programs.contribution_mandate_models import (
+    FinanceGrowContributionMandate,
+)
+from uvse_api.domains.finance.programs.contribution_schedule_models import (
+    FinanceGrowContributionObligation,
+)
 from uvse_api.domains.finance.programs.models import FinanceGrowProgram, FinanceGrowProgramVersion
+from uvse_api.domains.finance.programs.savings_funding import (
+    grow_savings_account,
+    record_grow_savings_outcome,
+)
 from uvse_api.domains.finance.programs.savings_funding_models import (
     GROW_SAVINGS_FUNDING_SOURCE,
     FinanceGrowSavingsCustody,
@@ -38,7 +48,7 @@ from uvse_api.domains.finance.programs.service import (
     create_grow_program_revision,
     publish_grow_program_version,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.outbox.models import OutboxEvent
@@ -227,7 +237,7 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    due = datetime.now(UTC) + timedelta(seconds=85)
+    due = datetime.now(UTC) + timedelta(seconds=90)
     grants = {
         mode: _scheduled_grant(
             setup,
@@ -239,7 +249,14 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
             if mode == "legacy"
             else {**_SAVINGS, "collection_window_seconds": 1 if mode == "window_closed" else 300},
         )
-        for mode in ("insufficient_funds", "revoked", "superseded", "window_closed", "legacy")
+        for mode in (
+            "insufficient_funds",
+            "revoked",
+            "superseded",
+            "window_closed",
+            "drifted",
+            "legacy",
+        )
     }
     with Session(pg_engine) as session, session.begin():
         hold_id = create_hold(
@@ -249,8 +266,45 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
             source_id=uuid4(),
             amount_minor=1200,
         ).id
+        drifted_wallet = session.get(FinanceWallet, grants["drifted"].wallet_id)
+        assert drifted_wallet is not None
+        drifted_wallet.ledger_account_id = ensure_account(
+            session,
+            code="finance:test:unrelated-wallet-liability",
+            name="Synthetic unrelated liability",
+            account_type="liability",
+            normal_side="credit",
+        )
     _wait_until_due(pg_engine, due + timedelta(seconds=1))
     assert schedule_grow_contribution_obligations(pg_engine, environment="test") == len(grants)
+
+    with (
+        pytest.raises(
+            DBAPIError, match="requires current consent and exact dedicated journal legs"
+        ),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        drifted = grants["drifted"]
+        source = lock_member_wallet_for_movement(session, drifted.identity_id)
+        custody = grow_savings_account(session, drifted.program_id)
+        mandate = session.get(FinanceGrowContributionMandate, drifted.mandate_id)
+        obligation = session.scalars(
+            select(FinanceGrowContributionObligation).where(
+                FinanceGrowContributionObligation.mandate_id == drifted.mandate_id
+            )
+        ).one()
+        assert mandate is not None and custody is not None
+        record_grow_savings_outcome(
+            session,
+            obligation=obligation,
+            mandate=mandate,
+            outcome="posted",
+            decided_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+            request_id=uuid4(),
+            source=source,
+            custody=custody,
+        )
 
     superseded = grants["superseded"]
     with Session(pg_engine) as session, session.begin():
@@ -291,7 +345,7 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
     revoked = grants["revoked"]
     with Session(pg_engine) as holder, holder.begin():
         assert holder.get(FinanceGrowProgram, revoked.program_id, with_for_update=True) is not None
-        assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 3
+        assert dispatch_grow_savings_funding(pg_engine, _SETTINGS) == 4
     assert (
         setup.client.delete(
             f"{revoked.catalogue_path}/contribution-mandates/{revoked.mandate_id}",
@@ -318,6 +372,7 @@ def test_grow_savings_denials_preserve_wallet_and_legacy_due_history(
             == "authorization_ended"
         )
         assert rows[grants["window_closed"].program_id].outcome == "window_closed"
+        assert rows[grants["drifted"].program_id].outcome == "source_unavailable"
         assert grants["legacy"].program_id not in rows
         for grant in grants.values():
             balance = session.get(FinanceWalletBalance, grant.wallet_id)

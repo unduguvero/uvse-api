@@ -226,17 +226,19 @@ def _process_job(session: Session, lease: JobLease, *, environment: str) -> tupl
             .execution_options(populate_existing=True)
         )
     )
+    payer_account = next(
+        (account for account in accounts if account.id == source.ledger_account_id), None
+    )
     if (
-        len(accounts) != 2
-        or any(
-            row.state != "active"
-            or row.account_type != "liability"
-            or row.normal_side != "credit"
-            or row.currency != "KES"
-            for row in accounts
-        )
-        or grow_savings_account(session, program.id) is None
+        payer_account is None
+        or payer_account.code != f"wallet:identity:{identity.id}:personal"
+        or payer_account.state != "active"
+        or payer_account.account_type != "liability"
+        or payer_account.normal_side != "credit"
+        or payer_account.currency != "KES"
     ):
+        return decline("source_unavailable")
+    if len(accounts) != 2 or grow_savings_account(session, program.id) is None:
         return decline("custody_unavailable")
     source_balance = session.get(
         FinanceWalletBalance, source.id, with_for_update={"nowait": True}, populate_existing=True

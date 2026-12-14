@@ -34,6 +34,7 @@ type GrowFundingOutcome = Literal[
     "authorization_ended",
     "window_closed",
     "custody_unavailable",
+    "source_unavailable",
     "savings_limit",
     "eligibility_changed",
 ]

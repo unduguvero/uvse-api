@@ -31,7 +31,7 @@ class FinanceGrowSavingsFunding(Base):
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint(
             "outcome IN ('posted','insufficient_funds','debit_limit','authorization_ended',"
-            "'window_closed','custody_unavailable','savings_limit','eligibility_changed')",
+            "'window_closed','custody_unavailable','source_unavailable','savings_limit','eligibility_changed')",
             name="outcome",
         ),
         CheckConstraint("(outcome = 'posted') = (journal_batch_id IS NOT NULL)", name="journal"),

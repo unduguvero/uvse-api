@@ -184,7 +184,7 @@ def upgrade() -> None:
         sa.CheckConstraint("(outcome = 'posted') = (journal_batch_id IS NOT NULL)", name="journal"),
         sa.CheckConstraint(
             "outcome IN ('posted','insufficient_funds','debit_limit','authorization_ended',"
-            "'window_closed','custody_unavailable','savings_limit','eligibility_changed')",
+            "'window_closed','custody_unavailable','source_unavailable','savings_limit','eligibility_changed')",
             name="outcome",
         ),
     )
@@ -267,6 +267,7 @@ def _install_guards() -> None:
                 JOIN {_CUSTODY} custody ON custody.program_id = mandate.program_id
                 JOIN uvse_finance_account account ON account.id = custody.ledger_account_id
                 JOIN uvse_finance_wallet wallet ON wallet.id = NEW.wallet_id
+                JOIN uvse_finance_account source ON source.id = wallet.ledger_account_id
                 JOIN uvse_identity owner ON owner.id = mandate.identity_id
                 JOIN uvse_membership membership ON membership.id = mandate.membership_id AND membership.user_id = owner.id
                 JOIN uvse_wallet_pin pin ON pin.user_id = owner.id
@@ -284,12 +285,17 @@ def _install_guards() -> None:
                                   AND newer.state = 'published' AND newer.version > version.version)
                   AND wallet.identity_id = owner.id AND wallet.organization_id IS NULL
                   AND wallet.purpose = 'personal' AND wallet.currency = 'KES' AND wallet.state = 'active'
+                  AND source.code = concat('wallet:identity:', owner.id, ':', 'personal')
+                  AND source.state = 'active' AND source.currency = 'KES'
+                  AND source.account_type = 'liability' AND source.normal_side = 'credit'
                   AND owner.status = 'active' AND owner.security_version = mandate.security_version
                   AND membership.state = 'active' AND membership.starts_at <= clock_timestamp()
                   AND (membership.expires_at IS NULL OR membership.expires_at > clock_timestamp())
                   AND pin.revision = mandate.pin_revision
                   AND account.state = 'active' AND account.currency = 'KES'
                   AND account.account_type = 'liability' AND account.normal_side = 'credit'
+                  AND account.code = concat('finance:grow:', custody.program_id, ':', 'savings')
+                  AND NOT EXISTS (SELECT 1 FROM uvse_finance_wallet receiver WHERE receiver.ledger_account_id = account.id)
                   AND batch.source_type = '{_SOURCE}' AND batch.source_id = obligation.id AND batch.state = 'posted'
                   AND batch.audit_record_id = NEW.audit_id AND batch.posted_at = NEW.decided_at
                   AND (SELECT count(*) FROM uvse_finance_journal_entry line WHERE line.journal_batch_id = batch.id) = 2
