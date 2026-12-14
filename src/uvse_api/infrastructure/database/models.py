@@ -8,6 +8,10 @@ from uvse_api.domains.finance.activation.models import (
     FinanceActivationFeePayment,
     FinanceActivationFeeRecovery,
 )
+from uvse_api.domains.finance.contribution_programs.collective_goal_models import (
+    CollectiveGoalPlan,
+    CollectiveGoalPlanVote,
+)
 from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
     ContributionGoalContinuation,
 )
@@ -325,6 +329,8 @@ __all__ = [
     "ContributionCycle",
     "ContributionCycleParticipation",
     "ContributionCycleReminder",
+    "CollectiveGoalPlan",
+    "CollectiveGoalPlanVote",
     "ContributionGoalContinuation",
     "ContributionGoalException",
     "ContributionGoalWithdrawal",
