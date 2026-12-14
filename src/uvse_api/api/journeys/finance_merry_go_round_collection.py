@@ -89,14 +89,22 @@ def _scope(
     if workflow.actor(Audience.CLIENT, business=True) != actor:
         raise JourneyError("authentication_required", 401)
     selected = _selected_member_scope(workflow, actor, database_clock(workflow.session), lock=True)
-    # A held membership row can also expire by time while the lock is acquired.
+    hierarchy = workflow.organizations.scope(selected.scope.organization_id, lock=True)
+    if workflow.actor(Audience.CLIENT, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+    if require_proof and not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    # A held membership row can also expire while a hierarchy lock is acquired.
     current = workflow.organizations.membership(
         selected.id, actor.user_id, now=database_clock(workflow.session)
     )
-    if current is None or current.group_id is None or current != selected:
+    if (
+        current is None
+        or current.group_id is None
+        or current != selected
+        or current.scope != hierarchy
+    ):
         raise JourneyError("mgr_wallet_mandate_unavailable", 404)
-    if workflow.actor(Audience.CLIENT, business=True) != actor:
-        raise JourneyError("authentication_required", 401)
     return current
 
 

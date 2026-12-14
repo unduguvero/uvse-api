@@ -172,6 +172,11 @@ def upgrade() -> None:
                       ON member.id = snapshot.participation_id
                     JOIN uvse_finance_contribution_cycle cycle ON cycle.id = snapshot.cycle_id
                     JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+                    JOIN uvse_finance_contribution_escrow escrow ON escrow.id = cycle.escrow_account_id
+                    JOIN uvse_organization mgr_group ON mgr_group.id = program.scope_organization_id
+                    JOIN uvse_organization cbo ON cbo.id = mgr_group.parent_id
+                    JOIN uvse_organization branch ON branch.id = cbo.parent_id
+                    JOIN uvse_organization foundation ON foundation.id = branch.parent_id
                     JOIN uvse_finance_merry_go_round_round round ON round.cycle_id = cycle.id
                     JOIN uvse_finance_merry_go_round_recipient scheduled ON scheduled.id = round.recipient_id
                     JOIN uvse_finance_merry_go_round_recipient roster
@@ -187,7 +192,12 @@ def upgrade() -> None:
                       AND member.identity_id = NEW.identity_id AND member.target_type = 'member'
                       AND member.state = 'approved' AND cycle.id = NEW.cycle_id
                       AND cycle.state = 'active' AND cycle.starts_at = NEW.starts_at
-                      AND cycle.escrow_account_id IS NOT NULL
+                      AND escrow.state = 'active' AND escrow.currency = 'KES'
+                      AND escrow.branch_organization_id = branch.id
+                      AND mgr_group.kind = 'group' AND mgr_group.state = 'active'
+                      AND cbo.kind = 'cbo' AND cbo.state = 'active' AND cbo.id = membership.cbo_id
+                      AND branch.kind = 'branch' AND branch.state = 'active'
+                      AND foundation.kind = 'foundation' AND foundation.state = 'active'
                       AND cycle.starts_at <= checked_at AND cycle.due_at = NEW.due_at
                       AND cycle.program_version = NEW.program_version
                       AND round.program_id = program.id AND round.state = 'collecting'

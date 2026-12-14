@@ -42,7 +42,9 @@ from uvse_api.domains.finance.contribution_programs.service import (
     post_contribution_payment,
 )
 from uvse_api.domains.finance.merry_go_round.collection import (
+    AUTHORIZED,
     COLLECTION_JOB,
+    CollectionUnavailable,
     authorize_mandate,
     database_clock,
     mandate_quote,
@@ -483,6 +485,72 @@ def _wait_for_backend_lock(engine: Engine, blocker_pid: int) -> None:
                 return
             sleep(0.02)
     pytest.fail("collection never waited behind the transaction barrier")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("effect", ["enqueue", "receipt"])
+def test_deadline_after_the_trailing_database_wait_rolls_back_the_effects(
+    setup: Setup, pg_engine: Engine, effect: str
+) -> None:
+    owner, other = _members(setup, pg_engine)
+    cycle_id = _turn(setup, pg_engine, [owner, other], until_due=timedelta(seconds=3))
+    with Session(pg_engine) as session, session.begin():
+        balance_wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner[1], amount_minor=20_000
+        )
+        due_at = session.scalars(
+            select(ContributionCycle.due_at).where(ContributionCycle.id == cycle_id)
+        ).one()
+    mandate_id = _consent(pg_engine, owner, cycle_id) if effect == "receipt" else None
+    table = "uvse_durable_job" if effect == "enqueue" else "uvse_notification_inbox"
+    lock_key = 438_170_199
+    with Session(pg_engine) as session, session.begin():
+        session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_mgr_wallet_effect_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock({lock_key});
+                RETURN NEW;
+            END;
+            $$
+        """)
+        )
+        session.execute(
+            text(f"""
+            CREATE TRIGGER uvse_test_mgr_wallet_effect_wait BEFORE INSERT ON {table}
+            FOR EACH ROW EXECUTE FUNCTION uvse_test_mgr_wallet_effect_wait()
+        """)
+        )
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            if effect == "enqueue":
+                pending_effect = executor.submit(_consent, pg_engine, owner, cycle_id)
+            else:
+                pending_effect = executor.submit(_dispatch, pg_engine)
+            _wait_for_backend_lock(pg_engine, pid)
+            delay = (due_at - datetime.now(UTC)).total_seconds()
+            if delay > 0:
+                sleep(delay + 0.05)
+        if effect == "enqueue":
+            with pytest.raises(CollectionUnavailable, match="mandate_window_closed"):
+                pending_effect.result(timeout=10)
+        else:
+            assert pending_effect.result(timeout=10) == 1
+    with Session(pg_engine) as session:
+        assert _balance(session, balance_wallet_id).posted_minor == 20_000
+        assert session.scalar(select(func.count()).select_from(ContributionPaymentAllocation)) == 0
+        assert session.scalar(select(func.count()).select_from(NotificationInboxItem)) == 0
+        if mandate_id is None:
+            assert session.scalar(select(func.count()).select_from(MerryGoRoundWalletMandate)) == 0
+            assert session.scalar(select(func.count()).select_from(DurableJob)) == 0
+            assert (
+                session.scalar(select(AuditRecord.id).where(AuditRecord.action == AUTHORIZED))
+                is None
+            )
+        else:
+            assert _row(session, mandate_id).reason_code == "window_closed"
 
 
 @pytest.mark.postgres

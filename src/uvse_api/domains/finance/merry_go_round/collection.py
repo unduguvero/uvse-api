@@ -15,6 +15,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionEscrowAccount,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionProgram,
@@ -144,6 +145,7 @@ def mandate_quote(
 ) -> MandateQuote:
     if (
         membership.scope.kind is not OrganizationKind.GROUP
+        or len(membership.scope.ancestry) != 4
         or type(maximum_minor) is not int
         or not 1 <= maximum_minor <= MAX_MINOR_UNITS
     ):
@@ -160,6 +162,10 @@ def mandate_quote(
             FinanceWallet,
         )
         .join(ContributionCycle, ContributionCycle.program_id == ContributionProgram.id)
+        .join(
+            ContributionEscrowAccount,
+            ContributionEscrowAccount.id == ContributionCycle.escrow_account_id,
+        )
         .join(
             ContributionParticipation,
             ContributionParticipation.program_id == ContributionProgram.id,
@@ -178,7 +184,9 @@ def mandate_quote(
             ContributionProgram.state == "active",
             ContributionCycle.id == cycle_id,
             ContributionCycle.state == "active",
-            ContributionCycle.escrow_account_id.is_not(None),
+            ContributionEscrowAccount.branch_organization_id == membership.scope.ancestry[2],
+            ContributionEscrowAccount.state == "active",
+            ContributionEscrowAccount.currency == "KES",
             ContributionCycle.program_version == ContributionProgram.version,
             ContributionParticipation.identity_id == membership.user_id,
             ContributionParticipation.target_type == "member",
@@ -201,6 +209,7 @@ def mandate_quote(
             read=True,
             of=(
                 ContributionCycle,
+                ContributionEscrowAccount,
                 ContributionParticipation,
                 ContributionCycleParticipation,
                 FinanceWallet,
@@ -314,6 +323,10 @@ def authorize_mandate(
         correlation_id=request_id,
         scheduled_at=window_opens(quote.starts_at, quote.due_at),
     )
+    if reauthorize() != membership:
+        raise CollectionUnavailable("mgr_wallet_mandate_unavailable")
+    if database_clock(session) >= quote.due_at:
+        raise CollectionUnavailable("mgr_wallet_mandate_window_closed")
     return mandate
 
 
@@ -358,6 +371,37 @@ _RESOLVED_ERRORS = {
     "contribution_cycle_participation_unavailable": "scope_changed",
     "contribution_payment_account_unavailable": "wallet_unavailable",
 }
+
+
+def _collection_clock(
+    session: Session,
+    mandate: MerryGoRoundWalletMandate,
+    authority: OrganizationAuthority,
+    *,
+    escrow_branch_id: UUID | None = None,
+) -> datetime:
+    hierarchy = authority.scope(mandate.group_id, lock=True)
+    if (
+        hierarchy is None
+        or len(hierarchy.ancestry) != 4
+        or (escrow_branch_id is not None and hierarchy.ancestry[2] != escrow_branch_id)
+        or not merry_go_round_cycle_applies_to_member(
+            session,
+            cycle_id=mandate.cycle_id,
+            membership_id=mandate.membership_id,
+            identity_id=mandate.identity_id,
+        )
+    ):
+        raise CollectionSkipped("scope_changed")
+    now = database_clock(session)
+    member = authority.membership(mandate.membership_id, mandate.identity_id, now=now)
+    if member is None or member.scope != hierarchy or not _matches_owner(mandate, member):
+        raise CollectionSkipped("scope_changed")
+    if now >= mandate.due_at:
+        raise CollectionSkipped("window_closed")
+    if now < window_opens(mandate.starts_at, mandate.due_at):
+        raise RuntimeError("mgr_wallet_collection_not_due")
+    return now
 
 
 def _collectible_amount(
@@ -413,27 +457,9 @@ def _collectible_amount(
         if str(error) == "finance_debit_limit_policy_unavailable":
             raise CollectionSkipped("debit_limit_unavailable") from error
         raise
-    current_group = authority.membership(
-        mandate.membership_id, mandate.identity_id, now=database_clock(session)
+    _collection_clock(
+        session, mandate, authority, escrow_branch_id=payment.escrow.branch_organization_id
     )
-    if (
-        current_group is None
-        or not _matches_owner(mandate, current_group)
-        or not (
-            merry_go_round_cycle_applies_to_member(
-                session,
-                cycle_id=mandate.cycle_id,
-                membership_id=mandate.membership_id,
-                identity_id=mandate.identity_id,
-            )
-        )
-    ):
-        raise CollectionSkipped("scope_changed")
-    now = database_clock(session)
-    if now >= mandate.due_at:
-        raise CollectionSkipped("window_closed")
-    if now < window_opens(mandate.starts_at, mandate.due_at):
-        raise RuntimeError("mgr_wallet_collection_not_due")
     if payment.remaining_minor <= 0:
         raise CollectionSkipped("already_funded")
     if proposed <= 0:
@@ -453,15 +479,14 @@ def _resolve_collection(
     policy_id: UUID | None = None,
     reason: str | None = None,
 ) -> None:
-    now = database_clock(session)
+    now = (
+        _collection_clock(session, mandate, authority)
+        if allocation is not None
+        else database_clock(session)
+    )
     state = "collected" if allocation is not None else "skipped"
     details: dict[str, str | int | bool | None] = {"state": state, "reason_code": reason}
     if allocation is not None:
-        current_group = authority.membership(mandate.membership_id, mandate.identity_id, now=now)
-        if current_group is None or not _matches_owner(mandate, current_group):
-            raise CollectionSkipped("scope_changed")
-        if now >= mandate.due_at:
-            raise CollectionSkipped("window_closed")
         details["amount_minor"] = allocation.amount_minor
         if policy_id is not None:
             details["debit_limit_policy_id"] = str(policy_id)
@@ -551,6 +576,8 @@ def execute_collection(
                 policy_id=policy_id,
             )
             receipt(mandate, allocation)
+            session.flush()
+            _collection_clock(session, mandate, authority)
     except (ValueError, PermissionError) as error:
         reason = (
             str(error) if isinstance(error, CollectionSkipped) else _RESOLVED_ERRORS.get(str(error))
