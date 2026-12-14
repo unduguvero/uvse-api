@@ -15,6 +15,9 @@ from uvse_api.domains.finance.contribution_programs.collective_goal_models impor
 from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
     ContributionGoalContinuation,
 )
+from uvse_api.domains.finance.contribution_programs.goal_tranche_models import (
+    ContributionGoalTranche,
+)
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -336,6 +339,7 @@ __all__ = [
     "CollectiveGoalPlanVote",
     "ContributionGoalContinuation",
     "ContributionGoalException",
+    "ContributionGoalTranche",
     "ContributionGoalWithdrawal",
     "ContributionGoalWithdrawalQuota",
     "ContributionParticipation",

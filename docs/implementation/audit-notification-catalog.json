@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 136,
-  "literal_call_site_count": 152,
+  "literal_action_count": 137,
+  "literal_call_site_count": 153,
   "dynamic_call_site_count": 52,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -670,6 +670,24 @@
         "tests/test_finance_goal_continuation.py::test_owner_extends_and_rolls_completed_balance_into_revised_target"
       ],
       "recipient_channel_policy": "The authenticated owner receives the exact acceptance receipt. The same transaction records the scoped audit and internal outbox without sending email."
+    },
+    {
+      "action": "finance.contribution.goal_tranche_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_goal_tranches.py",
+          "function": "_open_tranche",
+          "line": 170,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'contribution_goal_tranche'",
+          "resource_id": "tranche_id",
+          "scope_id": "new_scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
     },
     {
       "action": "finance.contribution.goal_withdrawal_posted",

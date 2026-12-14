@@ -163,6 +163,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_collective_goal_plan_vote",
             "uvse_finance_goal_withdrawal_quota",
             "uvse_finance_goal_continuation",
+            "uvse_finance_goal_tranche",
             "uvse_finance_goal_exception",
             "uvse_finance_goal_withdrawal",
             "uvse_verified_person",

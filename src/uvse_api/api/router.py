@@ -27,6 +27,7 @@ from uvse_api.api.journeys.finance_goal_continuation import (
     router as finance_goal_continuation_router,
 )
 from uvse_api.api.journeys.finance_goal_exceptions import router as finance_goal_exceptions_router
+from uvse_api.api.journeys.finance_goal_tranches import router as finance_goal_tranches_router
 from uvse_api.api.journeys.finance_group_penalty_payments import (
     router as finance_group_penalty_payments_router,
 )
@@ -102,6 +103,7 @@ api_router.include_router(finance_organization_savings_router)
 api_router.include_router(finance_fixed_deposits_router)
 api_router.include_router(finance_goal_continuation_router)
 api_router.include_router(finance_goal_exceptions_router)
+api_router.include_router(finance_goal_tranches_router)
 api_router.include_router(finance_group_penalty_payments_router)
 api_router.include_router(finance_group_penalty_policy_router)
 api_router.include_router(finance_group_penalty_waivers_router)
