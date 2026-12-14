@@ -3559,40 +3559,73 @@ def pay_contribution(
             if wallet is None:
                 raise JourneyError("personal_wallet_unavailable", 409)
 
-            def current_mgr_member() -> MembershipSnapshot:
+            def current_mgr_member(
+                payment: WalletCollectionPayment | None = None,
+            ) -> MembershipSnapshot:
                 current_actor, current = _business_member(
                     workflow, action="finance.contribution.read"
                 )
+                hierarchy = workflow.organizations.scope(program.scope_organization_id, lock=True)
+                if hierarchy is None or hierarchy.kind is not OrganizationKind.GROUP:
+                    raise JourneyError("contribution_participation_unavailable", 404)
+                actual = workflow.organizations.membership(
+                    current.id, actor.user_id, now=_now(workflow), lock=True
+                )
                 if (
                     current_actor != actor
+                    or actual != current
                     or current.id != membership.id
+                    or current.scope != hierarchy
                     or current.group_id != program.scope_organization_id
-                    or workflow.organizations.membership(
-                        current.id, actor.user_id, now=_now(workflow), lock=True
+                ):
+                    raise JourneyError("contribution_participation_unavailable", 404)
+                if payment is None:
+                    rostered = (
+                        session.scalar(
+                            merry_go_round_cycle_roster(cycle_id).where(
+                                MerryGoRoundRecipient.membership_id == current.id,
+                                MerryGoRoundRecipient.identity_id == actor.user_id,
+                            )
+                        )
+                        is not None
                     )
-                    != current
-                    or session.scalar(
-                        merry_go_round_cycle_roster(cycle_id).where(
-                            MerryGoRoundRecipient.membership_id == current.id,
-                            MerryGoRoundRecipient.identity_id == actor.user_id,
+                else:
+                    collecting_turn = session.scalar(
+                        select(MerryGoRoundRound.id)
+                        .where(
+                            MerryGoRoundRound.program_id == program.id,
+                            MerryGoRoundRound.cycle_id == cycle_id,
+                            MerryGoRoundRound.state == "collecting",
+                        )
+                        .with_for_update(read=True)
+                    )
+                    rostered = (
+                        collecting_turn is not None
+                        and payment.snapshot.state == "enrolled"
+                        and len(hierarchy.ancestry) == 4
+                        and payment.escrow.branch_organization_id == hierarchy.ancestry[2]
+                        and payment.escrow.id == payment.cycle.escrow_account_id
+                        and merry_go_round_cycle_applies_to_member(
+                            session,
+                            cycle_id=cycle_id,
+                            membership_id=current.id,
+                            identity_id=actor.user_id,
                         )
                     )
-                    is None
+                if (
+                    not rostered
+                    or workflow.organizations.membership(
+                        current.id, actor.user_id, now=_now(workflow)
+                    )
+                    != current
                 ):
                     raise JourneyError("contribution_participation_unavailable", 404)
                 return current
 
-            admitted_installment_id: UUID | None = None
+            admitted_payment: WalletCollectionPayment | None = None
 
-            def admit_merry_go_round(payment: WalletCollectionPayment, amount: int) -> None:
-                nonlocal admitted_installment_id
-                authorize_wallet_debit(
-                    session,
-                    source=payment.wallet,
-                    environment=workflow.settings.environment,
-                    total_debit_minor=amount,
-                )
-                current = current_mgr_member()
+            def require_current_installment(payment: WalletCollectionPayment) -> None:
+                current = current_mgr_member(payment)
                 try:
                     require_mgr_installment_admission(
                         session,
@@ -3602,7 +3635,17 @@ def pay_contribution(
                     )
                 except CollectionSkipped as error:
                     raise JourneyError(f"finance_{error}", 403) from error
-                admitted_installment_id = payment.snapshot.id
+
+            def admit_merry_go_round(payment: WalletCollectionPayment, amount: int) -> None:
+                nonlocal admitted_payment
+                authorize_wallet_debit(
+                    session,
+                    source=payment.wallet,
+                    environment=workflow.settings.environment,
+                    total_debit_minor=amount,
+                )
+                require_current_installment(payment)
+                admitted_payment = payment
 
             merry_go_round = program.program_type == "merry_go_round"
             if merry_go_round:
@@ -3649,20 +3692,13 @@ def pay_contribution(
                 scope_id=program.scope_organization_id,
                 audit_id=payment_command.audit_record_id,
             )
-            if merry_go_round:
-                current = current_mgr_member()
-                if admitted_installment_id is not None:
-                    try:
-                        require_mgr_installment_admission(
-                            session,
-                            enrollment_id=admitted_installment_id,
-                            cycle_id=cycle_id,
-                            membership=current,
-                        )
-                    except CollectionSkipped as error:
-                        raise JourneyError(f"finance_{error}", 403) from error
-                    if _now(workflow) >= cycle.due_at:
-                        raise JourneyError("contribution_cycle_deadline_elapsed", 409)
+            if admitted_payment is not None:
+                require_current_installment(admitted_payment)
+                current_mgr_member(admitted_payment)
+                if _now(workflow) >= cycle.due_at:
+                    raise JourneyError("contribution_cycle_deadline_elapsed", 409)
+            elif merry_go_round:
+                current_mgr_member()
             return CycleCommandView(
                 cycle_id=cycle.id,
                 state=cycle.state,

@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import and_, or_
+from sqlalchemy import String, and_, case, func, literal_column, or_
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -43,8 +43,19 @@ def require_mgr_installment_admission(
     if status.effective_at is None:
         raise CollectionSkipped("member_restricted")
 
-    # The same database transaction creates the assignment snapshot and its immutable
-    # approval/preparation audit. An earlier program or roster alone proves no assignment.
+    # The immutable snapshot marker records the fresh database clock after the
+    # assignment command. Historical evidence qualifies only if PostgreSQL can
+    # establish that the exact assignment and audit actually committed in time.
+    enrollment = ContributionCycleParticipation
+    snapshot_xid = literal_column("uvse_finance_contribution_cycle_participation.xmin", String())
+    audit_xid = literal_column("uvse_audit_record.xmin", String())
+    verified_historical_commit = case(
+        (
+            (func.current_setting("track_commit_timestamp") == "on") & (snapshot_xid == audit_xid),
+            func.pg_xact_commit_timestamp(audit_xid),
+        ),
+        else_=None,
+    )
     recipient = MerryGoRoundRecipient
     admitted = session.scalar(
         merry_go_round_cycle_roster(cycle_id)
@@ -72,7 +83,17 @@ def require_mgr_installment_admission(
             recipient.identity_id == membership.user_id,
             recipient.approved_at < status.effective_at,
             recipient.created_at < status.effective_at,
-            ContributionCycleParticipation.created_at < status.effective_at,
+            or_(
+                and_(
+                    enrollment.mgr_admitted_at < status.effective_at,
+                    enrollment.mgr_admission_audit_id == AuditRecord.id,
+                    enrollment.mgr_admission_membership_id == membership.id,
+                ),
+                and_(
+                    enrollment.mgr_admitted_at.is_(None),
+                    verified_historical_commit < status.effective_at,
+                ),
+            ),
             or_(
                 and_(
                     MerryGoRoundRound.round_number == 1,

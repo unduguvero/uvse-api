@@ -168,6 +168,10 @@ class ContributionCycleParticipation(Base):
         CheckConstraint("assigned_minor > 0", name="assigned"),
         CheckConstraint("state IN ('enrolled','opted_out')", name="state"),
         CheckConstraint("version > 0", name="version"),
+        CheckConstraint(
+            "num_nonnulls(mgr_admitted_at, mgr_admission_audit_id, mgr_admission_membership_id) IN (0, 3)",
+            name="mgr_admission",
+        ),
         ForeignKeyConstraint(
             ["cycle_id"], ["uvse_finance_contribution_cycle.id"], ondelete="RESTRICT"
         ),
@@ -185,6 +189,13 @@ class ContributionCycleParticipation(Base):
     assigned_minor: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), default="enrolled", server_default="enrolled")
     version: Mapped[int] = mapped_column(default=1, server_default="1")
+    mgr_admitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    mgr_admission_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"),
+    )
+    mgr_admission_membership_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_membership.id", ondelete="RESTRICT"),
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

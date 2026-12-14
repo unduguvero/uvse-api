@@ -12,6 +12,8 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _MANDATE = "uvse_finance_mgr_wallet_mandate"
+_SNAPSHOT = "uvse_finance_contribution_cycle_participation"
+_ADMISSION = "uvse_mgr_installment_admission"
 _PAYMENT = "uvse_finance_contribution_payment_command"
 _ALLOCATION = "uvse_finance_contribution_payment_allocation"
 _GUARD = "uvse_mgr_wallet_mandate_evidence"
@@ -19,7 +21,128 @@ _PAYMENT_GUARD = "uvse_mgr_wallet_collection_payment_evidence"
 _RETAIN_PAYMENT = "uvse_mgr_wallet_collection_retain_payment"
 
 
+def _add_installment_admission() -> None:
+    op.add_column(_SNAPSHOT, sa.Column("mgr_admitted_at", sa.DateTime(timezone=True)))
+    op.add_column(_SNAPSHOT, sa.Column("mgr_admission_audit_id", sa.Uuid()))
+    op.add_column(_SNAPSHOT, sa.Column("mgr_admission_membership_id", sa.Uuid()))
+    op.create_foreign_key(
+        op.f(f"fk_{_SNAPSHOT}_mgr_admission_audit_id_uvse_audit_record"),
+        _SNAPSHOT,
+        "uvse_audit_record",
+        ["mgr_admission_audit_id"],
+        ["id"],
+        ondelete="RESTRICT",
+    )
+    op.create_foreign_key(
+        op.f(f"fk_{_SNAPSHOT}_mgr_admission_membership_id_uvse_membership"),
+        _SNAPSHOT,
+        "uvse_membership",
+        ["mgr_admission_membership_id"],
+        ["id"],
+        ondelete="RESTRICT",
+    )
+    op.create_check_constraint(
+        "mgr_admission",
+        _SNAPSHOT,
+        "num_nonnulls(mgr_admitted_at, mgr_admission_audit_id, mgr_admission_membership_id) IN (0, 3)",
+    )
+    op.execute(f"""
+        CREATE FUNCTION {_ADMISSION}_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                IF OLD.mgr_admitted_at IS NOT NULL THEN
+                    RAISE EXCEPTION 'MGR installment admission is immutable' USING ERRCODE = '23514';
+                END IF;
+                RETURN OLD;
+            ELSIF TG_OP = 'INSERT' THEN
+                IF NEW.mgr_admitted_at IS NOT NULL OR NEW.mgr_admission_audit_id IS NOT NULL
+                   OR NEW.mgr_admission_membership_id IS NOT NULL THEN
+                    RAISE EXCEPTION 'MGR installment admission requires its source transaction'
+                        USING ERRCODE = '23514';
+                END IF;
+            ELSIF OLD.mgr_admitted_at IS NOT NULL THEN
+                IF ROW(NEW.id, NEW.cycle_id, NEW.participation_id, NEW.assigned_minor, NEW.created_at,
+                       NEW.mgr_admitted_at, NEW.mgr_admission_audit_id, NEW.mgr_admission_membership_id)
+                   IS DISTINCT FROM
+                   ROW(OLD.id, OLD.cycle_id, OLD.participation_id, OLD.assigned_minor, OLD.created_at,
+                       OLD.mgr_admitted_at, OLD.mgr_admission_audit_id, OLD.mgr_admission_membership_id)
+                THEN
+                    RAISE EXCEPTION 'MGR installment admission is immutable' USING ERRCODE = '23514';
+                END IF;
+            ELSIF pg_trigger_depth() = 1 AND (
+                NEW.mgr_admitted_at IS NOT NULL OR NEW.mgr_admission_audit_id IS NOT NULL
+                OR NEW.mgr_admission_membership_id IS NOT NULL
+            ) THEN
+                RAISE EXCEPTION 'MGR installment admission requires its source transaction'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+    """)
+    op.execute(f"""
+        CREATE TRIGGER {_ADMISSION}_guard BEFORE INSERT OR UPDATE OR DELETE ON {_SNAPSHOT}
+        FOR EACH ROW EXECUTE FUNCTION {_ADMISSION}_guard()
+    """)
+    op.execute(f"""
+        CREATE FUNCTION {_ADMISSION}_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE proof_id uuid;
+        DECLARE member_id uuid;
+        BEGIN
+            SELECT audit.id, roster.membership_id INTO proof_id, member_id
+            FROM {_SNAPSHOT} snapshot
+            JOIN uvse_finance_contribution_participation participant
+              ON participant.id = snapshot.participation_id
+            JOIN uvse_finance_contribution_cycle cycle ON cycle.id = snapshot.cycle_id
+            JOIN uvse_finance_contribution_program program ON program.id = cycle.program_id
+            JOIN uvse_finance_merry_go_round_round round
+              ON round.cycle_id = cycle.id AND round.program_id = program.id
+            JOIN uvse_finance_merry_go_round_recipient recipient ON recipient.id = round.recipient_id
+            JOIN uvse_finance_merry_go_round_recipient roster
+              ON roster.program_id = program.id AND roster.rotation_number = recipient.rotation_number
+             AND roster.identity_id = participant.identity_id
+            JOIN uvse_membership membership ON membership.id = roster.membership_id
+              AND membership.user_id = roster.identity_id
+            JOIN uvse_audit_record audit ON audit.scope_id = program.scope_organization_id
+              AND audit.outcome = 'success' AND audit.occurred_at = snapshot.created_at
+              AND audit.xmin = snapshot.xmin
+            WHERE snapshot.id = NEW.id AND participant.program_id = program.id
+              AND participant.state = 'approved' AND NEW.state = 'enrolled'
+              AND program.program_type = 'merry_go_round'
+              AND membership.group_id = program.scope_organization_id
+              AND (
+                (round.round_number = 1 AND audit.actor_type = 'user'
+                 AND audit.actor_id = roster.approved_by
+                 AND audit.action = 'finance.contribution.merry_go_round_approved'
+                 AND audit.resource_type = 'finance_merry_go_round_round'
+                 AND audit.resource_id = round.id)
+                OR
+                (audit.actor_type = 'system'
+                 AND audit.action = 'finance.contribution.cycle_prepared'
+                 AND audit.resource_type = 'finance_contribution_cycle'
+                 AND audit.resource_id = cycle.id)
+              )
+            ORDER BY audit.id LIMIT 1;
+            IF proof_id IS NOT NULL THEN
+                UPDATE {_SNAPSHOT}
+                SET mgr_admitted_at = clock_timestamp(), mgr_admission_audit_id = proof_id,
+                    mgr_admission_membership_id = member_id
+                WHERE id = NEW.id AND cycle_id = NEW.cycle_id
+                  AND participation_id = NEW.participation_id AND assigned_minor = NEW.assigned_minor
+                  AND state = 'enrolled' AND mgr_admitted_at IS NULL;
+            END IF;
+            RETURN NULL;
+        END;
+        $$
+    """)
+    op.execute(f"""
+        CREATE CONSTRAINT TRIGGER {_ADMISSION}_capture AFTER INSERT ON {_SNAPSHOT}
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {_ADMISSION}_capture()
+    """)
+
+
 def upgrade() -> None:
+    _add_installment_admission()
     op.create_table(
         _MANDATE,
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -356,3 +479,13 @@ def downgrade() -> None:
     op.execute(f"DROP TRIGGER {_GUARD} ON {_MANDATE}")
     op.execute(f"DROP FUNCTION {_GUARD}()")
     op.drop_table(_MANDATE)
+    if op.get_bind().scalar(
+        sa.text(f"SELECT EXISTS (SELECT 1 FROM {_SNAPSHOT} WHERE mgr_admitted_at IS NOT NULL)")
+    ):
+        raise RuntimeError("MGR installment admission history prevents downgrade")
+    op.execute(f"DROP TRIGGER {_ADMISSION}_capture ON {_SNAPSHOT}")
+    op.execute(f"DROP FUNCTION {_ADMISSION}_capture()")
+    op.execute(f"DROP TRIGGER {_ADMISSION}_guard ON {_SNAPSHOT}")
+    op.execute(f"DROP FUNCTION {_ADMISSION}_guard()")
+    for column in ("mgr_admitted_at", "mgr_admission_audit_id", "mgr_admission_membership_id"):
+        op.drop_column(_SNAPSHOT, column)

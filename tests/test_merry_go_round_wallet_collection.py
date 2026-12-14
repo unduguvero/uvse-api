@@ -821,6 +821,87 @@ def test_restricted_member_cannot_authorize_or_collect_post_effective_installmen
 
 
 @pytest.mark.postgres
+def test_assignment_insert_wait_cannot_backdate_admission_past_restriction(
+    setup: Setup,
+    pg_engine: Engine,
+) -> None:
+    app = setup.client.app
+    assert isinstance(app, FastAPI)
+    if not any(getattr(route, "name", None) == "accept_wallet_mandate" for route in app.routes):
+        app.include_router(router, prefix="/api/v1")
+    owner, other = _members(setup, pg_engine)
+    lock_key = 438_170_201
+    with Session(pg_engine) as session, session.begin():
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=owner[1], amount_minor=15_000
+        )
+        session.execute(
+            text(f"""
+            CREATE FUNCTION uvse_test_wait_before_mgr_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock({lock_key});
+                RETURN NEW;
+            END;
+            $$
+        """)
+        )
+        session.execute(
+            text("""
+            CREATE TRIGGER uvse_test_wait_before_mgr_assignment BEFORE INSERT
+            ON uvse_finance_contribution_cycle_participation FOR EACH ROW
+            EXECUTE FUNCTION uvse_test_wait_before_mgr_assignment()
+        """)
+        )
+        clock = database_clock(session)
+        effective = clock + timedelta(seconds=4)
+        _publish_kyc_requirement(
+            session, setup, published_at=clock - timedelta(minutes=1), notice_effective_at=effective
+        )
+    with ThreadPoolExecutor(max_workers=1) as executor, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            assignment = executor.submit(_turn, setup, pg_engine, [owner, other])
+            _wait_for_backend_lock(pg_engine, pid)
+            delay = (effective - datetime.now(UTC)).total_seconds()
+            if delay > 0:
+                sleep(delay + 0.05)
+        cycle_id = assignment.result(timeout=10)
+    with Session(pg_engine) as session:
+        enrollments = session.scalars(
+            select(ContributionCycleParticipation).where(
+                ContributionCycleParticipation.cycle_id == cycle_id
+            )
+        ).all()
+        assert len(enrollments) == 2
+        for enrollment in enrollments:
+            assert enrollment.created_at < effective
+            assert enrollment.mgr_admitted_at is not None and enrollment.mgr_admitted_at > effective
+            assert enrollment.mgr_admission_audit_id is not None
+        owner_enrollment = next(
+            row for row in enrollments if row.mgr_admission_membership_id == owner[2]
+        )
+    quote_path = f"/api/v1/client/grow/merry-go-round/cycles/{cycle_id}/wallet-collection/quote"
+    quoted = setup.client.post(quote_path, headers=owner[0], json={"maximum_minor": "1000"})
+    assert (
+        quoted.status_code == 403 and quoted.json()["error"]["code"] == "finance_member_restricted"
+    )
+    paid = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
+        headers={**owner[0], "Idempotency-Key": token_urlsafe(24)},
+        json={"amount_minor": "1000", "participation_id": str(owner_enrollment.participation_id)},
+    )
+    assert paid.status_code == 403 and paid.json()["error"]["code"] == "finance_member_restricted"
+    with pytest.raises(IntegrityError, match="MGR installment admission is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            stored = session.get(ContributionCycleParticipation, owner_enrollment.id)
+            assert stored is not None
+            stored.mgr_admitted_at = effective - timedelta(seconds=1)
+    with Session(pg_engine) as session:
+        assert _balance(session, wallet_id).posted_minor == 15_000
+
+
+@pytest.mark.postgres
 def test_database_rejects_collection_funded_into_another_branch_escrow(
     setup: Setup,
     pg_engine: Engine,
@@ -848,6 +929,28 @@ def test_database_rejects_collection_funded_into_another_branch_escrow(
         cycle = session.get(ContributionCycle, cycle_id)
         assert cycle is not None and cycle.escrow_account_id is not None
         assert session.get(ContributionEscrowAccount, cycle.escrow_account_id) is not None
+        correct_escrow = cycle.escrow_account_id
+        cycle.escrow_account_id = another_escrow
+        owner_participation = (
+            session.scalars(
+                select(ContributionParticipation).where(
+                    ContributionParticipation.program_id == cycle.program_id,
+                    ContributionParticipation.identity_id == owner[1],
+                )
+            )
+            .one()
+            .id
+        )
+    denied = setup.client.post(
+        f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
+        headers={**owner[0], "Idempotency-Key": token_urlsafe(24)},
+        json={"amount_minor": "1000", "participation_id": str(owner_participation)},
+    )
+    assert denied.status_code == 404
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get(ContributionCycle, cycle_id)
+        assert cycle is not None
+        cycle.escrow_account_id = correct_escrow
     mandate_id = _consent(pg_engine, owner, cycle_id, 1000)
     original_journal = contribution_posting.post_journal
 
