@@ -715,6 +715,98 @@ class ContributionGoalWithdrawalQuota(Base):
     )
 
 
+class ContributionGoalException(Base):
+    """An exact owner request with one durable independent Branch decision."""
+
+    __tablename__ = "uvse_finance_goal_exception"
+    __table_args__ = (
+        CheckConstraint("kind IN ('withdrawal','close')", name="kind"),
+        CheckConstraint("state IN ('pending','approved','declined')", name="state"),
+        CheckConstraint("cycle_version > 0 AND program_version > 0", name="version"),
+        CheckConstraint(
+            "amount_minor > 0 AND amount_minor <= original_balance_minor", name="amount"
+        ),
+        CheckConstraint(
+            "kind <> 'close' OR amount_minor = original_balance_minor", name="close_amount"
+        ),
+        CheckConstraint("calendar_year BETWEEN 1900 AND 9999", name="calendar_year"),
+        CheckConstraint("length(trim(timezone_name)) BETWEEN 1 AND 64", name="timezone"),
+        CheckConstraint("length(trim(reason)) BETWEEN 1 AND 300", name="reason"),
+        CheckConstraint("terms_digest ~ '^[a-f0-9]{64}$'", name="digest"),
+        CheckConstraint(
+            "(state = 'pending' AND decided_at IS NULL AND decided_by IS NULL AND "
+            "assignment_id IS NULL AND decision_audit_id IS NULL) OR "
+            "(state IN ('approved','declined') AND decided_at IS NOT NULL AND "
+            "decided_by IS NOT NULL AND assignment_id IS NOT NULL AND decision_audit_id IS NOT NULL)",
+            name="decision",
+        ),
+        CheckConstraint("decided_at IS NULL OR decided_at >= requested_at", name="decision_time"),
+        CheckConstraint(
+            "decided_by IS NULL OR decided_by <> member_identity_id", name="independent"
+        ),
+        ForeignKeyConstraint(
+            ["membership_id", "member_identity_id"],
+            ["uvse_membership.id", "uvse_membership.user_id"],
+            ondelete="RESTRICT",
+            name="fk_goal_exception_member",
+        ),
+        ForeignKeyConstraint(
+            ["member_identity_id", "calendar_year"],
+            [
+                "uvse_finance_goal_withdrawal_quota.member_identity_id",
+                "uvse_finance_goal_withdrawal_quota.calendar_year",
+            ],
+            ondelete="RESTRICT",
+            name="fk_goal_exception_quota",
+        ),
+        Index("ix_goal_exception_branch_state", "branch_id", "state", "requested_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    program_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_program.id", ondelete="RESTRICT")
+    )
+    cycle_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_cycle.id", ondelete="RESTRICT")
+    )
+    member_identity_id: Mapped[UUID]
+    membership_id: Mapped[UUID]
+    member_scope_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
+    branch_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_organization.id", ondelete="RESTRICT"))
+    escrow_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_contribution_escrow.id", ondelete="RESTRICT")
+    )
+    wallet_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")
+    )
+    program_version: Mapped[int] = mapped_column(Integer)
+    cycle_version: Mapped[int] = mapped_column(Integer)
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    original_balance_minor: Mapped[int] = mapped_column(BigInteger)
+    calendar_year: Mapped[int] = mapped_column(Integer)
+    timezone_name: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(300))
+    terms_digest: Mapped[str] = mapped_column(String(64))
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    decided_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT")
+    )
+    assignment_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decision_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+
+
 class ContributionGoalWithdrawal(Base):
     """Immutable ledger record for one successfully posted personal-goal withdrawal."""
 
@@ -751,6 +843,7 @@ class ContributionGoalWithdrawal(Base):
             "idempotency_key",
             name="uq_uvse_goal_withdrawal_member_idempotency",
         ),
+        UniqueConstraint("exception_id", name="uq_goal_withdrawal_exception"),
         Index("ix_uvse_goal_withdrawal_cycle_created", "cycle_id", "created_at"),
     )
 
@@ -766,4 +859,7 @@ class ContributionGoalWithdrawal(Base):
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
     journal_batch_id: Mapped[UUID]
     audit_record_id: Mapped[UUID]
+    exception_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_goal_exception.id", ondelete="RESTRICT")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

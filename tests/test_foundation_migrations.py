@@ -197,6 +197,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_fixed_deposit",
         "uvse_finance_fixed_deposit_rollover",
         "uvse_finance_goal_withdrawal_quota",
+        "uvse_finance_goal_exception",
         "uvse_finance_goal_withdrawal",
         "uvse_factor_recovery_case",
         "uvse_factor_recovery_evidence",

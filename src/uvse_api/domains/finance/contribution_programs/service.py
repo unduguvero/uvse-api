@@ -524,6 +524,23 @@ def require_open_personal_goal_withdrawal(
     cycle: ContributionCycle,
     member_identity_id: UUID,
 ) -> None:
+    _require_personal_goal_withdrawal_cycle(
+        session,
+        program=program,
+        cycle=cycle,
+        member_identity_id=member_identity_id,
+        allowed_states=("active",),
+    )
+
+
+def _require_personal_goal_withdrawal_cycle(
+    session: Session,
+    *,
+    program: ContributionProgram,
+    cycle: ContributionCycle,
+    member_identity_id: UUID,
+    allowed_states: tuple[str, ...],
+) -> None:
     if (
         program.program_type != "personal_goal"
         or program.owner_type != "member"
@@ -531,7 +548,7 @@ def require_open_personal_goal_withdrawal(
         or program.beneficiary_type != "member"
         or program.beneficiary_identity_id != member_identity_id
         or program.state != "active"
-        or cycle.state != "active"
+        or cycle.state not in allowed_states
         or cycle.escrow_account_id is None
         or cycle.collected_minor <= 0
         or cycle.collected_minor >= cycle.target_minor
@@ -580,6 +597,7 @@ def _lock_personal_goal_withdrawal_quota(
         .where(
             ContributionGoalWithdrawal.member_identity_id == member_identity_id,
             ContributionGoalWithdrawal.calendar_year == calendar_year,
+            ContributionGoalWithdrawal.exception_id.is_(None),
         )
     )
     if int(successful_withdrawals or 0) != quota.withdrawal_count:
@@ -643,6 +661,7 @@ def request_personal_goal_withdrawal(
         select(ContributionGoalWithdrawal).where(
             ContributionGoalWithdrawal.member_identity_id == member_identity_id,
             ContributionGoalWithdrawal.idempotency_key == idempotency_key,
+            ContributionGoalWithdrawal.exception_id.is_(None),
         )
     )
     if existing is not None:
@@ -680,6 +699,32 @@ def request_personal_goal_withdrawal(
     if quota.withdrawal_count >= PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT:
         raise ValueError("finance_goal_withdrawal_limit_reached")
 
+    escrow, wallet = _goal_withdrawal_accounts(
+        session, cycle=cycle, member_identity_id=member_identity_id
+    )
+    withdrawal = _post_goal_withdrawal(
+        session,
+        cycle=cycle,
+        program=program,
+        escrow=escrow,
+        wallet=wallet,
+        member_identity_id=member_identity_id,
+        actor_id=member_identity_id,
+        calendar_year=calendar_year,
+        timezone_name=timezone_name,
+        amount_minor=amount_minor,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        authority=authority,
+    )
+    quota.withdrawal_count += 1
+    session.flush()
+    return withdrawal
+
+
+def _goal_withdrawal_accounts(
+    session: Session, *, cycle: ContributionCycle, member_identity_id: UUID
+) -> tuple[ContributionEscrowAccount, FinanceWallet]:
     escrow = session.scalar(
         select(ContributionEscrowAccount)
         .where(
@@ -704,6 +749,27 @@ def request_personal_goal_withdrawal(
     if escrow is None or wallet is None:
         raise ValueError("finance_goal_withdrawal_account_unavailable")
 
+    return escrow, wallet
+
+
+def _post_goal_withdrawal(
+    session: Session,
+    *,
+    cycle: ContributionCycle,
+    program: ContributionProgram,
+    escrow: ContributionEscrowAccount,
+    wallet: FinanceWallet,
+    member_identity_id: UUID,
+    actor_id: UUID,
+    calendar_year: int,
+    timezone_name: str,
+    amount_minor: int,
+    request_id: UUID,
+    idempotency_key: UUID,
+    authority: OrganizationAuthority | None,
+    exception_id: UUID | None = None,
+) -> ContributionGoalWithdrawal:
+    """Post an admitted withdrawal using the shared ledger and cycle evidence."""
     available_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
     if available_minor != cycle.collected_minor:
         raise ValueError("finance_goal_withdrawal_balance_mismatch")
@@ -714,7 +780,7 @@ def request_personal_goal_withdrawal(
     audit = append_audit(
         session,
         actor_type="user",
-        actor_id=member_identity_id,
+        actor_id=actor_id,
         action="finance.contribution.goal_withdrawal_posted",
         resource_type="contribution_goal_withdrawal",
         resource_id=withdrawal_id,
@@ -722,7 +788,9 @@ def request_personal_goal_withdrawal(
         request_id=request_id,
         outcome="success",
         details={
-            "purpose": "personal_goal_partial_withdrawal",
+            "purpose": (
+                "personal_goal_exception" if exception_id else "personal_goal_partial_withdrawal"
+            ),
             "amount_minor": amount_minor,
         },
     )
@@ -748,9 +816,9 @@ def request_personal_goal_withdrawal(
         amount_minor=amount_minor,
         journal_batch_id=journal_id,
         audit_record_id=audit.id,
+        exception_id=exception_id,
     )
     session.add(withdrawal)
-    quota.withdrawal_count += 1
     cycle.collected_minor -= amount_minor
     cycle.version += 1
     enqueue(
