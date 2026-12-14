@@ -1,6 +1,7 @@
 """G06 business-plan authority and append-only evidence without a money command."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -13,6 +14,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import migration_config
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -399,8 +401,8 @@ def test_collective_goal_peer_votes_and_duplicate_retries_share_ordered_locks(
     case = _case(setup, pg_engine, monkeypatch, kind="group", organization_beneficiary=True)
     path, digest = _open_test_plan(setup, case)
 
-    def vote(headers: dict[str, str], office: str) -> dict[str, object]:
-        response = setup.client.post(
+    def vote(client: TestClient, headers: dict[str, str], office: str) -> dict[str, object]:
+        response = client.post(
             path,
             headers=headers,
             json={"office": office, "decision": "approve", "terms_digest": digest},
@@ -410,18 +412,26 @@ def test_collective_goal_peer_votes_and_duplicate_retries_share_ordered_locks(
         return result
 
     secretary_key = _key(case.secretary[0])
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    # Use separate socket peers so the real peer budget cannot serialize both votes
+    # and conceal a governance lock inversion.
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        closing(TestClient(setup.client.app, client=("198.51.100.11", 50000))) as peer,
+    ):
         with Session(pg_engine) as blocker, blocker.begin():
             first_identity = min(case.proposer[1], case.secretary[1], case.beneficiary[1])
             blocker.execute(
                 select(Identity.id).where(Identity.id == first_identity).with_for_update()
             )
-            first = executor.submit(vote, secretary_key, "secretary")
-            second = executor.submit(vote, _key(case.beneficiary[0]), "treasurer")
+            first = executor.submit(vote, setup.client, secretary_key, "secretary")
+            second = executor.submit(vote, peer, _key(case.beneficiary[0]), "treasurer")
             _wait_for_workers(blocker, count=2, fragment="uvse_identity")
         secretary_vote = first.result(timeout=10)
         assert second.result(timeout=10)["office"] == "treasurer"
-        duplicates = [executor.submit(vote, secretary_key, "secretary") for _ in range(2)]
+        duplicates = [
+            executor.submit(vote, client, secretary_key, "secretary")
+            for client in (setup.client, peer)
+        ]
         assert all(future.result(timeout=10) == secretary_vote for future in duplicates)
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(CollectiveGoalPlanVote)) == 2
@@ -462,8 +472,8 @@ def test_collective_goal_rolls_back_if_prior_authority_expires_during_trailing_w
                 blocker.execute(select(func.pg_advisory_xact_lock(lock_id)))
                 statement = "pg_advisory_xact_lock"
             else:
-                blocker.execute(text("LOCK TABLE uvse_outbox_event IN SHARE MODE"))
-                statement = "INSERT INTO uvse_outbox_event"
+                blocker.execute(text(f"LOCK TABLE {OutboxEvent.__tablename__} IN SHARE MODE"))
+                statement = f"INSERT INTO {OutboxEvent.__tablename__}"
             future = executor.submit(
                 setup.client.post, path, headers=treasurer, json=treasurer_body
             )
