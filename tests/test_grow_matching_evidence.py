@@ -1,6 +1,9 @@
 """Matching evidence needs current program terms and review by an independent CBO Admin."""
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
@@ -10,17 +13,97 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_grow_program_catalogue_http import _published_grow_program
+from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys.finance_grow_matching import _digest
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.programs.matching_models import (
+    GrowMatchingClaim,
+    GrowMatchingVerification,
+)
 from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
-from uvse_api.domains.organizations.models import AdminAssignment
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
 
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
     return {**headers, "Idempotency-Key": token_urlsafe(24)}
+
+
+@dataclass(frozen=True)
+class _MatchingRequest:
+    program_id: UUID
+    milestone_id: UUID
+    member_id: UUID
+    membership_id: UUID
+    member: dict[str, str]
+    reviewer: dict[str, str]
+    request: dict[str, str | int]
+
+    @property
+    def client_path(self) -> str:
+        return f"/api/v1/client/grow/programs/{self.program_id}"
+
+    @property
+    def submission(self) -> str:
+        return f"{self.client_path}/matching-milestones/{self.milestone_id}/claims"
+
+
+def _matching_request(setup: Setup, engine: Engine) -> _MatchingRequest:
+    sponsor, program_id = _published_grow_program(setup, engine, mode="open", capacity=None)
+    member, member_id, membership_id = _seed_contribution_client_member(
+        setup, engine, email="matching-transaction-member@example.test", group_id=setup.group_id
+    )
+    reviewer, _ = kyc_reviewer(engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
+    _add_recent_totp_proof(engine, sponsor)
+    _add_recent_totp_proof(engine, reviewer)
+    catalogue = f"/api/v1/client/grow/program-catalogue/{program_id}"
+    enrollment = setup.client.post(f"{catalogue}/enroll", headers=_key(member))
+    assert enrollment.status_code == 201, enrollment.text
+    version_id = enrollment.json()["version_id"]
+    accepted = setup.client.post(
+        f"{catalogue}/terms/accept",
+        headers=_key(member),
+        json={
+            "version_id": version_id,
+            "accepted": True,
+            "terms_sha256": enrollment.json()["terms_sha256"],
+        },
+    )
+    assert accepted.status_code == 201, accepted.text
+    now = datetime.now(UTC)
+    approved = setup.client.put(
+        f"/api/v1/admin/grow/programs/{program_id}/versions/{version_id}/matching-milestones/equipment",
+        headers=sponsor,
+        json={
+            "code": "equipment",
+            "opens_at": (now - timedelta(hours=1)).isoformat(),
+            "closes_at": (now + timedelta(days=1)).isoformat(),
+            "cap_bps": 5000,
+            "maximum_award_minor": 400,
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    terms = approved.json()
+    return _MatchingRequest(
+        UUID(program_id),
+        UUID(terms["milestone_id"]),
+        member_id,
+        membership_id,
+        member,
+        reviewer,
+        {
+            "terms_sha256": terms["terms_sha256"],
+            "expense_minor": 1000,
+            "evidence_id": str(uuid4()),
+            "evidence_sha256": "e" * 64,
+        },
+    )
 
 
 @pytest.mark.postgres
@@ -108,6 +191,11 @@ def test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no
     claim = submitted.json()
     assert setup.client.post(claims, headers=key, json=expense).json() == claim
     assert setup.client.post(claims, headers=_key(active), json=expense).status_code == 409
+    same_reference = setup.client.post(
+        claims, headers=_key(active), json={**expense, "evidence_sha256": "b" * 64}
+    )
+    assert same_reference.status_code == 409
+    assert same_reference.json()["error"]["code"] == "grow_matching_expenditure_already_submitted"
     claim_url = f"{client}/matching-claims/{claim['claim_id']}"
     admin_claim = f"{admin}/matching-claims/{claim['claim_id']}"
     assert setup.client.get(claim_url, headers=other).status_code == 404
@@ -128,6 +216,52 @@ def test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no
         ).status_code
         == 422
     )
+    with (
+        pytest.raises(DBAPIError, match="requires exact immutable audit evidence"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        claim_id = UUID(claim["claim_id"])
+        auditor = session.get_one(AdminAssignment, assignment_id).user_id
+        proof = _digest(
+            "uvse.grow.match.verification.v1",
+            claim["claim_sha256"],
+            "verified",
+            "850",
+            review["evidence_id"],
+            review["evidence_sha256"],
+        )
+        wrong_state = append_audit(
+            session,
+            actor_type="user",
+            actor_id=auditor,
+            action="finance.grow.matching.claim_verified",
+            resource_type="finance_grow_matching_claim",
+            resource_id=claim_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "terms_sha256": f"sha256:{proof}",
+                "state": "declined",
+                "assignment_id": str(assignment_id),
+            },
+        )
+        session.add(
+            GrowMatchingVerification(
+                claim_id=claim_id,
+                verified_by=auditor,
+                verified_assignment_id=assignment_id,
+                decision="verified",
+                eligible_minor=850,
+                claim_sha256=claim["claim_sha256"],
+                evidence_id=UUID(review["evidence_id"]),
+                evidence_sha256=review["evidence_sha256"],
+                verified_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+                audit_id=wrong_state.id,
+            )
+        )
+        session.flush()
     verified = setup.client.put(review_url, headers=reviewer, json=review)
     assert verified.status_code == 200, verified.text
     assert verified.json()["eligible_minor"] == "850"
@@ -148,3 +282,134 @@ def test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no
     with pytest.raises(DBAPIError, match="Grow matching evidence is immutable"):
         with Session(pg_engine) as session, session.begin():
             session.execute(text("DELETE FROM uvse_finance_grow_matching_claim"))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("wait_on", ["rate_budget", "verification_read"])
+def test_private_claim_rejects_a_bearer_revoked_during_a_real_wait(
+    setup: Setup, pg_engine: Engine, wait_on: str
+) -> None:
+    fixture = _matching_request(setup, pg_engine)
+    submitted = setup.client.post(
+        fixture.submission, headers=_key(fixture.member), json=fixture.request
+    )
+    assert submitted.status_code == 201, submitted.text
+    path = f"{fixture.client_path}/matching-claims/{submitted.json()['claim_id']}"
+    with ThreadPoolExecutor(max_workers=1) as thread, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            if wait_on == "rate_budget":
+                digest = setup.crypto.digest(
+                    str(fixture.member_id), context="rate-limit:finance_grow_matching:subject"
+                )
+                blocker.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": f"uvse.rate:{digest}"},
+                )
+            else:
+                blocker.execute(
+                    text(
+                        "LOCK TABLE uvse_finance_grow_matching_verification IN ACCESS EXCLUSIVE MODE"
+                    )
+                )
+            pending = thread.submit(setup.client.get, path, headers=fixture.member)
+            _wait_for_backend_lock(pg_engine, pid)
+            session_row = blocker.scalars(
+                select(IdentitySession).where(IdentitySession.user_id == fixture.member_id)
+            ).one()
+            session_row.revoked_at = blocker.execute(select(func.clock_timestamp())).scalar_one()
+        response = pending.result(timeout=10)
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "authentication_required"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("replay", [False, True])
+def test_matching_claim_requires_current_enrollment_after_idempotency_wait(
+    setup: Setup, pg_engine: Engine, replay: bool
+) -> None:
+    fixture = _matching_request(setup, pg_engine)
+    headers = _key(fixture.member)
+    if replay:
+        stored = setup.client.post(fixture.submission, headers=headers, json=fixture.request)
+        assert stored.status_code == 201, stored.text
+    key_digest = sha256(headers["Idempotency-Key"].encode()).hexdigest()
+    lock_hash = sha256(
+        f"{fixture.member_id}:finance.grow.matching.claim:{fixture.milestone_id}:{key_digest}".encode()
+    )
+    lock_id = int.from_bytes(lock_hash.digest()[:8], signed=True)
+    with Session(pg_engine) as session, session.begin():
+        expires_at = session.execute(
+            select(func.clock_timestamp() + text("interval '6 seconds'"))
+        ).scalar_one()
+        session.get_one(Membership, fixture.membership_id).expires_at = expires_at
+    with ThreadPoolExecutor(max_workers=1) as thread, Session(pg_engine) as blocker:
+        with blocker.begin():
+            pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_id})
+            pending = thread.submit(
+                setup.client.post, fixture.submission, headers=headers, json=fixture.request
+            )
+            _wait_for_backend_lock(pg_engine, pid)
+            blocker.execute(
+                text("""
+                SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (CAST(:expiry AS timestamptz) - clock_timestamp())) + 0.02))
+            """),
+                {"expiry": expires_at},
+            )
+        response = pending.result(timeout=10)
+    assert response.status_code == 403, response.text
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(GrowMatchingClaim)) == int(replay)
+
+
+@pytest.mark.postgres
+def test_matching_program_first_routes_return_retryable_busy_without_waiting_for_matching_identities(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    fixture = _matching_request(setup, pg_engine)
+    claim_response = setup.client.post(
+        fixture.submission, headers=_key(fixture.member), json=fixture.request
+    )
+    assert claim_response.status_code == 201, claim_response.text
+    claim = claim_response.json()
+    admin_path = (
+        f"/api/v1/admin/grow/programs/{fixture.program_id}/matching-claims/{claim['claim_id']}"
+    )
+    with ThreadPoolExecutor(max_workers=1) as thread, Session(pg_engine) as holder:
+        with holder.begin():
+            assert holder.get(Identity, fixture.member_id, with_for_update=True) is not None
+            for method, path, headers, body in (
+                (
+                    "GET",
+                    f"{fixture.client_path}/matching-milestones",
+                    fixture.member,
+                    None,
+                ),
+                ("POST", fixture.submission, _key(fixture.member), fixture.request),
+                ("GET", admin_path, fixture.reviewer, None),
+                (
+                    "PUT",
+                    f"{admin_path}/verification",
+                    fixture.reviewer,
+                    {
+                        "claim_sha256": claim["claim_sha256"],
+                        "decision": "verified",
+                        "eligible_minor": 850,
+                        "evidence_id": str(uuid4()),
+                        "evidence_sha256": "f" * 64,
+                    },
+                ),
+            ):
+                response = thread.submit(
+                    setup.client.request, method, path, headers=headers, json=body
+                ).result(timeout=5)
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["code"] == "grow_matching_authority_busy"
+                assert response.headers["Retry-After"] == "1"
+            # A losing matching command releases its program lock before returning busy.
+            holder.execute(
+                text("SELECT id FROM uvse_finance_grow_program WHERE id = :id FOR UPDATE NOWAIT"),
+                {"id": fixture.program_id},
+            )
+    assert setup.client.get(admin_path, headers=fixture.reviewer).json() == claim

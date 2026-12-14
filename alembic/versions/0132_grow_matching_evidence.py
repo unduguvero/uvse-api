@@ -105,6 +105,9 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "program_id", "evidence_sha256", name="uq_grow_matching_program_expense"
         ),
+        sa.UniqueConstraint(
+            "program_id", "evidence_id", name="uq_grow_matching_program_evidence_id"
+        ),
     )
     op.create_index("ix_grow_matching_claim_cbo", _CLAIM, ["review_cbo_id", "submitted_at"])
     op.create_index("ix_grow_matching_claim_owner", _CLAIM, ["subject_id", "submitted_at"])
@@ -157,6 +160,7 @@ def upgrade() -> None:
             resource_type text;
             resource_ref uuid;
             digest text;
+            decision_state text;
         BEGIN
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'Grow matching evidence is immutable' USING ERRCODE = '23514';
@@ -251,6 +255,7 @@ def upgrade() -> None:
                     authority := NEW.verified_assignment_id;
                     role_required := 'cbo_admin';
                     source_action := 'finance.grow.matching.claim_verified';
+                    decision_state := NEW.decision;
                     digest := uvse_grow_matching_digest(ARRAY[
                         'uvse.grow.match.verification.v1', claim.claim_sha256, NEW.decision,
                         NEW.eligible_minor::text, NEW.evidence_id::text, NEW.evidence_sha256
@@ -279,6 +284,7 @@ def upgrade() -> None:
                 OR audit.resource_type IS DISTINCT FROM resource_type
                 OR audit.details ->> 'terms_sha256' IS DISTINCT FROM 'sha256:' || digest
                 OR audit.details ->> 'assignment_id' IS DISTINCT FROM authority::text
+                OR (decision_state IS NOT NULL AND audit.details ->> 'state' IS DISTINCT FROM decision_state)
             THEN
                 RAISE EXCEPTION 'Grow matching requires exact immutable audit evidence' USING ERRCODE = '23514';
             END IF;

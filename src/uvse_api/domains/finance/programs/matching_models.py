@@ -90,6 +90,7 @@ class GrowMatchingClaim(Base):
         CheckConstraint("evidence_sha256 ~ '^[a-f0-9]{64}$'", name="evidence_digest"),
         CheckConstraint("claim_sha256 ~ '^[a-f0-9]{64}$'", name="claim_digest"),
         UniqueConstraint("program_id", "evidence_sha256", name="uq_grow_matching_program_expense"),
+        UniqueConstraint("program_id", "evidence_id", name="uq_grow_matching_program_evidence_id"),
         Index("ix_grow_matching_claim_cbo", "review_cbo_id", "submitted_at"),
         Index("ix_grow_matching_claim_owner", "subject_id", "submitted_at"),
     )

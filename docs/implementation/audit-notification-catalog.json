@@ -1362,7 +1362,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "persist",
-          "line": 398,
+          "line": 469,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1382,7 +1382,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "verify",
-          "line": 589,
+          "line": 676,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1394,7 +1394,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -1402,7 +1402,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "approve",
-          "line": 248,
+          "line": 317,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_milestone'",

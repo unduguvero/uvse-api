@@ -8,7 +8,8 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, StrictInt
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -16,7 +17,7 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_grow_program_catalogue import (
     _active_grow_membership_by_id,
     _catalogue_now,
-    _lock_member_program,
+    _require_grow_program_member,
     _require_program_admin_scope,
 )
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
@@ -36,7 +37,12 @@ from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgramVersion,
 )
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
-from uvse_api.domains.organizations.contracts import AssignmentSnapshot, ScopedRole
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.organizations.contracts import (
+    AssignmentSnapshot,
+    MembershipSnapshot,
+    ScopedRole,
+)
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
@@ -109,7 +115,34 @@ def _actor(workflow: CompletionWorkflow, audience: Audience) -> AuthenticatedAct
     if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
         raise JourneyError("grow_matching_sandbox_unavailable", 503)
     workflow.budget("finance_grow_matching", str(actor.user_id), limit=25)
+    _require_live_actor(workflow, actor)
     return actor
+
+
+def _require_live_actor(workflow: CompletionWorkflow, actor: AuthenticatedActor) -> None:
+    if workflow.actor(actor.audience, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+
+
+def _lock_matching_identities(session: Session, *identity_ids: UUID) -> None:
+    # Recurring authorization can hold an identity while waiting for this program.
+    # Acquire the strongest required identity locks without waiting under the program lock.
+    ordered_ids = tuple(sorted(set(identity_ids)))
+    try:
+        locked_ids = tuple(
+            session.scalars(
+                select(Identity.id)
+                .where(Identity.id.in_(ordered_ids))
+                .order_by(Identity.id)
+                .with_for_update(nowait=True)
+            )
+        )
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise JourneyError("grow_matching_authority_busy", 409, retry_after=1) from None
+    if locked_ids != ordered_ids:
+        raise JourneyError("grow_matching_authority_denied", 403)
 
 
 def _program(session: Session, program_id: UUID, *, write: bool) -> FinanceGrowProgram:
@@ -117,6 +150,38 @@ def _program(session: Session, program_id: UUID, *, write: bool) -> FinanceGrowP
     if row is None:
         raise JourneyError("grow_matching_program_not_found", 404)
     return row
+
+
+def _member_program(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, program_id: UUID
+) -> tuple[FinanceGrowProgram, MembershipSnapshot]:
+    program = _program(workflow.session, program_id, write=True)
+    _lock_matching_identities(workflow.session, actor.user_id)
+    return program, _require_grow_program_member(workflow, actor, program)
+
+
+def _accepted_enrollment(
+    session: Session, milestone: GrowMatchingMilestone, member: MembershipSnapshot
+) -> FinanceGrowProgramEnrollment:
+    enrollment = session.scalar(
+        select(FinanceGrowProgramEnrollment)
+        .join(
+            FinanceGrowProgramTermsAcceptance,
+            FinanceGrowProgramTermsAcceptance.enrollment_id == FinanceGrowProgramEnrollment.id,
+        )
+        .where(
+            FinanceGrowProgramEnrollment.program_id == milestone.program_id,
+            FinanceGrowProgramEnrollment.version_id == milestone.version_id,
+            FinanceGrowProgramEnrollment.identity_id == member.user_id,
+            FinanceGrowProgramEnrollment.membership_id == member.id,
+            FinanceGrowProgramEnrollment.state == "enrolled",
+        )
+        .with_for_update(of=FinanceGrowProgramEnrollment, read=True)
+        .execution_options(populate_existing=True)
+    )
+    if enrollment is None:
+        raise JourneyError("grow_matching_accepted_enrollment_required", 409)
+    return enrollment
 
 
 def _version(session: Session, program_id: UUID, version_id: UUID) -> FinanceGrowProgramVersion:
@@ -192,6 +257,7 @@ def _selected_assignment(
         raise JourneyError("grow_matching_authority_denied", 403)
     if not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
+    _require_live_actor(workflow, actor)
     return assignment
 
 
@@ -215,6 +281,7 @@ def approve_matching_milestone(
         def approve() -> MatchingMilestoneView:
             actor = _actor(workflow, Audience.ADMIN)
             program = _program(session, program_id, write=True)
+            _lock_matching_identities(session, actor.user_id)
             sponsor = _require_program_admin_scope(workflow, actor, program)
             grant = _selected_assignment(workflow, actor)
             _version(session, program_id, version_id)
@@ -240,6 +307,8 @@ def approve_matching_milestone(
             if existing is not None:
                 if existing.terms_sha256 != digest:
                     raise JourneyError("grow_matching_milestone_terms_immutable", 409)
+                if _selected_assignment(workflow, actor) != grant:
+                    raise JourneyError("grow_matching_authority_denied", 403)
                 return _milestone_view(existing)
             now = _catalogue_now(workflow)
             if body.closes_at <= now:
@@ -274,6 +343,8 @@ def approve_matching_milestone(
             )
             session.add(row)
             session.flush()
+            if _selected_assignment(workflow, actor) != grant:
+                raise JourneyError("grow_matching_authority_denied", 403)
             return _milestone_view(row)
 
         return command(request, session, approve)
@@ -295,7 +366,7 @@ def read_member_matching_milestones(
 
         def read() -> list[MatchingMilestoneView]:
             actor = _actor(workflow, Audience.CLIENT)
-            _, member = _lock_member_program(workflow, actor, program_id)
+            program, member = _member_program(workflow, actor, program_id)
             rows = session.scalars(
                 select(GrowMatchingMilestone)
                 .join(
@@ -319,7 +390,10 @@ def read_member_matching_milestones(
                 )
                 .order_by(GrowMatchingMilestone.opens_at, GrowMatchingMilestone.id)
                 .limit(100)
-            )
+            ).all()
+            if _require_grow_program_member(workflow, actor, program) != member:
+                raise JourneyError("grow_matching_membership_changed", 409)
+            _require_live_actor(workflow, actor)
             return [_milestone_view(row) for row in rows]
 
         return command(request, session, read)
@@ -347,40 +421,34 @@ def submit_matching_claim(
 
         def submit() -> MatchingClaimView:
             actor = _actor(workflow, Audience.CLIENT)
-            _, member = _lock_member_program(workflow, actor, program_id)
+            program, member = _member_program(workflow, actor, program_id)
             milestone = _milestone(session, program_id, milestone_id)
             if milestone.terms_sha256 != body.terms_sha256:
                 raise JourneyError("grow_matching_milestone_terms_changed", 409)
-            enrollment = session.scalar(
-                select(FinanceGrowProgramEnrollment)
-                .join(
-                    FinanceGrowProgramTermsAcceptance,
-                    FinanceGrowProgramTermsAcceptance.enrollment_id
-                    == FinanceGrowProgramEnrollment.id,
-                )
-                .where(
-                    FinanceGrowProgramEnrollment.program_id == program_id,
-                    FinanceGrowProgramEnrollment.version_id == milestone.version_id,
-                    FinanceGrowProgramEnrollment.identity_id == actor.user_id,
-                    FinanceGrowProgramEnrollment.membership_id == member.id,
-                    FinanceGrowProgramEnrollment.state == "enrolled",
-                )
-                .with_for_update(of=FinanceGrowProgramEnrollment, read=True)
-            )
-            if enrollment is None:
-                raise JourneyError("grow_matching_accepted_enrollment_required", 409)
+            enrollment_id = _accepted_enrollment(session, milestone, member).id
             claim_sha256 = _digest(
                 "uvse.grow.match.claim.v1",
                 str(milestone.id),
                 milestone.terms_sha256,
-                str(enrollment.id),
+                str(enrollment_id),
                 str(member.cbo_id),
                 str(body.expense_minor),
                 str(body.evidence_id),
                 body.evidence_sha256,
             )
 
+            def require_current_claim_scope() -> None:
+                _require_live_actor(workflow, actor)
+                current_member = _require_grow_program_member(workflow, actor, program)
+                if (
+                    current_member != member
+                    or _accepted_enrollment(session, milestone, current_member).id != enrollment_id
+                ):
+                    raise JourneyError("grow_matching_membership_changed", 409)
+                _require_live_actor(workflow, actor)
+
             def persist(current: Session) -> StoredResult:
+                require_current_claim_scope()
                 now = _catalogue_now(workflow)
                 if not milestone.opens_at <= now < milestone.closes_at:
                     raise JourneyError("grow_matching_evidence_window_closed", 409)
@@ -388,7 +456,10 @@ def submit_matching_claim(
                     current.scalar(
                         select(GrowMatchingClaim.id).where(
                             GrowMatchingClaim.program_id == program_id,
-                            GrowMatchingClaim.evidence_sha256 == body.evidence_sha256,
+                            or_(
+                                GrowMatchingClaim.evidence_id == body.evidence_id,
+                                GrowMatchingClaim.evidence_sha256 == body.evidence_sha256,
+                            ),
                         )
                     )
                     is not None
@@ -412,7 +483,7 @@ def submit_matching_claim(
                     milestone_id=milestone.id,
                     program_id=program_id,
                     version_id=milestone.version_id,
-                    enrollment_id=enrollment.id,
+                    enrollment_id=enrollment_id,
                     subject_id=actor.user_id,
                     membership_id=member.id,
                     review_cbo_id=member.cbo_id,
@@ -440,6 +511,15 @@ def submit_matching_claim(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            except IntegrityError as error:
+                diagnostic = getattr(error.orig, "diag", None)
+                if getattr(diagnostic, "constraint_name", None) not in {
+                    "uq_grow_matching_program_evidence_id",
+                    "uq_grow_matching_program_expense",
+                }:
+                    raise
+                raise JourneyError("grow_matching_expenditure_already_submitted", 409) from None
+            require_current_claim_scope()
             return MatchingClaimView.model_validate(stored.body)
 
         return command(request, session, submit)
@@ -473,7 +553,9 @@ def read_own_matching_claim(
             row, milestone = _claim(session, program_id, claim_id, lock=False)
             if row.subject_id != owner.user_id:
                 raise JourneyError("grow_matching_claim_not_found", 404)
-            return _claim_view(row, milestone, session.get(GrowMatchingVerification, row.id))
+            verification = session.get(GrowMatchingVerification, row.id)
+            _require_live_actor(workflow, owner)
+            return _claim_view(row, milestone, verification)
 
         return command(request, session, read)
 
@@ -488,7 +570,7 @@ def _claim_verifier(
     milestone: GrowMatchingMilestone,
 ) -> AssignmentSnapshot:
     interested = (row.subject_id, milestone.approved_by)
-    workflow.person_links.lock_identities((*interested, actor.user_id))
+    _lock_matching_identities(workflow.session, *interested, actor.user_id)
     grant = _selected_assignment(workflow, actor)
     member = _active_grow_membership_by_id(
         workflow, row.membership_id, program.publisher_organization_id
@@ -531,8 +613,11 @@ def read_matching_claim_for_cbo_verification(
             actor = _actor(workflow, Audience.ADMIN)
             program = _program(session, program_id, write=True)
             row, milestone = _claim(session, program_id, claim_id, lock=True)
-            _claim_verifier(workflow, actor, program, row, milestone)
-            return _claim_view(row, milestone, session.get(GrowMatchingVerification, row.id))
+            grant = _claim_verifier(workflow, actor, program, row, milestone)
+            verification = session.get(GrowMatchingVerification, row.id)
+            if _selected_assignment(workflow, actor) != grant:
+                raise JourneyError("grow_matching_verifier_denied", 403)
+            return _claim_view(row, milestone, verification)
 
         return command(request, session, read)
 
@@ -577,6 +662,8 @@ def verify_matching_claim(
                     and prior.evidence_sha256 == body.evidence_sha256
                 ):
                     raise JourneyError("grow_matching_verification_already_recorded", 409)
+                if _selected_assignment(workflow, actor) != grant:
+                    raise JourneyError("grow_matching_verifier_denied", 403)
                 return _claim_view(row, milestone, prior)
             proof_digest = _digest(
                 "uvse.grow.match.verification.v1",
@@ -616,6 +703,8 @@ def verify_matching_claim(
             )
             session.add(verification)
             session.flush()
+            if _selected_assignment(workflow, actor) != grant:
+                raise JourneyError("grow_matching_verifier_denied", 403)
             return _claim_view(row, milestone, verification)
 
         return command(request, session, verify)
