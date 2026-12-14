@@ -25,11 +25,13 @@ from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_adm
 from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy, FinanceDebitLimitPolicy
 from uvse_api.domains.finance.programs.matching_budget_models import (
     GrowMatchingBudget,
+    GrowMatchingBudgetIntent,
     GrowMatchingBudgetPosting,
 )
 from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -112,6 +114,13 @@ def test_sponsor_budget_posts_only_after_independent_general_wallet_approval(
     approve = {"request_sha256": request["request_sha256"], "decision": "approved"}
     assert setup.client.put(action, headers=requester, json=approve).status_code == 403
     assert setup.client.put(action, headers=unrelated, json=approve).status_code == 403
+    with Session(pg_engine) as blocker, blocker.begin():
+        intent = blocker.get_one(GrowMatchingBudgetIntent, UUID(request["intent_id"]))
+        blocker.get_one(Identity, intent.requester_id, with_for_update=True)
+        busy = setup.client.put(action, headers=reviewer, json=approve)
+        assert busy.status_code == 409, busy.text
+        assert busy.json()["error"]["code"] == "grow_matching_authority_busy"
+        assert busy.headers["retry-after"] == "1"
     with Session(pg_engine) as session, session.begin():
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         policy_audit = append_audit(

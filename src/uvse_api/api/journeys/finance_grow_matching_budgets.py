@@ -19,7 +19,9 @@ from uvse_api.api.journeys.finance_grow_matching import (
     PositiveMoney,
     _actor,
     _digest,
+    _lock_matching_identities,
     _program,
+    _require_live_actor,
     _selected_assignment,
     _version,
 )
@@ -340,7 +342,8 @@ def open_matching_budget(
 
         def open_budget() -> MatchingBudgetView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
+            _lock_matching_identities(session, actor.user_id)
             version = _version(session, program_id, version_id)
             grant = _require_sponsor(workflow, actor, program)
             if version.budget_minor is not None and body.ceiling_minor > version.budget_minor:
@@ -419,7 +422,8 @@ def request_matching_budget_funding(
 
         def request_funding() -> MatchingBudgetIntentView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
+            _lock_matching_identities(session, actor.user_id)
             budget = _budget(workflow, program_id, version_id)
             if budget is None:
                 raise JourneyError("grow_matching_budget_not_found", 404)
@@ -589,9 +593,9 @@ def _post_budget_funding(
         environment=workflow.settings.environment,
         admitted_at=now,
     )
+    _require_live_actor(workflow, actor)
     if (
-        workflow.actor(Audience.ADMIN, business=True) != actor
-        or _require_sponsor(workflow, actor, program) != grant
+        _require_sponsor(workflow, actor, program) != grant
         or _catalogue_now(workflow) >= intent.expires_at
     ):
         raise JourneyError("grow_matching_sponsor_authority_denied", 403)
@@ -653,7 +657,7 @@ def decide_matching_budget_funding(
 
         def review() -> MatchingBudgetIntentView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
             budget = _budget(workflow, program_id, version_id)
             intent = session.get(GrowMatchingBudgetIntent, intent_id, with_for_update=True)
             if budget is None or intent is None or intent.budget_id != budget.id:
@@ -669,7 +673,7 @@ def decide_matching_budget_funding(
                 intent.requester_id,
                 *(choice.reviewer_id for choice in choices if choice.reviewer_id != actor.user_id),
             )
-            workflow.person_links.lock_identities((*interested, actor.user_id))
+            _lock_matching_identities(session, *interested, actor.user_id)
             grant = _require_sponsor(workflow, actor, program)
             if GroupDecisionConflicts(workflow.person_links, interested).interested(actor.user_id):
                 raise JourneyError("grow_matching_budget_independent_approval_required", 403)
@@ -703,10 +707,8 @@ def decide_matching_budget_funding(
                 )
                 if locked_wallet.id != intent.source_wallet_id:
                     raise JourneyError("grow_matching_sponsor_wallet_unavailable", 409)
-                if (
-                    workflow.actor(Audience.ADMIN, business=True) != actor
-                    or _require_sponsor(workflow, actor, program) != grant
-                ):
+                _require_live_actor(workflow, actor)
+                if _require_sponsor(workflow, actor, program) != grant:
                     raise JourneyError("grow_matching_sponsor_authority_denied", 403)
                 if now >= intent.expires_at:
                     expire_matching_budget_intent(session, budget, intent)
@@ -759,10 +761,8 @@ def decide_matching_budget_funding(
                     )
                 except ValueError as error:
                     raise _funding_error(error) from None
-            if (
-                workflow.actor(Audience.ADMIN, business=True) != actor
-                or _require_sponsor(workflow, actor, program) != grant
-            ):
+            _require_live_actor(workflow, actor)
+            if _require_sponsor(workflow, actor, program) != grant:
                 raise JourneyError("grow_matching_sponsor_authority_denied", 403)
             return _intent_view(session, intent)
 
@@ -782,7 +782,8 @@ def read_matching_budget(
 
         def read() -> MatchingBudgetView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
+            _lock_matching_identities(session, actor.user_id)
             budget = _budget(workflow, program_id, version_id)
             _require_sponsor(workflow, actor, program)
             if budget is None:
@@ -805,7 +806,8 @@ def read_matching_budget_funding(
 
         def read() -> MatchingBudgetIntentView:
             actor = _actor(workflow, Audience.ADMIN)
-            program = _program(session, program_id, write=True)
+            program = _program(session, program_id)
+            _lock_matching_identities(session, actor.user_id)
             budget = _budget(workflow, program_id, version_id)
             _require_sponsor(workflow, actor, program)
             intent = session.get(GrowMatchingBudgetIntent, intent_id)
