@@ -181,7 +181,8 @@ def test_private_response_and_unanimous_independent_future_exclusion(
     with Session(pg_engine) as session, session.begin():
         assert publish_discipline_notice(session, case.case_id)
         assert not observe_discipline_notice(session, case.case_id)
-        assert session.get(MerryGoRoundDisciplineNotice, case.case_id).observed_at is None
+        retained_notice = session.get(MerryGoRoundDisciplineNotice, case.case_id)
+        assert retained_notice is not None and retained_notice.observed_at is None
     assert run_mgr_discipline_notices(pg_engine, environment="test") == (0, 1)
     assert run_mgr_discipline_notices(pg_engine, environment="test") == (0, 0)
     with Session(pg_engine) as session:
@@ -304,7 +305,8 @@ def test_private_response_and_unanimous_independent_future_exclusion(
         assert future_rotation_discipline_exclusions(
             session, group_id=group.group_id, program_id=case.program_id, rotation_number=3
         ) == {case.member_id}
-        assert session.get(Membership, subject[2]).state == "active"
+        membership = session.get(Membership, subject[2])
+        assert membership is not None and membership.state == "active"
         assert _journals(session) == case.journal_count
         audit_details = session.scalars(
             select(AuditRecord.details).where(AuditRecord.resource_id == case.case_id)

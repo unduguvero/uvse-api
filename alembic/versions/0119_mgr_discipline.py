@@ -1,6 +1,7 @@
 """Retain recovery strike thresholds and govern MGR discipline separately."""
 
 from collections.abc import Sequence
+from datetime import datetime
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -35,7 +36,7 @@ def _ref(name: str, table: str, *, key: str = "id", primary: bool = False) -> sa
     )
 
 
-def _instant(name: str) -> sa.Column[object]:
+def _instant(name: str) -> sa.Column[datetime]:
     return sa.Column(
         name,
         sa.DateTime(timezone=True),
