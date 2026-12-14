@@ -57,13 +57,20 @@ def test_hcode_runtime_database_url_is_accepted_without_dropping_default_name(
     monkeypatch.setenv("UVSE_RUNTIME_DATABASE_URL", "postgresql+psycopg://db.example/app")
     assert Settings().database_url == "postgresql+psycopg://db.example/app"
 
-    monkeypatch.delenv("UVSE_RUNTIME_DATABASE_URL")
+    # A configured canonical value takes precedence over the hosted fallback.
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://default.example/app")
     assert Settings().database_url == "postgresql+psycopg://default.example/app"
 
     assert Settings(database_url="postgresql+psycopg://constructor.example/app").database_url == (
         "postgresql+psycopg://constructor.example/app"
     )
+
+    # An invalid canonical binding must not silently redirect to the other database.
+    monkeypatch.setenv("DATABASE_URL", "")
+    assert Settings().database_url == ""
+    monkeypatch.delenv("UVSE_RUNTIME_DATABASE_URL")
+    monkeypatch.delenv("DATABASE_URL")
+    assert Settings().database_url is None
 
 
 def test_app_serves_foundation_without_historical_imports(tmp_path: Path) -> None:
