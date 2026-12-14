@@ -14,15 +14,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
-from uvse_api.api.journeys.finance_contribution_programs import IdempotencyKey, _admin_scope
-from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
-from uvse_api.api.journeys.transport import JourneyError, command, execute
-from uvse_api.domains.finance.contribution_programs.collective_goal_models import (
-    CollectiveGoalPlan,
-    CollectiveGoalPlanVote,
-)
-from uvse_api.domains.finance.contribution_programs.collective_goals import (
+from uvse_api.api.journeys.finance_collective_goal_plan_service import (
     active_identity,
     audit_plan,
     ballots_current,
@@ -35,6 +27,14 @@ from uvse_api.domains.finance.contribution_programs.collective_goals import (
     still_matches_goal,
     terms_digest,
     voter_may_sign,
+)
+from uvse_api.api.journeys.finance_contribution_programs import IdempotencyKey, _admin_scope
+from uvse_api.api.journeys.finance_requests import RequestWorkflow
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
+from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.domains.finance.contribution_programs.collective_goal_models import (
+    CollectiveGoalPlan,
+    CollectiveGoalPlanVote,
 )
 from uvse_api.domains.finance.contribution_programs.models import ContributionProgram
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
