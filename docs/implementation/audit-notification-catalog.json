@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 131,
   "literal_call_site_count": 147,
-  "dynamic_call_site_count": 41,
+  "dynamic_call_site_count": 42,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -506,7 +506,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2148,
+          "line": 2244,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -657,7 +657,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_personal_goal_withdrawal",
-          "line": 704,
+          "line": 714,
           "actor_type": "'user'",
           "actor_id": "member_identity_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -713,7 +713,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 900,
+          "line": 910,
           "actor_type": "'user'",
           "actor_id": "participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -957,7 +957,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 405,
+          "line": 415,
           "actor_type": "'user'",
           "actor_id": "payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -977,7 +977,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_record_merry_go_round_payout_hold",
-          "line": 129,
+          "line": 139,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -998,7 +998,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "auto_post_merry_go_round_payout",
-          "line": 1609,
+          "line": 1705,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'contribution_cycle'",
@@ -1018,7 +1018,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 1761,
+          "line": 1857,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1092,7 +1092,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2177,
+          "line": 2273,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1637,7 +1637,7 @@
         {
           "source": "src/uvse_api/domains/finance/share_capital/service.py",
           "function": "purchase_share_capital",
-          "line": 336,
+          "line": 358,
           "actor_type": "'user'",
           "actor_id": "actor_identity_id",
           "resource_type": "'finance_share_capital_purchase'",
@@ -3013,7 +3013,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_payout",
-      "line": 1996,
+      "line": 2092,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -3025,7 +3025,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_refund",
-      "line": 2335,
+      "line": 2431,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -3033,6 +3033,18 @@
       "scope_id": "program.scope_organization_id",
       "outcome": "'success'",
       "action_expression": "'finance.contribution.refund_posted' if complete else 'finance.contribution.refund_approved'"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/merry_go_round/reversal.py",
+      "function": "_record_event",
+      "line": 155,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "'merry_go_round_reversal'",
+      "resource_id": "case_id",
+      "scope_id": "group_id",
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",

@@ -992,8 +992,15 @@ def _reconcile_merry_go_round_allocations(
     inverse_journals: set[UUID] = set()
     if reversal is not None:
         inverse_journals = _reconcile_merry_go_round_reversal(
-            session, reversal=reversal, cycle=cycle, program=program, escrow=escrow,
-            payments=payments, refunds=refunds, allocations=allocations, payout=payout,
+            session,
+            reversal=reversal,
+            cycle=cycle,
+            program=program,
+            escrow=escrow,
+            payments=payments,
+            refunds=refunds,
+            allocations=allocations,
+            payout=payout,
         )
     participants = list(
         session.execute(
@@ -1101,7 +1108,6 @@ def _reconcile_merry_go_round_allocations(
         branch_scope = (
             authority.scope(allocation.branch_organization_id, lock=True) if authority else None
         )
-        escrow = session.get(ContributionEscrowAccount, allocation.escrow_account_id)
         share = session.get(FinanceAccount, allocation.share_capital_account_id)
         savings = session.get(FinanceAccount, allocation.cbo_savings_account_id)
         savings_ownership = session.scalar(
@@ -1124,8 +1130,7 @@ def _reconcile_merry_go_round_allocations(
             or branch_scope.kind is not OrganizationKind.BRANCH
             or group_scope.ancestry[1:2] != (cbo_scope.organization_id,)
             or cbo_scope.ancestry[1:2] != (branch_scope.organization_id,)
-            or escrow is None
-            or escrow.id != cycle.escrow_account_id
+            or allocation.escrow_account_id != escrow.id
             or escrow.branch_organization_id != branch_scope.organization_id
             or share is None
             or share.code
@@ -1279,7 +1284,10 @@ def _reconcile_merry_go_round_reversal(
         or reversal.posted_at != cycle.ended_at
         or reversal.posted_audit_id is None
         or not allocations
-        or (payout is not None and (payout.state != "rejected" or payout.journal_batch_id is not None))
+        or (
+            payout is not None
+            and (payout.state != "rejected" or payout.journal_batch_id is not None)
+        )
     ):
         raise ValueError("mgr_reversal_reconciliation_mismatch")
     by_allocation = {

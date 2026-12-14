@@ -60,8 +60,8 @@ def require_exact_journal(
         )
     )
     if len(entries) != len(lines) or {
-        JournalLine(entry.account_id, entry.direction, entry.amount_minor) for entry in entries
-    } != set(lines):
+        (entry.account_id, entry.direction, entry.amount_minor) for entry in entries
+    } != {(line.account_id, line.direction, line.amount_minor) for line in lines}:
         raise ValueError("mgr_reversal_journal_mismatch")
 
 

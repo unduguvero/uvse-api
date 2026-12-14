@@ -3,7 +3,16 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -21,8 +30,12 @@ class MerryGoRoundReversalCase(Base):
             name="posting",
         ),
         Index("ix_mgr_reversal_case_cycle", "cycle_id"),
-        Index("uq_mgr_reversal_case_posted", "cycle_id", unique=True,
-              postgresql_where=text("state = 'posted'")),
+        Index(
+            "uq_mgr_reversal_case_posted",
+            "cycle_id",
+            unique=True,
+            postgresql_where=text("state = 'posted'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

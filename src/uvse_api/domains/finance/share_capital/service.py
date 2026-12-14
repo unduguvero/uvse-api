@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, select
+from sqlalchemy import ColumnElement, case, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -60,14 +60,19 @@ class ShareCapitalBranchPosition:
     position: ShareCapitalPosition
 
 
-def _unreversed_mgr_allocation():
-    return ~select(MerryGoRoundAllocationReversal.allocation_id).join(
-        MerryGoRoundReversalCase,
-        MerryGoRoundReversalCase.id == MerryGoRoundAllocationReversal.case_id,
-    ).where(
-        MerryGoRoundAllocationReversal.allocation_id == MerryGoRoundObligationAllocation.id,
-        MerryGoRoundReversalCase.state == "posted",
-    ).exists()
+def _unreversed_mgr_allocation() -> ColumnElement[bool]:
+    return (
+        ~select(MerryGoRoundAllocationReversal.allocation_id)
+        .join(
+            MerryGoRoundReversalCase,
+            MerryGoRoundReversalCase.id == MerryGoRoundAllocationReversal.case_id,
+        )
+        .where(
+            MerryGoRoundAllocationReversal.allocation_id == MerryGoRoundObligationAllocation.id,
+            MerryGoRoundReversalCase.state == "posted",
+        )
+        .exists()
+    )
 
 
 def read_share_capital_aggregate(
