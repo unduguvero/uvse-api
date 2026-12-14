@@ -6,7 +6,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "0116_collective_goal_plan"
-down_revision: str | None = "0114_goal_continuation"
+down_revision: str | None = "0115_mgr_recovery_notice_mandate"
 branch_labels: str | tuple[str, ...] | None = None
 depends_on: str | tuple[str, ...] | None = None
 

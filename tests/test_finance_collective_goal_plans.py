@@ -13,7 +13,6 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -24,7 +23,6 @@ from test_signup_http import setup as setup
 
 from alembic import command
 from uvse_api.api.journeys import application, finance_requests
-from uvse_api.api.journeys.finance_collective_goal_plans import router
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.collective_goal_models import (
     CollectiveGoalPlan,
@@ -93,15 +91,6 @@ def _case(
     organization_beneficiary: bool = False,
 ) -> Case:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    if not any(
-        getattr(route, "path", None)
-        == "/api/v1/client/grow/collective-goals/{goal_id}/business-plans"
-        for route in app.routes
-    ):
-        app.include_router(router, prefix="/api/v1")
-
     reviewer_role = "group_leader" if kind == "group" else "cbo_admin"
     organization_id = setup.group_id if kind == "group" else setup.cbo_id
     reviewer, assignment_id = kyc_reviewer(

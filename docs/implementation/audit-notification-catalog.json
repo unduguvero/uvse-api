@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 135,
   "literal_call_site_count": 151,
-  "dynamic_call_site_count": 51,
+  "dynamic_call_site_count": 52,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -2825,6 +2825,18 @@
       "scope_id": "organization_id",
       "outcome": "'success'",
       "action_expression": "notice_kind"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_plan_service.py",
+      "function": "audit_plan",
+      "line": 280,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "PLAN_RESOURCE",
+      "resource_id": "plan.id",
+      "scope_id": "plan.organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.collective_goal.plan_proposed' if outcome == 'proposed' else 'finance.collective_goal.plan_voted'"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_cycle_reminders.py",
