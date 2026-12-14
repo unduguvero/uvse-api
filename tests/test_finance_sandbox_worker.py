@@ -35,6 +35,9 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
         < calls.index("uvse-recover-overdue-mgr-wallet")
         < calls.index("uvse-collect-merry-go-round-wallet")
     )
+    assert calls.index("uvse-recover-overdue-mgr-wallet") < calls.index(
+        "uvse-notify-mgr-discipline"
+    )
     assert "uvse-dispatch-merry-go-round-payouts" in calls
     assert calls.index("uvse-collect-merry-go-round-wallet") < calls.index(
         "uvse-dispatch-merry-go-round-payouts"

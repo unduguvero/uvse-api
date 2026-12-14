@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.script import ScriptDirectory
 from conftest import migration_config
-from fastapi import FastAPI
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -27,7 +26,6 @@ from uvse_api.api.journeys.finance_contribution_recurrence import prepare_recurr
 from uvse_api.api.journeys.finance_group_penalties import run_group_penalty_assessments
 from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import current_rotation_cursor
 from uvse_api.api.journeys.finance_merry_go_round_terms_service import TERMS_NOTICE
-from uvse_api.api.journeys.finance_mgr_discipline import router
 from uvse_api.api.journeys.finance_mgr_discipline_worker import (
     observe_discipline_notice,
     publish_discipline_notice,
@@ -97,16 +95,12 @@ def _seed_second_roster(session: Session, program_id: UUID, group: GroupFixture)
 
 @pytest.fixture
 def discipline_case(
-    setup: Setup,
     group_waiver: GroupFixture,
     pg_engine: Engine,
     request: pytest.FixtureRequest,
 ) -> DisciplineFixture:
     group = group_waiver
     subject = group.beneficiary
-    app = setup.client.app
-    assert isinstance(app, FastAPI)
-    app.include_router(router, prefix="/api/v1")
     populate_before_upgrade = getattr(request, "param", False) is True
     if populate_before_upgrade:
         config = migration_config()

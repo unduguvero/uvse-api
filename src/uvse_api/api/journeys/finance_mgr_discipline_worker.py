@@ -1,10 +1,14 @@
 """Publish a private MGR discipline notice and observe its committed availability."""
 
+import argparse
 from uuid import UUID, uuid4
 
 from sqlalchemy import Engine, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
+from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     DISCIPLINE_RESOURCE,
@@ -17,6 +21,7 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import MGR_DISCIPLINE_NOTICE_KIND, NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.database.transactions import unit_of_work
 
 
@@ -127,3 +132,19 @@ def run_mgr_discipline_notices(
         with unit_of_work(engine) as session:
             observations += observe_discipline_notice(session, case_id)
     return publications, observations
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=int, default=25)
+    args = parser.parse_args()
+    settings = get_settings()
+    if not is_local_sandbox(settings):
+        parser.error("MGR discipline notices require the dedicated local Finance sandbox")
+    try:
+        published, observed = run_mgr_discipline_notices(
+            get_engine(), environment=settings.environment, limit=args.limit
+        )
+    except (SQLAlchemyError, ValueError, RuntimeError):
+        parser.error("mgr_discipline_notice_batch_failed")
+    print(f"published={published} observed={observed}")

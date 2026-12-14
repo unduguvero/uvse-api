@@ -54,6 +54,7 @@ from uvse_api.api.journeys.finance_merry_go_round_enrollment import (
 from uvse_api.api.journeys.finance_merry_go_round_reversal import (
     router as merry_go_round_reversal_router,
 )
+from uvse_api.api.journeys.finance_mgr_discipline import router as finance_mgr_discipline_router
 from uvse_api.api.journeys.finance_mgr_recovery import router as finance_mgr_recovery_router
 from uvse_api.api.journeys.finance_organization_savings import (
     router as finance_organization_savings_router,
@@ -122,6 +123,7 @@ api_router.include_router(merry_go_round_collection_router)
 api_router.include_router(merry_go_round_enrollment_router)
 api_router.include_router(merry_go_round_reversal_router)
 api_router.include_router(finance_mgr_recovery_router)
+api_router.include_router(finance_mgr_discipline_router)
 api_router.include_router(identity_links_router)
 api_router.include_router(authentication_router)
 api_router.include_router(sessions_router)
