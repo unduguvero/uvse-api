@@ -1,6 +1,5 @@
 """Prove voluntary redemption terms and reserve exact issued lots."""
 
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -93,7 +92,7 @@ def select_redemption_lots(
 def redemption_quote_digest(
     session: Session, quote: FinanceShareCapitalRedemptionQuote, lots: tuple[LotReservation, ...]
 ) -> str:
-    lot_terms = json.dumps([[str(lot.purchase_id), lot.units] for lot in lots])
+    lot_terms = [[str(lot.purchase_id), lot.units] for lot in lots]
     digest = session.scalar(
         select(
             func.uvse_capital_redemption_quote_digest(
