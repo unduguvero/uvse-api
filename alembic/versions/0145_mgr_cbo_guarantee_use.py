@@ -205,6 +205,7 @@ def _install_payment_evidence() -> None:
                   AND payment_audit.actor_type = 'system' AND payment_audit.outcome = 'success'
                   AND payment_audit.resource_type = 'contribution_cycle' AND payment_audit.resource_id = attempt.cycle_id
                   AND payment_audit.scope_id = terms.group_id AND payment_audit.details->>'purpose' = 'merry_go_round_cbo_guarantee'
+                  AND payment_audit.details->>'debit_limit_policy_id' IS NOT DISTINCT FROM payment.debit_limit_policy_id::text
                   AND approval_audit.action = '{_ACTION}' AND approval_audit.resource_type = '{_RESOURCE}'
                   AND approval_audit.resource_id = payment.commitment_id AND approval_audit.scope_id = terms.cbo_id
                   AND approval_audit.actor_type = 'user' AND approval_audit.actor_id = payment.admin_id

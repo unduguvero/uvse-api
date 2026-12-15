@@ -36,7 +36,10 @@ from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
     MerryGoRoundCboGuaranteeUse,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rotation_strikes
-from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.savings.personal import read_personal_savings_position
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
@@ -179,12 +182,17 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
     with Session(pg_engine) as session:
         assert session.get(MerryGoRoundCboGuaranteeUse, commitment_id) is None
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        submissions = [
-            executor.submit(setup.client.post, path, headers=reviewer, json=approval)
-            for _ in range(2)
-        ]
-        posted, replayed = [submission.result(timeout=12) for submission in submissions]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as competitor, competitor.begin():
+            lock_wallet_debit_admission(competitor, wallet_id)
+            in_flight = executor.submit(setup.client.post, path, headers=reviewer, json=approval)
+            busy = in_flight.result(timeout=45)
+            assert (
+                busy.status_code == 409
+                and busy.json()["error"]["code"] == "mgr_cbo_guarantee_source_busy"
+            )
+    posted = setup.client.post(path, headers=reviewer, json=approval)
+    replayed = setup.client.post(path, headers=reviewer, json=approval)
     assert posted.status_code == replayed.status_code == 200, (posted.text, replayed.text)
     saved = posted.json()
     assert replayed.json() == saved and saved["principal_minor"] == str(principal)
