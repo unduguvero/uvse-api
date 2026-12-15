@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_investment_disclosure_governance import _admin, _approval, _key, _path, _payload
 from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
@@ -23,9 +24,28 @@ from uvse_api.domains.finance.investments.models import (
 )
 from uvse_api.domains.finance.policies.models import FinanceEligibilityPolicy
 from uvse_api.domains.iam.identities.models import Identity
-from uvse_api.domains.organizations.models import Organization
+from uvse_api.domains.organizations.models import Membership, Organization
 
 _CATALOGUE = "/api/v1/client/grow/investment-opportunities"
+
+
+def _publish_governed(
+    setup: Setup,
+    *,
+    sponsor_id: UUID,
+    maker: dict[str, str],
+    reviewer: dict[str, str],
+    body: dict[str, object],
+) -> dict[str, object]:
+    path = _path(sponsor_id)
+    proposal = setup.client.post(path, headers=_key(maker), json=body)
+    assert proposal.status_code == 201, proposal.text
+    draft = proposal.json()
+    decision = setup.client.post(
+        f"{path}/{draft['draft_id']}/approve", headers=_key(reviewer), json=_approval(draft)
+    )
+    assert decision.status_code == 200, decision.text
+    return draft
 
 
 def _opportunity(
@@ -200,17 +220,19 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
         out_of_branch = _opportunity(session, 4, sibling.id, "branch")
         out_of_foundation = _opportunity(session, 5, foreign.id, "foundation")
 
-        first = _reviewed_disclosure(session, foundation, 1, effective_at=past, expires_at=future)
+        _reviewed_disclosure(session, foundation, 1, effective_at=past, expires_at=future)
         _reviewed_disclosure(
             session, foundation, 2, effective_at=future, expires_at=future + timedelta(days=1)
         )
         _reviewed_disclosure(session, branch, 1, effective_at=past, expires_at=future)
-        replacement = _reviewed_disclosure(session, branch, 2, effective_at=past, expires_at=future)
+        _reviewed_disclosure(session, branch, 2, effective_at=past, expires_at=future)
         _reviewed_disclosure(session, expired, 1, effective_at=past, expires_at=future)
         _reviewed_disclosure(session, expired, 2, effective_at=past, expires_at=now)
         _reviewed_disclosure(session, out_of_branch, 1, effective_at=past, expires_at=future)
         _reviewed_disclosure(session, out_of_foundation, 1, effective_at=past, expires_at=future)
-        expected_versions = (str(first.id), str(replacement.id))
+        foundation_opportunity_id = foundation.id
+        branch_opportunity_id = branch.id
+        sibling_id = sibling.id
 
         administrator = session.execute(
             select(Identity.id).where(Identity.email == "admin@example.com")
@@ -253,6 +275,38 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
             )
         )
 
+    hidden = setup.client.get(_CATALOGUE, headers=headers)
+    assert hidden.status_code == 200 and hidden.json()["items"] == [], hidden.text
+
+    published: list[dict[str, object]] = []
+    for scope_id, kind, opportunity_id in (
+        (setup.foundation_id, "foundation", foundation_opportunity_id),
+        (setup.branch_id, "branch", branch_opportunity_id),
+        (sibling_id, "branch", UUID(int=4)),
+    ):
+        approved = _publish_governed(
+            setup,
+            sponsor_id=scope_id,
+            maker=_admin(pg_engine, scope_id, kind),
+            reviewer=_admin(pg_engine, scope_id, kind),
+            body=_payload()
+            | {
+                "opportunity_id": str(opportunity_id),
+                "expected_version": 1 if scope_id == sibling_id else 2,
+                "provider_name": "Synthetic issuer",
+            },
+        )
+        published.append(approved)
+
+    with Session(pg_engine) as session, session.begin():
+        _reviewed_disclosure(
+            session,
+            session.get_one(FinanceInvestmentOpportunity, branch_opportunity_id),
+            4,
+            effective_at=past,
+            expires_at=now,
+        )
+    expected_versions = tuple(item["draft_id"] for item in published[:2])
     local_sandbox = application.get_settings().model_copy(
         update={
             "environment": "staging",
@@ -294,25 +348,20 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
 def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
     setup: Setup, pg_engine: Engine
 ) -> None:
-    headers, _, _ = _seed_contribution_client_member(
+    headers, _, membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="investment-expiry-lock@example.test"
     )
-    with Session(pg_engine) as session, session.begin():
-        now = session.scalar(select(func.clock_timestamp()))
-        assert now is not None
-        opportunity = _opportunity(session, 1, setup.branch_id, "branch")
-        opportunity_id = opportunity.id
-        _reviewed_disclosure(
-            session,
-            opportunity,
-            1,
-            effective_at=now - timedelta(days=1),
-            expires_at=now + timedelta(days=1),
-        )
+    maker = _admin(pg_engine, setup.branch_id, "branch")
+    reviewer = _admin(pg_engine, setup.branch_id, "branch")
+    original = _publish_governed(
+        setup, sponsor_id=setup.branch_id, maker=maker, reviewer=reviewer, body=_payload()
+    )
+    visible = setup.client.get(_CATALOGUE, headers=headers)
+    assert [row["version_id"] for row in visible.json()["items"]] == [original["draft_id"]]
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         with Session(pg_engine) as blocker, blocker.begin():
-            assert blocker.get(Organization, setup.branch_id, with_for_update=True) is not None
+            assert blocker.get(Membership, membership_id, with_for_update=True) is not None
             blocker_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
             pending = executor.submit(setup.client.get, _CATALOGUE, headers=headers)
             with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
@@ -327,19 +376,22 @@ def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
                 ):
                     assert not pending.done() and monotonic() < deadline, "scope wait not observed"
                     sleep(0.02)
-                # A replacement starts after the request has actually reached the lock.
-                # A pre-lock timestamp would still expose the first version.
+                # Publish after the read has entered its membership lock wait.
                 effective_at = observer.scalar(select(func.clock_timestamp()))
                 assert isinstance(effective_at, datetime)
-                expiry = effective_at + timedelta(milliseconds=250)
-                with Session(pg_engine) as publisher, publisher.begin():
-                    _reviewed_disclosure(
-                        publisher,
-                        publisher.get_one(FinanceInvestmentOpportunity, opportunity_id),
-                        2,
-                        effective_at=effective_at,
-                        expires_at=expiry,
-                    )
+                expiry = effective_at + timedelta(seconds=10)
+                _publish_governed(
+                    setup,
+                    sponsor_id=setup.branch_id,
+                    maker=maker,
+                    reviewer=reviewer,
+                    body=_payload()
+                    | {
+                        "opportunity_id": original["opportunity_id"],
+                        "expected_version": 1,
+                        "expires_at": expiry.isoformat(),
+                    },
+                )
                 while observer.scalar(select(func.clock_timestamp() < expiry)):
                     assert monotonic() < deadline
                     sleep(0.02)

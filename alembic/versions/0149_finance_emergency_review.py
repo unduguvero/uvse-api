@@ -1,7 +1,7 @@
 """Capture immutable source jurisdiction and authorize private review priority.
 
 Revision ID: 0149_finance_emergency_review
-Revises: 0147_mgr_cbo_guarantee_void
+Revises: 0148_investment_disclosure
 """
 
 from collections.abc import Sequence
