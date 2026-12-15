@@ -202,7 +202,9 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
     stale = setup.client.get(queue_path, headers=branch)
     assert stale.status_code == 200, stale.text
     assert stale.json()["items"] == []
-    stale_cursor = setup.client.get(queue_path, headers=branch, params={"before_case_id": case_id})
+    stale_cursor = setup.client.get(
+        queue_path, headers=branch, params={"before_case_id": str(case_id)}
+    )
     assert stale_cursor.status_code == 404, stale_cursor.text
     branch_decision = setup.client.put(case_path, headers=branch, json=decision)
     assert branch_decision.status_code == 409, branch_decision.text
