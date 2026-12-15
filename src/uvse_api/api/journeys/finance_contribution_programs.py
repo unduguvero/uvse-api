@@ -43,6 +43,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contribution_programs.service import (
     COLLECTIVE_DISBURSEMENT_REQUIRED,
     PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT,
+    PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
     CollectiveRefundGrant,
     WalletCollectionPayment,
     approve_contribution_payout,
@@ -3548,8 +3549,10 @@ def withdraw_personal_goal(
                 )
             except ValueError as error:
                 code = str(error)
-                if code.startswith("finance_goal_withdrawal_") or code.startswith(
-                    "personal_goal_withdrawn_"
+                if (
+                    code == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+                    or code.startswith("finance_goal_withdrawal_")
+                    or code.startswith("personal_goal_withdrawn_")
                 ):
                     raise JourneyError(code, 409) from error
                 raise
@@ -4107,6 +4110,7 @@ def request_payout(
                     "contribution_cycle_not_releasable",
                     "contribution_cycle_not_reconciled",
                     "contribution_beneficiary_wallet_unavailable",
+                    PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
                     COLLECTIVE_DISBURSEMENT_REQUIRED,
                     "merry_go_round_recipient_unavailable",
                 } or code.startswith("merry_go_round_"):
@@ -4283,8 +4287,12 @@ def approve_payout(
                     request_id=workflow.request_id,
                 )
             except ValueError as error:
-                if str(error) == COLLECTIVE_DISBURSEMENT_REQUIRED:
-                    raise JourneyError(COLLECTIVE_DISBURSEMENT_REQUIRED, 409) from error
+                code = str(error)
+                if code in {
+                    COLLECTIVE_DISBURSEMENT_REQUIRED,
+                    PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
+                }:
+                    raise JourneyError(code, 409) from error
                 raise
             if payout.state == "held_for_review":
                 cycle = session.get(ContributionCycle, payout.cycle_id, populate_existing=True)
@@ -5532,6 +5540,7 @@ def decide_admin_contribution_closeout(
                             "contribution_cycle_not_releasable",
                             "contribution_cycle_not_reconciled",
                             "contribution_beneficiary_wallet_unavailable",
+                            PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
                         }:
                             raise JourneyError(code, 409) from error
                         raise

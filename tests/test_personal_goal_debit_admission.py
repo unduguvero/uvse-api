@@ -23,15 +23,24 @@ from uvse_api.api.journeys import finance_contribution_programs
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCloseoutRequest,
     ContributionCycle,
     ContributionCycleParticipation,
+    ContributionGoalWithdrawal,
+    ContributionGoalWithdrawalQuota,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
+    ContributionPayout,
+    ContributionRefund,
+)
+from uvse_api.domains.finance.contribution_programs.service import (
+    PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
 )
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.iam.mfa.models import MfaSessionProof
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import Membership, Organization
 
@@ -162,11 +171,9 @@ def test_goal_payment_rechecks_branch_eligibility_after_journal_and_notification
     assert retried.status_code == 201 and retried.json()["collected_minor"] == "10600"
 
 
-def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
-    setup: Setup,
-    pg_engine: Engine,
-    goal: Goal,
-) -> None:
+def _assigned_cosaver(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> tuple[dict[str, str], UUID, UUID, UUID, UUID]:
     cosaver, identity_id, own_membership = _seed_contribution_client_member(
         setup, pg_engine, email="scoped-synthetic-cosaver@example.com"
     )
@@ -182,13 +189,7 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
             state="approved",
             assigned_minor=1_000,
         )
-        other_cbo = Organization(
-            kind="cbo",
-            name="Synthetic other co-saver scope",
-            parent_id=setup.branch_id,
-            parent_kind="branch",
-        )
-        session.add_all((program_participant, other_cbo))
+        session.add(program_participant)
         session.flush()
         participant_id = program_participant.id
         owner_assignment = session.scalars(
@@ -199,20 +200,38 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
         ).one()
         owner_assignment.assigned_minor = 19_000
         session.get_one(ContributionParticipation, goal.participation_id).assigned_minor = 19_000
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=goal.cycle_id, participation_id=participant_id, assigned_minor=1_000
+            )
+        )
+    return cosaver, identity_id, own_membership, participant_id, wallet_id
+
+
+def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
+    setup: Setup,
+    pg_engine: Engine,
+    goal: Goal,
+) -> None:
+    cosaver, identity_id, own_membership, participant_id, wallet_id = _assigned_cosaver(
+        setup, pg_engine, goal
+    )
+    with Session(pg_engine) as session, session.begin():
+        other_cbo = Organization(
+            kind="cbo",
+            name="Synthetic other co-saver scope",
+            parent_id=setup.branch_id,
+            parent_kind="branch",
+        )
+        session.add(other_cbo)
+        session.flush()
         other_membership = Membership(
             user_id=identity_id,
             cbo_id=other_cbo.id,
             state="active",
             starts_at=session.execute(select(func.clock_timestamp())).scalar_one(),
         )
-        session.add_all(
-            (
-                ContributionCycleParticipation(
-                    cycle_id=goal.cycle_id, participation_id=participant_id, assigned_minor=1_000
-                ),
-                other_membership,
-            )
-        )
+        session.add(other_membership)
         session.flush()
         login = _session_record(session, cosaver)
         login.membership_id = other_membership.id
@@ -229,7 +248,7 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
     assert unrelated.status_code == 404, unrelated.text
 
     with Session(pg_engine) as session, session.begin():
-        session.get_one(type(login), login_id).membership_id = own_membership
+        session.get_one(IdentitySession, login_id).membership_id = own_membership
     paid = setup.client.post(path, headers=_key(cosaver), json=request)
     assert paid.status_code == 201, paid.text
     with Session(pg_engine) as session:
@@ -243,3 +262,146 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
         )
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_300
         assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 2_000
+        journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+        cycle_version = session.get_one(ContributionCycle, goal.cycle_id).version
+
+    denied = setup.client.post(
+        f"{goal.cycle_path}/withdrawals",
+        headers=_key(goal.owner),
+        json={"amount_minor": "100", "wallet_pin": "123456"},
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
+        )
+        assert session.scalar(select(func.count()).select_from(ContributionGoalWithdrawal)) == 0
+        assert (
+            session.scalar(select(func.count()).select_from(ContributionGoalWithdrawalQuota)) == 0
+        )
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_300
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 2_000
+        assert session.get_one(ContributionCycle, goal.cycle_id).collected_minor == 10_700
+
+    closeout = setup.client.post(
+        f"{goal.cycle_path}/closeout",
+        headers=_key(goal.owner),
+        json={
+            "request_type": "end",
+            "expected_cycle_version": cycle_version,
+            "reason": "Return each contribution to its original payer.",
+        },
+    )
+    assert closeout.status_code == 201, closeout.text
+    decision = setup.client.post(
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout.json()['closeout_id']}/decision",
+        headers=_key(goal.cbo),
+        json={"decision": "approve", "expected_cycle_version": closeout.json()["cycle_version"]},
+    )
+    assert decision.status_code == 200 and decision.json()["resolution_type"] == "refund", (
+        decision.text
+    )
+    with Session(pg_engine) as session:
+        refunds = session.scalars(
+            select(ContributionRefund)
+            .join(ContributionPaymentAllocation)
+            .where(ContributionPaymentAllocation.cycle_id == goal.cycle_id)
+        ).all()
+        assert {row.destination_wallet_id: row.amount_minor for row in refunds} == {
+            goal.wallet_id: 10_000,
+            wallet_id: 700,
+        }
+        refund_ids = [row.id for row in refunds]
+    for refund_id in refund_ids:
+        for authority, admin in (("branch_custodian", goal.branch), ("owner_admin", goal.cbo)):
+            approved = setup.client.post(
+                f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve/{authority}",
+                headers=_key(admin),
+            )
+            assert approved.status_code == 200, approved.text
+        assert approved.json()["state"] == "posted"
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 2_000
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 12_000
+        assert session.get_one(ContributionCycle, goal.cycle_id).state == "cancelled"
+
+
+def test_mixed_goal_holds_new_target_settlement_and_legacy_pending_payout(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> None:
+    cosaver, _, _, participant_id, wallet_id = _assigned_cosaver(setup, pg_engine, goal)
+    with Session(pg_engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=goal.owner_id, amount_minor=8_000)
+    for actor, participant, minor in (
+        (goal.owner, goal.participation_id, "9000"),
+        (cosaver, participant_id, "1000"),
+    ):
+        funded = setup.client.post(
+            f"{goal.cycle_path}/payments",
+            headers=_key(actor),
+            json={
+                "participation_id": str(participant),
+                "amount_minor": minor,
+                "wallet_pin": "123456",
+            },
+        )
+        assert funded.status_code == 201, funded.text
+    assert funded.json()["collected_minor"] == "20000"
+    with Session(pg_engine) as session:
+        cycle_version = session.get_one(ContributionCycle, goal.cycle_id).version
+        journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+    closeout = setup.client.post(
+        f"{goal.cycle_path}/closeout",
+        headers=_key(goal.owner),
+        json={
+            "request_type": "completion",
+            "expected_cycle_version": cycle_version,
+            "reason": "Submit the fully funded goal for review.",
+        },
+    )
+    assert closeout.status_code == 201, closeout.text
+    closeout_id = UUID(closeout.json()["closeout_id"])
+    denied = setup.client.post(
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout_id}/decision",
+        headers=_key(goal.cbo),
+        json={"decision": "approve", "expected_cycle_version": closeout.json()["cycle_version"]},
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session, session.begin():
+        assert session.get_one(ContributionCloseoutRequest, closeout_id).state == "pending"
+        assert (
+            session.scalar(
+                select(ContributionPayout.id).where(ContributionPayout.cycle_id == goal.cycle_id)
+            )
+            is None
+        )
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        assert cycle.collected_minor == 20_000
+        cycle.state = "release_pending"
+        legacy = ContributionPayout(
+            cycle_id=goal.cycle_id,
+            beneficiary_identity_id=goal.owner_id,
+            destination_wallet_id=goal.wallet_id,
+            amount_minor=20_000,
+            state="pending_approval",
+        )
+        session.add(legacy)
+        session.flush()
+        payout_id = legacy.id
+    hold = setup.client.post(
+        f"/api/v1/admin/grow/contribution-payouts/{payout_id}/approve/branch_custodian",
+        headers=_key(goal.branch),
+    )
+    assert hold.status_code == 409, hold.text
+    assert hold.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session:
+        pending = session.get_one(ContributionPayout, payout_id)
+        assert pending.state == "pending_approval" and pending.branch_approved_by is None
+        assert pending.journal_batch_id is None
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
+        )
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 1_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_000

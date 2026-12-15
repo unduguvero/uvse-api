@@ -96,6 +96,7 @@ ReleasePermissionCheck = Callable[[UUID, str, UUID], bool]
 SameHumanCheck = Callable[[UUID], bool]
 CollectiveRefundGrant = Callable[[UUID, str, UUID, UUID | None], UUID | None]
 PERSONAL_GOAL_ANNUAL_WITHDRAWAL_LIMIT = 3
+PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED = "finance_goal_funding_claim_unresolved"
 COLLECTIVE_DISBURSEMENT_REQUIRED = "finance_collective_goal_dedicated_disbursement_required"
 
 
@@ -829,6 +830,28 @@ def require_open_personal_goal_withdrawal(
         member_identity_id=member_identity_id,
         allowed_states=("active",),
     )
+    _require_personal_goal_owner_funding(session, program=program, cycle=cycle)
+
+
+def _require_personal_goal_owner_funding(
+    session: Session, *, program: ContributionProgram, cycle: ContributionCycle
+) -> None:
+    """Keep mixed goal balances in escrow for the governed original-source refund path."""
+    if program.program_type != "personal_goal":
+        return
+    if (
+        program.owner_identity_id is None
+        or session.scalar(
+            select(ContributionPaymentAllocation.id)
+            .where(
+                ContributionPaymentAllocation.cycle_id == cycle.id,
+                ContributionPaymentAllocation.payer_identity_id != program.owner_identity_id,
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        raise ValueError(PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED)
 
 
 def _require_personal_goal_withdrawal_cycle(
@@ -2324,6 +2347,7 @@ def request_contribution_payout(
         raise ValueError("contribution_cycle_not_releasable")
     if program.state != "active":
         raise ValueError("contribution_program_unavailable")
+    _require_personal_goal_owner_funding(session, program=program, cycle=cycle)
     if program.program_type == "personal_goal" and not _has_approved_goal_completion(
         session, cycle.id
     ):
@@ -2550,6 +2574,7 @@ def approve_contribution_payout(
             raise ValueError("contribution_payout_approval_conflict")
         if previous == approver_id and payout.state != "held_for_review":
             return payout
+    _require_personal_goal_owner_funding(session, program=program, cycle=cycle)
     was_held_for_review = payout.state == "held_for_review"
     other_approver = (
         payout.owner_approved_by
