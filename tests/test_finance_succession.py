@@ -13,6 +13,9 @@ from test_finance_share_capital_issuer_terms import _key
 from test_finance_transfer_dispute_review import _post_transfer
 from test_finance_welfare_uses import _admin
 from test_share_capital_redemption_quotes import RedemptionFixture
+from test_share_capital_redemption_quotes import (
+    branch_issued_redemption_lot as branch_issued_redemption_lot,
+)
 from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
 from test_signup_http import Setup
 from test_signup_http import setup as setup
@@ -197,12 +200,15 @@ def test_original_membership_custody_reviews_succession_evidence_once(
     assert setup.client.post(endpoint, headers=filing_key, json=body).status_code == 404
 
 
-def test_confirmed_foundation_share_purchase_can_anchor_evidence_review_without_transfer(
+@pytest.mark.parametrize("issuance", ["issued_redemption_lot", "branch_issued_redemption_lot"])
+def test_confirmed_share_purchase_can_anchor_evidence_review_without_transfer(
     setup: Setup,
     pg_engine: Engine,
-    issued_redemption_lot: RedemptionFixture,
+    request: pytest.FixtureRequest,
+    issuance: str,
 ) -> None:
-    issued = issued_redemption_lot
+    issued = request.getfixturevalue(issuance)
+    assert isinstance(issued, RedemptionFixture)
     with Session(pg_engine) as session:
         purchase = session.get_one(FinanceShareCapitalPurchase, issued.purchase_id)
         data = _evidence(purchase.membership_id) | {

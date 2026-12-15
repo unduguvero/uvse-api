@@ -126,10 +126,18 @@ def _install_proof() -> None:
             JOIN uvse_finance_share_capital_issuance issued ON issued.purchase_id = confirmed.purchase_id
               AND issued.proposal_revision = confirmed.proposal_revision
             JOIN uvse_finance_share_capital_issuer_terms terms ON terms.id = issued.issuer_terms_id
+            JOIN uvse_finance_share_capital_issuer_approval terms_approval ON terms_approval.terms_id = terms.id
+            JOIN uvse_admin_assignment terms_authority ON terms_authority.id = terms_approval.assignment_id
+            JOIN uvse_admin_assignment issued_authority ON issued_authority.id = confirmed.assignment_id
             JOIN uvse_finance_share_capital_purchase purchase ON purchase.id = confirmed.purchase_id
             JOIN uvse_finance_journal_batch journal ON journal.id = purchase.journal_batch_id
             WHERE posting_ref IS NULL AND purchase.id = purchase_ref AND purchase.membership_id = member_ref
-              AND terms.issuer_id = foundation_ref AND terms.custody_branch_id = branch_ref
+              AND terms.issuer_id IN (foundation_ref, branch_ref) AND terms.custody_branch_id = branch_ref
+              AND terms_approval.terms_sha256 = terms.terms_sha256
+              AND terms_authority.role = 'foundation_admin' AND terms_authority.organization_id = foundation_ref
+              AND terms_authority.user_id = terms_approval.approved_by
+              AND issued_authority.role = 'foundation_admin' AND issued_authority.organization_id = foundation_ref
+              AND issued_authority.user_id = confirmed.confirmed_by
               AND purchase.branch_organization_id = branch_ref AND journal.state = 'posted'
               AND confirmed.confirmed_at <= checked_at AND issued.issued_at <= checked_at
               AND confirmed.terms_sha256 = issued.terms_sha256
