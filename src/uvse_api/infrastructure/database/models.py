@@ -239,6 +239,11 @@ from uvse_api.domains.finance.share_capital.policy_models import (
     FinanceShareCapitalIssuerApproval,
     FinanceShareCapitalIssuerTerms,
 )
+from uvse_api.domains.finance.share_capital.redemption_models import (
+    FinanceShareCapitalRedemptionDecision,
+    FinanceShareCapitalRedemptionLot,
+    FinanceShareCapitalRedemptionQuote,
+)
 from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
     FinanceCboSubscriptionNotice,
@@ -396,6 +401,9 @@ __all__ = [
     "FinanceShareCapitalIssuanceConfirmation",
     "FinanceShareCapitalIssuerApproval",
     "FinanceShareCapitalIssuerTerms",
+    "FinanceShareCapitalRedemptionDecision",
+    "FinanceShareCapitalRedemptionLot",
+    "FinanceShareCapitalRedemptionQuote",
     "FinanceLoanProductPolicy",
     "FinanceLoanApplication",
     "FinanceLoanGuaranteeDecision",

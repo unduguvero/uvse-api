@@ -3678,6 +3678,27 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_quoted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
+          "function": "save",
+          "line": 419,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_quotes.py::test_member_and_independent_approvals_reserve_only_exact_capital_without_posting",
+        "tests/test_share_capital_redemption_quotes.py::test_competing_quotes_and_rejection_release_only_their_lot_reservations"
+      ],
+      "recipient_channel_policy": "An exact scoped audit and private receipt record the lot reservation. No external notification or payment is issued."
     }
   ],
   "dynamic_call_sites": [
