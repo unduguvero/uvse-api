@@ -53,6 +53,9 @@ from uvse_api.api.journeys.finance_grow_contribution_mandates import (
     router as finance_grow_contribution_mandates_router,
 )
 from uvse_api.api.journeys.finance_grow_matching import router as finance_grow_matching_router
+from uvse_api.api.journeys.finance_grow_matching_budget_funding_queue import (
+    router as finance_grow_matching_budget_funding_queue_router,
+)
 from uvse_api.api.journeys.finance_grow_matching_budgets import (
     router as finance_grow_matching_budgets_router,
 )
@@ -244,6 +247,7 @@ api_router.include_router(finance_grow_matching_cbo_queue_router)
 api_router.include_router(finance_grow_matching_grants_router)
 api_router.include_router(finance_grow_matching_sponsor_queue_router)
 api_router.include_router(finance_grow_matching_budgets_router)
+api_router.include_router(finance_grow_matching_budget_funding_queue_router)
 api_router.include_router(finance_grow_contribution_mandates_router)
 api_router.include_router(finance_investment_catalogue_router)
 api_router.include_router(finance_investment_governance_router)
