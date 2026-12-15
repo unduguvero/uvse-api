@@ -1,5 +1,6 @@
 """Local Grow matching milestone, claim and independent CBO verification journeys."""
 
+from asyncio import timeout
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -11,9 +12,21 @@ from pydantic import AwareDatetime, Field, StrictInt
 from sqlalchemy import or_, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_grow_matching_files import (
+    CBO_EVIDENCE_READ,
+    CLAIM_RESOURCE,
+    MatchingClaimEvidenceView,
+    MatchingClaimFileScope,
+    open_claim_file,
+    require_claim_file,
+    require_evidence_review,
+    store_claim_file,
+)
 from uvse_api.api.journeys.finance_grow_program_catalogue import (
     _active_grow_membership_by_id,
     _catalogue_now,
@@ -21,7 +34,7 @@ from uvse_api.api.journeys.finance_grow_program_catalogue import (
     _require_program_admin_scope,
 )
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
-from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
@@ -48,6 +61,8 @@ from uvse_api.infrastructure.idempotency.service import (
     StoredResult,
     execute_once,
 )
+from uvse_api.integrations.private_storage.cipher import MAX_DOCUMENT_BYTES
+from uvse_api.integrations.private_storage.images import canonical_image
 
 router = APIRouter(
     tags=["Grow matching milestones"],
@@ -57,6 +72,15 @@ router = APIRouter(
 type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 type PositiveMoney = Annotated[StrictInt, Field(gt=0, le=MAX_MINOR_UNITS)]
 type IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
+_PROGRAM = "/grow/programs/{program_id}"
+_CLAIM_EVIDENCE = _PROGRAM + "/matching-claims/{claim_id}/evidence"
+_MEDIA_TYPES = ("image/jpeg", "image/png")
+_BINARY_CONTENT = {
+    media: {"schema": {"type": "string", "format": "binary"}} for media in _MEDIA_TYPES
+}
+_EVIDENCE_DOWNLOAD: dict[int | str, dict[str, object]] = {
+    200: {"description": "Verified private matching grant image", "content": _BINARY_CONTENT},
+}
 
 
 class MatchingMilestoneRequest(Contract):
@@ -420,6 +444,87 @@ def read_member_matching_milestones(
     return execute(request, run)
 
 
+def _matching_upload_scope(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, program_id: UUID, milestone_id: UUID
+) -> MatchingClaimFileScope:
+    _, member = _member_program(workflow, actor, program_id)
+    milestone = _milestone(workflow.session, program_id, milestone_id)
+    enrollment = _accepted_enrollment(workflow.session, milestone, member)
+    now = _catalogue_now(workflow)
+    if not milestone.opens_at <= now < milestone.closes_at:
+        raise JourneyError("grow_matching_evidence_window_closed", 409)
+    _require_live_actor(workflow, actor)
+    return MatchingClaimFileScope(
+        milestone.id,
+        program_id,
+        milestone.version_id,
+        enrollment.id,
+        actor.user_id,
+        member.id,
+        member.cbo_id,
+    )
+
+
+@router.post(
+    "/client" + _PROGRAM + "/matching-milestones/{milestone_id}/evidence",
+    response_model=MatchingClaimEvidenceView,
+    status_code=201,
+    openapi_extra={"requestBody": {"required": True, "content": _BINARY_CONTENT}},
+    responses={413: {"model": ErrorResponse}, 415: {"model": ErrorResponse}},
+)
+async def upload_matching_claim_evidence(
+    program_id: UUID, milestone_id: UUID, request: Request, response: Response
+) -> MatchingClaimEvidenceView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def admit(session: Session) -> tuple[AuthenticatedActor, MatchingClaimFileScope] | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = _actor(workflow, Audience.CLIENT)
+        return command(
+            request,
+            session,
+            lambda: (actor, _matching_upload_scope(workflow, actor, program_id, milestone_id)),
+        )
+
+    admitted = await run_in_threadpool(execute, request, admit)
+    if isinstance(admitted, JSONResponse):
+        return admitted
+    media_type = request.headers.get("content-type")
+    if media_type is None or media_type not in _MEDIA_TYPES:
+        return error_response(request, JourneyError("grow_matching_evidence_type_unsupported", 415))
+    content = bytearray()
+    try:
+        async with timeout(30):
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_DOCUMENT_BYTES:
+                    return error_response(
+                        request, JourneyError("grow_matching_evidence_too_large", 413)
+                    )
+                content.extend(chunk)
+    except TimeoutError:
+        return error_response(request, JourneyError("request_timeout", 408))
+    except ClientDisconnect:
+        return error_response(request, JourneyError("grow_matching_evidence_invalid", 422))
+    try:
+        image = await run_in_threadpool(canonical_image, bytes(content), content_type=media_type)
+    except ValueError:
+        return error_response(request, JourneyError("grow_matching_evidence_invalid", 422))
+
+    def persist(session: Session) -> MatchingClaimEvidenceView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def store() -> MatchingClaimEvidenceView:
+            actor, scope = admitted
+            _require_live_actor(workflow, actor)
+            if _matching_upload_scope(workflow, actor, program_id, milestone_id) != scope:
+                raise JourneyError("grow_matching_membership_changed", 409)
+            return store_claim_file(workflow, scope, image, _catalogue_now(workflow))
+
+        return command(request, session, store)
+
+    return await run_in_threadpool(execute, request, persist)
+
+
 @router.post(
     "/client/grow/programs/{program_id}/matching-milestones/{milestone_id}/claims",
     response_model=MatchingClaimView,
@@ -471,6 +576,20 @@ def submit_matching_claim(
                 now = _catalogue_now(workflow)
                 if not milestone.opens_at <= now < milestone.closes_at:
                     raise JourneyError("grow_matching_evidence_window_closed", 409)
+                require_claim_file(
+                    current,
+                    MatchingClaimFileScope(
+                        milestone.id,
+                        program_id,
+                        milestone.version_id,
+                        enrollment_id,
+                        actor.user_id,
+                        member.id,
+                        member.cbo_id,
+                    ),
+                    body.evidence_id,
+                    body.evidence_sha256,
+                )
                 if (
                     current.scalar(
                         select(GrowMatchingClaim.id).where(
@@ -800,6 +919,100 @@ def read_matching_claim_for_cbo_verification(
     return execute(request, run)
 
 
+def _download_matching_claim_evidence(
+    audience: Audience, program_id: UUID, claim_id: UUID, request: Request
+) -> Response:
+    def run(session: Session) -> Response:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> Response:
+            actor = _actor(workflow, audience)
+            member = None
+            try:
+                program = _program(session, program_id)
+                row, milestone = _claim(session, program_id, claim_id, lock=True)
+                if audience is Audience.CLIENT:
+                    if row.subject_id != actor.user_id:
+                        raise JourneyError("grow_matching_evidence_unavailable", 404)
+                    _lock_matching_identities(session, actor.user_id)
+                    member = _require_grow_program_member(workflow, actor, program)
+                    if member.id != row.membership_id or member.cbo_id != row.review_cbo_id:
+                        raise JourneyError("grow_matching_evidence_unavailable", 404)
+                    grant = None
+                else:
+                    grant = _matching_cbo_reviewer_assignment(workflow, actor)
+                    if grant.scope.organization_id != row.review_cbo_id:
+                        raise JourneyError("grow_matching_evidence_unavailable", 404)
+                    if _claim_verifier(workflow, actor, program, row, milestone) != grant:
+                        raise JourneyError("grow_matching_evidence_unavailable", 404)
+            except JourneyError as error:
+                if error.status == 404 or error.code in {
+                    "grow_matching_verifier_denied",
+                    "grow_matching_authority_denied",
+                }:
+                    raise JourneyError("grow_matching_evidence_unavailable", 404) from None
+                raise
+            content, media_type = open_claim_file(workflow, row)
+            if grant is not None:
+                if _claim_verifier(workflow, actor, program, row, milestone) != grant:
+                    raise JourneyError("grow_matching_evidence_unavailable", 404)
+            elif _require_grow_program_member(workflow, actor, program) != member:
+                raise JourneyError("grow_matching_evidence_unavailable", 404)
+            _require_live_actor(workflow, actor)
+            append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action=CBO_EVIDENCE_READ
+                if grant
+                else "finance.grow.matching.own_claim_evidence_read",
+                resource_type=CLAIM_RESOURCE,
+                resource_id=row.id,
+                scope_id=row.review_cbo_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "terms_sha256": f"sha256:{row.claim_sha256}",
+                    **({"assignment_id": str(grant.id)} if grant else {}),
+                },
+            )
+            return Response(
+                content,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": "attachment",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/client" + _CLAIM_EVIDENCE,
+    responses=_EVIDENCE_DOWNLOAD,
+    response_class=Response,
+)
+def read_own_matching_claim_evidence(
+    program_id: UUID, claim_id: UUID, request: Request
+) -> Response:
+    return _download_matching_claim_evidence(Audience.CLIENT, program_id, claim_id, request)
+
+
+@router.get(
+    "/admin" + _CLAIM_EVIDENCE,
+    responses=_EVIDENCE_DOWNLOAD,
+    response_class=Response,
+)
+def read_matching_claim_evidence_for_review(
+    program_id: UUID, claim_id: UUID, request: Request
+) -> Response:
+    return _download_matching_claim_evidence(Audience.ADMIN, program_id, claim_id, request)
+
+
 @router.put(
     "/admin/grow/programs/{program_id}/matching-claims/{claim_id}/verification",
     response_model=MatchingClaimView,
@@ -841,6 +1054,15 @@ def verify_matching_claim(
                 if _selected_assignment(workflow, actor) != grant:
                     raise JourneyError("grow_matching_verifier_denied", 403)
                 return _claim_view(row, milestone, prior)
+            if body.evidence_id != row.evidence_id or body.evidence_sha256 != row.evidence_sha256:
+                raise JourneyError("grow_matching_claim_revision_conflict", 409)
+            require_claim_file(
+                session,
+                MatchingClaimFileScope.from_claim(row),
+                row.evidence_id,
+                row.evidence_sha256,
+            )
+            read_audit_id = require_evidence_review(session, row, actor.user_id, grant.id)
             proof_digest = _digest(
                 "uvse.grow.match.verification.v1",
                 row.claim_sha256,
@@ -875,6 +1097,7 @@ def verify_matching_claim(
                 evidence_id=body.evidence_id,
                 evidence_sha256=body.evidence_sha256,
                 verified_at=_catalogue_now(workflow),
+                evidence_read_audit_id=read_audit_id,
                 audit_id=audit.id,
             )
             session.add(verification)

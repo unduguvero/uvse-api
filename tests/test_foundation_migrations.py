@@ -135,6 +135,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_grow_savings_funding",
         "uvse_finance_grow_program",
         "uvse_finance_grow_matching_claim",
+        "uvse_finance_grow_matching_claim_file",
         "uvse_finance_grow_matching_grant_approval",
         "uvse_finance_grow_matching_grant_settlement",
         "uvse_finance_grow_matching_budget",

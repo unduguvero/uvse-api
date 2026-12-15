@@ -30,6 +30,10 @@ from uvse_api.api.journeys.finance_grow_matching_budgets import (
     _require_sponsor,
     _totals,
 )
+from uvse_api.api.journeys.finance_grow_matching_files import (
+    open_claim_file,
+    require_verified_claim_file,
+)
 from uvse_api.api.journeys.finance_grow_program_catalogue import (
     _active_grow_membership_by_id,
     _catalogue_now,
@@ -354,6 +358,7 @@ def read_matching_grant_offer(
                     latest.approval_sha256
                     if latest is not None
                     and paid is None
+                    and verification.evidence_read_audit_id is not None
                     and latest.expires_at <= _catalogue_now(workflow)
                     else None
                 ),
@@ -425,6 +430,7 @@ def approve_matching_grant(
                 ):
                     raise JourneyError("grow_matching_grant_approval_stale", 409)
                 return _view(replay, receipt, now)
+            require_verified_claim_file(session, claim, verification)
             if predecessor_sha256 is not None:
                 latest = _latest_approval(session, claim.id)
                 if (
@@ -583,6 +589,8 @@ def settle_matching_grant(
                 if _matching_authority(workflow, actor, program, claim, verification) != grant:
                     raise JourneyError("grow_matching_sponsor_authority_denied", 403)
                 return _view(approval, existing, _catalogue_now(workflow))
+            require_verified_claim_file(session, claim, verification)
+            open_claim_file(workflow, claim)
             wallet = _locked_beneficiary_wallet(session, budget, claim.subject_id)
             now = _admission_clock(workflow)
             policy, _ = _approval_policy(session, at=now, amount=approval.amount_minor)

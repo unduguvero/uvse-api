@@ -16,6 +16,9 @@ _PROFILE_AVATAR_UPLOAD = re.compile(
 _COLLECTIVE_EVIDENCE_UPLOAD = re.compile(
     r"/api/v1/client/grow/collective-goals/[^/]+/business-plans(?:/[^/]+/installments)?/evidence"
 )
+_MATCHING_CLAIM_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/client/grow/programs/[^/]+/matching-milestones/[^/]+/evidence"
+)
 _MAX_BUFFERED_PRIVATE_UPLOADS = 4
 
 
@@ -30,6 +33,7 @@ class RequestBodyLimitMiddleware:
             return
         streams_evidence = scope["method"] == "POST" and bool(
             _COLLECTIVE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _MATCHING_CLAIM_EVIDENCE_UPLOAD.fullmatch(scope["path"])
         )
         is_private_upload = streams_evidence or bool(
             _KYC_UPLOAD.fullmatch(scope["path"]) or _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"])

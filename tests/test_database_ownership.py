@@ -92,6 +92,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_grow_savings_funding",
             "uvse_finance_grow_program",
             "uvse_finance_grow_matching_claim",
+            "uvse_finance_grow_matching_claim_file",
             "uvse_finance_grow_matching_grant_approval",
             "uvse_finance_grow_matching_grant_settlement",
             "uvse_finance_grow_matching_budget",

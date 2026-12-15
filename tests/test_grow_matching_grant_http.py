@@ -9,10 +9,12 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
+from test_grow_matching_evidence import _upload_claim_receipt
 from test_grow_program_catalogue_http import _published_grow_program
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import application
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
@@ -73,7 +75,7 @@ def _publish_ttl(engine: Engine, seconds: int) -> None:
 @pytest.mark.postgres
 @pytest.mark.parametrize("expire_first", [False, True])
 def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
-    setup: Setup, pg_engine: Engine, expire_first: bool
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, expire_first: bool
 ) -> None:
     sponsor, program_id = _published_grow_program(setup, pg_engine, mode="open", capacity=None)
     independent_funder, _ = kyc_reviewer(
@@ -178,19 +180,22 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
         },
     )
     assert accepted.status_code == 201, accepted.text
+    target_milestone = f"{client}/matching-milestones/{terms['milestone_id']}"
+    attachment = _upload_claim_receipt(setup, member, target_milestone)
     claim = setup.client.post(
-        f"{client}/matching-milestones/{terms['milestone_id']}/claims",
+        f"{target_milestone}/claims",
         headers=_key(member),
         json={
             "terms_sha256": terms["terms_sha256"],
             "expense_minor": 1000,
-            "evidence_id": str(uuid4()),
-            "evidence_sha256": "a" * 64,
+            **attachment,
         },
     )
     assert claim.status_code == 201, claim.text
     evidence = claim.json()
     case_url = f"{admin}/matching-claims/{evidence['claim_id']}"
+    assert setup.client.get(f"{case_url}/evidence", headers=sponsor).status_code == 404
+    assert setup.client.get(f"{case_url}/evidence", headers=verifier).status_code == 200
     verified = setup.client.put(
         f"{case_url}/verification",
         headers=verifier,
@@ -198,8 +203,7 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
             "claim_sha256": evidence["claim_sha256"],
             "decision": "verified",
             "eligible_minor": 900,
-            "evidence_id": str(uuid4()),
-            "evidence_sha256": "b" * 64,
+            **attachment,
         },
     )
     assert verified.status_code == 200, verified.text
@@ -304,12 +308,30 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
     settle = {"approval_sha256": authority["approval_sha256"]}
     assert setup.client.post(settle_url, headers=independent_funder, json=settle).status_code == 409
     assert setup.client.post(settle_url, headers=verifier, json=settle).status_code == 403
+    settings_without_private_storage = application.get_settings().model_copy(
+        update={"private_asset_encryption_key": None}
+    )
+    if not expire_first:
+        with monkeypatch.context() as scope:
+            scope.setattr(application, "get_settings", lambda: settings_without_private_storage)
+            held = setup.client.post(settle_url, headers=sponsor, json=settle)
+        assert held.status_code == 503, held.text
+        assert held.json()["error"]["code"] == "private_storage_configuration_required"
+        with Session(pg_engine) as session:
+            assert (
+                session.scalar(select(func.count()).select_from(GrowMatchingGrantSettlement)) == 0
+            )
+            assert session.get_one(FinanceWalletBalance, member_wallet_id).posted_minor == 75
     posted = setup.client.post(settle_url, headers=sponsor, json=settle)
     assert posted.status_code == 200, posted.text
     receipt = posted.json()
     assert receipt["state"] == "posted"
     assert receipt["amount_minor"] == "400"
     assert setup.client.post(settle_url, headers=sponsor, json=settle).json() == receipt
+    if not expire_first:
+        with monkeypatch.context() as scope:
+            scope.setattr(application, "get_settings", lambda: settings_without_private_storage)
+            assert setup.client.post(settle_url, headers=sponsor, json=settle).json() == receipt
     owner_receipt = f"{client}/matching-claims/{evidence['claim_id']}/grant"
     assert setup.client.get(owner_receipt, headers=member).json() == receipt
     assert setup.client.get(owner_receipt, headers=nonowner).status_code == 404

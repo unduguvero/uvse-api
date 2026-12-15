@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 191,
-  "literal_call_site_count": 207,
-  "dynamic_call_site_count": 70,
+  "literal_action_count": 192,
+  "literal_call_site_count": 208,
+  "dynamic_call_site_count": 71,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1655,12 +1655,32 @@
       "recipient_channel_policy": "The exact sponsor receives a scoped budget receipt. The empty dedicated restricted account carries no automatic pledge or payout. No external notification is sent."
     },
     {
+      "action": "finance.grow.matching.claim_evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_files.py",
+          "function": "store_claim_file",
+          "line": 117,
+          "actor_type": "'user'",
+          "actor_id": "scope.subject_id",
+          "resource_type": "'finance_grow_matching_claim_file'",
+          "resource_id": "evidence_id",
+          "scope_id": "scope.review_cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "The enrolled Client member submits private evidence to the selected milestone. Immutable upload custody is recorded without an external notification."
+    },
+    {
       "action": "finance.grow.matching.claim_submitted",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "persist",
-          "line": 473,
+          "line": 607,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1680,7 +1700,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "verify",
-          "line": 680,
+          "line": 1074,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1700,7 +1720,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
           "function": "approve",
-          "line": 454,
+          "line": 460,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1720,7 +1740,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
           "function": "settle",
-          "line": 609,
+          "line": 617,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_claim'",
@@ -1740,7 +1760,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
           "function": "approve",
-          "line": 321,
+          "line": 360,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_grow_matching_milestone'",
@@ -4130,6 +4150,18 @@
       "scope_id": "program_id",
       "outcome": "'success'",
       "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+      "function": "read",
+      "line": 962,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CLAIM_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.review_cbo_id",
+      "outcome": "'success'",
+      "action_expression": "CBO_EVIDENCE_READ if grant else 'finance.grow.matching.own_claim_evidence_read'"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_member_exit.py",

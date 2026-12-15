@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     String,
     UniqueConstraint,
 )
@@ -141,6 +142,63 @@ class GrowMatchingVerification(Base):
     evidence_id: Mapped[UUID]
     evidence_sha256: Mapped[str] = mapped_column(String(64))
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    evidence_read_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+
+
+class GrowMatchingClaimFile(Base):
+    __tablename__ = "uvse_finance_grow_matching_claim_file"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["milestone_id", "program_id", "version_id"],
+            [
+                "uvse_finance_grow_matching_milestone.id",
+                "uvse_finance_grow_matching_milestone.program_id",
+                "uvse_finance_grow_matching_milestone.version_id",
+            ],
+            name="fk_matching_claim_file_milestone",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["enrollment_id", "program_id", "version_id", "subject_id", "membership_id"],
+            [
+                "uvse_finance_grow_program_enrollment.id",
+                "uvse_finance_grow_program_enrollment.program_id",
+                "uvse_finance_grow_program_enrollment.version_id",
+                "uvse_finance_grow_program_enrollment.identity_id",
+                "uvse_finance_grow_program_enrollment.membership_id",
+            ],
+            name="fk_matching_claim_file_enrollment",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "milestone_id", "enrollment_id", "sha256", name="uq_matching_claim_file_upload"
+        ),
+        CheckConstraint("sha256 ~ '^[a-f0-9]{64}$'", name="digest"),
+        CheckConstraint("media_type IN ('image/jpeg', 'image/png')", name="media_type"),
+        CheckConstraint("byte_size BETWEEN 1 AND 4194304", name="byte_size"),
+        CheckConstraint("octet_length(ciphertext) = byte_size + 28", name="encrypted_size"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    milestone_id: Mapped[UUID]
+    program_id: Mapped[UUID]
+    version_id: Mapped[UUID]
+    enrollment_id: Mapped[UUID]
+    subject_id: Mapped[UUID]
+    membership_id: Mapped[UUID]
+    review_cbo_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
+    sha256: Mapped[str] = mapped_column(String(64))
+    media_type: Mapped[str] = mapped_column(String(16))
+    byte_size: Mapped[int] = mapped_column(Integer)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     audit_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )
