@@ -166,4 +166,4 @@ def test_partial_savings_application_and_presplit_restoration(
             )
     with pytest.raises(DBAPIError, match="original savings restoration record is immutable"):
         with pg_engine.begin() as connection:
-            connection.execute(text("TRUNCATE uvse_finance_contribution_refund"))
+            connection.execute(text("TRUNCATE uvse_finance_contribution_refund CASCADE"))
