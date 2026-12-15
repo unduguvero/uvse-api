@@ -2539,7 +2539,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_funding_record",
-          "line": 363,
+          "line": 372,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2581,7 +2581,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 755,
+          "line": 764,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2601,7 +2601,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 780,
+          "line": 789,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -4602,7 +4602,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
       "function": "save",
-      "line": 547,
+      "line": 556,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
