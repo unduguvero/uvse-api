@@ -144,6 +144,7 @@ from uvse_api.api.journeys.finance_wallet_limits import router as finance_wallet
 from uvse_api.api.journeys.finance_welfare_contributions import (
     router as finance_welfare_contributions_router,
 )
+from uvse_api.api.journeys.finance_welfare_evidence import router as finance_welfare_evidence_router
 from uvse_api.api.journeys.finance_welfare_funds import (
     client_router as finance_welfare_client_funds_router,
 )
@@ -196,6 +197,7 @@ api_router.include_router(finance_welfare_funds_router)
 api_router.include_router(finance_welfare_client_funds_router)
 api_router.include_router(finance_welfare_contributions_router)
 api_router.include_router(finance_welfare_uses_router)
+api_router.include_router(finance_welfare_evidence_router)
 api_router.include_router(finance_welfare_review_queue_router)
 api_router.include_router(finance_welfare_settlements_router)
 api_router.include_router(finance_organization_savings_router)

@@ -40,3 +40,8 @@ class CollectiveEvidenceCipher(_FinancialEvidenceCipher):
 class MatchingClaimEvidenceCipher(_FinancialEvidenceCipher):
     _purpose = b"uvse:grow-matching-claim-evidence:v1\x00"
     _label = "matching_claim"
+
+
+class WelfareEvidenceCipher(_FinancialEvidenceCipher):
+    _purpose = b"uvse:welfare-use-evidence:v1\x00"
+    _label = "welfare"

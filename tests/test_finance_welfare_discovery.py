@@ -12,7 +12,7 @@ from test_finance_welfare_contributions import (
     record_synthetic_welfare_contribution,
 )
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
-from test_finance_welfare_uses import _admin, _body, _open
+from test_finance_welfare_uses import _admin, _custodied_body, _open, _read_evidence
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
@@ -138,7 +138,7 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
     requested = setup.client.post(
         f"{fund_path}/use-cases",
         headers=_key(leader),
-        json=_body(1000),
+        json=_custodied_body(setup, fund_path, leader, 1000),
     )
     assert requested.status_code == 201, requested.text
     case_id = UUID(requested.json()["case_id"])
@@ -184,8 +184,10 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
         "case_sha256": cbo_item["case_sha256"],
         "decision": "approved",
     }
-    case_path = f"{fund_path}/use-cases/{case_id}/decision"
-    recorded = setup.client.put(case_path, headers=cbo, json=decision)
+    case_path = f"{fund_path}/use-cases/{case_id}"
+    _read_evidence(setup, case_path, cbo)
+    _read_evidence(setup, case_path, branch)
+    recorded = setup.client.put(f"{case_path}/decision", headers=cbo, json=decision)
     assert recorded.status_code == 200, recorded.text
     cbo_after = setup.client.get(queue_path, headers=cbo)
     branch_after = setup.client.get(queue_path, headers=branch)
@@ -206,7 +208,7 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
         queue_path, headers=branch, params={"before_case_id": str(case_id)}
     )
     assert stale_cursor.status_code == 404, stale_cursor.text
-    branch_decision = setup.client.put(case_path, headers=branch, json=decision)
+    branch_decision = setup.client.put(f"{case_path}/decision", headers=branch, json=decision)
     assert branch_decision.status_code == 409, branch_decision.text
     assert branch_decision.json()["error"]["code"] == "finance_welfare_review_stale"
 
@@ -229,7 +231,11 @@ def test_welfare_review_paginates_only_visible_cases_and_rejects_hidden_cursor(
     def create_case() -> tuple[str, UUID]:
         path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=1000)
         record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
-        created = setup.client.post(f"{path}/use-cases", headers=_key(leader), json=_body(1000))
+        created = setup.client.post(
+            f"{path}/use-cases",
+            headers=_key(leader),
+            json=_custodied_body(setup, path, leader, 1000),
+        )
         assert created.status_code == 201, created.text
         return created.json()["case_id"], beneficiary
 

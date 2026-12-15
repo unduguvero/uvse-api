@@ -14,6 +14,10 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_welfare_evidence_storage import (
+    require_review_delivery,
+    require_unused_evidence,
+)
 from uvse_api.api.journeys.finance_welfare_funds import (
     EvidenceDigest,
     IdempotencyKey,
@@ -701,6 +705,7 @@ def request_welfare_use(
                     requested_at=now,
                     audit_id=audit.id,
                 )
+                require_unused_evidence(current, proposal, record)
                 current.add(record)
                 current.flush()
                 return StoredResult(201, _detail(record, proposal, [], now).model_dump(mode="json"))
@@ -826,7 +831,11 @@ def decide_welfare_use(
                 )
             if _status(record, proposal, choices, now) != "pending":
                 raise JourneyError("finance_welfare_use_unavailable", 409)
+            evidence_read_id = None
             if body.decision == "approved":
+                evidence_read_id = require_review_delivery(
+                    session, record, actor, side, assignment_id
+                )
                 _beneficiary(workflow, group_id, proposal.cbo_id, _view(proposal))
                 if not _assignment_is_current(
                     workflow,
@@ -875,6 +884,7 @@ def decide_welfare_use(
                 decision=body.decision,
                 case_sha256=record.case_sha256,
                 decided_at=_now(session),
+                evidence_read_id=evidence_read_id,
                 audit_id=audit.id,
             )
             session.add(decision)

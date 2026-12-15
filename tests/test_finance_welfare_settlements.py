@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
-from test_finance_welfare_uses import _admin, _body, _open
+from test_finance_welfare_uses import _admin, _body, _custodied_body, _open, _read_evidence
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
@@ -60,7 +60,9 @@ def _make_case(
     kind: str = "payout",
 ) -> tuple[str, dict[str, str]]:
     result = setup.client.post(
-        f"{path}/use-cases", headers=_key(leader), json=_body(amount, kind=kind)
+        f"{path}/use-cases",
+        headers=_key(leader),
+        json=_custodied_body(setup, path, leader, amount, kind=kind),
     )
     assert result.status_code == 201, result.text
     row = result.json()
@@ -68,6 +70,7 @@ def _make_case(
 
 
 def _approve(setup: Setup, case: str, data: dict[str, str], actor: dict[str, str]) -> None:
+    _read_evidence(setup, case, actor)
     response = setup.client.put(
         f"{case}/decision", json={**data, "decision": "approved"}, headers=actor
     )

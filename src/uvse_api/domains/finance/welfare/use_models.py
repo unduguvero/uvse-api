@@ -41,6 +41,7 @@ class WelfareUseCase(Base):
         CheckConstraint("evidence_sha256 ~ '^[a-f0-9]{64}$'", name="evidence_digest"),
         CheckConstraint("case_sha256 ~ '^[a-f0-9]{64}$'", name="case_digest"),
         Index("ix_welfare_use_case_fund", "fund_id", "requested_at"),
+        Index("ix_welfare_use_case_evidence", "evidence_id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -84,6 +85,9 @@ class WelfareUseDecision(Base):
     decision: Mapped[str] = mapped_column(String(12))
     case_sha256: Mapped[str] = mapped_column(String(64))
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    evidence_read_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_welfare_use_evidence_read.id", ondelete="RESTRICT")
+    )
     audit_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )

@@ -231,6 +231,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_welfare_residual_terms",
             "uvse_finance_welfare_use_case",
             "uvse_finance_welfare_use_decision",
+            "uvse_finance_welfare_use_evidence",
+            "uvse_finance_welfare_use_evidence_read",
             "uvse_finance_fixed_deposit",
             "uvse_finance_fixed_deposit_rollover",
             "uvse_finance_collective_goal_plan",

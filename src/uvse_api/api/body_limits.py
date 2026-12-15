@@ -19,6 +19,9 @@ _COLLECTIVE_EVIDENCE_UPLOAD = re.compile(
 _MATCHING_CLAIM_EVIDENCE_UPLOAD = re.compile(
     r"/api/v1/client/grow/programs/[^/]+/matching-milestones/[^/]+/evidence"
 )
+_WELFARE_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/admin/finance/groups/[^/]+/welfare-fund-proposals/[^/]+/fund/use-cases/evidence"
+)
 _MAX_BUFFERED_PRIVATE_UPLOADS = 4
 
 
@@ -34,6 +37,7 @@ class RequestBodyLimitMiddleware:
         streams_evidence = scope["method"] == "POST" and bool(
             _COLLECTIVE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
             or _MATCHING_CLAIM_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _WELFARE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
         )
         is_private_upload = streams_evidence or bool(
             _KYC_UPLOAD.fullmatch(scope["path"]) or _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"])

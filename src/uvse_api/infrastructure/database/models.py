@@ -282,6 +282,10 @@ from uvse_api.domains.finance.wallets.models import (
     FinanceWalletBalance,
     FinanceWithdrawalDestination,
 )
+from uvse_api.domains.finance.welfare.evidence_models import (
+    WelfareUseEvidence,
+    WelfareUseEvidenceRead,
+)
 from uvse_api.domains.finance.welfare.funding_models import WelfareContribution
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.finance.welfare.settlement_models import WelfareSettlement
@@ -409,6 +413,8 @@ __all__ = [
     "WelfareResidualTerms",
     "WelfareUseCase",
     "WelfareUseDecision",
+    "WelfareUseEvidence",
+    "WelfareUseEvidenceRead",
     "FinanceWalletBalance",
     "FinanceWithdrawalDestination",
     "FinanceHold",
