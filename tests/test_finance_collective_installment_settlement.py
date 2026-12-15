@@ -670,4 +670,10 @@ def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
     ):
         config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "-1")
+        settlement_revision = ScriptDirectory.from_config(config).get_revision(
+            "0129_collective_installment_post"
+        )
+        assert settlement_revision is not None and isinstance(
+            settlement_revision.down_revision, str
+        )
+        command.downgrade(config, settlement_revision.down_revision)
