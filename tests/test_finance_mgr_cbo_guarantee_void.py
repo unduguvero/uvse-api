@@ -1,5 +1,7 @@
 """Governed pre-payout cancellation returns only the original unpaid CBO principal."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from typing import Literal
 from uuid import UUID
 
@@ -50,14 +52,19 @@ from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 pytestmark = pytest.mark.postgres
 
 
-@pytest.mark.parametrize("scenario", ["unpaid_before_split", "unpaid_after_split", "partly_repaid"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["unpaid_before_split", "unpaid_after_split", "partly_repaid", "fully_repaid", "concurrent"],
+)
 def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
     setup: Setup,
     pg_engine: Engine,
     recovery_case: RecoveryFixture,
     group_waiver: GroupFixture,
     monkeypatch: pytest.MonkeyPatch,
-    scenario: Literal["unpaid_before_split", "unpaid_after_split", "partly_repaid"],
+    scenario: Literal[
+        "unpaid_before_split", "unpaid_after_split", "partly_repaid", "fully_repaid", "concurrent"
+    ],
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     case = recovery_case
@@ -117,17 +124,25 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
         "confirm_repayment": True,
         **terms,
     }
-    if scenario == "partly_repaid":
+    if scenario in {"partly_repaid", "fully_repaid", "concurrent"}:
         with Session(pg_engine) as session, session.begin():
-            _fund_synthetic_personal_wallet(session, identity_id=case.actor[1], amount_minor=20_000)
+            _fund_synthetic_personal_wallet(session, identity_id=case.actor[1], amount_minor=30_000)
+    if scenario in {"partly_repaid", "fully_repaid"}:
         payment = setup.client.post(
             f"{client}/repayments/1", headers=_key(case.actor), json=repay_body
+        )
+        assert payment.status_code == 201, payment.text
+    if scenario == "fully_repaid":
+        payment = setup.client.post(
+            f"{client}/repayments/2",
+            headers=_key(case.actor),
+            json=repay_body | {"amount_minor": str(principal - principal // 2)},
         )
         assert payment.status_code == 201, payment.text
 
     plan = setup.client.get(f"{client}/repayments", headers=case.actor[0])
     assert plan.status_code == 200, plan.text
-    assert plan.json()["state"] == "repayable"
+    assert plan.json()["state"] == ("repaid" if scenario == "fully_repaid" else "repayable")
     with Session(pg_engine) as session:
         treasury_before = session.get_one(FinanceWalletBalance, treasury).posted_minor
         wallet_before = session.get_one(FinanceWalletBalance, case.wallet_id).posted_minor
@@ -153,12 +168,49 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
         assert busy.status_code == 200 and busy.json()["state"] == "pending", busy.text
         assert busy.json()["blocker"] == "financial_accounts_busy"
 
+    if scenario == "concurrent":
+        starts = Barrier(2, timeout=15)
+
+        def cancel() -> tuple[int, dict[str, object]]:
+            starts.wait()
+            response = setup.client.post(
+                f"{url}/approve/branch", headers=_review_key(branch), json=snapshot
+            )
+            return response.status_code, response.json()
+
+        def repay() -> int:
+            starts.wait()
+            return setup.client.post(
+                f"{client}/repayments/1", headers=_key(case.actor), json=repay_body
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            cancellation = executor.submit(cancel)
+            repayment = executor.submit(repay)
+            status, decision = cancellation.result(timeout=45)
+            repayment_status = repayment.result(timeout=45)
+        assert status == 200 and repayment_status in {201, 409}, (decision, repayment_status)
+        assert not (repayment_status == 201 and decision["state"] == "posted")
+        done = setup.client.post(
+            f"{url}/approve/branch", headers=_review_key(branch), json=snapshot
+        )
+        assert done.status_code == 200, done.text
+        with Session(pg_engine) as session:
+            paid = session.scalar(select(func.uvse_mgr_cbo_guarantee_has_repayment(commitment)))
+            voided = session.get(MerryGoRoundCboGuaranteeVoid, commitment) is not None
+            assert (paid, voided) == (repayment_status == 201, repayment_status == 409)
+            assert session.get_one(
+                FinanceWalletBalance, treasury
+            ).posted_minor == treasury_before + (principal if voided else principal // 2)
+        assert done.json()["state"] == ("posted" if voided else "pending")
+        return
+
     final_key = _review_key(branch)
     final = setup.client.post(f"{url}/approve/branch", headers=final_key, json=snapshot)
     assert final.status_code == 200, final.text
     result = final.json()
     assert result["approved_sides"] == ["branch", "group"]
-    if scenario == "partly_repaid":
+    if scenario in {"partly_repaid", "fully_repaid"}:
         assert (result["state"], result["blocker"]) == (
             "pending",
             "mgr_cbo_guarantee_repayment_recorded",
