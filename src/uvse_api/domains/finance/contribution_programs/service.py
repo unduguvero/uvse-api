@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import case, func, select, text
@@ -21,6 +21,7 @@ from uvse_api.domains.finance.contribution_programs.collective_residual_models i
     COLLECTIVE_RESIDUAL_JOURNAL,
     CollectiveGoalResidualCase,
     CollectiveGoalResidualSettlement,
+    residual_journal_source,
 )
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
@@ -1861,7 +1862,7 @@ def reconcile_contribution_cycle(
                     session,
                     batch_id=batch_id,
                     source_type=COLLECTIVE_RESIDUAL_JOURNAL,
-                    source_id=uuid5(proposal.closeout_id, share["wallet_id"]),
+                    source_id=residual_journal_source(proposal.closeout_id, UUID(share["wallet_id"])),
                     audit_id=settlement.audit_id,
                     lines=(
                         JournalLine(escrow.ledger_account_id, "debit", amount),

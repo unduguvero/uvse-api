@@ -1,14 +1,17 @@
 """A cancelled collective goal returns its exact residual only through the approved case."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from uuid import UUID, uuid4
 
 import pytest
 from conftest import migrate, migration_config
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_collective_goal_installments import _approve_business_plan, _propose
-from test_finance_collective_goal_plans import _key
+from test_finance_collective_goal_plans import _key, _wait_for_workers
 from test_finance_collective_installment_settlement import _funded_goal, _installment
 from test_finance_lending_api import _add_recent_totp_proof
 from test_signup_http import (
@@ -130,14 +133,45 @@ def test_collective_residual_requires_exact_quorum_and_returns_to_original_payer
     )
     assert cancelled.status_code == 201, cancelled.text
     closeout_id = cancelled.json()["closeout_id"]
-    hold = setup.client.post(
-        f"/api/v1/admin/grow/contribution-closeouts/{closeout_id}/decision",
-        headers=_key(case.reviewer),
-        json={"decision": "approve", "expected_cycle_version": cancelled.json()["cycle_version"]},
-    )
+    closeout_path = f"/api/v1/admin/grow/contribution-closeouts/{closeout_id}/decision"
+    pending_version = cancelled.json()["cycle_version"]
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        closing(TestClient(setup.client.app, client=("198.51.100.22", 50002))) as peer,
+    ):
+        with Session(pg_engine) as blocker, blocker.begin():
+            blocker.execute(
+                select(ContributionProgram.id)
+                .where(ContributionProgram.id == case.goal_id)
+                .with_for_update()
+            )
+            approve = executor.submit(
+                setup.client.post,
+                closeout_path,
+                headers=_key(case.reviewer),
+                json={"decision": "approve", "expected_cycle_version": pending_version},
+            )
+            _wait_for_workers(blocker, count=1, fragment="uvse_finance_contribution_program")
+            decline = executor.submit(
+                peer.post,
+                closeout_path,
+                headers=_key(case.reviewer),
+                json={"decision": "decline", "expected_cycle_version": pending_version},
+            )
+            _wait_for_workers(blocker, count=2, fragment="uvse_finance_contribution_program")
+        hold, superseded = approve.result(timeout=15), decline.result(timeout=15)
     assert hold.status_code == 200, hold.text
     assert hold.json()["resolution_type"] == "residual_review"
     assert hold.json()["cycle_state"] == "refund_pending"
+    assert superseded.status_code == 409, superseded.text
+    assert superseded.json()["error"]["code"] == "contribution_closeout_not_pending"
+    with (
+        pytest.raises(RuntimeError, match="Collective residual case and journal history"),
+        pg_engine.begin() as connection,
+    ):
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0165_welfare_private_evidence")
     scoped = setup.client.get(
         "/api/v1/admin/grow/contribution-programs",
         headers=case.reviewer,

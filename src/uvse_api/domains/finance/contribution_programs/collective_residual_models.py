@@ -1,6 +1,7 @@
 """Immutable terms, office decisions and ledger receipts for cancelled collective goals."""
 
 from datetime import datetime
+from hashlib import sha256
 from uuid import UUID
 
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint
@@ -10,6 +11,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from uvse_api.infrastructure.database.base import Base
 
 COLLECTIVE_RESIDUAL_JOURNAL = "finance.collective_residual.posted"
+
+
+def residual_journal_source(closeout_id: UUID, wallet_id: UUID) -> UUID:
+    """Use the same fixed-width digest as the journal proof trigger."""
+    return UUID(bytes=sha256(closeout_id.bytes + wallet_id.bytes).digest()[:16])
 
 
 class CollectiveGoalResidualCase(Base):

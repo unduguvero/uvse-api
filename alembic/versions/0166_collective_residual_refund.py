@@ -354,6 +354,9 @@ def _journal_proof() -> None:
                 ) original
                 JOIN {_BATCH} batch ON batch.id = batch_ref AND batch.source_type = '{_SOURCE}'
                   AND batch.audit_record_id = receipt.audit_id AND batch.posted_at = receipt.posted_at
+                  AND batch.source_id = left(encode(sha256(
+                        uuid_send(terms.closeout_id) || uuid_send((original.share ->> 'wallet_id')::uuid)
+                      ), 'hex'), 32)::uuid
                   AND batch.id::text = receipt.journal_batch_ids ->> original.offset_index::integer
                 JOIN {_ENTRY} debit ON debit.journal_batch_id = batch.id
                   AND debit.account_id = escrow.ledger_account_id AND debit.direction = 'debit'
@@ -498,8 +501,27 @@ def _replace_notice(expression: str) -> None:
 
 
 def downgrade() -> None:
-    op.execute(f"LOCK TABLE {_CASE}, {_VOTE}, {_POSTED}, {_INBOX} IN ACCESS EXCLUSIVE MODE")
-    if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_CASE})")):
+    op.execute(f"""
+        LOCK TABLE uvse_finance_contribution_program, uvse_finance_contribution_cycle,
+          uvse_finance_contribution_closeout_request, {_CASE}, {_VOTE}, {_POSTED}, {_INBOX}
+        IN ACCESS EXCLUSIVE MODE
+    """)
+    if op.get_bind().scalar(
+        sa.text(f"""
+        SELECT EXISTS (SELECT 1 FROM {_CASE}) OR EXISTS (
+            SELECT 1 FROM uvse_finance_contribution_closeout_request closeout
+            JOIN uvse_finance_contribution_cycle cycle ON cycle.id = closeout.cycle_id
+            JOIN uvse_finance_contribution_program goal ON goal.id = cycle.program_id
+            WHERE closeout.state = 'approved' AND closeout.request_type = 'end'
+              AND goal.program_type = 'organization_goal' AND goal.state = 'cancelled'
+              AND cycle.state = 'refund_pending'
+              AND EXISTS (
+                      SELECT 1 FROM uvse_finance_collective_installment_settlement paid
+                  WHERE paid.cycle_id = cycle.id
+              )
+        )
+    """)
+    ):
         raise RuntimeError("Collective residual case and journal history must be retained")
     previous, operator, terminal = _notice_expression()[1:-1].rpartition(" OR ")
     if not operator or terminal != f"((notice_kind)::text = '{_SOURCE}'::text)":

@@ -5561,6 +5561,7 @@ def decide_admin_contribution_closeout(
                 select(ContributionProgram)
                 .where(ContributionProgram.id == cycle_ref.program_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             cycle = session.scalar(
                 select(ContributionCycle)
@@ -5569,11 +5570,13 @@ def decide_admin_contribution_closeout(
                     ContributionCycle.program_id == cycle_ref.program_id,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             closeout = session.scalar(
                 select(ContributionCloseoutRequest)
                 .where(ContributionCloseoutRequest.id == closeout_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if program is None or cycle is None or closeout is None:
                 raise JourneyError("contribution_closeout_unavailable", 404)

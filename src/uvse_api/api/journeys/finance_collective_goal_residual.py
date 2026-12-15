@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import Annotated, Literal
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -47,6 +47,7 @@ from uvse_api.domains.finance.contribution_programs.collective_residual_models i
     CollectiveGoalResidualCase,
     CollectiveGoalResidualSettlement,
     CollectiveGoalResidualVote,
+    residual_journal_source,
 )
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
@@ -560,7 +561,7 @@ def _settle(
         batch_id = post_journal(
             workflow.session,
             source_type=COLLECTIVE_RESIDUAL_JOURNAL,
-            source_id=uuid5(case_row.closeout_id, share["wallet_id"]),
+            source_id=residual_journal_source(case_row.closeout_id, UUID(share["wallet_id"])),
             audit_record_id=audit_id,
             posted_at=now,
             lines=(
