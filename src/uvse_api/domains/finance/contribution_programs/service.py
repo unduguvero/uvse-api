@@ -79,6 +79,11 @@ from uvse_api.domains.finance.merry_go_round.service import (
     require_current_turn_for_refund,
 )
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_debit_limit_policy_admission,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.savings.service import ensure_cbo_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -401,8 +406,7 @@ def post_contribution_payment(
     | None = None,
     admit_collective_goal: Callable[[WalletCollectionPayment, int], tuple[UUID | None, datetime]]
     | None = None,
-    admit_personal_goal: Callable[[WalletCollectionPayment, int], tuple[UUID, datetime]]
-    | None = None,
+    admit_personal_goal: Callable[[WalletCollectionPayment], str] | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one installment to cycle escrow from the authorized original account."""
     require_transaction(session)
@@ -460,6 +464,12 @@ def post_contribution_payment(
     )
     if existing is not None:
         return existing
+    if admit_personal_goal is not None:
+        if source_wallet_id is None or not lock_wallet_debit_admission(
+            session, source_wallet_id, wait=False
+        ):
+            raise ValueError("finance_debit_wallet_busy")
+        lock_debit_limit_policy_admission(session)
 
     # Keep the row-lock order aligned with Admin assignment and fixed-total
     # rebalancing: program -> cycle -> participation. Locking participation
@@ -647,13 +657,17 @@ def post_contribution_payment(
             elif admit_collective_goal is not None and amount_minor is not None:
                 limit_policy_id, admitted_at = admit_collective_goal(context, amount_minor)
             elif admit_personal_goal is not None and amount_minor is not None:
-                limit_policy_id, admitted_at = admit_personal_goal(context, amount_minor)
-                if (
-                    not isinstance(limit_policy_id, UUID)
-                    or not isinstance(admitted_at, datetime)
-                    or admitted_at.utcoffset() is None
-                ):
-                    raise ValueError("personal_goal_debit_admission_required")
+                environment = admit_personal_goal(context)
+                admitted_at = session.execute(select(func.clock_timestamp())).scalar_one()
+                limit_policy_id = authorize_wallet_debit(
+                    session,
+                    source=wallet,
+                    total_debit_minor=amount_minor,
+                    environment=environment,
+                    admitted_at=admitted_at,
+                )
+                if limit_policy_id is None:
+                    raise ValueError("finance_debit_limit_policy_unavailable")
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
         if not recovering and cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")

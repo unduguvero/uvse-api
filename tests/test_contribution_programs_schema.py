@@ -45,11 +45,7 @@ from uvse_api.domains.finance.contribution_programs.service import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
-from uvse_api.domains.finance.policies.debit_limits import (
-    active_debit_limit_policy,
-    authorize_wallet_debit,
-    lock_wallet_debit_admission,
-)
+from uvse_api.domains.finance.policies.debit_limits import active_debit_limit_policy
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.service import create_identity
@@ -60,23 +56,11 @@ from uvse_api.infrastructure.database.ownership import owned_table_names
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
-def _accounting_goal_admission(
-    session: Session,
-) -> Callable[[WalletCollectionPayment, int], tuple[UUID, datetime]]:
-    def admit(payment: WalletCollectionPayment, amount: int) -> tuple[UUID, datetime]:
-        lock_wallet_debit_admission(session, payment.wallet.id)
+def _accounting_goal_admission(session: Session) -> Callable[[WalletCollectionPayment], str]:
+    def admit(_payment: WalletCollectionPayment) -> str:
         if active_debit_limit_policy(session) is None:
             _publish_synthetic_goal_debit_limits(session)
-        clock = session.execute(select(func.clock_timestamp())).scalar_one()
-        policy = authorize_wallet_debit(
-            session,
-            source=payment.wallet,
-            total_debit_minor=amount,
-            environment="test",
-            admitted_at=clock,
-        )
-        assert policy is not None
-        return policy, clock
+        return "test"
 
     return admit
 

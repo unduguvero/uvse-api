@@ -3721,23 +3721,11 @@ def pay_contribution(
                 if not workflow.mfa.require_recent(actor):
                     raise JourneyError("mfa_recent_proof_required", 403)
 
-            def admit_personal(
-                payment: WalletCollectionPayment, amount: int
-            ) -> tuple[UUID, datetime]:
+            def admit_personal(payment: WalletCollectionPayment) -> str:
                 nonlocal admitted_personal
                 require_personal_eligibility(payment)
-                admitted_at = _now(workflow)
-                policy_id = authorize_wallet_debit(
-                    session,
-                    source=payment.wallet,
-                    total_debit_minor=amount,
-                    environment=workflow.settings.environment,
-                    admitted_at=admitted_at,
-                )
-                if policy_id is None:
-                    raise JourneyError("finance_debit_limit_policy_unavailable", 503)
                 admitted_personal = payment
-                return policy_id, admitted_at
+                return workflow.settings.environment
 
             def current_collective_member(
                 *, lock: bool, require_mfa: bool = True
@@ -3942,9 +3930,6 @@ def pay_contribution(
                     actor, pin=body.wallet_pin.get_secret_value(), request_id=workflow.request_id
                 ):
                     return error_response(request, JourneyError("wallet_pin_invalid", 422))
-                if not lock_wallet_debit_admission(session, wallet.id, wait=False):
-                    raise JourneyError("finance_wallet_debit_busy", 409, retry_after=1)
-                lock_debit_limit_policy_admission(session)
             if collective:
                 if cycle.escrow_account_id is not None:
                     custody = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
@@ -4017,16 +4002,17 @@ def pay_contribution(
             payment_command = session.get(ContributionPaymentCommand, allocation.payment_command_id)
             if program is None or payment_command is None:
                 raise JourneyError("contribution_payment_state_invalid", 503)
-            _notify(
-                workflow,
-                recipient_id=actor.user_id,
-                audience=Audience.CLIENT,
-                notice_kind="finance.contribution.paid",
-                resource_type="contribution_cycle",
-                resource_id=cycle.id,
-                scope_id=program.scope_organization_id,
-                audit_id=payment_command.audit_record_id,
-            )
+            if not personal or admitted_personal is not None:
+                _notify(
+                    workflow,
+                    recipient_id=actor.user_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.contribution.paid",
+                    resource_type="contribution_cycle",
+                    resource_id=cycle.id,
+                    scope_id=program.scope_organization_id,
+                    audit_id=payment_command.audit_record_id,
+                )
             if admitted_payment is not None:
                 require_current_installment(admitted_payment)
                 current_mgr_member(admitted_payment)
