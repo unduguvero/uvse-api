@@ -293,6 +293,7 @@ def _require_debits_attributed(
             FinanceJournalEntry.account_id.in_(account_ids),
             FinanceJournalEntry.direction == "debit",
             FinanceJournalEntry.journal_batch_id.not_in(allowed_batches),
+            ~func.uvse_capital_redemption_capital_debit(FinanceJournalEntry.id),
         )
         .limit(1)
     )

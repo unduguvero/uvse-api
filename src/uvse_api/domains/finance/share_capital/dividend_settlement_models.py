@@ -53,6 +53,9 @@ class FinanceShareCapitalDividendFunding(Base):
     debit_policy_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_debit_limit_policy.id", ondelete="RESTRICT")
     )
+    approval_policy_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_approval_policy.id", ondelete="RESTRICT")
+    )
     approved_by: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
     assignment_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_admin_assignment.id", ondelete="RESTRICT")

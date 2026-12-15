@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_recovery import RecoveryFixture
 from test_finance_mgr_recovery import recovery_case as recovery_case
@@ -13,6 +14,9 @@ from test_share_capital_redemption_quotes import RedemptionFixture
 from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
 from test_signup_http import Setup
 from test_signup_http import setup as setup
+
+from uvse_api.domains.finance.ledger.models import FinanceAccount
+from uvse_api.domains.finance.merry_go_round.reversal import _require_debits_attributed
 
 
 @pytest.mark.postgres
@@ -51,6 +55,14 @@ def test_paid_redemption_changes_dividend_ownership_only_from_settlement(
         assert reviewed.status_code == 200, reviewed.text
     paid = setup.client.post(f"{case.path}/settle", headers=_key(issue.foundation), json=exact)
     assert paid.status_code == 200 and paid.json()["state"] == "settled", paid.text
+    with Session(pg_engine) as session:
+        capital_id = session.scalars(
+            select(FinanceAccount.id).where(
+                FinanceAccount.code
+                == f"finance:mgr:share:{issue.custody_id}:{recovery_case.actor[1]}"
+            )
+        ).one()
+        _require_debits_attributed(session, {capital_id}, set(), "unencumbered_balance_unproved")
 
     historical = setup.client.post(dividends, headers=issue.branch, json=body)
     assert historical.status_code == 200 and historical.json() == original.json(), historical.text

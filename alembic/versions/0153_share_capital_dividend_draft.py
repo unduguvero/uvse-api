@@ -113,6 +113,33 @@ def upgrade() -> None:
 
 def _install_guards() -> None:
     op.execute(f"""
+        CREATE FUNCTION uvse_capital_dividend_custody_current(terms_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM {_TERMS} terms
+                JOIN {_APPROVAL} approval ON approval.terms_id = terms.id
+                JOIN uvse_admin_assignment original ON original.id = approval.assignment_id
+                JOIN uvse_organization branch ON branch.id = terms.custody_branch_id
+                JOIN uvse_organization foundation ON foundation.id = branch.parent_id
+                WHERE terms.id = terms_ref AND branch.kind = 'branch' AND branch.state = 'active'
+                  AND foundation.kind = 'foundation' AND foundation.state = 'active'
+                  AND original.organization_id = foundation.id AND original.role = 'foundation_admin'
+                  AND terms.issuer_id IN (branch.id, foundation.id)
+            )
+        $$;
+
+        CREATE FUNCTION uvse_capital_dividend_single_custody(terms_ref uuid, record_at timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT NOT EXISTS (
+                SELECT 1 FROM {_TERMS} terms
+                JOIN {_TERMS} other ON other.issuer_id = terms.issuer_id AND other.class_code = terms.class_code
+                JOIN {_APPROVAL} approved ON approved.terms_id = other.id
+                WHERE terms.id = terms_ref AND other.custody_branch_id <> terms.custody_branch_id
+                  AND other.dividends_eligible AND other.issuer_classification <> 'unverified'
+                  AND other.effective_at <= record_at AND approved.approved_at <= record_at
+            )
+        $$;
+
         CREATE FUNCTION uvse_capital_dividend_ownership_proven(declaration_ref uuid)
         RETURNS boolean LANGUAGE sql STABLE AS $$
             WITH declaration AS (
@@ -213,6 +240,8 @@ def _install_guards() -> None:
                 WHERE terms.id = NEW.issuer_terms_id AND terms.dividends_eligible
                   AND terms.issuer_classification <> 'unverified'
                   AND terms.effective_at <= NEW.record_at AND approved.approved_at <= NEW.record_at
+                  AND uvse_capital_dividend_custody_current(terms.id)
+                  AND uvse_capital_dividend_single_custody(terms.id, NEW.record_at)
                   AND issuer.state = 'active' AND branch.state = 'active'
                   AND (issuer.id = branch.id OR issuer.id = branch.parent_id)
                   AND wallet.organization_id = terms.issuer_id AND wallet.organization_kind = issuer.kind
@@ -295,6 +324,8 @@ def downgrade() -> None:
         DROP FUNCTION uvse_guard_capital_dividend_draft();
         DROP FUNCTION uvse_capital_dividend_recorded_schedule(uuid);
         DROP FUNCTION uvse_capital_dividend_ownership_proven(uuid);
+        DROP FUNCTION uvse_capital_dividend_single_custody(uuid, timestamptz);
+        DROP FUNCTION uvse_capital_dividend_custody_current(uuid);
         DROP FUNCTION uvse_capital_dividend_declaration_digest(
             uuid, uuid, uuid, date, date, timestamptz, timestamptz, uuid, text, uuid, text,
             uuid, text, bigint, bigint, bigint, text, jsonb

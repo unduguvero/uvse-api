@@ -1,6 +1,6 @@
 """Approve exact issuer funding and pay confirmed private dividend entitlements."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response
@@ -10,6 +10,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance import _FINANCE_POLICY_LOCK
+from uvse_api.api.journeys.finance_grow_matching_budgets import _approval_policy
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.finance_share_capital_dividend_preview import (
@@ -101,6 +103,7 @@ def _draft(
         .where(
             FinanceShareCapitalDividendDeclaration.id == declaration_id,
             FinanceShareCapitalIssuerTerms.custody_branch_id == branch_id,
+            func.uvse_capital_dividend_custody_current(FinanceShareCapitalIssuerTerms.id),
         )
     ).one_or_none()
     if row is None:
@@ -223,6 +226,10 @@ def _fund(
         session, wait=False
     ) or not lock_wallet_debit_admission(session, row.source_wallet_id, wait=False):
         raise JourneyError("capital_dividend_posting_busy", 409, retry_after=1)
+    if not session.scalar(
+        text("SELECT pg_try_advisory_xact_lock_shared(:key)"), {"key": _FINANCE_POLICY_LOCK}
+    ):
+        raise JourneyError("capital_dividend_posting_busy", 409, retry_after=1)
     source = session.get(FinanceWallet, row.source_wallet_id)
     if source is None:
         raise JourneyError("capital_dividend_issuer_wallet_required", 409)
@@ -273,6 +280,13 @@ def _fund(
     if not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
     posted_at = _now(session)
+    approval_policy, approvals = _approval_policy(
+        session, at=posted_at, amount=row.gross_budget_minor
+    )
+    if approvals > 1:
+        raise JourneyError("capital_dividend_additional_authority_required", 409)
+    if posted_at >= row.drafted_at + timedelta(seconds=approval_policy.approval_ttl_seconds):
+        raise JourneyError("capital_dividend_funding_approval_elapsed", 409)
     try:
         policy_id = authorize_wallet_debit(
             session,
@@ -286,6 +300,8 @@ def _fund(
     evidence: dict[str, str | int | bool | None] = {
         "terms_sha256": f"sha256:{row.declaration_sha256}",
         "amount_minor": row.gross_budget_minor,
+        "approval_policy_id": str(approval_policy.id),
+        "approval_policy_version": approval_policy.version,
     }
     if policy_id is not None:
         evidence["debit_limit_policy_id"] = str(policy_id)
@@ -323,6 +339,7 @@ def _fund(
         source_held_minor=held,
         reserve_floor_minor=row.issuer_reserve_floor_minor,
         debit_policy_id=policy_id,
+        approval_policy_id=approval_policy.id,
         approved_by=actor.user_id,
         assignment_id=assignment.id,
         session_id=actor.session_id,

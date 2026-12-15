@@ -2357,7 +2357,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
           "function": "read",
-          "line": 210,
+          "line": 219,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'share_capital_dividend_preview'",
@@ -4227,7 +4227,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_fund",
-      "line": 292,
+      "line": 308,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
@@ -4239,7 +4239,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_pay",
-      "line": 448,
+      "line": 465,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_PAYMENT_RESOURCE",

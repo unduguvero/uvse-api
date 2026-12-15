@@ -70,7 +70,11 @@ def _terms_at_record_date(
     policy = FinanceShareCapitalIssuerTerms
     approval = FinanceShareCapitalIssuerApproval
     terms = session.get(policy, body.issuer_terms_id)
-    if terms is None or terms.custody_branch_id != branch_id:
+    if (
+        terms is None
+        or terms.custody_branch_id != branch_id
+        or session.scalar(select(func.uvse_capital_dividend_custody_current(terms.id))) is not True
+    ):
         raise JourneyError("capital_dividend_class_unavailable", 404)
     if body.record_at > _now(session):
         raise JourneyError("capital_dividend_record_date_in_future", 409)
@@ -155,6 +159,11 @@ def build_gross_preview(
     budget = int(body.gross_budget_minor)
     if budget > MAX_MINOR_UNITS:
         raise JourneyError("capital_dividend_budget_invalid", 422)
+    if (
+        session.scalar(select(func.uvse_capital_dividend_single_custody(terms.id, body.record_at)))
+        is not True
+    ):
+        raise JourneyError("capital_dividend_cross_branch_register_required", 409)
     weights, members = _paid_up_ownership(session, terms, body)
     if not weights:
         raise JourneyError("capital_dividend_no_eligible_holdings", 409)

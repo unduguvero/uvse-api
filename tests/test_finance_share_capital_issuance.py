@@ -19,6 +19,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.holds.service import create_hold, release_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy, FinanceApprovalTier
 from uvse_api.domains.finance.share_capital.dividend_models import (
     FinanceShareCapitalDividendEntitlement,
 )
@@ -32,6 +33,43 @@ from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 pytestmark = pytest.mark.postgres
+
+
+def _publish_source_approval(engine: Engine, *, ttl: int, additional: int = 0) -> UUID:
+    with Session(engine) as session, session.begin():
+        key = "finance.organization.source_approval"
+        version = session.scalar(
+            select(func.max(FinanceApprovalPolicy.version)).where(
+                FinanceApprovalPolicy.policy_key == key
+            )
+        )
+        policy = FinanceApprovalPolicy(
+            policy_key=key, version=(version or 0) + 1, approval_ttl_seconds=ttl
+        )
+        session.add(policy)
+        session.flush()
+        if additional:
+            session.add(
+                FinanceApprovalTier(
+                    policy_id=policy.id, minimum_amount_minor=101, additional_approvals=additional
+                )
+            )
+            session.flush()
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.capital.source_approval_published",
+            resource_type="finance_approval_policy",
+            resource_id=policy.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        policy.state = "published"
+        policy.published_at = now
+        policy.effective_at = now
+        policy.published_audit_record_id = audit.id
+        return policy.id
 
 
 def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed_evidence(
@@ -264,6 +302,17 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
             is None
         )
         assert release_hold(session, hold_id=hold_id)
+    _publish_source_approval(pg_engine, ttl=259_200, additional=1)
+    higher_tier = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
+    assert higher_tier.status_code == 409, higher_tier.text
+    assert higher_tier.json()["error"]["code"] == "capital_dividend_additional_authority_required"
+    _publish_source_approval(pg_engine, ttl=1)
+    with pg_engine.begin() as connection:
+        connection.execute(text("SELECT pg_sleep(1.05)"))
+    stale = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "capital_dividend_funding_approval_elapsed"
+    policy_id = _publish_source_approval(pg_engine, ttl=259_200)
     approved_funding = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
     assert approved_funding.status_code == 200, approved_funding.text
     assert approved_funding.json()["funded_minor"] == "101"
@@ -273,6 +322,10 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
     )
     with Session(pg_engine) as session:
         assert session.get_one(FinanceWalletBalance, issuer_wallet_id).posted_minor == 24
+        funding = session.get_one(
+            FinanceShareCapitalDividendFunding, UUID(preview_body["declaration_id"])
+        )
+        assert funding.approval_policy_id == policy_id
         assert (
             session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
             == member_before
@@ -311,3 +364,27 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
             session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
             == member_before + 88
         )
+
+    with Session(pg_engine) as session, session.begin():
+        receiving_foundation = Organization(
+            kind="foundation", name="Independent synthetic foundation"
+        )
+        session.add(receiving_foundation)
+        session.flush()
+        receiving_id = receiving_foundation.id
+        session.get_one(Organization, branch).parent_id = receiving_id
+    new_reviewer, _ = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=receiving_id, kind="foundation"
+    )
+    _add_recent_totp_proof(pg_engine, new_reviewer)
+    for admin in (maker, reviewer, new_reviewer):
+        assert setup.client.get(view_path, headers=admin).status_code == 404
+    assert (
+        setup.client.post(authorize_path, headers=new_reviewer, json=approval_body).status_code
+        == 404
+    )
+    assert setup.client.post(pay_path, headers=new_reviewer, json=approval_body).status_code == 404
+    assert (
+        setup.client.post(preview_path, headers=new_reviewer, json=preview_body).status_code == 404
+    )
+    assert setup.client.get(receipt_path, headers=member).json() == receipt

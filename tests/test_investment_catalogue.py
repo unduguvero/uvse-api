@@ -294,7 +294,9 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
     with Session(pg_engine) as session, session.begin():
         _reviewed_disclosure(
             session,
-            session.get_one(FinanceInvestmentOpportunity, UUID(str(published[1]["opportunity_id"]))),
+            session.get_one(
+                FinanceInvestmentOpportunity, UUID(str(published[1]["opportunity_id"]))
+            ),
             2,
             effective_at=past,
             expires_at=now,

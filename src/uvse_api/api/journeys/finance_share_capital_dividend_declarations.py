@@ -216,6 +216,7 @@ def draft_dividend(
                 role=ScopedRole.BRANCH_ADMIN,
                 lock_for_change=True,
             )
+            terms = _terms_at_record_date(session, branch_id, body)
 
             def persist(_current: Session) -> StoredResult:
                 if (
@@ -223,7 +224,6 @@ def draft_dividend(
                     is not None
                 ):
                     raise JourneyError("capital_dividend_declaration_exists", 409)
-                terms = _terms_at_record_date(session, branch_id, body)
                 wallet = session.get(FinanceWallet, body.source_wallet_id)
                 if (
                     wallet is None
@@ -337,6 +337,7 @@ def read_dividend_draft(
                 .where(
                     FinanceShareCapitalDividendDeclaration.id == declaration_id,
                     FinanceShareCapitalIssuerTerms.custody_branch_id == branch_id,
+                    func.uvse_capital_dividend_custody_current(FinanceShareCapitalIssuerTerms.id),
                 )
             ).one_or_none() or (None, None)
             if declaration is None or terms is None:
