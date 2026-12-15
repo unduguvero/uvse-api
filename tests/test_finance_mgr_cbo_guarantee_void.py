@@ -4,6 +4,7 @@ from typing import Literal
 from uuid import UUID
 
 import pytest
+from conftest import migration_config
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -23,6 +24,7 @@ from test_mgr_savings_reversal import _open_reversal
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
+from alembic import command
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -86,9 +88,31 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
         f"{client.replace('/client/', '/admin/')}/use", headers=admin, json=terms
     )
     assert use.status_code == 200, use.text
+    if scenario == "unpaid_before_split":
+        with pg_engine.begin() as conn:
+            config = migration_config()
+            config.attributes["connection"] = conn
+            command.downgrade(config, "0146_mgr_cbo_guarantee_repayment")
+            assert (
+                conn.scalar(
+                    text("SELECT to_regprocedure('uvse_mgr_cbo_guarantee_void_proven(uuid)')")
+                )
+                is None
+            )
+            assert (
+                conn.scalar(
+                    text("""
+                SELECT principal_minor FROM uvse_finance_mgr_cbo_guarantee_use
+                WHERE commitment_id = :commitment
+            """),
+                    {"commitment": commitment},
+                )
+                == principal
+            )
+            command.upgrade(config, "head")
 
     repay_body = {
-        "amount_minor": principal // 2,
+        "amount_minor": str(principal // 2),
         "wallet_pin": "123456",
         "confirm_repayment": True,
         **terms,
