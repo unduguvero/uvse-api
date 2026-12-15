@@ -589,10 +589,17 @@ def maturity_worker_backend(monkeypatch: pytest.MonkeyPatch) -> Queue[int]:
     original = finance_fixed_deposit_worker._settle_job
 
     def monitor(
-        session: Session, lease: JobLease, *, now: datetime | None, environment: str
+        session: Session,
+        lease: JobLease,
+        *,
+        now: datetime | None,
+        environment: str,
+        allow_renewal: bool,
     ) -> tuple[str, UUID]:
         backend.put(session.execute(select(func.pg_backend_pid())).scalar_one())
-        return original(session, lease, now=now, environment=environment)
+        return original(
+            session, lease, now=now, environment=environment, allow_renewal=allow_renewal
+        )
 
     monkeypatch.setattr(finance_fixed_deposit_worker, "_settle_job", monitor)
     return backend
