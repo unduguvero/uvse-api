@@ -4122,7 +4122,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_collective_goal_residual.py",
       "function": "_audit",
-      "line": 502,
+      "line": 515,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",
