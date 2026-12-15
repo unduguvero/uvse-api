@@ -12,19 +12,16 @@ from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_grow_matching import (
     MatchingClaimView,
+    _active_matching_review_candidates,
     _actor,
-    _claim_verifier,
     _claim_view,
     _matching_cbo_reviewer_assignment,
-    _require_live_actor,
+    _matching_review_candidates,
+    _matching_review_page,
 )
 from uvse_api.api.journeys.finance_grow_program_catalogue import _catalogue_now
 from uvse_api.api.journeys.transport import JourneyError, command, execute
-from uvse_api.domains.finance.programs.matching_models import (
-    GrowMatchingClaim,
-    GrowMatchingMilestone,
-    GrowMatchingVerification,
-)
+from uvse_api.domains.finance.programs.matching_models import GrowMatchingClaim
 from uvse_api.domains.finance.programs.models import FinanceGrowProgram
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -45,10 +42,6 @@ class GrowMatchingCboQueueItem(Contract):
 class GrowMatchingCboQueuePage(Contract):
     items: list[GrowMatchingCboQueueItem]
     next_after: UUID | None
-
-
-def _authorized_publishers(grant: AssignmentSnapshot) -> set[UUID]:
-    return {*grant.scope.ancestry, grant.scope.organization_id}
 
 
 def _preselected_reviewer_assignment(
@@ -98,57 +91,26 @@ def list_matching_claims_for_selected_cbo(
 
     def run(session: Session) -> GrowMatchingCboQueuePage | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = _actor(workflow, Audience.ADMIN)
 
         def read() -> GrowMatchingCboQueuePage:
-            actor = _actor(workflow, Audience.ADMIN)
             preliminary = _preselected_reviewer_assignment(workflow, actor)
-            allowed_publishers = _authorized_publishers(preliminary)
+            statement = _matching_review_candidates(workflow, actor, preliminary)
 
             cursor = None
             if after is not None:
-                cursor = session.scalar(
-                    select(GrowMatchingClaim)
-                    .join(
-                        FinanceGrowProgram,
-                        FinanceGrowProgram.id == GrowMatchingClaim.program_id,
-                    )
-                    .where(
-                        GrowMatchingClaim.id == after,
-                        GrowMatchingClaim.review_cbo_id == preliminary.scope.organization_id,
-                        FinanceGrowProgram.publisher_organization_id.in_(allowed_publishers),
-                    )
-                )
+                cursor = session.execute(
+                    statement.where(GrowMatchingClaim.id == after)
+                ).one_or_none()
                 if cursor is None:
                     raise JourneyError("grow_matching_claim_cursor_invalid", 422)
+                statement = statement.where(GrowMatchingClaim.id > after)
+            candidates = session.execute(_active_matching_review_candidates(statement, limit)).all()
 
-            candidates_statement = (
-                select(GrowMatchingClaim, GrowMatchingMilestone)
-                .join(
-                    FinanceGrowProgram,
-                    FinanceGrowProgram.id == GrowMatchingClaim.program_id,
-                )
-                .join(
-                    GrowMatchingMilestone,
-                    GrowMatchingMilestone.id == GrowMatchingClaim.milestone_id,
-                )
-                .where(
-                    GrowMatchingClaim.review_cbo_id == preliminary.scope.organization_id,
-                    FinanceGrowProgram.publisher_organization_id.in_(allowed_publishers),
-                    ~select(GrowMatchingVerification.claim_id)
-                    .where(GrowMatchingVerification.claim_id == GrowMatchingClaim.id)
-                    .exists(),
-                )
-                .order_by(GrowMatchingClaim.id)
-                .limit(limit + 1)
-            )
+            # Lock programs in stable order before taking claimant/approver identity locks.
+            candidate_program_ids = {row.program_id for row, _ in candidates}
             if cursor is not None:
-                candidates_statement = candidates_statement.where(GrowMatchingClaim.id > cursor.id)
-            candidates = session.execute(candidates_statement).all()
-
-            # Lock every candidate program in a stable order before the verifier takes
-            # claimant/approver identity locks. This keeps the established
-            # program-before-identity lock order across a multi-program queue page.
-            candidate_program_ids = sorted({row.program_id for row, _ in candidates})
+                candidate_program_ids.add(cursor[0].program_id)
             locked_programs = session.scalars(
                 select(FinanceGrowProgram)
                 .where(FinanceGrowProgram.id.in_(candidate_program_ids))
@@ -162,37 +124,19 @@ def list_matching_claims_for_selected_cbo(
             if grant != preliminary:
                 raise JourneyError("grow_matching_verifier_denied", 403)
 
-            visible: list[GrowMatchingCboQueueItem] = []
-            for row, milestone in candidates[:limit]:
-                program = programs.get(row.program_id)
-                if program is None or program.publisher_organization_id not in allowed_publishers:
-                    continue
-                try:
-                    _claim_verifier(workflow, actor, program, row, milestone)
-                except JourneyError as error:
-                    if error.code in {
-                        "grow_matching_verifier_denied",
-                        "grow_program_enrollment_scope_unavailable",
-                    }:
-                        continue
-                    raise
-                verification = session.get(GrowMatchingVerification, row.id)
-                if verification is not None:
-                    continue
-                visible.append(
+            visible, next_after = _matching_review_page(
+                workflow, actor, grant, programs, cursor, candidates, limit
+            )
+            return GrowMatchingCboQueuePage(
+                items=[
                     GrowMatchingCboQueueItem(
                         program_id=row.program_id,
                         member_id=row.subject_id,
-                        claim=_claim_view(row, milestone, verification),
+                        claim=_claim_view(row, milestone, None),
                     )
-                )
-
-            if _matching_cbo_reviewer_assignment(workflow, actor) != grant:
-                raise JourneyError("grow_matching_verifier_denied", 403)
-            _require_live_actor(workflow, actor)
-            return GrowMatchingCboQueuePage(
-                items=visible,
-                next_after=candidates[limit - 1][0].id if len(candidates) > limit else None,
+                    for row, milestone in visible
+                ],
+                next_after=next_after,
             )
 
         return command(request, session, read)

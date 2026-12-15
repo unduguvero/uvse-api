@@ -1,6 +1,7 @@
 """Local Grow matching milestone, claim and independent CBO verification journeys."""
 
 from asyncio import timeout
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -9,9 +10,10 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, StrictInt
-from sqlalchemy import or_, select
+from sqlalchemy import Select, func, or_, select
+from sqlalchemy.engine import Row
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -56,6 +58,7 @@ from uvse_api.domains.organizations.contracts import (
     MembershipSnapshot,
     ScopedRole,
 )
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
@@ -806,6 +809,124 @@ def _matching_cbo_reviewer_assignment(
     return grant
 
 
+def _matching_review_candidates(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, grant: AssignmentSnapshot
+) -> Select[GrowMatchingClaim, GrowMatchingMilestone]:
+    # Reduce candidates before applying the page bound. The locked verifier check
+    # still decides whether a row or cursor can be disclosed.
+    now = _catalogue_now(workflow)
+    local_group = aliased(Organization)
+    cbo_id = grant.scope.organization_id
+    return (
+        select(GrowMatchingClaim, GrowMatchingMilestone)
+        .join(FinanceGrowProgram, FinanceGrowProgram.id == GrowMatchingClaim.program_id)
+        .join(GrowMatchingMilestone, GrowMatchingMilestone.id == GrowMatchingClaim.milestone_id)
+        .join(Membership, Membership.id == GrowMatchingClaim.membership_id)
+        .outerjoin(local_group, local_group.id == Membership.group_id)
+        .where(
+            GrowMatchingClaim.review_cbo_id == cbo_id,
+            FinanceGrowProgram.publisher_organization_id.in_({*grant.scope.ancestry, cbo_id}),
+            Membership.user_id == GrowMatchingClaim.subject_id,
+            Membership.cbo_id == cbo_id,
+            Membership.state == "active",
+            Membership.starts_at <= now,
+            or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            or_(
+                Membership.group_id.is_(None),
+                (local_group.parent_id == cbo_id)
+                & (local_group.kind == "group")
+                & (local_group.state == "active"),
+            ),
+            ~func.uvse_finance_group_same_person(actor.user_id, GrowMatchingClaim.subject_id),
+            ~func.uvse_finance_group_same_person(actor.user_id, GrowMatchingMilestone.approved_by),
+        )
+    )
+
+
+def _active_matching_review_candidates(
+    statement: Select[GrowMatchingClaim, GrowMatchingMilestone], limit: int
+) -> Select[GrowMatchingClaim, GrowMatchingMilestone]:
+    return (
+        statement.where(
+            ~select(GrowMatchingVerification.claim_id)
+            .where(GrowMatchingVerification.claim_id == GrowMatchingClaim.id)
+            .exists()
+        )
+        .order_by(GrowMatchingClaim.id)
+        # A small bounded lookahead absorbs candidates invalidated while waiting for locks.
+        .limit(limit + 11)
+    )
+
+
+def _visible_matching_review_candidate(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    grant: AssignmentSnapshot,
+    programs: Mapping[UUID, FinanceGrowProgram],
+    row: GrowMatchingClaim,
+    milestone: GrowMatchingMilestone,
+) -> bool:
+    program = programs.get(row.program_id)
+    if program is None or program.publisher_organization_id not in {
+        *grant.scope.ancestry,
+        grant.scope.organization_id,
+    }:
+        return False
+    try:
+        return _claim_verifier(workflow, actor, program, row, milestone) == grant
+    except JourneyError as error:
+        if error.code in {
+            "grow_matching_verifier_denied",
+            "grow_program_catalogue_membership_required",
+            "grow_program_enrollment_scope_unavailable",
+        }:
+            return False
+        raise
+
+
+def _matching_review_page(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    grant: AssignmentSnapshot,
+    programs: Mapping[UUID, FinanceGrowProgram],
+    cursor: Row[GrowMatchingClaim, GrowMatchingMilestone] | None,
+    candidates: Sequence[Row[GrowMatchingClaim, GrowMatchingMilestone]],
+    limit: int,
+) -> tuple[list[tuple[GrowMatchingClaim, GrowMatchingMilestone]], UUID | None]:
+    # A previously visible claim may be reviewed before its next page is read.
+    # It remains a valid anchor while the same reviewer can still see the claim.
+    if cursor is not None and not _visible_matching_review_candidate(
+        workflow, actor, grant, programs, *cursor
+    ):
+        raise JourneyError("grow_matching_claim_cursor_invalid", 422)
+    visible: list[tuple[GrowMatchingClaim, GrowMatchingMilestone]] = []
+    for row, milestone in candidates:
+        if _visible_matching_review_candidate(workflow, actor, grant, programs, row, milestone):
+            if workflow.session.get(GrowMatchingVerification, row.id) is None:
+                visible.append((row, milestone))
+                if len(visible) > limit:
+                    break
+    # All candidate locks are held now. Recheck the time-sensitive eligibility
+    # after earlier cases may have waited on a later candidate's locks.
+    checked_ids = {row.id for row, _ in visible}
+    if cursor is not None:
+        checked_ids.add(cursor[0].id)
+    current_ids = set(
+        workflow.session.scalars(
+            _matching_review_candidates(workflow, actor, grant)
+            .with_only_columns(GrowMatchingClaim.id)
+            .where(GrowMatchingClaim.id.in_(checked_ids))
+        )
+    )
+    if cursor is not None and cursor[0].id not in current_ids:
+        raise JourneyError("grow_matching_claim_cursor_invalid", 422)
+    visible = [(row, milestone) for row, milestone in visible if row.id in current_ids]
+    if _matching_cbo_reviewer_assignment(workflow, actor) != grant:
+        raise JourneyError("grow_matching_verifier_denied", 403)
+    _require_live_actor(workflow, actor)
+    return visible[:limit], visible[limit - 1][0].id if len(visible) > limit else None
+
+
 @router.get(
     "/admin/grow/programs/{program_id}/matching-claims",
     response_model=MatchingClaimReviewPage,
@@ -821,9 +942,9 @@ def list_matching_claims_for_cbo_verification(
 
     def run(session: Session) -> MatchingClaimReviewPage | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = _actor(workflow, Audience.ADMIN)
 
         def read() -> MatchingClaimReviewPage:
-            actor = _actor(workflow, Audience.ADMIN)
             program = _program(session, program_id, missing_code="grow_program_catalogue_not_found")
             grant = _matching_cbo_reviewer_assignment(workflow, actor)
             if program.publisher_organization_id not in {
@@ -831,60 +952,30 @@ def list_matching_claims_for_cbo_verification(
                 grant.scope.organization_id,
             }:
                 raise JourneyError("grow_program_catalogue_not_found", 404)
+            statement = _matching_review_candidates(workflow, actor, grant).where(
+                GrowMatchingClaim.program_id == program.id
+            )
             cursor = None
             if after is not None:
-                cursor = session.scalar(
-                    select(GrowMatchingClaim).where(
-                        GrowMatchingClaim.id == after,
-                        GrowMatchingClaim.program_id == program.id,
-                        GrowMatchingClaim.review_cbo_id == grant.scope.organization_id,
-                    )
-                )
+                cursor = session.execute(
+                    statement.where(GrowMatchingClaim.id == after)
+                ).one_or_none()
                 if cursor is None:
                     raise JourneyError("grow_matching_claim_cursor_invalid", 422)
-            statement = (
-                select(GrowMatchingClaim, GrowMatchingMilestone)
-                .join(
-                    GrowMatchingMilestone,
-                    GrowMatchingMilestone.id == GrowMatchingClaim.milestone_id,
-                )
-                .where(
-                    GrowMatchingClaim.program_id == program.id,
-                    GrowMatchingClaim.review_cbo_id == grant.scope.organization_id,
-                    ~select(GrowMatchingVerification.claim_id)
-                    .where(GrowMatchingVerification.claim_id == GrowMatchingClaim.id)
-                    .exists(),
-                )
-                .order_by(GrowMatchingClaim.id)
-                .limit(limit + 1)
+                statement = statement.where(GrowMatchingClaim.id > after)
+            candidates = session.execute(_active_matching_review_candidates(statement, limit)).all()
+            visible, next_after = _matching_review_page(
+                workflow, actor, grant, {program.id: program}, cursor, candidates, limit
             )
-            if cursor is not None:
-                statement = statement.where(GrowMatchingClaim.id > cursor.id)
-            candidates = session.execute(statement).all()
-            visible: list[MatchingClaimReviewItem] = []
-            for row, milestone in candidates[:limit]:
-                try:
-                    _claim_verifier(workflow, actor, program, row, milestone)
-                except JourneyError as error:
-                    if error.code in {
-                        "grow_matching_verifier_denied",
-                        "grow_program_enrollment_scope_unavailable",
-                    }:
-                        continue
-                    raise
-                verification = session.get(GrowMatchingVerification, row.id)
-                visible.append(
+            return MatchingClaimReviewPage(
+                items=[
                     MatchingClaimReviewItem(
                         member_id=row.subject_id,
-                        claim=_claim_view(row, milestone, verification),
+                        claim=_claim_view(row, milestone, None),
                     )
-                )
-            if _matching_cbo_reviewer_assignment(workflow, actor) != grant:
-                raise JourneyError("grow_matching_verifier_denied", 403)
-            _require_live_actor(workflow, actor)
-            return MatchingClaimReviewPage(
-                items=visible,
-                next_after=candidates[limit - 1][0].id if len(candidates) > limit else None,
+                    for row, milestone in visible
+                ],
+                next_after=next_after,
             )
 
         return command(request, session, read)
@@ -924,9 +1015,9 @@ def _download_matching_claim_evidence(
 ) -> Response:
     def run(session: Session) -> Response:
         workflow = CompletionWorkflow(session, request)
+        actor = _actor(workflow, audience)
 
         def read() -> Response:
-            actor = _actor(workflow, audience)
             member = None
             try:
                 program = _program(session, program_id)
