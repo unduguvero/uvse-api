@@ -19,6 +19,7 @@ _TERMS = "uvse_finance_mgr_cbo_guarantee_commitment"
 _SOURCE = "finance.mgr.cbo_guarantee_repayment"
 _ACTION = "finance.contribution.mgr.cbo_guarantee_repaid"
 _RESOURCE = "mgr_cbo_guarantee_repayment"
+_POLICY_LOCK = 438_170_113
 
 
 def _ref(name: str, table: str, *, unique: bool = False, optional: bool = False) -> sa.Column[UUID]:
@@ -105,12 +106,16 @@ def _install_guards() -> None:
         DECLARE
             use_row {_USE}%ROWTYPE;
             checked_at timestamptz;
+            current_policy uvse_finance_debit_limit_policy%ROWTYPE;
         BEGIN
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'MGR CBO guarantee repayment evidence is immutable' USING ERRCODE = '23514';
             END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+                RAISE EXCEPTION 'MGR CBO guarantee repayment requires current financial evidence'
+                    USING ERRCODE = '23514', CONSTRAINT = 'mgr_cbo_guarantee_repayment_debt';
+            END IF;
             SELECT * INTO use_row FROM {_USE} WHERE commitment_id = NEW.commitment_id FOR UPDATE NOWAIT;
-            checked_at := clock_timestamp();
             IF use_row.state IS DISTINCT FROM 'posted'
                OR uvse_mgr_cbo_guarantee_voided(NEW.commitment_id) IS DISTINCT FROM false
                OR NOT uvse_mgr_cbo_guarantee_payment_proven(use_row.allocation_id)
@@ -124,6 +129,22 @@ def _install_guards() -> None:
                 RAISE EXCEPTION 'MGR CBO guarantee repayment requires an unvoided proven debt'
                     USING ERRCODE = '23514', CONSTRAINT = 'mgr_cbo_guarantee_repayment_debt';
             END IF;
+
+            IF NOT pg_try_advisory_xact_lock(hashtextextended('finance:wallet-debit:' || NEW.source_wallet_id::text, 0))
+               OR NOT pg_try_advisory_xact_lock_shared({_POLICY_LOCK})
+            THEN
+                RAISE EXCEPTION 'MGR CBO guarantee repayment debit admission is busy' USING ERRCODE = '55P03';
+            END IF;
+            PERFORM id FROM uvse_identity WHERE id = NEW.member_id FOR UPDATE NOWAIT;
+            PERFORM id FROM uvse_finance_wallet
+                WHERE id IN (NEW.source_wallet_id, NEW.destination_wallet_id) ORDER BY id FOR UPDATE NOWAIT;
+            PERFORM id FROM uvse_finance_account
+                WHERE id IN (NEW.source_ledger_id, NEW.destination_ledger_id) ORDER BY id FOR UPDATE NOWAIT;
+            PERFORM wallet_id FROM uvse_finance_wallet_balance
+                WHERE wallet_id IN (NEW.source_wallet_id, NEW.destination_wallet_id) ORDER BY wallet_id FOR UPDATE NOWAIT;
+            SELECT * INTO current_policy FROM uvse_finance_debit_limit_policy
+                WHERE published_at IS NOT NULL ORDER BY version DESC LIMIT 1;
+            checked_at := clock_timestamp();
 
             IF NEW.posted_at > checked_at OR NEW.posted_at < greatest(use_row.posted_at, transaction_timestamp())
                OR NOT EXISTS (
@@ -173,23 +194,35 @@ def _install_guards() -> None:
                   AND payee_ledger.currency = 'KES' AND payee_ledger.state = 'active'
                   AND payer_balance.posted_minor = NEW.source_posted_before_minor - NEW.amount_minor
                   AND payer_balance.held_minor = NEW.source_held_minor
+                  AND payer_balance.held_minor = (
+                      SELECT coalesce(sum(hold.amount_minor), 0) FROM uvse_finance_hold hold
+                      WHERE hold.wallet_id = payer.id AND hold.state = 'active'
+                  )
+                  AND payer_balance.posted_minor = (
+                      SELECT coalesce(sum(CASE entry.direction WHEN 'credit' THEN entry.amount_minor
+                                         ELSE -entry.amount_minor END), 0)
+                      FROM uvse_finance_journal_entry entry WHERE entry.account_id = payer_ledger.id
+                  )
                   AND payee_balance.posted_minor = NEW.destination_posted_before_minor::numeric + NEW.amount_minor
+                  AND payee_balance.posted_minor = (
+                      SELECT coalesce(sum(CASE entry.direction WHEN 'credit' THEN entry.amount_minor
+                                         ELSE -entry.amount_minor END), 0)
+                      FROM uvse_finance_journal_entry entry WHERE entry.account_id = payee_ledger.id
+                  )
                   AND login.credential_generation = NEW.session_generation
                   AND uvse_mgr_cbo_guarantee_step_up(login.id, NEW.member_id, 'client', login.membership_id, checked_at)
                   AND pin.actor_type = 'user' AND pin.actor_id = NEW.member_id AND pin.outcome = 'success'
                   AND pin.action = 'wallet_pin.verified' AND pin.resource_type = 'wallet_pin'
                   AND pin.resource_id = NEW.member_id AND pin.request_id = audit.request_id
-                  AND pin.occurred_at <= NEW.posted_at
+                  AND pin.occurred_at = transaction_timestamp() AND audit.occurred_at = transaction_timestamp()
                   AND audit.actor_type = 'user' AND audit.actor_id = NEW.member_id AND audit.outcome = 'success'
                   AND audit.action = '{_ACTION}' AND audit.resource_type = '{_RESOURCE}'
                   AND audit.resource_id = terms.id AND audit.scope_id = terms.cbo_id
                   AND audit.details = jsonb_strip_nulls(jsonb_build_object(
                       'count', NEW.ordinal, 'amount_minor', NEW.amount_minor, 'source_wallet_id', NEW.source_wallet_id,
                       'terms_sha256', concat('sha256:', NEW.terms_sha256), 'debit_limit_policy_id', NEW.debit_limit_policy_id))
-                  AND NEW.debit_limit_policy_id IS NOT DISTINCT FROM (
-                      SELECT id FROM uvse_finance_debit_limit_policy
-                      WHERE published_at IS NOT NULL ORDER BY version DESC LIMIT 1
-                  )
+                  AND NEW.debit_limit_policy_id IS NOT DISTINCT FROM current_policy.id
+                  AND (current_policy.id IS NULL OR NEW.amount_minor <= current_policy.member_transaction_minor)
                   AND batch.state = 'posted' AND batch.source_type = '{_SOURCE}' AND batch.source_id = NEW.id
                   AND batch.audit_record_id = NEW.audit_id AND batch.posted_at = NEW.posted_at
                   AND uvse_mgr_savings_exact_journal(batch.id, NEW.source_ledger_id, NEW.destination_ledger_id, NEW.amount_minor)

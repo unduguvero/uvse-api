@@ -186,7 +186,7 @@ def _receipt(row: MerryGoRoundCboGuaranteeRepayment) -> RepaymentReceipt:
 
 def _installments(
     commitment_id: UUID,
-) -> Select[tuple[MerryGoRoundCboGuaranteeInstallment, MerryGoRoundCboGuaranteeRepayment]]:
+) -> Select[MerryGoRoundCboGuaranteeInstallment, MerryGoRoundCboGuaranteeRepayment]:
     due = MerryGoRoundCboGuaranteeInstallment
     paid = MerryGoRoundCboGuaranteeRepayment
     return (
