@@ -14,6 +14,7 @@ depends_on: str | Sequence[str] | None = None
 _COMMITMENT = "uvse_finance_mgr_cbo_guarantee_commitment"
 _ASSENT = "uvse_finance_mgr_cbo_guarantee_assent"
 _DELIVERY = "uvse_finance_mgr_cbo_guarantee_delivery"
+_VOTE = "uvse_finance_mgr_cbo_guarantee_vote"
 
 
 def _install_readiness(*, require_agreement: bool) -> None:
@@ -141,7 +142,7 @@ def upgrade() -> None:
             checked_at := clock_timestamp();
             IF NEW.member_id <> agreement.member_id OR NEW.agreement_sha256 <> agreement.agreement_sha256
                OR NEW.delivered_at NOT BETWEEN transaction_timestamp() AND checked_at
-               OR NEW.delivered_at < (SELECT max(voted_at) FROM uvse_finance_mgr_cbo_guarantee_vote
+               OR NEW.delivered_at < (SELECT max(voted_at) FROM {_VOTE}
                                       WHERE commitment_id = agreement.id)
                OR NOT uvse_mgr_cbo_guarantee_current(agreement)
                OR NOT uvse_mgr_cbo_guarantee_quorum(agreement, checked_at)
@@ -203,6 +204,18 @@ def downgrade() -> None:
                 SELECT 1 FROM {_COMMITMENT} WHERE agreement_evidence_id = id
             ) THEN
                 RAISE EXCEPTION 'MGR CBO guarantee written agreements require retention' USING ERRCODE = '23514';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM {_COMMITMENT} agreement
+                WHERE uvse_mgr_cbo_guarantee_latest(agreement)
+                  AND NOT uvse_mgr_cbo_guarantee_has_use(agreement.id)
+                  AND NOT EXISTS (SELECT 1 FROM {_ASSENT} assent
+                      WHERE assent.commitment_id = agreement.id AND assent.decision = 'declined')
+                  AND NOT EXISTS (SELECT 1 FROM {_VOTE} vote
+                      WHERE vote.commitment_id = agreement.id AND vote.decision = 'declined')
+            ) THEN
+                RAISE EXCEPTION 'Unposted MGR CBO guarantees require the written agreement policy'
+                    USING ERRCODE = '23514';
             END IF;
         END $$;
     """)

@@ -499,6 +499,11 @@ def test_unfunded_legacy_assent_survives_migration_but_cannot_authorize_first_us
         config = migration_config()
         config.attributes["connection"] = connection
         command.upgrade(config, "head")
+    with pytest.raises(
+        DBAPIError, match="Unposted MGR CBO guarantees require the written agreement"
+    ):
+        with pg_engine.begin() as connection:
+            downgrade_migration_step(connection, "0163_mgr_guarantee_agreement")
     view = setup.client.get(path, headers=case.actor[0])
     assert view.status_code == 200, view.text
     assert view.json()["state"] == "held_for_review"
