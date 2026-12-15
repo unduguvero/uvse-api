@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from datetime import date, datetime
+from hashlib import sha256
 from typing import Annotated, Literal, Self, cast
 from uuid import UUID, uuid4
 
@@ -21,6 +22,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
     MerryGoRoundCboGuaranteeAssent,
     MerryGoRoundCboGuaranteeCommitment,
+    MerryGoRoundCboGuaranteeDelivery,
     MerryGoRoundCboGuaranteeVote,
 )
 from uvse_api.domains.finance.merry_go_round.recovery_models import MerryGoRoundRecoveryNotice
@@ -69,8 +71,9 @@ class GuaranteeInstallment(Contract):
 class GuaranteeProposal(Contract):
     expected_revision: Annotated[StrictInt, Field(ge=0, lt=2_147_483_647)]
     principal_minor: Amount
-    agreement_evidence_id: UUID
-    agreement_sha256: Digest
+    # Retain the original input pair so an exact historical proposal can be replayed.
+    agreement_evidence_id: UUID | None = None
+    agreement_sha256: Digest | None = None
     installments: Annotated[list[GuaranteeInstallment], Field(min_length=1, max_length=120)]
 
     @model_validator(mode="after")
@@ -83,6 +86,8 @@ class GuaranteeProposal(Contract):
             or any(previous >= later for previous, later in zip(due, due[1:], strict=False))
         ):
             raise ValueError("mgr_cbo_guarantee_installment_terms_invalid")
+        if (self.agreement_evidence_id is None) != (self.agreement_sha256 is None):
+            raise ValueError("mgr_cbo_guarantee_legacy_reference_incomplete")
         return self
 
 
@@ -95,6 +100,7 @@ class GuaranteeVote(Contract):
 class GuaranteeAssent(Contract):
     decision: Literal["accepted", "declined"]
     terms_sha256: Digest
+    agreement_sha256: Digest | None = None
     wallet_pin: SecretStr
 
     @field_validator("wallet_pin")
@@ -122,6 +128,7 @@ class GuaranteeView(Contract):
     installments: list[GuaranteeInstallmentView]
     agreement_evidence_id: UUID
     agreement_sha256: Digest
+    agreement_text: str | None
     terms_sha256: Digest
     proposed_at: AwareDatetime
     currency: Literal["KES"] = "KES"
@@ -131,6 +138,14 @@ class GuaranteeView(Contract):
     automatic_wallet_debit: Literal[False] = False
     state: GuaranteeState
     approved_offices: list[ExecutiveOffice]
+
+
+class GuaranteeAgreementDelivery(Contract):
+    commitment_id: UUID
+    agreement_sha256: Digest
+    terms_sha256: Digest
+    agreement_text: str
+    delivered_at: AwareDatetime
 
 
 def _not_found() -> JourneyError:
@@ -143,6 +158,21 @@ def _changed() -> JourneyError:
 
 def _clock(session: Session) -> datetime:
     return cast(datetime, session.execute(select(func.clock_timestamp())).scalar_one())
+
+
+def _written_agreement(session: Session, row: MerryGoRoundCboGuaranteeCommitment) -> str | None:
+    if row.agreement_evidence_id != row.id:
+        return None
+    return cast(
+        str | None,
+        session.scalar(
+            text("""
+                SELECT uvse_mgr_cbo_guarantee_written_agreement(agreement)
+                FROM uvse_finance_mgr_cbo_guarantee_commitment agreement WHERE agreement.id = :id
+            """),
+            {"id": row.id},
+        ),
+    )
 
 
 def _actor(workflow: RequestWorkflow, audience: Audience) -> AuthenticatedActor:
@@ -244,6 +274,8 @@ def _state(
     session: Session,
     row: MerryGoRoundCboGuaranteeCommitment,
     votes: list[MerryGoRoundCboGuaranteeVote],
+    *,
+    has_written_agreement: bool,
 ) -> GuaranteeState:
     if _case_flag(session, row, "used"):
         return "used"
@@ -254,7 +286,7 @@ def _state(
     assent = session.get(MerryGoRoundCboGuaranteeAssent, row.id)
     if assent is not None and assent.decision == "declined":
         return "member_declined"
-    if not _case_flag(session, row, "current"):
+    if not has_written_agreement or not _case_flag(session, row, "current"):
         return "held_for_review"
     if not _case_flag(session, row, "quorum"):
         return "held_for_review" if len(votes) == 3 else "pending_votes"
@@ -263,6 +295,7 @@ def _state(
 
 def _view(session: Session, row: MerryGoRoundCboGuaranteeCommitment) -> GuaranteeView:
     votes = _votes(session, row.id)
+    agreement = _written_agreement(session, row)
     return GuaranteeView(
         commitment_id=row.id,
         obligation_id=row.obligation_id,
@@ -280,24 +313,25 @@ def _view(session: Session, row: MerryGoRoundCboGuaranteeCommitment) -> Guarante
         ],
         agreement_evidence_id=row.agreement_evidence_id,
         agreement_sha256=row.agreement_sha256,
+        agreement_text=agreement,
         terms_sha256=row.terms_sha256,
         proposed_at=row.proposed_at,
-        state=_state(session, row, votes),
+        state=_state(session, row, votes, has_written_agreement=agreement is not None),
         approved_offices=[
             ExecutiveOffice(vote.office) for vote in votes if vote.decision == "approved"
         ],
     )
 
 
-def _run(
+def _run[T](
     request: Request,
     response: Response,
-    action: Callable[[RequestWorkflow], GuaranteeView | JSONResponse],
-) -> GuaranteeView | JSONResponse:
+    action: Callable[[RequestWorkflow], T],
+) -> T | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
 
-    def run(session: Session) -> GuaranteeView | JSONResponse:
-        def invoke() -> GuaranteeView | JSONResponse:
+    def run(session: Session) -> T | JSONResponse:
+        def invoke() -> T:
             try:
                 return action(RequestWorkflow(session, request))
             except DBAPIError as error:
@@ -362,20 +396,26 @@ def _propose(
         )
     )
     if prior is not None:
+        legacy_refs = (
+            (prior.agreement_evidence_id, prior.agreement_sha256)
+            if prior.agreement_evidence_id != prior.id
+            else (None, None)
+        )
         if (
             prior.proposer_id != actor.user_id
             or prior.proposer_audience != actor.audience
             or prior.proposer_assignment_id != assignment
             or prior.principal_minor != int(body.principal_minor)
             or prior.installments != installments
-            or prior.agreement_evidence_id != body.agreement_evidence_id
-            or prior.agreement_sha256 != body.agreement_sha256
+            or (body.agreement_evidence_id, body.agreement_sha256) != legacy_refs
         ):
             raise _changed()
         view = _view(session, prior)
         _fresh(workflow, actor, step_up=True)
         _proposal_scope(session, actor, obligation_id)
         return view
+    if body.agreement_evidence_id is not None:
+        raise JourneyError("mgr_cbo_guarantee_server_agreement_required", 409)
     latest = session.scalar(
         select(func.max(MerryGoRoundCboGuaranteeCommitment.revision)).where(
             MerryGoRoundCboGuaranteeCommitment.obligation_id == obligation_id
@@ -390,6 +430,25 @@ def _propose(
     if facts is None or principal > min(facts.uncovered_minor, facts.available_minor):
         raise JourneyError("mgr_cbo_guarantee_source_not_ready", 409)
     commitment_id = uuid4()
+    written = cast(
+        str,
+        session.execute(
+            text("""
+                SELECT uvse_mgr_cbo_guarantee_agreement_v1(
+                    :id, :obligation, :cbo, :revision, :principal, CAST(:schedule AS jsonb)
+                )
+            """),
+            {
+                "id": commitment_id,
+                "obligation": obligation_id,
+                "cbo": facts.cbo_id,
+                "revision": revision,
+                "principal": principal,
+                "schedule": json.dumps(installments),
+            },
+        ).scalar_one(),
+    )
+    agreement_sha256 = sha256(written.encode("utf-8")).hexdigest()
     fields: dict[str, TermsValue] = {
         "id": commitment_id,
         "obligation_id": obligation_id,
@@ -405,8 +464,8 @@ def _propose(
         "outstanding_minor": facts.outstanding_minor,
         "principal_minor": principal,
         "installments": installments,
-        "agreement_evidence_id": body.agreement_evidence_id,
-        "agreement_sha256": body.agreement_sha256,
+        "agreement_evidence_id": commitment_id,
+        "agreement_sha256": agreement_sha256,
         "proposer_id": actor.user_id,
         "proposer_audience": actor.audience.value,
         "proposer_assignment_id": assignment,
@@ -428,6 +487,7 @@ def _propose(
         details={
             "state": "proposed",
             "terms_sha256": f"sha256:{digest}",
+            "agreement_sha256": f"sha256:{agreement_sha256}",
             "amount_minor": principal,
         },
     )
@@ -676,6 +736,72 @@ def vote_cbo_guarantee(
     return _run(request, response, vote)
 
 
+@router.post(f"{_CLIENT}{_CASE}/agreement", response_model=GuaranteeAgreementDelivery)
+def open_member_cbo_guarantee_agreement(
+    commitment_id: UUID, request: Request, response: Response
+) -> GuaranteeAgreementDelivery | JSONResponse:
+    def deliver(workflow: RequestWorkflow) -> GuaranteeAgreementDelivery:
+        actor = _actor(workflow, Audience.CLIENT)
+        session = workflow.session
+        row = _case(session, commitment_id)
+        if not _is_member(session, actor, row.member_id, row.membership_id):
+            raise _not_found()
+        _lock_stage(session, row.obligation_id, actor)
+        _fresh(workflow, actor, step_up=True)
+        if not _is_member(session, actor, row.member_id, row.membership_id) or not _case_flag(
+            session, row, "member"
+        ):
+            raise _not_found()
+        agreement = _written_agreement(session, row)
+        if (
+            agreement is None
+            or not _case_flag(session, row, "current")
+            or not _case_flag(session, row, "quorum")
+        ):
+            raise JourneyError("mgr_cbo_guarantee_agreement_unavailable", 409)
+        delivery = session.get(MerryGoRoundCboGuaranteeDelivery, (row.id, actor.session_id))
+        if delivery is None:
+            audit = append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.contribution.mgr.cbo_guarantee_agreement_delivered",
+                resource_type="mgr_cbo_guarantee_commitment",
+                resource_id=row.id,
+                scope_id=row.cbo_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={
+                    "state": "delivered",
+                    "terms_sha256": f"sha256:{row.terms_sha256}",
+                    "agreement_sha256": f"sha256:{row.agreement_sha256}",
+                    "amount_minor": row.principal_minor,
+                },
+            )
+            delivery = MerryGoRoundCboGuaranteeDelivery(
+                commitment_id=row.id,
+                session_id=actor.session_id,
+                member_id=actor.user_id,
+                agreement_sha256=row.agreement_sha256,
+                delivered_at=_clock(session),
+                audit_id=audit.id,
+            )
+            session.add(delivery)
+            _flush(session)
+        _fresh(workflow, actor, step_up=True)
+        if not _case_flag(session, row, "member"):
+            raise _not_found()
+        return GuaranteeAgreementDelivery(
+            commitment_id=row.id,
+            agreement_sha256=row.agreement_sha256,
+            terms_sha256=row.terms_sha256,
+            agreement_text=agreement,
+            delivered_at=delivery.delivered_at,
+        )
+
+    return _run(request, response, deliver)
+
+
 @router.post(f"{_CLIENT}{_CASE}/assent", response_model=GuaranteeView)
 def assent_to_cbo_guarantee(
     commitment_id: UUID, body: GuaranteeAssent, request: Request, response: Response
@@ -687,7 +813,9 @@ def assent_to_cbo_guarantee(
         if not _is_member(session, actor, row.member_id, row.membership_id):
             raise _not_found()
         _lock_stage(session, row.obligation_id, actor)
-        if row.terms_sha256 != body.terms_sha256:
+        if row.terms_sha256 != body.terms_sha256 or (
+            body.agreement_sha256 is not None and row.agreement_sha256 != body.agreement_sha256
+        ):
             raise _changed()
         _fresh(workflow, actor, step_up=True)
         if not workflow.pin.verify(
@@ -702,6 +830,14 @@ def assent_to_cbo_guarantee(
         else:
             if not _case_flag(session, row, "current") or not _case_flag(session, row, "quorum"):
                 raise JourneyError("mgr_cbo_guarantee_approval_unavailable", 409)
+            if body.decision == "accepted":
+                delivery = session.get(MerryGoRoundCboGuaranteeDelivery, (row.id, actor.session_id))
+                if (
+                    body.agreement_sha256 is None
+                    or delivery is None
+                    or delivery.agreement_sha256 != body.agreement_sha256
+                ):
+                    raise JourneyError("mgr_cbo_guarantee_agreement_delivery_required", 409)
             audit = append_audit(
                 session,
                 actor_type="user",
@@ -716,6 +852,11 @@ def assent_to_cbo_guarantee(
                     "state": body.decision,
                     "terms_sha256": f"sha256:{row.terms_sha256}",
                     "amount_minor": row.principal_minor,
+                    **(
+                        {"agreement_sha256": f"sha256:{body.agreement_sha256}"}
+                        if body.decision == "accepted"
+                        else {}
+                    ),
                 },
             )
             session.add(

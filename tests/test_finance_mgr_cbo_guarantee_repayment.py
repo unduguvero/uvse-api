@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_cbo_guarantee_terms import (
+    _agreement_sha,
     _route,
     _run_wallet_recovery,
     _seed_cbo,
@@ -76,10 +77,16 @@ def posted_debt(
             json={"office": office, "decision": "approved", **terms},
         )
         assert vote.status_code == 200, vote.text
+    agreement_sha = _agreement_sha(setup, case.actor, path)
     assent = setup.client.post(
         f"{path}/assent",
         headers=case.actor[0],
-        json={"decision": "accepted", "wallet_pin": "123456", **terms},
+        json={
+            "decision": "accepted",
+            "wallet_pin": "123456",
+            "agreement_sha256": agreement_sha,
+            **terms,
+        },
     )
     assert assent.status_code == 200, assent.text
     admin, _ = _approver(pg_engine, setup)

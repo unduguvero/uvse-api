@@ -39,6 +39,7 @@ _DETAIL_KEYS = {
     "input_membership_set_sha256",
     "ordered_membership_sequence_sha256",
     "terms_sha256",
+    "agreement_sha256",
     "participation_id",
     "amount_minor",
     "source_wallet_id",
@@ -76,6 +77,7 @@ _POSITIVE_MINOR_DETAIL_KEYS = {
     "cycle_pot_minor",
 }
 _SHA256_DETAIL_KEYS = {
+    "agreement_sha256",
     "input_membership_set_sha256",
     "ordered_membership_sequence_sha256",
     "terms_sha256",

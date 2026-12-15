@@ -124,3 +124,21 @@ class MerryGoRoundCboGuaranteeAssent(Base):
     terms_sha256: Mapped[str] = mapped_column(String(64))
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     audit_id: Mapped[UUID] = mapped_column(ForeignKey(_AUDIT, ondelete="RESTRICT"), unique=True)
+
+
+class MerryGoRoundCboGuaranteeDelivery(Base):
+    """One private delivery of the exact written agreement to the signing session."""
+
+    __tablename__ = "uvse_finance_mgr_cbo_guarantee_delivery"
+    __table_args__ = (CheckConstraint("agreement_sha256 ~ '^[0-9a-f]{64}$'", name="digest"),)
+
+    commitment_id: Mapped[UUID] = mapped_column(
+        ForeignKey(f"{_COMMITMENT}.id", ondelete="RESTRICT"), primary_key=True
+    )
+    session_id: Mapped[UUID] = mapped_column(
+        ForeignKey(_LOGIN, ondelete="RESTRICT"), primary_key=True
+    )
+    member_id: Mapped[UUID] = mapped_column(ForeignKey(_IDENTITY, ondelete="RESTRICT"))
+    agreement_sha256: Mapped[str] = mapped_column(String(64))
+    delivered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    audit_id: Mapped[UUID] = mapped_column(ForeignKey(_AUDIT, ondelete="RESTRICT"), unique=True)

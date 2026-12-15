@@ -6,13 +6,14 @@ from typing import Literal
 from uuid import UUID
 
 import pytest
-from conftest import migration_config
+from conftest import downgrade_migration_step
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_cbo_guarantee_terms import (
+    _agreement_sha,
     _route,
     _run_wallet_recovery,
     _seed_cbo,
@@ -26,7 +27,6 @@ from test_mgr_savings_reversal import _open_reversal
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
-from alembic import command
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
@@ -84,10 +84,16 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
             json={"office": office, "decision": "approved", **terms},
         )
         assert vote.status_code == 200, vote.text
+    agreement_sha = _agreement_sha(setup, case.actor, client)
     assent = setup.client.post(
         f"{client}/assent",
         headers=case.actor[0],
-        json={"decision": "accepted", "wallet_pin": "123456", **terms},
+        json={
+            "decision": "accepted",
+            "wallet_pin": "123456",
+            "agreement_sha256": agreement_sha,
+            **terms,
+        },
     )
     assert assent.status_code == 200, assent.text
     admin, _ = _approver(pg_engine, setup)
@@ -97,9 +103,8 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
     assert use.status_code == 200, use.text
     if scenario == "unpaid_before_split":
         with pg_engine.begin() as conn:
-            config = migration_config()
-            config.attributes["connection"] = conn
-            command.downgrade(config, "0146_mgr_cbo_guarantee_repayment")
+            downgrade = conn.begin_nested()
+            downgrade_migration_step(conn, "0147_mgr_cbo_guarantee_void")
             assert (
                 conn.scalar(
                     text("SELECT to_regprocedure('uvse_mgr_cbo_guarantee_void_proven(uuid)')")
@@ -116,7 +121,7 @@ def test_mgr_guarantee_cancellation_restores_or_holds_all_sources(
                 )
                 == principal
             )
-            command.upgrade(config, "head")
+            downgrade.rollback()
 
     repay_body = {
         "amount_minor": str(principal // 2),

@@ -1,11 +1,15 @@
 """Non-posting CBO guarantee governance for a real overdue MGR obligation."""
 
+import json
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from hashlib import sha256
+from secrets import token_urlsafe
+from typing import Literal, cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import downgrade_migration_step, migration_config
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -19,7 +23,8 @@ from test_finance_mgr_savings_recovery import _finish_wallet_attempt, _path, _te
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
-from uvse_api.api.journeys import application
+from alembic import command
+from uvse_api.api.journeys import application, finance_requests
 from uvse_api.api.journeys.finance_mgr_recovery_notice_worker import run_mgr_recovery_notices
 from uvse_api.api.journeys.finance_mgr_savings_recovery_worker import run_mgr_savings_recovery
 from uvse_api.domains.audit.contracts import append_audit
@@ -29,13 +34,16 @@ from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account,
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
     MerryGoRoundCboGuaranteeAssent,
     MerryGoRoundCboGuaranteeCommitment,
+    MerryGoRoundCboGuaranteeDelivery,
     MerryGoRoundCboGuaranteeVote,
 )
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.savings.personal import read_personal_savings_position
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
@@ -99,8 +107,6 @@ def _terms_body(principal: int = 30_000, *, revision: int = 0) -> dict[str, obje
     return {
         "expected_revision": revision,
         "principal_minor": str(principal),
-        "agreement_evidence_id": str(uuid4()),
-        "agreement_sha256": "a" * 64,
         "installments": [
             {"due_date": first.isoformat(), "amount_minor": str(principal // 2)},
             {
@@ -114,6 +120,55 @@ def _terms_body(principal: int = 30_000, *, revision: int = 0) -> dict[str, obje
 def _run_wallet_recovery(setup: Setup, engine: Engine, case: RecoveryFixture) -> None:
     run_mgr_recovery_notices(engine, environment="test")
     _finish_wallet_attempt(setup, engine, case)
+
+
+def _agreement_sha(setup: Setup, member: Member, path: str) -> str:
+    opened = setup.client.post(f"{path}/agreement", headers=member[0])
+    assert opened.status_code == 200, opened.text
+    assert opened.headers["cache-control"] == "no-store"
+    digest = str(opened.json()["agreement_sha256"])
+    assert sha256(opened.json()["agreement_text"].encode()).hexdigest() == digest
+    return digest
+
+
+def _selected_login(session: Session, member: Member) -> IdentitySession:
+    token = member[0]["Authorization"].partition(" ")[2]
+    return session.execute(
+        select(IdentitySession).where(
+            IdentitySession.token_digest == sha256(token.encode()).hexdigest()
+        )
+    ).scalar_one()
+
+
+def _other_member_session(engine: Engine, member: Member) -> dict[str, str]:
+    secret = token_urlsafe(32)
+    with Session(engine) as session, session.begin():
+        login = _selected_login(session, member)
+        proof = session.get_one(MfaSessionProof, login.id)
+        other = IdentitySession(
+            user_id=member[1],
+            token_digest=sha256(secret.encode()).hexdigest(),
+            audience=login.audience,
+            purpose=login.purpose,
+            security_version=login.security_version,
+            membership_id=member[2],
+            expires_at=login.expires_at,
+        )
+        session.add(other)
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=other.id,
+                user_id=member[1],
+                audience=login.audience,
+                security_version=login.security_version,
+                factor_id=proof.factor_id,
+                factor_revision=proof.factor_revision,
+                method="totp",
+                verified_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+            )
+        )
+    return {"Authorization": f"Bearer {secret}"}
 
 
 def _ready(session: Session, commitment_id: UUID) -> bool:
@@ -154,24 +209,35 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
     }
     assert setup.client.post(route, headers=authored_by, json=malformed).status_code == 422
     assert setup.client.post(_route(case, "admin"), headers=branch, json=terms).status_code == 404
+    forged = {
+        **terms,
+        "agreement_evidence_id": str(uuid4()),
+        "agreement_sha256": "b" * 64,
+    }
+    assert setup.client.post(route, headers=authored_by, json=forged).status_code == 409
     opened = setup.client.post(route, headers=authored_by, json=terms)
     assert opened.status_code == 200, opened.text
     disclosed = opened.json()
     assert disclosed["state"] == "pending_votes" and disclosed["outstanding_minor"] == "37655"
     assert disclosed["installments"] == terms["installments"]
     assert disclosed["schedule_timezone"] == "Africa/Nairobi"
+    assert disclosed["agreement_evidence_id"] == disclosed["commitment_id"]
+    assert "Principal: KES 300.00" in disclosed["agreement_text"]
+    assert "Interest: KES 0.00." in disclosed["agreement_text"]
+    assert "Fees: KES 0.00." in disclosed["agreement_text"]
+    assert "Your wallet will not be debited automatically." in disclosed["agreement_text"]
+    assert sha256(disclosed["agreement_text"].encode()).hexdigest() == disclosed["agreement_sha256"]
+    assert all(
+        f"{item['due_date']} - KES 150.00" in disclosed["agreement_text"]
+        for item in disclosed["installments"]
+    )
     assert (
         disclosed["interest_minor"] == 0
         and disclosed["fees_minor"] == 0
         and not disclosed["automatic_wallet_debit"]
     )
     assert setup.client.post(route, headers=authored_by, json=terms).json() == disclosed
-    assert (
-        setup.client.post(
-            route, headers=authored_by, json={**terms, "agreement_sha256": "b" * 64}
-        ).status_code
-        == 409
-    )
+    assert setup.client.post(route, headers=authored_by, json=forged).status_code == 409
     commitment_id = UUID(disclosed["commitment_id"])
     client = f"/api/v1/client/grow/merry-go-round/cbo-guarantees/{commitment_id}"
     admin_view = client.replace("/client/", "/admin/")
@@ -180,9 +246,13 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
     assert setup.client.get(admin_view, headers=admin).json() == disclosed
     assert setup.client.get(admin_view, headers=branch).status_code == 404
     assert setup.client.get(client, headers=officers[0][0]).headers["cache-control"] == "no-store"
+    assert setup.client.post(f"{client}/agreement", headers=admin).status_code == 401
+    assert setup.client.post(f"{client}/agreement", headers=officers[0][0]).status_code == 404
+    assert setup.client.post(f"{client}/agreement", headers=case.actor[0]).status_code == 409
     assent = {
         "decision": "accepted",
         "terms_sha256": disclosed["terms_sha256"],
+        "agreement_sha256": disclosed["agreement_sha256"],
         "wallet_pin": "123456",
     }
     assert (
@@ -225,6 +295,25 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
         setup.client.post(f"{client}/vote", headers=officers[2][0], json=last_ballot).json()
         == quorum.json()
     )
+    assert (
+        setup.client.post(f"{client}/assent", headers=case.actor[0], json=assent).json()["error"][
+            "code"
+        ]
+        == "mgr_cbo_guarantee_agreement_delivery_required"
+    )
+    delivery = setup.client.post(f"{client}/agreement", headers=case.actor[0])
+    assert delivery.status_code == 200, delivery.text
+    assert delivery.json()["agreement_sha256"] == disclosed["agreement_sha256"]
+    assert delivery.json()["agreement_text"] == disclosed["agreement_text"]
+    assert setup.client.post(f"{client}/agreement", headers=case.actor[0]).json() == delivery.json()
+    other_session = _other_member_session(pg_engine, case.actor)
+    other_denied = setup.client.post(f"{client}/assent", headers=other_session, json=assent)
+    assert other_denied.status_code == 409
+    assert other_denied.json()["error"]["code"] == "mgr_cbo_guarantee_agreement_delivery_required"
+    wrong_digest = setup.client.post(
+        f"{client}/assent", headers=case.actor[0], json={**assent, "agreement_sha256": "b" * 64}
+    )
+    assert wrong_digest.status_code == 409
     denied = setup.client.post(
         f"{client}/assent", headers=case.actor[0], json={**assent, "wallet_pin": "000000"}
     )
@@ -235,6 +324,14 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
         setup.client.post(f"{client}/assent", headers=case.actor[0], json=assent).json()
         == final.json()
     )
+    with pytest.raises(DBAPIError, match="guarantee evidence is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            delivery_row = session.scalars(select(MerryGoRoundCboGuaranteeDelivery)).one()
+            session.delete(delivery_row)
+            session.flush()
+    with pytest.raises(DBAPIError, match="written agreements require retention"):
+        with pg_engine.begin() as connection:
+            downgrade_migration_step(connection, "0163_mgr_guarantee_agreement")
     with Session(pg_engine) as session, session.begin():
         proof = session.execute(
             text("SELECT * FROM uvse_mgr_cbo_guarantee_ready(:id)"), {"id": commitment_id}
@@ -253,6 +350,9 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
             == session.get_one(MerryGoRoundCboGuaranteeAssent, commitment_id).audit_id
         )
         assert session.scalar(select(func.count()).select_from(MerryGoRoundCboGuaranteeVote)) == 3
+        assert (
+            session.scalar(select(func.count()).select_from(MerryGoRoundCboGuaranteeDelivery)) == 1
+        )
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before
         hold_id = create_hold(
             session,
@@ -272,6 +372,176 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
         assert not _ready(session, commitment_id)
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 50_000
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before
+
+
+def test_unfunded_legacy_assent_survives_migration_but_cannot_authorize_first_use(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    group_waiver: GroupFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    case = recovery_case
+    wallet_id, officers = _seed_cbo(setup, pg_engine, group_waiver)
+    _run_wallet_recovery(setup, pg_engine, case)
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0162_collective_goal_evidence")
+
+    commitment_id = uuid4()
+    agreement_evidence_id = uuid4()
+    agreement_sha256 = "a" * 64
+    principal = 30_000
+    body = _terms_body(principal)
+    schedules = [
+        {"due_date": item["due_date"], "amount_minor": int(item["amount_minor"])}
+        for item in cast(list[dict[str, str]], body["installments"])
+    ]
+    with Session(pg_engine) as session, session.begin():
+        login = _selected_login(session, case.actor)
+        facts = (
+            session.execute(
+                text("""
+                SELECT member_id, membership_id, membership_version, group_id, cbo_id, source_wallet_id,
+                    source_ledger_id, savings_allocation_id, outstanding_minor
+                FROM uvse_mgr_cbo_guarantee_candidate(:obligation)
+            """),
+                {"obligation": case.obligation_id},
+            )
+            .mappings()
+            .one()
+        )
+        fields = {
+            **facts,
+            "id": commitment_id,
+            "obligation_id": case.obligation_id,
+            "revision": 1,
+            "principal_minor": principal,
+            "installments": schedules,
+            "agreement_evidence_id": agreement_evidence_id,
+            "agreement_sha256": agreement_sha256,
+            "proposer_id": case.actor[1],
+            "proposer_audience": "client",
+            "proposer_assignment_id": None,
+        }
+        terms_sha256 = session.execute(
+            text("SELECT uvse_mgr_cbo_guarantee_digest(CAST(:payload AS jsonb))"),
+            {"payload": json.dumps(fields, default=str)},
+        ).scalar_one()
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=case.actor[1],
+            action="finance.contribution.mgr.cbo_guarantee_proposed",
+            resource_type="mgr_cbo_guarantee_commitment",
+            resource_id=commitment_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "state": "proposed",
+                "terms_sha256": f"sha256:{terms_sha256}",
+                "amount_minor": principal,
+            },
+        )
+        session.add(
+            MerryGoRoundCboGuaranteeCommitment(
+                **fields,
+                terms_sha256=terms_sha256,
+                proposer_session_id=login.id,
+                proposed_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+                audit_id=audit.id,
+            )
+        )
+    path = f"/api/v1/client/grow/merry-go-round/cbo-guarantees/{commitment_id}"
+    for office, officer in zip(("chairperson", "secretary", "treasurer"), officers, strict=True):
+        vote = setup.client.post(
+            f"{path}/vote",
+            headers=officer[0],
+            json={"office": office, "decision": "approved", "terms_sha256": terms_sha256},
+        )
+        assert vote.status_code == 200, vote.text
+    with Session(pg_engine) as session, session.begin():
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=case.actor[1],
+            action="finance.contribution.mgr.cbo_guarantee_assent",
+            resource_type="mgr_cbo_guarantee_commitment",
+            resource_id=commitment_id,
+            scope_id=setup.cbo_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "state": "accepted",
+                "terms_sha256": f"sha256:{terms_sha256}",
+                "amount_minor": principal,
+            },
+        )
+        session.add(
+            MerryGoRoundCboGuaranteeAssent(
+                commitment_id=commitment_id,
+                member_id=case.actor[1],
+                session_id=_selected_login(session, case.actor).id,
+                decision="accepted",
+                terms_sha256=terms_sha256,
+                decided_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+                audit_id=audit.id,
+            )
+        )
+        session.flush()
+        assert _ready(session, commitment_id)
+        journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    view = setup.client.get(path, headers=case.actor[0])
+    assert view.status_code == 200, view.text
+    assert view.json()["state"] == "held_for_review"
+    assert view.json()["agreement_text"] is None
+    assert setup.client.post(f"{path}/agreement", headers=case.actor[0]).status_code == 409
+    old_proposal = {
+        **body,
+        "agreement_evidence_id": str(agreement_evidence_id),
+        "agreement_sha256": agreement_sha256,
+    }
+    assert (
+        setup.client.post(_route(case), headers=case.actor[0], json=old_proposal).json()
+        == view.json()
+    )
+    replay = setup.client.post(
+        f"{path}/assent",
+        headers=case.actor[0],
+        json={"decision": "accepted", "wallet_pin": "123456", "terms_sha256": terms_sha256},
+    )
+    assert replay.status_code == 200 and replay.json() == view.json()
+    admin, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
+    _add_recent_totp_proof(pg_engine, admin)
+    first_use = setup.client.post(
+        f"{path.replace('/client/', '/admin/')}/use",
+        headers=admin,
+        json={"terms_sha256": terms_sha256},
+    )
+    assert first_use.status_code == 409, first_use.text
+    assert first_use.json()["error"]["code"] == "mgr_cbo_guarantee_terms_not_ready"
+    revised = setup.client.post(
+        _route(case),
+        headers=case.actor[0],
+        json={**body, "expected_revision": 1},
+    )
+    assert revised.status_code == 200, revised.text
+    assert revised.json()["agreement_text"] is not None
+    assert revised.json()["state"] == "pending_votes"
+    with Session(pg_engine) as session:
+        assert not _ready(session, commitment_id)
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 50_000
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
+        )
 
 
 def test_conflicted_cbo_office_has_no_substitute_or_member_assent(

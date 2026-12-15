@@ -230,6 +230,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_mgr_savings_recovery_application",
         "uvse_finance_mgr_cbo_guarantee_assent",
         "uvse_finance_mgr_cbo_guarantee_commitment",
+        "uvse_finance_mgr_cbo_guarantee_delivery",
         "uvse_finance_mgr_cbo_guarantee_vote",
         "uvse_finance_mgr_cbo_guarantee_use",
         "uvse_finance_mgr_cbo_guarantee_installment",

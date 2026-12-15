@@ -11,6 +11,7 @@ from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_mgr_cbo_guarantee_terms import (
+    _agreement_sha,
     _route,
     _run_wallet_recovery,
     _seed_cbo,
@@ -100,10 +101,16 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
         )
         assert voted.status_code == 200, voted.text
     assert setup.client.post(path, headers=reviewer, json=approval).status_code == 409
+    agreement_sha = _agreement_sha(setup, case.actor, client.removesuffix("/use"))
     accepted = setup.client.post(
         f"{client.removesuffix('/use')}/assent",
         headers=case.actor[0],
-        json={"decision": "accepted", "wallet_pin": "123456", **approval},
+        json={
+            "decision": "accepted",
+            "wallet_pin": "123456",
+            "agreement_sha256": agreement_sha,
+            **approval,
+        },
     )
     assert accepted.status_code == 200 and accepted.json()["state"] == "ready_for_admin", (
         accepted.text
@@ -325,10 +332,16 @@ def test_cbo_guarantee_leaves_available_ordinary_savings_untouched(
             json={"office": office, "decision": "approved", **ref},
         )
         assert voted.status_code == 200, voted.text
+    agreement_sha = _agreement_sha(setup, case.actor, client)
     accepted = setup.client.post(
         f"{client}/assent",
         headers=case.actor[0],
-        json={"decision": "accepted", "wallet_pin": "123456", **ref},
+        json={
+            "decision": "accepted",
+            "wallet_pin": "123456",
+            "agreement_sha256": agreement_sha,
+            **ref,
+        },
     )
     assert accepted.status_code == 200 and accepted.json()["state"] == "ready_for_admin", (
         accepted.text

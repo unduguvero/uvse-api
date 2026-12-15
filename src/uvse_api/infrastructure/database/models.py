@@ -90,6 +90,7 @@ from uvse_api.domains.finance.member_exit.models import MemberExitReview as Memb
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
     MerryGoRoundCboGuaranteeAssent,
     MerryGoRoundCboGuaranteeCommitment,
+    MerryGoRoundCboGuaranteeDelivery,
     MerryGoRoundCboGuaranteeVote,
 )
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_repayment_models import (
@@ -538,6 +539,7 @@ __all__ = [
     "ContributionPayout",
     "ContributionRefund",
     "MerryGoRoundCboGuaranteeAssent",
+    "MerryGoRoundCboGuaranteeDelivery",
     "MerryGoRoundCboGuaranteeCommitment",
     "MerryGoRoundCboGuaranteeVote",
     "MerryGoRoundObligationAllocation",
