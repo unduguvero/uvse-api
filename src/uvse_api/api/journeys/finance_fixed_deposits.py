@@ -312,25 +312,45 @@ def _rollover_source(
     deposit_id: UUID,
     membership: MembershipSnapshot,
     lock: bool = False,
+    allow_historical: bool = False,
 ) -> FinanceFixedDeposit:
     statement = select(FinanceFixedDeposit).where(
         FinanceFixedDeposit.id == deposit_id,
         FinanceFixedDeposit.owner_identity_id == membership.user_id,
-        FinanceFixedDeposit.membership_id == membership.id,
     )
     if lock:
         statement = statement.with_for_update()
     deposit = session.scalar(statement.execution_options(populate_existing=True))
+    if deposit is None:
+        raise JourneyError("finance_fixed_deposit_unavailable", 404)
+    original_scope = fixed_deposit_funding_scope(session, deposit)
     if (
-        deposit is None
-        or fixed_deposit_funding_scope(session, deposit) != membership.scope.organization_id
+        deposit.membership_id == membership.id
+        and original_scope == membership.scope.organization_id
+    ):
+        return deposit
+    if (
+        not allow_historical
+        or original_scope is None
+        or session.scalar(
+            select(
+                func.uvse_member_original_scope_branch(
+                    original_scope, deposit.funded_at, membership.id, membership.user_id
+                )
+            )
+        )
+        is None
     ):
         raise JourneyError("finance_fixed_deposit_unavailable", 404)
     return deposit
 
 
 def _rollover_view(
-    deposit: FinanceFixedDeposit, rollover: FinanceFixedDepositRollover | None, *, now: datetime
+    deposit: FinanceFixedDeposit,
+    rollover: FinanceFixedDepositRollover | None,
+    *,
+    now: datetime,
+    allow_offer: bool = True,
 ) -> FixedDepositRolloverView:
     offer: FixedDepositRolloverOffer | None = None
     state: Literal["available", "closed", "authorized", "revoked", "wallet", "rolled_over"] = (
@@ -347,7 +367,7 @@ def _rollover_view(
                 state = "rolled_over"
             case _:
                 state = "authorized"
-    elif deposit.matured_at is None and now < deposit.matures_at:
+    elif allow_offer and deposit.matured_at is None and now < deposit.matures_at:
         try:
             offer = current_rollover_offer(deposit)
         except ValueError:
@@ -385,9 +405,20 @@ def read_member_fixed_deposit_rollover(
         def read() -> FixedDepositRolloverView:
             now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             membership = _selected_member_scope(workflow, actor, now)
-            deposit = _rollover_source(session, deposit_id=deposit_id, membership=membership)
+            deposit = _rollover_source(
+                session, deposit_id=deposit_id, membership=membership, allow_historical=True
+            )
             rollover = session.get(FinanceFixedDepositRollover, deposit.id, populate_existing=True)
-            return _rollover_view(deposit, rollover, now=now)
+            return _rollover_view(
+                deposit,
+                rollover,
+                now=now,
+                allow_offer=(
+                    deposit.membership_id == membership.id
+                    and fixed_deposit_funding_scope(session, deposit)
+                    == membership.scope.organization_id
+                ),
+            )
 
         return command(request, session, read)
 
@@ -411,7 +442,12 @@ def _change_member_rollover(
         def change() -> FixedDepositRolloverView | JSONResponse:
             now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             membership = _selected_member_scope(workflow, actor, now)
-            _rollover_source(session, deposit_id=deposit_id, membership=membership)
+            _rollover_source(
+                session,
+                deposit_id=deposit_id,
+                membership=membership,
+                allow_historical=not authorizing,
+            )
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
             if not workflow.pin.verify(
@@ -425,7 +461,11 @@ def _change_member_rollover(
 
             def persist(current: Session) -> StoredResult:
                 deposit = _rollover_source(
-                    current, deposit_id=deposit_id, membership=membership, lock=True
+                    current,
+                    deposit_id=deposit_id,
+                    membership=membership,
+                    lock=True,
+                    allow_historical=not authorizing,
                 )
                 if authorizing:
                     wallet, eligibility = admit_member_wallet_movement(workflow, actor, membership)

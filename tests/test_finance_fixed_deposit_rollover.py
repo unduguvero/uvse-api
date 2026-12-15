@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
+from hashlib import sha256
 from hmac import digest
 from queue import Queue
 from secrets import token_urlsafe
@@ -20,6 +21,7 @@ from test_signup_http import (
     Setup,
     _fund_synthetic_personal_wallet,
     _seed_contribution_client_member,
+    kyc_reviewer,
 )
 from test_signup_http import setup as setup
 
@@ -46,8 +48,10 @@ from uvse_api.domains.finance.savings.fixed_deposit_policy import (
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
 from uvse_api.infrastructure.jobs.service import JobLease
@@ -134,6 +138,92 @@ def test_rollover_digest_binds_term_expiry_and_every_disclosed_next_term() -> No
     assert replace(offer, deposit_id=uuid4()).digest != offer.digest
     assert replace(offer, expires_at=now + timedelta(microseconds=1)).digest != offer.digest
     assert replace(offer, quote=replace(quote, policy_version=2)).digest != offer.digest
+
+
+@pytest.mark.postgres
+def test_member_can_revoke_original_rollover_after_a_governed_move(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    deposit = _opened_deposit(setup, pg_engine)
+    body = _offer(setup, deposit)
+    approved = setup.client.post(f"{deposit.path}/authorize", headers=_key(deposit), json=body)
+    assert approved.status_code == 200, approved.text
+    with Session(pg_engine) as session, session.begin():
+        cbo = Organization(
+            kind="cbo",
+            parent_id=setup.branch_id,
+            parent_kind="branch",
+            name="Synthetic destination",
+        )
+        session.add(cbo)
+        session.flush()
+        cbo_id = cbo.id
+    left, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo")
+    right, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=cbo_id, kind="cbo")
+    _add_recent_totp_proof(pg_engine, left)
+    _add_recent_totp_proof(pg_engine, right)
+    opened = setup.client.post(
+        "/api/v1/client/community/membership-transfers",
+        headers=_key(deposit),
+        json={
+            "destination_cbo_id": str(cbo_id),
+            "expected_source_version": 1,
+            "confirm_existing_ownership": True,
+        },
+    )
+    assert opened.status_code == 201, opened.text
+    case = opened.json()
+    path = f"/api/v1/admin/community/membership-transfers/{case['transfer_id']}/review"
+    decision = {"terms_sha256": case["terms_sha256"], "decision": "approved"}
+    assert setup.client.post(path, headers=left, json=decision).status_code == 200
+    moved = setup.client.post(path, headers=right, json=decision)
+    assert moved.status_code == 200 and moved.json()["state"] == "approved", moved.text
+
+    token = token_urlsafe(32)
+    with Session(pg_engine) as session, session.begin():
+        prior = session.scalars(
+            select(IdentitySession).where(IdentitySession.user_id == deposit.identity_id)
+        ).one()
+        proof = session.get_one(MfaSessionProof, prior.id)
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        session_id = uuid4()
+        session.add(
+            IdentitySession(
+                id=session_id,
+                user_id=deposit.identity_id,
+                audience="client",
+                purpose="business",
+                membership_id=UUID(moved.json()["destination_membership_id"]),
+                security_version=prior.security_version,
+                token_digest=sha256(token.encode()).hexdigest(),
+                created_at=now,
+                expires_at=prior.expires_at,
+            )
+        )
+        session.flush()
+        session.add(
+            MfaSessionProof(
+                session_id=session_id,
+                user_id=deposit.identity_id,
+                factor_id=proof.factor_id,
+                factor_revision=proof.factor_revision,
+                security_version=prior.security_version,
+                audience="client",
+                method="totp",
+                verified_at=now,
+            )
+        )
+    viewed = replace(deposit, token={"Authorization": f"Bearer {token}"})
+    assert setup.client.get(deposit.path, headers=viewed.token).json() == approved.json()
+    disallowed = setup.client.post(f"{deposit.path}/authorize", headers=_key(viewed), json=body)
+    assert disallowed.status_code == 404, disallowed.text
+    revoke_body = {"offer_digest": body["offer_digest"], "wallet_pin": "123456"}
+    revoked = setup.client.post(f"{deposit.path}/revoke", headers=_key(viewed), json=revoke_body)
+    assert revoked.status_code == 200 and revoked.json()["state"] == "revoked", revoked.text
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, deposit.wallet_id).posted_minor == 50_000
+        assert session.get_one(FinanceFixedDeposit, deposit.deposit_id).matured_at is None
 
 
 @pytest.mark.postgres
