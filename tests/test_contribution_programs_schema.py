@@ -7,6 +7,9 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from conftest import migration_config, migration_head
 from sqlalchemy import CheckConstraint, Engine, UniqueConstraint, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -1050,6 +1053,16 @@ def test_personal_goal_partial_withdrawal_is_journaled_and_idempotent(pg_engine:
             )
 
     with pytest.raises(RuntimeError, match="Goal withdrawal history must be retained"):
+        with (
+            pg_engine.begin() as connection,
+            Operations.context(MigrationContext.configure(connection)),
+        ):
+            revision = ScriptDirectory.from_config(migration_config()).get_revision(
+                "0073_goal_withdrawal_quota"
+            )
+            assert revision is not None
+            revision.module.downgrade()
+    with pytest.raises(RuntimeError, match="Wallet debit policy evidence must be retained"):
         with pg_engine.begin() as connection:
             config = migration_config()
             config.attributes["connection"] = connection
