@@ -1,11 +1,12 @@
 """Retain a scoped dividend proposal and exact eligible-holder schedule."""
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, model_validator
 from sqlalchemy import func, literal, select, text
@@ -89,6 +90,15 @@ class DividendDraftRequest(DividendPreviewRequest):
         return self
 
 
+class DividendEntitlementReviewItem(Contract):
+    entitlement_id: UUID
+    member_id: UUID
+    paid_up_units: int
+    gross_minor: str
+    withholding_minor: str
+    net_minor: str
+
+
 class DividendDraftView(Contract):
     declaration_id: UUID
     issuer_id: UUID
@@ -99,11 +109,47 @@ class DividendDraftView(Contract):
     gross_budget_minor: str
     total_withholding_minor: str
     entitled_members: int
+    period_starts_on: date
+    period_ends_on: date
+    record_at: datetime
+    payment_expires_at: datetime
+    accounts_evidence_id: UUID
+    accounts_sha256: Digest
+    resolution_evidence_id: UUID
+    resolution_sha256: Digest
+    withholding_evidence_id: UUID
+    withholding_sha256: Digest
+    distributable_surplus_minor: str
+    issuer_reserve_floor_minor: str
+    items: list[DividendEntitlementReviewItem]
+    next_after: UUID | None
     drafted_at: datetime
 
 
+_REVIEW_PAGE_SIZE = 50
+
+
+def _entitlement_review_item(
+    row: FinanceShareCapitalDividendEntitlement,
+) -> DividendEntitlementReviewItem:
+    return DividendEntitlementReviewItem(
+        entitlement_id=row.id,
+        member_id=row.member_id,
+        paid_up_units=row.paid_up_units,
+        gross_minor=str(row.gross_minor),
+        withholding_minor=str(row.withholding_minor),
+        net_minor=str(row.gross_minor - row.withholding_minor),
+    )
+
+
 def _view(
-    row: FinanceShareCapitalDividendDeclaration, *, issuer_id: UUID, count: int, withheld: int
+    row: FinanceShareCapitalDividendDeclaration,
+    *,
+    issuer_id: UUID,
+    count: int,
+    withheld: int,
+    items: Sequence[FinanceShareCapitalDividendEntitlement],
+    next_after: UUID | None,
 ) -> DividendDraftView:
     return DividendDraftView(
         declaration_id=row.id,
@@ -115,6 +161,20 @@ def _view(
         gross_budget_minor=str(row.gross_budget_minor),
         total_withholding_minor=str(withheld),
         entitled_members=count,
+        period_starts_on=row.period_starts_on,
+        period_ends_on=row.period_ends_on,
+        record_at=row.record_at,
+        payment_expires_at=row.payment_expires_at,
+        accounts_evidence_id=row.accounts_evidence_id,
+        accounts_sha256=row.accounts_sha256,
+        resolution_evidence_id=row.resolution_evidence_id,
+        resolution_sha256=row.resolution_sha256,
+        withholding_evidence_id=row.withholding_evidence_id,
+        withholding_sha256=row.withholding_sha256,
+        distributable_surplus_minor=str(row.distributable_surplus_minor),
+        issuer_reserve_floor_minor=str(row.issuer_reserve_floor_minor),
+        items=[_entitlement_review_item(item) for item in items],
+        next_after=next_after,
         drafted_at=row.drafted_at,
     )
 
@@ -294,6 +354,12 @@ def draft_dividend(
                     issuer_id=terms.issuer_id,
                     count=len(schedule),
                     withheld=sum(row.withholding_minor for row in schedule),
+                    items=schedule[:_REVIEW_PAGE_SIZE],
+                    next_after=(
+                        schedule[_REVIEW_PAGE_SIZE - 1].id
+                        if len(schedule) > _REVIEW_PAGE_SIZE
+                        else None
+                    ),
                 )
                 return StoredResult(201, view.model_dump(mode="json"))
 
@@ -317,7 +383,12 @@ def draft_dividend(
 
 @router.get("/{declaration_id}", response_model=DividendDraftView)
 def read_dividend_draft(
-    branch_id: UUID, declaration_id: UUID, request: Request, response: Response
+    branch_id: UUID,
+    declaration_id: UUID,
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = _REVIEW_PAGE_SIZE,
 ) -> DividendDraftView | JSONResponse:
     def run(session: Session) -> DividendDraftView | JSONResponse:
         workflow = RequestWorkflow(session, request)
@@ -348,8 +419,21 @@ def read_dividend_draft(
                     func.count(), func.coalesce(func.sum(entitlement.withholding_minor), 0)
                 ).where(entitlement.declaration_id == declaration_id)
             ).one()
+            filters = [entitlement.declaration_id == declaration_id]
+            if after is not None:
+                filters.append(entitlement.id > after)
+            rows = session.scalars(
+                select(entitlement).where(*filters).order_by(entitlement.id).limit(limit + 1)
+            ).all()
+            has_more = len(rows) > limit
+            items = rows[:limit]
             return _view(
-                declaration, issuer_id=terms.issuer_id, count=int(count), withheld=int(withheld)
+                declaration,
+                issuer_id=terms.issuer_id,
+                count=int(count),
+                withheld=int(withheld),
+                items=items,
+                next_after=items[-1].id if has_more else None,
             )
 
         return command(request, session, read)

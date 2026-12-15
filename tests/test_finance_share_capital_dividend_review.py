@@ -1,0 +1,144 @@
+"""Review exact private dividend terms and discover paid member receipts."""
+
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select
+from test_finance_group_penalty_waivers import GroupFixture
+from test_finance_group_penalty_waivers import group_waiver as group_waiver
+from test_finance_mgr_recovery import RecoveryFixture
+from test_finance_mgr_recovery import recovery_case as recovery_case
+from test_finance_share_capital_issuer_terms import _key
+from test_share_capital_redemption_funding import _funding_case
+from test_share_capital_redemption_quotes import RedemptionFixture
+from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
+from test_signup_http import Setup
+from test_signup_http import setup as setup
+
+pytestmark = pytest.mark.postgres
+
+
+def test_scoped_dividend_review_and_owner_receipt_discovery(
+    setup: Setup,
+    pg_engine: Engine,
+    group_waiver: GroupFixture,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+) -> None:
+    issue = issued_redemption_lot
+    treasury = _funding_case(setup, pg_engine, recovery_case, issue, short_ttl=False)
+    issuer_path = f"/api/v1/admin/finance/share-capital/issuers/{issue.custody_id}"
+    preview_path = f"{issuer_path}/dividends/preview"
+    declarations_path = f"{issuer_path}/dividends/declarations"
+    with pg_engine.connect() as connection:
+        record_at = connection.execute(select(func.clock_timestamp())).scalar_one()
+    assert isinstance(record_at, datetime)
+    preview_request = {
+        "declaration_id": str(uuid4()),
+        "issuer_terms_id": str(issue.policy_id),
+        "record_at": record_at.isoformat(),
+        "gross_budget_minor": "101",
+    }
+    preview_response = setup.client.post(preview_path, headers=issue.branch, json=preview_request)
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
+    assert len(preview["items"]) == 1
+    entitlement = preview["items"][0]
+    assert entitlement["member_id"] == str(recovery_case.actor[1])
+
+    record_day = record_at.astimezone(UTC).date()
+    declaration = preview_request | {
+        "snapshot_sha256": preview["snapshot_sha256"],
+        "source_wallet_id": str(treasury.treasury_id),
+        "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
+        "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
+        "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
+        "accounts_evidence_id": str(uuid4()),
+        "accounts_sha256": "1" * 64,
+        "resolution_evidence_id": str(uuid4()),
+        "resolution_sha256": "2" * 64,
+        "withholding_evidence_id": str(uuid4()),
+        "withholding_sha256": "3" * 64,
+        "distributable_surplus_minor": "200",
+        "issuer_reserve_floor_minor": "10",
+        "withholding_by_entitlement": {entitlement["entitlement_id"]: "13"},
+    }
+    draft_key = _key(issue.branch)
+    created = setup.client.post(declarations_path, headers=draft_key, json=declaration)
+    assert created.status_code == 201, created.text
+    detail_path = f"{declarations_path}/{preview_request['declaration_id']}"
+    review = setup.client.get(f"{detail_path}?limit=1", headers=issue.foundation)
+    assert review.status_code == 200, review.text
+    assert review.headers["cache-control"] == "no-store"
+    reviewed = review.json()
+    reviewed_fields = {
+        "period_starts_on": reviewed["period_starts_on"],
+        "period_ends_on": reviewed["period_ends_on"],
+        "accounts_evidence_id": reviewed["accounts_evidence_id"],
+        "accounts_sha256": reviewed["accounts_sha256"],
+        "resolution_evidence_id": reviewed["resolution_evidence_id"],
+        "resolution_sha256": reviewed["resolution_sha256"],
+        "withholding_evidence_id": reviewed["withholding_evidence_id"],
+        "withholding_sha256": reviewed["withholding_sha256"],
+        "issuer_reserve_floor_minor": reviewed["issuer_reserve_floor_minor"],
+        "distributable_surplus_minor": reviewed["distributable_surplus_minor"],
+    }
+    declared_fields = {
+        "period_starts_on": declaration["period_starts_on"],
+        "period_ends_on": declaration["period_ends_on"],
+        "accounts_evidence_id": declaration["accounts_evidence_id"],
+        "accounts_sha256": declaration["accounts_sha256"],
+        "resolution_evidence_id": declaration["resolution_evidence_id"],
+        "resolution_sha256": declaration["resolution_sha256"],
+        "withholding_evidence_id": declaration["withholding_evidence_id"],
+        "withholding_sha256": declaration["withholding_sha256"],
+        "issuer_reserve_floor_minor": declaration["issuer_reserve_floor_minor"],
+        "distributable_surplus_minor": declaration["distributable_surplus_minor"],
+    }
+    assert reviewed_fields == declared_fields
+    assert datetime.fromisoformat(
+        reviewed["record_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(declaration["record_at"])
+    assert datetime.fromisoformat(
+        reviewed["payment_expires_at"].replace("Z", "+00:00")
+    ) == datetime.fromisoformat(declaration["payment_expires_at"])
+    assert reviewed["items"] == [
+        {
+            "entitlement_id": entitlement["entitlement_id"],
+            "member_id": str(recovery_case.actor[1]),
+            "paid_up_units": 4,
+            "gross_minor": "101",
+            "withholding_minor": "13",
+            "net_minor": "88",
+        }
+    ]
+    assert reviewed["next_after"] is None
+    assert setup.client.get(detail_path, headers=recovery_case.actor[0]).status_code == 401
+
+    approval = {"declaration_sha256": created.json()["declaration_sha256"]}
+    funded = setup.client.post(
+        f"{detail_path}/approve-funding",
+        headers=_key(issue.foundation),
+        json=approval,
+    )
+    assert funded.status_code == 200, funded.text
+    paid = setup.client.post(
+        f"{detail_path}/entitlements/{entitlement['entitlement_id']}/pay",
+        headers=_key(issue.foundation),
+        json=approval,
+    )
+    assert paid.status_code == 200, paid.text
+    receipt_path = "/api/v1/client/finance/share-capital/dividends/receipts"
+    receipt_list = setup.client.get(f"{receipt_path}?limit=1", headers=recovery_case.actor[0])
+    assert receipt_list.status_code == 200, receipt_list.text
+    assert receipt_list.headers["cache-control"] == "no-store"
+    assert receipt_list.json() == {"items": [paid.json()], "next_after": None}
+    assert setup.client.get(
+        f"{receipt_path}?after={entitlement['entitlement_id']}",
+        headers=recovery_case.actor[0],
+    ).json() == {"items": [], "next_after": None}
+    assert setup.client.get(receipt_path, headers=recovery_case.other[0]).json() == {
+        "items": [],
+        "next_after": None,
+    }

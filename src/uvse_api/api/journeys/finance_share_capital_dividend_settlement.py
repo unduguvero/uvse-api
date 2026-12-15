@@ -1,9 +1,10 @@
 """Approve exact issuer funding and pay confirmed private dividend entitlements."""
 
 from datetime import datetime, timedelta
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -88,6 +89,14 @@ class DividendPaymentView(Contract):
     withholding_minor: str
     net_minor: str
     paid_at: datetime
+
+
+class DividendPaymentPage(Contract):
+    items: list[DividendPaymentView]
+    next_after: UUID | None
+
+
+_RECEIPT_PAGE_SIZE = 50
 
 
 def _draft(
@@ -555,6 +564,52 @@ def pay_dividend(
                 raise _posting_error(error) from error
 
         return command(request, session, pay)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/client/finance/share-capital/dividends/receipts",
+    response_model=DividendPaymentPage,
+)
+def list_own_dividend_payments(
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = _RECEIPT_PAGE_SIZE,
+) -> DividendPaymentPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> DividendPaymentPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+            raise JourneyError("capital_issuer_terms_sandbox_required", 503)
+        workflow.budget("capital_dividend_receipts", str(actor.user_id), limit=30)
+
+        def read() -> DividendPaymentPage:
+            filters = [FinanceShareCapitalDividendEntitlement.member_id == actor.user_id]
+            if after is not None:
+                filters.append(FinanceShareCapitalDividendEntitlement.id > after)
+            rows = session.execute(
+                select(FinanceShareCapitalDividendPayment, FinanceShareCapitalDividendEntitlement)
+                .join(
+                    FinanceShareCapitalDividendEntitlement,
+                    FinanceShareCapitalDividendEntitlement.id
+                    == FinanceShareCapitalDividendPayment.entitlement_id,
+                )
+                .where(*filters)
+                .order_by(FinanceShareCapitalDividendEntitlement.id)
+                .limit(limit + 1)
+            ).all()
+            has_more = len(rows) > limit
+            items = rows[:limit]
+            return DividendPaymentPage(
+                items=[_payment_view(payment) for payment, _entitlement in items],
+                next_after=items[-1][1].id if has_more else None,
+            )
+
+        return command(request, session, read)
 
     return execute(request, run)
 
