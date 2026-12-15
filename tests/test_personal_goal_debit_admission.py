@@ -327,30 +327,111 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
         assert session.get_one(ContributionCycle, goal.cycle_id).state == "cancelled"
 
 
-def test_mixed_goal_holds_new_target_settlement_and_legacy_pending_payout(
+def test_cosaver_cannot_add_funds_after_owner_withdrawal(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> None:
+    cosaver, _, _, participant_id, wallet_id = _assigned_cosaver(setup, pg_engine, goal)
+    withdrawal = setup.client.post(
+        f"{goal.cycle_path}/withdrawals",
+        headers=_key(goal.owner),
+        json={"amount_minor": "1000", "wallet_pin": "123456"},
+    )
+    assert withdrawal.status_code == 201, withdrawal.text
+    with Session(pg_engine) as session:
+        before = _payment_rows(session, goal)
+        cycle_version = session.get_one(ContributionCycle, goal.cycle_id).version
+
+    denied = setup.client.post(
+        f"{goal.cycle_path}/payments",
+        headers=_key(cosaver),
+        json={
+            "participation_id": str(participant_id),
+            "amount_minor": "500",
+            "wallet_pin": "123456",
+        },
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session:
+        assert _payment_rows(session, goal) == before
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 3_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 2_000
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        assert cycle.collected_minor == 9_000 and cycle.version == cycle_version
+        quota = session.scalars(select(ContributionGoalWithdrawalQuota)).one()
+        assert quota.member_identity_id == goal.owner_id and quota.withdrawal_count == 1
+
+
+def test_mixed_goal_blocks_new_target_funding_and_holds_legacy_payout(
     setup: Setup, pg_engine: Engine, goal: Goal
 ) -> None:
     cosaver, _, _, participant_id, wallet_id = _assigned_cosaver(setup, pg_engine, goal)
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=goal.owner_id, amount_minor=8_000)
-    for actor, participant, minor in (
-        (goal.owner, goal.participation_id, "9000"),
-        (cosaver, participant_id, "1000"),
-    ):
-        funded = setup.client.post(
-            f"{goal.cycle_path}/payments",
-            headers=_key(actor),
-            json={
-                "participation_id": str(participant),
-                "amount_minor": minor,
-                "wallet_pin": "123456",
-            },
-        )
-        assert funded.status_code == 201, funded.text
-    assert funded.json()["collected_minor"] == "20000"
+    path = f"{goal.cycle_path}/payments"
+    owner_payment = {"participation_id": str(goal.participation_id), "wallet_pin": "123456"}
+    cosaver_payment = {"participation_id": str(participant_id), "wallet_pin": "123456"}
+    funded = setup.client.post(
+        path, headers=_key(goal.owner), json={**owner_payment, "amount_minor": "9000"}
+    )
+    assert funded.status_code == 201, funded.text
+    assert funded.json()["collected_minor"] == "19000"
     with Session(pg_engine) as session:
-        cycle_version = session.get_one(ContributionCycle, goal.cycle_id).version
+        before = _payment_rows(session, goal)
+
+    denied = setup.client.post(
+        path, headers=_key(cosaver), json={**cosaver_payment, "amount_minor": "1000"}
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session:
+        assert _payment_rows(session, goal) == before
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 1_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 2_000
+        assert session.get_one(ContributionCycle, goal.cycle_id).collected_minor == 19_000
+
+    cosaver_key = _key(cosaver)
+    funded = setup.client.post(
+        path, headers=cosaver_key, json={**cosaver_payment, "amount_minor": "700"}
+    )
+    assert funded.status_code == 201, funded.text
+    assert funded.json()["collected_minor"] == "19700"
+    with Session(pg_engine) as session, session.begin():
+        owner_assignment = session.scalars(
+            select(ContributionCycleParticipation).where(
+                ContributionCycleParticipation.cycle_id == goal.cycle_id,
+                ContributionCycleParticipation.participation_id == goal.participation_id,
+            )
+        ).one()
+        owner_assignment.assigned_minor = 20_000
+        session.get_one(ContributionParticipation, goal.participation_id).assigned_minor = 20_000
+        before = _payment_rows(session, goal)
+
+    denied = setup.client.post(
+        path, headers=_key(goal.owner), json={**owner_payment, "amount_minor": "300"}
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session, session.begin():
+        assert _payment_rows(session, goal) == before
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 1_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_300
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        assert cycle.collected_minor == 19_700
+        # Model a legacy at-target cycle using the actual posted contributions.
+        cycle.target_minor = cycle.collected_minor
+        cycle_version = cycle.version
         journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    replay = setup.client.post(
+        path,
+        headers=cosaver_key,
+        json={"participation_id": str(participant_id), "amount_minor": "700"},
+    )
+    assert replay.status_code == 201, replay.text
+    with Session(pg_engine) as session:
+        assert _payment_rows(session, goal) == before
+
     closeout = setup.client.post(
         f"{goal.cycle_path}/closeout",
         headers=_key(goal.owner),
@@ -378,13 +459,13 @@ def test_mixed_goal_holds_new_target_settlement_and_legacy_pending_payout(
             is None
         )
         cycle = session.get_one(ContributionCycle, goal.cycle_id)
-        assert cycle.collected_minor == 20_000
+        assert cycle.collected_minor == 19_700
         cycle.state = "release_pending"
         legacy = ContributionPayout(
             cycle_id=goal.cycle_id,
             beneficiary_identity_id=goal.owner_id,
             destination_wallet_id=goal.wallet_id,
-            amount_minor=20_000,
+            amount_minor=19_700,
             state="pending_approval",
         )
         session.add(legacy)
@@ -404,4 +485,4 @@ def test_mixed_goal_holds_new_target_settlement_and_legacy_pending_payout(
             session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
         )
         assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 1_000
-        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_300

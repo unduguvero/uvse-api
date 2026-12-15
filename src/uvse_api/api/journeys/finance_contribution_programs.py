@@ -4056,7 +4056,10 @@ def pay_contribution(
                     raise JourneyError(
                         code, 503 if code.endswith("unavailable") else 409
                     ) from error
-                if code == "finance_collective_goal_custody_unavailable":
+                if code in {
+                    "finance_collective_goal_custody_unavailable",
+                    PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED,
+                }:
                     raise JourneyError(code, 409) from error
                 if code in {
                     "merry_go_round_allocation_rounding_policy_unavailable",

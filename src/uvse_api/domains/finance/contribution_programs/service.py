@@ -677,8 +677,24 @@ def post_contribution_payment(
     next_participant_total = net_paid + amount_minor
     if next_participant_total > cycle_participation.assigned_minor:
         raise ValueError("contribution_payment_assignment_exceeded")
-    if cycle.collected_minor + amount_minor > cycle.target_minor:
+    next_collected_minor = cycle.collected_minor + amount_minor
+    if next_collected_minor > cycle.target_minor:
         raise ValueError("contribution_cycle_target_exceeded")
+    if personal:
+        # Original-source refunds are unavailable at the target or after any withdrawal.
+        reaches_target = next_collected_minor == cycle.target_minor
+        if payer_identity_id != program.owner_identity_id and (
+            reaches_target
+            or session.scalar(
+                select(ContributionGoalWithdrawal.id)
+                .where(ContributionGoalWithdrawal.cycle_id == cycle.id)
+                .limit(1)
+            )
+            is not None
+        ):
+            raise ValueError(PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED)
+        if reaches_target:
+            _require_personal_goal_owner_funding(session, program=program, cycle=cycle)
 
     funding_basis = "overdue_wallet_recovery" if recovering else "owner_wallet"
     purpose = "contribution_payment"
@@ -744,7 +760,7 @@ def post_contribution_payment(
     )
     command.journal_batch_id = journal_id
     command.state = "posted"
-    cycle.collected_minor += amount_minor
+    cycle.collected_minor = next_collected_minor
     allocation = ContributionPaymentAllocation(
         program_id=program.id,
         cycle_id=cycle.id,
