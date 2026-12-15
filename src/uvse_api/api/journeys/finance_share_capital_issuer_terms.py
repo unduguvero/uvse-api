@@ -217,6 +217,13 @@ def _view(terms: FinanceShareCapitalIssuerTerms, *, approved: bool) -> IssuerTer
     )
 
 
+def _same_person(workflow: RequestWorkflow, first_id: UUID, second_id: UUID) -> bool:
+    links = workflow.person_links
+    return links.shared_person(first_id, second_id) is not None or links.ever_shared_person(
+        first_id, second_id
+    )
+
+
 def _record(
     workflow: RequestWorkflow,
     *,
@@ -421,7 +428,7 @@ def approve_capital_issuer_terms(
             if terms.terms_sha256 != body.terms_sha256:
                 raise JourneyError("capital_issuer_terms_changed", 409)
             workflow.person_links.lock_identities((terms.recorded_by, actor.user_id))
-            if workflow.person_links.ever_shared_person(terms.recorded_by, actor.user_id):
+            if _same_person(workflow, terms.recorded_by, actor.user_id):
                 raise JourneyError("capital_issuer_independent_approval_required", 403)
             previous = session.get(FinanceShareCapitalIssuerApproval, terms_id)
             if previous is not None:
