@@ -33,6 +33,7 @@ from uvse_api.domains.organizations.contracts import (
     EnrollmentPlacementSnapshot,
     ExecutiveAppointmentSnapshot,
     ExecutiveOffice,
+    FoundationAdminIdentityEligibility,
     InvitationPlacementAuthority,
     MemberIdentityEligibility,
     MembershipSnapshot,
@@ -97,6 +98,10 @@ class OrganizationRestoreBlocked(ValueError):
 
 class AssignmentRevisionConflict(ValueError):
     """The caller's staff assignment revision is stale."""
+
+
+class LastFoundationAdminConflict(ValueError):
+    """The operation would remove the last currently eligible Foundation Admin."""
 
 
 class AssignmentRoleChangeConflict(ValueError):
@@ -374,6 +379,69 @@ def _required_scope(session: Session, organization_id: UUID) -> OrganizationScop
     if scope is None:
         raise OrganizationInvalid("Organization scope is unavailable")
     return scope
+
+
+def lock_assignment_foundation_changes(session: Session, assignment_id: UUID) -> UUID | None:
+    """Serialize staff changes by source Foundation before they lock assignment rows."""
+    require_transaction(session)
+    organization_id = session.scalar(
+        select(AdminAssignment.organization_id).where(AdminAssignment.id == assignment_id)
+    )
+    if organization_id is None:
+        return None
+    scope = _scope(session, organization_id)
+    if scope is None:
+        return None
+    lock_key = f"uvse.foundation_assignment_change:{scope.foundation_id}"
+    # A transaction advisory lock avoids upgrading the Foundation's shared
+    # hierarchy lock after session or assignment rows have already been read.
+    session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+    return scope.foundation_id
+
+
+def _guard_last_foundation_admin(
+    session: Session,
+    *,
+    row: AdminAssignment,
+    scope: OrganizationScope,
+    now: datetime,
+    identity_eligibility: FoundationAdminIdentityEligibility | None,
+) -> None:
+    if (
+        row.role != ScopedRole.FOUNDATION_ADMIN.value
+        or scope.kind is not OrganizationKind.FOUNDATION
+        or row.state != "active"
+        or row.starts_at > now
+        or (row.expires_at is not None and row.expires_at <= now)
+    ):
+        return
+    if identity_eligibility is None:
+        raise OrganizationInvalid("foundation_admin_eligibility_unavailable")
+    eligible_assignment_count = 0
+    target_is_eligible = False
+    candidates = session.execute(
+        select(AdminAssignment.id, AdminAssignment.user_id)
+        .join(Organization, Organization.id == AdminAssignment.organization_id)
+        .where(
+            AdminAssignment.organization_id == scope.foundation_id,
+            AdminAssignment.scope_kind == OrganizationKind.FOUNDATION.value,
+            AdminAssignment.role == ScopedRole.FOUNDATION_ADMIN.value,
+            AdminAssignment.state == "active",
+            AdminAssignment.starts_at <= now,
+            or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+            Organization.kind == OrganizationKind.FOUNDATION.value,
+            Organization.state == "active",
+        )
+    )
+    for assignment_id, user_id in candidates:
+        if not identity_eligibility.is_active_identity(user_id, now=now):
+            continue
+        eligible_assignment_count += 1
+        target_is_eligible = target_is_eligible or assignment_id == row.id
+        if eligible_assignment_count > 1:
+            return
+    if target_is_eligible:
+        raise LastFoundationAdminConflict("last_foundation_admin_required")
 
 
 def _required_restore_parent_scope(
@@ -891,8 +959,10 @@ def revoke_assignment(
     request_id: UUID,
     assignment_id: UUID,
     expected_version: int,
+    identity_eligibility: FoundationAdminIdentityEligibility | None = None,
 ) -> AdminAssignment:
     require_transaction(session)
+    locked_foundation_id = lock_assignment_foundation_changes(session, assignment_id)
     row = session.scalar(
         select(AdminAssignment)
         .where(AdminAssignment.id == assignment_id)
@@ -904,12 +974,21 @@ def revoke_assignment(
     if row.user_id == actor.user_id:
         raise OrganizationDenied("An administrator cannot revoke their current assignment")
     scope = _required_scope(session, row.organization_id)
+    if locked_foundation_id is not None and scope.foundation_id != locked_foundation_id:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
     action = f"assignments.revoke.{row.role}"
     _authorize(session, actor, authorizer, action, scope)
     if row.version != expected_version:
         raise AssignmentRevisionConflict("assignment_revision_conflict")
     if row.state != "revoked":
-        clock = _clock(session)  # Sample before changing state: queries may autoflush.
+        clock = _clock(session)
+        _guard_last_foundation_admin(
+            session,
+            row=row,
+            scope=scope,
+            now=clock,
+            identity_eligibility=identity_eligibility,
+        )
         row.state = "revoked"
         row.revoked_at = clock
         row.version += 1
@@ -946,8 +1025,10 @@ def change_assignment_role(
     expected_version: int,
     organization_id: UUID,
     role: ScopedRole,
+    identity_eligibility: FoundationAdminIdentityEligibility | None = None,
 ) -> AssignmentRoleChangeResult:
     require_transaction(session)
+    locked_foundation_id = lock_assignment_foundation_changes(session, assignment_id)
     row = session.scalar(
         select(AdminAssignment)
         .where(AdminAssignment.id == assignment_id)
@@ -958,6 +1039,8 @@ def change_assignment_role(
         raise OrganizationDenied("Assignment is unavailable to this administrator")
 
     source_scope = _required_scope(session, row.organization_id)
+    if locked_foundation_id is not None and source_scope.foundation_id != locked_foundation_id:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
     destination_scope = _required_scope(session, organization_id)
     source_role = ScopedRole(row.role)
     destination_role = ScopedRole(role)
@@ -983,6 +1066,13 @@ def change_assignment_role(
         raise OrganizationInvalid("assignment_role_scope_invalid")
     if row.organization_id == organization_id and row.role == destination_role.value:
         raise OrganizationInvalid("assignment_change_noop")
+    _guard_last_foundation_admin(
+        session,
+        row=row,
+        scope=source_scope,
+        now=clock,
+        identity_eligibility=identity_eligibility,
+    )
 
     next_version = row.version + 1
     try:

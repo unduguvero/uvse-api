@@ -851,6 +851,206 @@ def test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency(
         assert len(emails) == 1
 
 
+def test_staff_changes_preserve_a_current_foundation_admin(setup: Setup, pg_engine) -> None:
+    now = datetime.now(UTC)
+    _, sole_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    assert sole_admin_id is not None
+
+    # These assignments must not satisfy the safeguard: none currently grants
+    # eligible Foundation Admin authority to an active identity.
+    with Session(pg_engine) as session, session.begin():
+        ineligible: list[AdminAssignment] = []
+        cases = (
+            ("future", "active", "active", now + timedelta(days=1), None, None),
+            ("pending", "active", "pending", now - timedelta(days=1), None, None),
+            (
+                "expired",
+                "active",
+                "active",
+                now - timedelta(days=2),
+                now - timedelta(days=1),
+                None,
+            ),
+            (
+                "revoked",
+                "active",
+                "revoked",
+                now - timedelta(days=2),
+                None,
+                now - timedelta(days=1),
+            ),
+            ("inactive-identity", "suspended", "active", now - timedelta(days=1), None, None),
+        )
+        for suffix, identity_status, assignment_state, starts_at, expires_at, revoked_at in cases:
+            identity = Identity(
+                email=f"last-admin-{suffix}-{uuid4().hex}@example.test",
+                status=identity_status,
+                security_version=1,
+                activated_at=now - timedelta(days=2),
+            )
+            session.add(identity)
+            session.flush()
+            assignment = AdminAssignment(
+                user_id=identity.id,
+                organization_id=setup.foundation_id,
+                scope_kind="foundation",
+                role="foundation_admin",
+                state=assignment_state,
+                starts_at=starts_at,
+                expires_at=expires_at,
+                revoked_at=revoked_at,
+            )
+            session.add(assignment)
+            ineligible.append(assignment)
+        session.flush()
+
+    revoke = setup.client.post(
+        f"/api/v1/admin/community/staff/{sole_admin_id}/revoke",
+        headers={**setup.admin_headers, "Idempotency-Key": f"last-admin-revoke-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+    role_change = setup.client.post(
+        f"/api/v1/admin/community/staff/{sole_admin_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": f"last-admin-change-{uuid4().hex}"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+
+    assert revoke.status_code == 409, revoke.text
+    assert revoke.json()["error"]["code"] == "last_foundation_admin_required"
+    assert role_change.status_code == 409, role_change.text
+    assert role_change.json()["error"]["code"] == "last_foundation_admin_required"
+    with Session(pg_engine) as session:
+        preserved = session.get(AdminAssignment, sole_admin_id)
+        assert preserved is not None
+        assert preserved.role == "foundation_admin" and preserved.state == "active"
+        assert preserved.version == 1
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.resource_id == sole_admin_id,
+                    AuditRecord.action.in_(
+                        ["assignments.revoke.foundation_admin", "assignments.role_changed"]
+                    ),
+                )
+            )
+            is None
+        )
+
+
+def test_foundation_admin_change_allowed_when_another_current_admin_remains(
+    setup: Setup, pg_engine
+) -> None:
+    _, first_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"two-admin-first-{uuid4().hex}@example.com",
+    )
+    _, remaining_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"two-admin-remaining-{uuid4().hex}@example.com",
+    )
+    assert first_admin_id is not None and remaining_admin_id is not None
+
+    changed = setup.client.post(
+        f"/api/v1/admin/community/staff/{first_admin_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": f"two-admin-change-{uuid4().hex}"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+    last_revoke = setup.client.post(
+        f"/api/v1/admin/community/staff/{remaining_admin_id}/revoke",
+        headers={**setup.admin_headers, "Idempotency-Key": f"two-admin-revoke-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+
+    assert changed.status_code == 200, changed.text
+    assert last_revoke.status_code == 409, last_revoke.text
+    assert last_revoke.json()["error"]["code"] == "last_foundation_admin_required"
+    with Session(pg_engine) as session:
+        demoted = session.get(AdminAssignment, first_admin_id)
+        preserved = session.get(AdminAssignment, remaining_admin_id)
+        assert demoted is not None and demoted.role == "branch_admin"
+        assert preserved is not None
+        assert preserved.role == "foundation_admin" and preserved.state == "active"
+
+
+def test_concurrent_foundation_admin_removals_leave_one_current_admin(
+    setup: Setup, pg_engine
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first_headers, first_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"parallel-first-{uuid4().hex}@example.com",
+    )
+    second_headers, second_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"parallel-second-{uuid4().hex}@example.com",
+    )
+    assert first_admin_id is not None and second_admin_id is not None
+    start = Barrier(2)
+
+    def revoke(headers: dict[str, str], assignment_id: UUID) -> int:
+        start.wait(timeout=10)
+        response = setup.client.post(
+            f"/api/v1/admin/community/staff/{assignment_id}/revoke",
+            headers={**headers, "Idempotency-Key": f"parallel-admin-revoke-{uuid4().hex}"},
+            json={"expected_version": 1},
+        )
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(revoke, first_headers, second_admin_id)
+        second = workers.submit(revoke, second_headers, first_admin_id)
+        statuses = [first.result(timeout=20), second.result(timeout=20)]
+
+    assert sorted(statuses) == [200, 403]
+    with Session(pg_engine) as session:
+        current_admin_ids = list(
+            session.scalars(
+                select(AdminAssignment.id)
+                .join(Identity, Identity.id == AdminAssignment.user_id)
+                .where(
+                    AdminAssignment.organization_id == setup.foundation_id,
+                    AdminAssignment.role == "foundation_admin",
+                    AdminAssignment.scope_kind == "foundation",
+                    AdminAssignment.state == "active",
+                    AdminAssignment.starts_at <= datetime.now(UTC),
+                    (AdminAssignment.expires_at.is_(None))
+                    | (AdminAssignment.expires_at > datetime.now(UTC)),
+                    Identity.status == "active",
+                    Identity.activated_at.is_not(None),
+                    Identity.activated_at <= datetime.now(UTC),
+                )
+            )
+        )
+        assert len(current_admin_ids) == 1
+
+
 def test_scoped_admin_cannot_change_roles_without_both_assignment_permissions(
     setup: Setup, pg_engine
 ) -> None:

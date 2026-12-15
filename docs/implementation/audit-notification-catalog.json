@@ -12,7 +12,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "change_assignment_role",
-          "line": 1016,
+          "line": 1103,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'admin_assignment'",
@@ -3279,7 +3279,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 1085,
+          "line": 1172,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3297,7 +3297,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "request_group_transfer",
-          "line": 1704,
+          "line": 1791,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3430,7 +3430,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1888,
+          "line": 1975,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -3450,7 +3450,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1800,
+          "line": 1887,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3461,7 +3461,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1929,
+          "line": 2016,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -3611,7 +3611,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2163,
+          "line": 2250,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -4662,7 +4662,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "_effects",
-      "line": 406,
+      "line": 471,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "resource_type",
@@ -4674,7 +4674,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "decide_group_placement_request",
-      "line": 1573,
+      "line": 1660,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'group_placement_request'",

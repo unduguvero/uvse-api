@@ -109,6 +109,12 @@ class MemberIdentityEligibility(Protocol):
     def is_active_client_member(self, user_id: UUID, *, now: datetime) -> bool: ...
 
 
+class FoundationAdminIdentityEligibility(Protocol):
+    """Check active Admin identity status through the owning IAM boundary."""
+
+    def is_active_identity(self, user_id: UUID, *, now: datetime) -> bool: ...
+
+
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
 _MEMBERSHIP_LIFECYCLE = frozenset(
