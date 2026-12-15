@@ -8,6 +8,8 @@ from hmac import digest
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from conftest import migration_config
 from fastapi.testclient import TestClient
@@ -26,7 +28,12 @@ from test_finance_collective_goal_installments import (
 )
 from test_finance_collective_goal_plans import Case, _case, _key, _wait_for_workers
 from test_finance_lending_api import _add_recent_totp_proof
-from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _prepare_synthetic_goal_payment,
+    kyc_reviewer,
+)
 from test_signup_http import setup as setup
 
 from alembic import command
@@ -630,6 +637,8 @@ def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
         cycle_id=UUID(approved_personal.json()["cycle_id"]),
         participation_id=UUID(approved_personal.json()["participation_id"]),
     )
+    payer_headers, payer_id, _ = funded.case.proposer
+    _prepare_synthetic_goal_payment(pg_engine, payer_headers, payer_id)
     _fund(setup, generic, 1000)
     with Session(pg_engine) as session, session.begin():
         generic_payment = session.scalars(
@@ -667,13 +676,10 @@ def test_settlement_and_refund_evidence_cannot_be_forged_or_removed(
     with (
         pytest.raises(RuntimeError, match="settlement history must be retained"),
         pg_engine.begin() as connection,
+        Operations.context(MigrationContext.configure(connection)),
     ):
-        config = migration_config()
-        config.attributes["connection"] = connection
-        settlement_revision = ScriptDirectory.from_config(config).get_revision(
+        settlement_revision = ScriptDirectory.from_config(migration_config()).get_revision(
             "0129_collective_installment_post"
         )
-        assert settlement_revision is not None and isinstance(
-            settlement_revision.down_revision, str
-        )
-        command.downgrade(config, settlement_revision.down_revision)
+        assert settlement_revision is not None
+        settlement_revision.module.downgrade()
