@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from time import sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -325,11 +324,23 @@ def test_recovery_expiry_while_receipt_waits_rolls_back_payment_and_strike(
         with blocker.begin():
             pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
             blocker.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            # Enter the receipt wait shortly before expiry, within the worker's lock timeout.
+            blocker.execute(
+                text(
+                    "SELECT pg_sleep(greatest(0, extract(epoch FROM "
+                    "(:expires - clock_timestamp())) - 3))"
+                ),
+                {"expires": expires_at},
+            )
             worker = executor.submit(_dispatch, pg_engine)
             _wait_for_backend_lock(pg_engine, pid)
-            delay = (expires_at - datetime.now(UTC)).total_seconds()
-            if delay > 0:
-                sleep(delay + 0.05)
+            blocker.execute(
+                text(
+                    "SELECT pg_sleep(greatest(0, extract(epoch FROM "
+                    "(:expires - clock_timestamp())) + 0.05))"
+                ),
+                {"expires": expires_at},
+            )
         assert worker.result(timeout=10) == 1
     assert _dispatch(pg_engine) == 0
     with Session(pg_engine) as session:
