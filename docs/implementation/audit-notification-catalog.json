@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 201,
-  "literal_call_site_count": 218,
-  "dynamic_call_site_count": 72,
+  "literal_action_count": 202,
+  "literal_call_site_count": 221,
+  "dynamic_call_site_count": 73,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1446,7 +1446,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_record_early_stk_callback",
-          "line": 670,
+          "line": 683,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -1754,7 +1754,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1794,7 +1794,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -2168,6 +2168,26 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.provider_correction.evidence_recorded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_correction_evidence.py",
+          "function": "record_evidence",
+          "line": 304,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "RESOURCE",
+          "resource_id": "correction_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_corrections.py::test_verified_reversal_requires_exact_terms_and_independent_active_review"
+      ],
+      "recipient_channel_policy": "Operator-only evidence and audit for a validated sandbox callback awaiting independent review."
     },
     {
       "action": "finance.provider_payout_cost.posted",
@@ -2776,7 +2796,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 722,
+          "line": 723,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_wallet'",
@@ -3110,7 +3130,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 740,
+          "line": 741,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3128,7 +3148,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 664,
+          "line": 665,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3146,7 +3166,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "record_payout_timeout",
-          "line": 996,
+          "line": 1003,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3164,7 +3184,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 767,
+          "line": 768,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3182,7 +3202,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 783,
+          "line": 784,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3193,7 +3213,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 1007,
+          "line": 1065,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3211,7 +3231,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "dispatch_next_reversal",
-          "line": 500,
+          "line": 504,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3231,13 +3251,24 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 618,
+          "line": 658,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
           "resource_id": "intent.id",
           "scope_id": null,
           "outcome": "'failure'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "record_reversal_callback",
+          "line": 752,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'success'"
         }
       ],
       "test_references": [
@@ -3251,7 +3282,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "_record_dispatch_acceptance",
-          "line": 407,
+          "line": 411,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3271,7 +3302,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "create",
-          "line": 285,
+          "line": 289,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_payout_reversal'",
@@ -3289,9 +3320,20 @@
       "action": "finance.withdrawal.reversal.settled",
       "call_sites": [
         {
+          "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
+          "function": "_apply",
+          "line": 298,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "source.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 681,
+          "line": 797,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3311,7 +3353,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 884,
+          "line": 891,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3329,13 +3371,13 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 887,
+          "line": 921,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
           "resource_id": "row.id",
           "scope_id": "row.source_organization_id",
-          "outcome": "'failure' if normalized_state in {'query_unavailable', 'unknown'} else 'success'"
+          "outcome": "'failure' if normalized_state in {'query_unavailable', 'unknown', 'result_mismatch'} else 'success'"
         }
       ],
       "test_references": [],
@@ -4515,6 +4557,18 @@
       "action_expression": "'finance.withdrawal.reconciliation_required' if ambiguous else 'finance.withdrawal.failed'"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
+      "function": "_change",
+      "line": 417,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "RESOURCE",
+      "resource_id": "correction.id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "audit_action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "_expire_pending_requests",
       "line": 506,
@@ -4577,7 +4631,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "_record_dispatch_failure",
-      "line": 357,
+      "line": 361,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -4589,7 +4643,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "record_reversal_callback",
-      "line": 761,
+      "line": 864,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -4709,7 +4763,7 @@
     {
       "source": "src/uvse_api/api/journeys/payment_callbacks.py",
       "function": "_apply_stk_callback",
-      "line": 526,
+      "line": 539,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",

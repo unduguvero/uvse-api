@@ -263,6 +263,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_identity_person_event",
         "uvse_finance_reconciliation_finding",
         "uvse_finance_provider_payout_cost_posting",
+        "uvse_finance_provider_correction",
         "uvse_finance_provider_statement_batch",
         "uvse_finance_provider_statement_line",
         "uvse_finance_provider_statement_reference",

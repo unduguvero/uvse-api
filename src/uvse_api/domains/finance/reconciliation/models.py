@@ -15,6 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -375,3 +376,80 @@ class FinanceProviderStatementCase(Base):
     audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )
+
+
+class FinanceProviderCorrection(Base):
+    """One exact sandbox correction candidate with retained callback evidence."""
+
+    __tablename__ = "uvse_finance_provider_correction"
+    __table_args__ = (
+        CheckConstraint(
+            "(kind = 'payout_reversal' AND reversal_event_id IS NOT NULL "
+            "AND reversal_intent_id IS NOT NULL AND status_event_id IS NULL "
+            "AND status_query_id IS NULL) OR "
+            "(kind = 'terminal_failure_hold_release' AND reversal_event_id IS NULL "
+            "AND reversal_intent_id IS NULL AND status_event_id IS NOT NULL "
+            "AND status_query_id IS NOT NULL)",
+            name="evidence",
+        ),
+        CheckConstraint(
+            "(state = 'ready' AND version = 1 AND proposal_audit_id IS NULL "
+            "AND proposal_grant_id IS NULL AND decision_audit_id IS NULL AND journal_batch_id IS NULL) OR "
+            "(state = 'proposed' AND version = 2 AND proposal_audit_id IS NOT NULL "
+            "AND proposal_grant_id IS NOT NULL AND decision_audit_id IS NULL AND journal_batch_id IS NULL) OR "
+            "(state IN ('applied','rejected') AND version = 3 "
+            "AND proposal_audit_id IS NOT NULL AND proposal_grant_id IS NOT NULL AND decision_audit_id IS NOT NULL "
+            "AND ((journal_batch_id IS NOT NULL) = "
+            "(state = 'applied' AND kind = 'payout_reversal')))",
+            name="state",
+        ),
+        CheckConstraint("terms_sha256 ~ '^[a-f0-9]{64}$'", name="terms_digest"),
+        UniqueConstraint("reversal_event_id", name="uq_finance_provider_correction_reversal_event"),
+        UniqueConstraint("status_event_id", name="uq_finance_provider_correction_status_event"),
+        Index(
+            "uq_finance_provider_correction_applied",
+            "kind",
+            "payout_intent_id",
+            unique=True,
+            postgresql_where="state = 'applied'",
+        ),
+        Index("ix_finance_provider_correction_created", "created_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    payout_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_intent.id", ondelete="RESTRICT")
+    )
+    reversal_intent_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_payout_reversal_intent.id", ondelete="RESTRICT")
+    )
+    reversal_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_payout_reversal_event.id", ondelete="RESTRICT")
+    )
+    status_query_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_status_query.id", ondelete="RESTRICT")
+    )
+    status_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_provider_event.id", ondelete="RESTRICT")
+    )
+    evidence_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    proposal_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    proposal_grant_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT")
+    )
+    decision_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    kind: Mapped[str] = mapped_column(String(40))
+    state: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer)
+    terms: Mapped[dict[str, object]] = mapped_column(JSONB)
+    terms_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

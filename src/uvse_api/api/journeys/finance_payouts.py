@@ -629,6 +629,7 @@ def settle_verified_payout(
     now: datetime,
     request_id: UUID,
     provider_event_kind: str = "result",
+    govern_correction: bool = False,
 ) -> str:
     """Record one provider event and settle only an exact successful B2C result."""
     session.execute(
@@ -815,6 +816,12 @@ def settle_verified_payout(
             audit_id=conflict_audit.id,
             notice_kind="finance.withdrawal.reconciliation",
         )
+        return "needs_reconciliation"
+    if (
+        govern_correction
+        and intent.state == "needs_reconciliation"
+        and (result.result_type != 0 or code != "0")
+    ):
         return "needs_reconciliation"
     if result.result_type != 0:
         if intent.state not in {"settled", "failed", "cancelled"}:
