@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from capital_case_evidence_helpers import inspect_source, upload_source
+from capital_case_evidence_helpers import evidence_path, inspect_source, upload_source
 from conftest import migrate, migration_config
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -226,6 +226,15 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
 ) -> None:
     fixture = issued_redemption_lot
     case = _funding_case(setup, pg_engine, recovery_case, fixture, short_ttl=False)
+    extra_url, extra = upload_source(
+        setup,
+        case.funder,
+        fixture.custody_id,
+        fixture.policy_id,
+        case.quote_id,
+        "redemption_funding",
+        media_type="application/pdf",
+    )
     with Session(pg_engine) as session:
         initial_journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
         member_before = session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
@@ -254,6 +263,35 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
     assert reserve["state"] == "awaiting_branch"
     assert reserve["funding_evidence_id"] == case.request["funding_evidence_id"]
     assert reserve["funding_evidence_sha256"] == case.request["funding_evidence_sha256"]
+    summary_reader, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=fixture.custody_id, kind="branch"
+    )
+    summary = setup.client.get(case.path, headers=summary_reader)
+    assert summary.status_code == 200, summary.text
+    private_fields = {"funding_evidence_id", "funding_evidence_sha256"}
+    assert summary.json() == {
+        key: value for key, value in reserve.items() if key not in private_fields
+    }
+    for value in (
+        reserve["funding_evidence_id"],
+        reserve["funding_evidence_sha256"],
+        extra["evidence_id"],
+        extra["evidence_sha256"],
+    ):
+        assert value not in summary.text
+    catalogue_path = evidence_path(fixture.custody_id, case.quote_id, "redemption_funding")
+    terms = {"issuer_terms_id": str(fixture.policy_id)}
+    unproved = setup.client.get(catalogue_path, headers=summary_reader, params=terms)
+    assert unproved.status_code == 403, unproved.text
+    assert unproved.json()["error"]["code"] == "mfa_recent_proof_required"
+    catalogue = setup.client.get(catalogue_path, headers=fixture.branch, params=terms)
+    assert catalogue.status_code == 200, catalogue.text
+    assert catalogue.headers["cache-control"] == "no-store"
+    items = catalogue.json()["items"]
+    assert catalogue.json()["next_after"] is None and len(items) == 1
+    assert items[0]["evidence_id"] == reserve["funding_evidence_id"]
+    assert items[0]["evidence_sha256"] == reserve["funding_evidence_sha256"]
+    assert setup.client.get(extra_url, headers=fixture.branch).status_code == 404
     with Session(pg_engine) as session, session.begin():
         position = session.get_one(FinanceWalletBalance, case.treasury_id)
         assert (position.posted_minor, position.held_minor) == (200_000, 110_000)
@@ -273,6 +311,7 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
         f"{case.path}/review/branch", headers=branch_key, json=confirmation
     )
     assert branch_vote.status_code == 200, branch_vote.text
+    assert branch_vote.json()["funding_evidence_id"] == reserve["funding_evidence_id"]
     self_vote = setup.client.post(
         f"{case.path}/review/foundation", headers=_key(case.funder), json=confirmation
     )
@@ -305,6 +344,11 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
         replayed = second.result()
     assert completed.status_code == 200 and completed.json()["state"] == "settled", completed.text
     assert replayed.status_code == 200 and replayed.json() == completed.json(), replayed.text
+    settled_summary = setup.client.get(case.path, headers=summary_reader)
+    assert settled_summary.status_code == 200, settled_summary.text
+    assert settled_summary.json() == {
+        key: value for key, value in completed.json().items() if key not in private_fields
+    }
     assert (
         setup.client.post(f"{case.path}/settle", headers=settle_key, json=exact).json()
         == completed.json()

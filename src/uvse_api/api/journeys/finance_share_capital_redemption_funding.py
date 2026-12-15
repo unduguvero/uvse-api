@@ -93,11 +93,9 @@ class FundingSettlementRequest(Contract):
     request_sha256: Digest
 
 
-class FundingView(Contract):
+class FundingSummary(Contract):
     quote_id: UUID
     request_sha256: Digest
-    funding_evidence_id: UUID
-    funding_evidence_sha256: Digest
     currency: Literal["KES"] = "KES"
     amount_minor: str
     reserve_floor_minor: str
@@ -105,6 +103,11 @@ class FundingView(Contract):
     state: LockedState
     funding_batch_id: UUID | None = None
     settlement_batch_id: UUID | None = None
+
+
+class FundingView(FundingSummary):
+    funding_evidence_id: UUID
+    funding_evidence_sha256: Digest
 
 
 def _votes(session: Session, quote_id: UUID) -> dict[Side, FinanceCapitalRedemptionFundingVote]:
@@ -141,19 +144,25 @@ def _intent(session: Session, quote_id: UUID) -> FinanceCapitalRedemptionFunding
     return row
 
 
-def _view(session: Session, intent: FinanceCapitalRedemptionFunding) -> FundingView:
+def _summary(session: Session, intent: FinanceCapitalRedemptionFunding) -> FundingSummary:
     payment = session.get(FinanceCapitalRedemptionPosting, intent.quote_id)
-    return FundingView(
+    return FundingSummary(
         quote_id=intent.quote_id,
         request_sha256=intent.request_sha256,
-        funding_evidence_id=intent.evidence_id,
-        funding_evidence_sha256=intent.evidence_sha256,
         amount_minor=str(intent.amount_minor),
         reserve_floor_minor=str(intent.reserve_floor_minor),
         expires_at=intent.expires_at,
         state=_state(session, intent, _votes(session, intent.quote_id)),
         funding_batch_id=payment.fund_journal_id if payment else None,
         settlement_batch_id=payment.settlement_journal_id if payment else None,
+    )
+
+
+def _view(session: Session, intent: FinanceCapitalRedemptionFunding) -> FundingView:
+    return FundingView(
+        **_summary(session, intent).model_dump(),
+        funding_evidence_id=intent.evidence_id,
+        funding_evidence_sha256=intent.evidence_sha256,
     )
 
 
@@ -401,21 +410,21 @@ def _funding_record(
     return StoredResult(201, {"quote_id": str(quote.id)})
 
 
-@router.get(_PATH, response_model=FundingView)
+@router.get(_PATH, response_model=FundingSummary)
 def read_redemption_funding(
     branch_id: UUID, quote_id: UUID, request: Request
-) -> FundingView | JSONResponse:
-    def run(session: Session) -> FundingView | JSONResponse:
+) -> FundingSummary | JSONResponse:
+    def run(session: Session) -> FundingSummary | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = _actor(workflow, Audience.ADMIN)
 
-        def read() -> FundingView:
+        def read() -> FundingSummary:
             foundation_id, _ = _selected_custody(
                 workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
             )
             quote = _quote(session, quote_id, branch_id=branch_id)
             _require_bound_custody(quote, foundation_id)
-            return _view(session, _intent(session, quote.id))
+            return _summary(session, _intent(session, quote.id))
 
         return command(request, session, read)
 
