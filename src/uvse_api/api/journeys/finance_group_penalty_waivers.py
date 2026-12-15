@@ -16,11 +16,17 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_group_penalties import group_penalty_cycle_has_opened
 from uvse_api.api.journeys.finance_group_penalty_payments import IdempotencyKey, _clock
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleParticipation,
+    ContributionProgram,
+)
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
 from uvse_api.domains.finance.contributions.group_governance_models import (
     FinanceGroupGovernanceCase,
@@ -108,6 +114,17 @@ class GroupPenaltyWaiverListItem(GroupPenaltyWaiverReceipt):
 
 class GroupPenaltyWaiverPage(Contract):
     items: list[GroupPenaltyWaiverListItem]
+    next_before: UUID | None
+
+
+class GroupPenaltyWaiverAssessment(Contract):
+    assessment_id: UUID
+    amount_minor: str
+    assessed_at: datetime
+
+
+class GroupPenaltyWaiverAssessmentPage(Contract):
+    items: list[GroupPenaltyWaiverAssessment]
     next_before: UUID | None
 
 
@@ -547,6 +564,134 @@ def read_group_penalty_waivers(
             return GroupPenaltyWaiverPage(
                 items=page_items,
                 next_before=page_items[-1].case_id if has_more and page_items else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(_PATH + "/assessments", response_model=GroupPenaltyWaiverAssessmentPage)
+def read_group_penalty_waiver_assessments(
+    group_id: UUID,
+    request: Request,
+    response: Response,
+    before: UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> GroupPenaltyWaiverAssessmentPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> GroupPenaltyWaiverAssessmentPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _require_sandbox(workflow)
+        workflow.budget(
+            "finance_group_penalty_waiver_assessment_read", str(actor.user_id), limit=30
+        )
+
+        def read() -> GroupPenaltyWaiverAssessmentPage:
+            hint = _selected_group_hint(workflow, actor, group_id)
+            context = _lock_context(workflow, actor, hint, interested=set(), votes=[])
+            if not any(
+                seat.user_id == actor.user_id and seat.membership_id == context.membership.id
+                for seat in context.seats.values()
+            ):
+                raise JourneyError("finance_group_waiver_executive_required", 403)
+            now = _recheck_actor(workflow, context)
+
+            assessment = FinanceGroupPenaltyAssessment
+            resolution_exists = exists(
+                select(FinanceGroupPenaltyResolution.assessment_id).where(
+                    FinanceGroupPenaltyResolution.assessment_id == assessment.cycle_participation_id
+                )
+            )
+            payment_exists = exists(
+                select(FinanceGroupPenaltyPayment.assessment_id).where(
+                    FinanceGroupPenaltyPayment.assessment_id == assessment.cycle_participation_id
+                )
+            )
+            waiver_exists = exists(
+                select(FinanceGroupPenaltyWaiver.assessment_id).where(
+                    FinanceGroupPenaltyWaiver.assessment_id == assessment.cycle_participation_id
+                )
+            )
+            pending_waiver_exists = exists(
+                select(FinanceGroupGovernanceCase.id).where(
+                    FinanceGroupGovernanceCase.group_id == group_id,
+                    FinanceGroupGovernanceCase.kind == "penalty_waiver",
+                    FinanceGroupGovernanceCase.subject_id == assessment.cycle_participation_id,
+                    ~exists(
+                        select(FinanceGroupPenaltyResolution.assessment_id).where(
+                            FinanceGroupPenaltyResolution.assessment_id
+                            == FinanceGroupGovernanceCase.subject_id
+                        )
+                    ),
+                )
+            )
+            payable_cycle = (
+                select(ContributionCycleParticipation.id)
+                .join(
+                    ContributionCycle,
+                    ContributionCycle.id == ContributionCycleParticipation.cycle_id,
+                )
+                .join(
+                    ContributionProgram,
+                    ContributionProgram.id == ContributionCycle.program_id,
+                )
+                .where(
+                    ContributionCycleParticipation.id == assessment.cycle_participation_id,
+                    ContributionProgram.scope_organization_id == group_id,
+                    group_penalty_cycle_has_opened(),
+                )
+                .exists()
+            )
+
+            scope = (
+                assessment.group_id == group_id,
+                assessment.assessed_at <= now,
+                payable_cycle,
+                ~resolution_exists,
+                ~payment_exists,
+                ~waiver_exists,
+                ~pending_waiver_exists,
+            )
+            statement = select(assessment).where(*scope)
+            if before is not None:
+                anchor = session.scalar(
+                    select(assessment).where(
+                        assessment.cycle_participation_id == before,
+                        *scope,
+                    )
+                )
+                if anchor is None:
+                    raise JourneyError(
+                        "finance_group_penalty_waiver_assessment_cursor_invalid", 422
+                    )
+                statement = statement.where(
+                    tuple_(assessment.assessed_at, assessment.cycle_participation_id)
+                    < (anchor.assessed_at, anchor.cycle_participation_id)
+                )
+
+            rows = list(
+                session.scalars(
+                    statement.order_by(
+                        assessment.assessed_at.desc(), assessment.cycle_participation_id.desc()
+                    ).limit(limit + 1)
+                )
+            )
+            page = rows[:limit]
+            return GroupPenaltyWaiverAssessmentPage(
+                items=[
+                    GroupPenaltyWaiverAssessment(
+                        assessment_id=row.cycle_participation_id,
+                        amount_minor=str(row.amount_minor),
+                        assessed_at=row.assessed_at,
+                    )
+                    for row in page
+                ],
+                next_before=(
+                    page[-1].cycle_participation_id if len(rows) > limit and page else None
+                ),
             )
 
         return command(request, session, read)

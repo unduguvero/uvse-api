@@ -219,6 +219,43 @@ def _propose(
     return f"{group.path}/{result['case_id']}", {"terms_digest": result["terms_digest"]}
 
 
+def _add_second_assessment(group: GroupFixture, pg_engine: Engine) -> None:
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        program = session.scalars(
+            select(ContributionProgram).where(
+                ContributionProgram.owner_organization_id == group.group_id,
+                ContributionProgram.title == "Synthetic waiver",
+            )
+        ).one()
+        participant = session.scalars(
+            select(ContributionParticipation).where(
+                ContributionParticipation.program_id == program.id,
+                ContributionParticipation.identity_id == group.beneficiary[1],
+            )
+        ).one()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=2,
+            program_version=program.version,
+            target_minor=50_000,
+            state="active",
+            starts_at=now - timedelta(days=3),
+            due_at=now - timedelta(days=2),
+        )
+        session.add(cycle)
+        session.flush()
+        session.add(
+            ContributionCycleParticipation(
+                cycle_id=cycle.id,
+                participation_id=participant.id,
+                assigned_minor=50_000,
+                state="enrolled",
+            )
+        )
+    assert run_group_penalty_assessments(pg_engine, limit=10) == 1
+
+
 @pytest.mark.postgres
 def test_waiver_discovery_is_bounded_scoped_and_omits_private_case_reason(
     setup: Setup, group_waiver: GroupFixture
@@ -253,6 +290,81 @@ def test_waiver_discovery_is_bounded_scoped_and_omits_private_case_reason(
     hidden_anchor = setup.client.get(f"{group.path}?before={uuid4()}", headers=group.observer[0])
     assert hidden_anchor.status_code == 422
     assert setup.client.get(group.path, headers=group.outsider[0]).status_code == 404
+
+
+@pytest.mark.postgres
+def test_waiver_assessment_reference_list_is_executive_only_and_revalidates_cursors(
+    setup: Setup, pg_engine: Engine, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    _add_second_assessment(group, pg_engine)
+    path = f"{group.path}/assessments"
+
+    first_page = setup.client.get(f"{path}?limit=1", headers=group.proposer[0])
+    assert first_page.status_code == 200, first_page.text
+    assert first_page.headers["Cache-Control"] == "no-store"
+    first = first_page.json()
+    assert len(first["items"]) == 1 and first["next_before"]
+    assert set(first["items"][0]) == {"assessment_id", "amount_minor", "assessed_at"}
+    cursor = first["items"][0]["assessment_id"]
+    assert first["next_before"] == cursor
+
+    second_page = setup.client.get(f"{path}?limit=1&before={cursor}", headers=group.proposer[0])
+    assert second_page.status_code == 200, second_page.text
+    assert len(second_page.json()["items"]) == 1
+    assert second_page.json()["items"][0]["assessment_id"] != cursor
+    assert second_page.json()["next_before"] is None
+
+    invalid_foreign_cursor = setup.client.get(f"{path}?before={uuid4()}", headers=group.proposer[0])
+    assert invalid_foreign_cursor.status_code == 422
+    foreign_group_scope = setup.client.get(
+        f"/api/v1/client/finance/groups/{setup.cbo_id}/penalty-waivers/assessments"
+        f"?before={group.assessment_id}",
+        headers=group.proposer[0],
+    )
+    assert foreign_group_scope.status_code == 404
+    assert setup.client.get(path, headers=group.observer[0]).status_code == 403
+    assert setup.client.get(path, headers=group.outsider[0]).status_code == 404
+
+    settled = setup.client.post(
+        f"/api/v1/client/finance/group-penalties/{cursor}/pay",
+        json={"wallet_pin": "123456"},
+        headers=_key(group.beneficiary),
+    )
+    assert settled.status_code == 201, settled.text
+    stale_cursor = setup.client.get(f"{path}?before={cursor}", headers=group.proposer[0])
+    assert stale_cursor.status_code == 422
+    remaining = setup.client.get(path, headers=group.proposer[0])
+    assert remaining.status_code == 200, remaining.text
+    assert cursor not in {item["assessment_id"] for item in remaining.json()["items"]}
+
+
+@pytest.mark.postgres
+def test_waiver_assessment_reference_list_excludes_pending_waivers(
+    setup: Setup, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    path = f"{group.path}/assessments"
+    assert len(setup.client.get(path, headers=group.proposer[0]).json()["items"]) == 1
+
+    _propose(setup, group)
+    pending = setup.client.get(path, headers=group.treasurer[0])
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["items"] == []
+
+
+@pytest.mark.postgres
+def test_waiver_assessment_reference_list_is_sandbox_gated(
+    setup: Setup, group_waiver: GroupFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = group_waiver
+    hosted_settings = application.get_settings().model_copy(
+        update={"environment": "staging", "database_url": None}
+    )
+    monkeypatch.setattr(application, "get_settings", lambda: hosted_settings)
+    disabled = setup.client.get(f"{group.path}/assessments", headers=group.proposer[0])
+    assert disabled.status_code == 503
+    assert disabled.json()["error"]["code"] == "finance_group_penalty_waiver_disabled"
 
 
 @pytest.mark.postgres
