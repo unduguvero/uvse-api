@@ -81,6 +81,11 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
+    MerryGoRoundCboGuaranteeAssent,
+    MerryGoRoundCboGuaranteeCommitment,
+    MerryGoRoundCboGuaranteeVote,
+)
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
@@ -456,6 +461,9 @@ __all__ = [
     "ContributionPaymentCommand",
     "ContributionPayout",
     "ContributionRefund",
+    "MerryGoRoundCboGuaranteeAssent",
+    "MerryGoRoundCboGuaranteeCommitment",
+    "MerryGoRoundCboGuaranteeVote",
     "MerryGoRoundObligationAllocation",
     "MerryGoRoundDisciplineCase",
     "MerryGoRoundDisciplineDecision",
