@@ -69,7 +69,7 @@ def _exception_assets(
     cycle: ContributionCycle,
     kind: str,
     owner_id: UUID,
-    branch_id: UUID,
+    custody_branch_id: UUID,
     amount_minor: int,
 ) -> tuple[ContributionEscrowAccount, FinanceWallet]:
     _require_personal_goal_withdrawal_cycle(
@@ -90,7 +90,7 @@ def _exception_assets(
         raise ValueError("finance_goal_exception_explicit_close_required")
 
     escrow, wallet = _goal_withdrawal_accounts(session, cycle=cycle, member_identity_id=owner_id)
-    if escrow.branch_organization_id != branch_id:
+    if escrow.branch_organization_id != custody_branch_id:
         raise ValueError("finance_goal_exception_scope_changed")
 
     payment = ContributionPaymentAllocation
@@ -242,6 +242,7 @@ def request_goal_exception(
     membership_id: UUID,
     member_scope_id: UUID,
     branch_id: UUID,
+    custody_branch_id: UUID | None = None,
     kind: ExceptionKind,
     amount_minor: int,
     expected_cycle_version: int,
@@ -261,7 +262,7 @@ def request_goal_exception(
         cycle=cycle,
         kind=kind,
         owner_id=owner_id,
-        branch_id=branch_id,
+        custody_branch_id=custody_branch_id or branch_id,
         amount_minor=amount_minor,
     )
     if (
@@ -364,13 +365,20 @@ def decide_goal_exception(
         )
         if case.calendar_year != year:
             raise ValueError("finance_goal_exception_terms_changed")
+        custody_branch_id = session.scalar(
+            select(ContributionEscrowAccount.branch_organization_id).where(
+                ContributionEscrowAccount.id == case.escrow_id
+            )
+        )
+        if custody_branch_id is None:
+            raise ValueError("finance_goal_exception_scope_changed")
         escrow, wallet = _exception_assets(
             session,
             program=program,
             cycle=cycle,
             kind=case.kind,
             owner_id=case.member_identity_id,
-            branch_id=case.branch_id,
+            custody_branch_id=custody_branch_id,
             amount_minor=case.amount_minor,
         )
         if escrow.id != case.escrow_id or wallet.id != case.wallet_id:

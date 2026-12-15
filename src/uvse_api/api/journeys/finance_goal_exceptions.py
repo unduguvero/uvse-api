@@ -36,6 +36,7 @@ from uvse_api.domains.finance.contribution_programs.goal_exceptions import (
 )
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionEscrowAccount,
     ContributionGoalException,
     ContributionGoalWithdrawal,
     ContributionParticipation,
@@ -189,15 +190,45 @@ def _selected_owner(
     return current
 
 
+def _exception_goal_cycle(
+    workflow: CompletionWorkflow,
+    actor: AuthenticatedActor,
+    membership: MembershipSnapshot,
+    cycle_id: UUID,
+) -> tuple[ContributionCycle, ContributionProgram, UUID]:
+    try:
+        cycle, program = _personal_goal_cycle(workflow, actor, membership, cycle_id)
+    except JourneyError as error:
+        if error.code != "finance_goal_withdrawal_unavailable":
+            raise
+        cycle = workflow.session.get(ContributionCycle, cycle_id, populate_existing=True)
+        program = (
+            workflow.session.get(ContributionProgram, cycle.program_id, populate_existing=True)
+            if cycle is not None
+            else None
+        )
+        custody_branch_id = (
+            portable_goal_branch(workflow.session, program, membership)
+            if program is not None
+            else None
+        )
+        if cycle is None or program is None or custody_branch_id is None:
+            raise JourneyError("finance_goal_exception_unavailable", 404) from None
+        return cycle, program, custody_branch_id
+    return cycle, program, membership.scope.ancestry[-2]
+
+
 def _original_case_membership_matches(
     workflow: CompletionWorkflow,
     case: ContributionGoalException,
     program: ContributionProgram,
     membership: MembershipSnapshot,
+    custody_branch_id: UUID,
 ) -> bool:
     if (
         membership.id == case.membership_id
         and membership.scope.ancestry[-2] == case.branch_id
+        and case.branch_id == custody_branch_id
         and membership.scope.organization_id == case.member_scope_id
         and _member_belongs_to_scope(
             workflow,
@@ -233,12 +264,15 @@ def _original_case_membership_matches(
     )
     return (
         original is not None
-        and portable_goal_branch(workflow.session, program, membership) == case.branch_id
+        and portable_goal_branch(workflow.session, program, membership) == custody_branch_id
     )
 
 
 def _current_case_membership_id(
-    workflow: CompletionWorkflow, case: ContributionGoalException, program: ContributionProgram
+    workflow: CompletionWorkflow,
+    case: ContributionGoalException,
+    program: ContributionProgram,
+    custody_branch_id: UUID,
 ) -> UUID:
     now = _now(workflow)
     candidate_ids = list(
@@ -254,7 +288,7 @@ def _current_case_membership_id(
                     func.uvse_member_portable_goal_branch(
                         program.id, Membership.id, case.member_identity_id
                     )
-                    == case.branch_id,
+                    == custody_branch_id,
                 ),
             )
             .order_by(Membership.id)
@@ -263,7 +297,7 @@ def _current_case_membership_id(
     matches = []
     for candidate_id in candidate_ids:
         current = _membership(workflow, case.member_identity_id, candidate_id, lock=False)
-        if _original_case_membership_matches(workflow, case, program, current):
+        if _original_case_membership_matches(workflow, case, program, current, custody_branch_id):
             matches.append(candidate_id)
     if len(matches) != 1:
         raise JourneyError("finance_goal_exception_unavailable", 404)
@@ -291,13 +325,20 @@ def _case_owner_current(
         or program.beneficiary_identity_id != case.member_identity_id
     ):
         raise JourneyError("finance_goal_exception_unavailable", 404)
-    selected_id = membership_id or _current_case_membership_id(workflow, case, program)
+    escrow = workflow.session.get(ContributionEscrowAccount, case.escrow_id, populate_existing=True)
+    if escrow is None or escrow.state != "active":
+        raise JourneyError("finance_goal_exception_unavailable", 404)
+    selected_id = membership_id or _current_case_membership_id(
+        workflow, case, program, escrow.branch_organization_id
+    )
     membership = (
         _lock_membership_scope(workflow, case.member_identity_id, selected_id)
         if lock
         else _membership(workflow, case.member_identity_id, selected_id, lock=False)
     )
-    if not _original_case_membership_matches(workflow, case, program, membership):
+    if not _original_case_membership_matches(
+        workflow, case, program, membership, escrow.branch_organization_id
+    ):
         raise JourneyError("finance_goal_exception_unavailable", 404)
     return membership
 
@@ -447,7 +488,7 @@ def propose_goal_exception(
             if membership_id is None:
                 raise JourneyError("finance_goal_exception_unavailable", 404)
             indicated_scope = _membership(workflow, actor.user_id, membership_id, lock=False)
-            _personal_goal_cycle(workflow, actor, indicated_scope, cycle_id)
+            _exception_goal_cycle(workflow, actor, indicated_scope, cycle_id)
             _recent_mfa(workflow, actor)
             if not workflow.pin.verify(
                 actor, pin=body.wallet_pin.get_secret_value(), request_id=workflow.request_id
@@ -460,15 +501,23 @@ def propose_goal_exception(
                 except LookupError:
                     raise JourneyError("finance_goal_exception_unavailable", 404) from None
                 membership = _selected_owner(workflow, actor, membership_id)
-                _personal_goal_cycle(workflow, actor, membership, cycle_id)
+                _, _, custody_branch_id = _exception_goal_cycle(
+                    workflow, actor, membership, cycle_id
+                )
                 branch_id = _eligible(workflow, membership)
+                if branch_id != membership.scope.ancestry[-2]:
+                    raise JourneyError("finance_goal_exception_unavailable", 404)
 
                 def recheck_owner() -> datetime:
                     latest = _selected_owner(workflow, actor, membership_id)
                     _recent_mfa(workflow, actor)
+                    _, _, current_custody_branch_id = _exception_goal_cycle(
+                        workflow, actor, latest, cycle_id
+                    )
                     if (
                         latest.scope.organization_id != membership.scope.organization_id
                         or _eligible(workflow, latest) != branch_id
+                        or current_custody_branch_id != custody_branch_id
                     ):
                         raise JourneyError("finance_goal_exception_unavailable", 404)
                     _selected_owner(workflow, actor, membership_id)
@@ -483,6 +532,7 @@ def propose_goal_exception(
                         membership_id=membership_id,
                         member_scope_id=membership.scope.organization_id,
                         branch_id=branch_id,
+                        custody_branch_id=custody_branch_id,
                         kind=body.kind,
                         amount_minor=int(body.amount_minor),
                         expected_cycle_version=body.expected_cycle_version,
@@ -578,6 +628,10 @@ def list_branch_goal_exceptions(
             owner_membership = aliased(Membership)
             owner_cbo = aliased(Organization)
             owner_group = aliased(Organization)
+            request_membership = aliased(Membership)
+            request_cbo = aliased(Organization)
+            request_group = aliased(Organization)
+            escrow = aliased(ContributionEscrowAccount)
             program = ContributionProgram
             participating_group = (
                 select(ContributionParticipation.id)
@@ -628,6 +682,7 @@ def list_branch_goal_exceptions(
             )
             portable_membership = (
                 select(Membership.id)
+                .join(escrow, escrow.id == case.escrow_id)
                 .where(
                     Membership.user_id == case.member_identity_id,
                     Membership.state == "active",
@@ -636,7 +691,27 @@ def list_branch_goal_exceptions(
                     func.uvse_member_portable_goal_branch(
                         program.id, Membership.id, case.member_identity_id
                     )
-                    == case.branch_id,
+                    == escrow.branch_organization_id,
+                    select(request_membership.id)
+                    .join(request_cbo, request_cbo.id == request_membership.cbo_id)
+                    .outerjoin(request_group, request_group.id == request_membership.group_id)
+                    .where(
+                        request_membership.id == case.membership_id,
+                        request_membership.user_id == case.member_identity_id,
+                        func.coalesce(request_group.id, request_cbo.id) == case.member_scope_id,
+                        request_cbo.kind == "cbo",
+                        request_cbo.state == "active",
+                        request_cbo.parent_id == case.branch_id,
+                        or_(
+                            request_membership.group_id.is_(None),
+                            and_(
+                                request_group.kind == "group",
+                                request_group.state == "active",
+                                request_group.parent_id == request_membership.cbo_id,
+                            ),
+                        ),
+                    )
+                    .exists(),
                 )
                 .exists()
             )
