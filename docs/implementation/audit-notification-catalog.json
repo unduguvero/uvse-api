@@ -1632,7 +1632,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1672,7 +1672,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",

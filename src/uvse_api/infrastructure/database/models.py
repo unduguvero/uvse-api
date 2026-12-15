@@ -264,6 +264,12 @@ from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscriptionPayment,
     FinanceCboSubscriptionReceipt,
 )
+from uvse_api.domains.finance.succession.models import (
+    FinanceSuccessionClaim as FinanceSuccessionClaim,
+)
+from uvse_api.domains.finance.succession.models import (
+    FinanceSuccessionDecision as FinanceSuccessionDecision,
+)
 from uvse_api.domains.finance.wallets.models import (
     FinanceWallet,
     FinanceWalletBalance,

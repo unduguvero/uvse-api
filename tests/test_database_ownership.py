@@ -140,6 +140,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_request",
             "uvse_finance_request_allocation",
             "uvse_finance_emergency_review",
+            "uvse_finance_succession_claim",
+            "uvse_finance_succession_decision",
             "uvse_finance_emergency_review_scope",
             "uvse_finance_transfer_dispute",
             "uvse_finance_transfer_dispute_consent",

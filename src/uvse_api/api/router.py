@@ -129,6 +129,7 @@ from uvse_api.api.journeys.finance_share_capital_redemption import (
 from uvse_api.api.journeys.finance_share_capital_redemption_funding import (
     router as finance_share_capital_redemption_funding_router,
 )
+from uvse_api.api.journeys.finance_succession import router as finance_succession_router
 from uvse_api.api.journeys.finance_transfer_dispute_settlement import (
     router as finance_transfer_dispute_settlement_router,
 )
@@ -189,6 +190,7 @@ api_router.include_router(finance_organization_savings_funding_router)
 api_router.include_router(finance_organization_savings_wallet_funding_router)
 api_router.include_router(finance_fixed_deposits_router)
 api_router.include_router(finance_exit_inventory_router)
+api_router.include_router(finance_succession_router)
 api_router.include_router(finance_goal_continuation_router)
 api_router.include_router(finance_goal_exceptions_router)
 api_router.include_router(finance_goal_tranches_router)
