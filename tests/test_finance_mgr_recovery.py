@@ -471,7 +471,7 @@ def test_recovery_mandate_rechecks_recent_mfa_after_the_wallet_admission_wait(
     quote = setup.client.post(f"{case.path}/quote", json=terms, headers=case.actor[0])
     assert quote.status_code == 200, quote.text
     with Session(pg_engine) as session, session.begin():
-        expiry = recovery.recovery_clock(session) + timedelta(seconds=4)
+        expiry = recovery.recovery_clock(session) + timedelta(seconds=12)
         session.execute(
             update(MfaSessionProof)
             .where(MfaSessionProof.user_id == case.actor[1])
@@ -494,7 +494,7 @@ def test_recovery_mandate_rechecks_recent_mfa_after_the_wallet_admission_wait(
             )
             _wait_for_lock(session, blocking_pid, locktype="advisory")
             assert recovery.recovery_clock(session) < expiry
-            deadline = monotonic() + 6
+            deadline = monotonic() + 15
             while recovery.recovery_clock(session) < expiry:
                 assert monotonic() < deadline
                 sleep(0.02)

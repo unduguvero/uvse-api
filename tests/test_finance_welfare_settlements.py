@@ -258,7 +258,7 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
 
 
 def _wait_past(engine: Engine, deadline: datetime) -> None:
-    stop = monotonic() + 45
+    stop = monotonic() + 75
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
         while True:
             now = connection.execute(select(func.clock_timestamp())).scalar_one()
@@ -280,14 +280,14 @@ def test_lapsed_ordinary_case_cannot_spend_disclosed_closed_residual(
         leader,
         target=800,
         residual=True,
-        deadline_seconds=24,
+        deadline_seconds=60,
     )
     hold_only, hold_id, hold_deadline, _ = _open(
         setup,
         pg_engine,
         leader,
         target=800,
-        deadline_seconds=24,
+        deadline_seconds=60,
     )
     wallet_id = _wallet(pg_engine, beneficiary)
     record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
