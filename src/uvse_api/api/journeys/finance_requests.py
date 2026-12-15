@@ -49,6 +49,7 @@ from uvse_api.domains.finance.policies.models import (
     FinanceQuote,
     FinanceQuoteAllocation,
 )
+from uvse_api.domains.finance.requests.emergency_review_models import FinanceEmergencyReview
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinancePayoutIntent,
@@ -169,7 +170,9 @@ class FinanceAdminRequestView(FinanceRequestView):
 
 class FinanceAdminRequestPage(Contract):
     items: list[FinanceAdminRequestView]
-    next_cursor: UUID | None
+    next_cursor: Annotated[
+        str | None, Field(description="Pass this unchanged to continue the current review queue.")
+    ]
 
 
 class FinanceTransferDestination(Contract):
@@ -2452,12 +2455,24 @@ def lookup_finance_recipients(
     return execute(request, run)
 
 
+def _admin_request_cursor(value: str) -> tuple[UUID, bool | None]:
+    rank, separator, marker = value.partition(".")
+    try:
+        if not separator:
+            return UUID(value), None
+        if rank in {"0", "1"}:
+            return UUID(marker), rank == "1"
+    except ValueError:
+        pass
+    raise JourneyError("finance_request_cursor_invalid", 422)
+
+
 @router.get("/admin/finance/requests", response_model=FinanceAdminRequestPage)
 def list_admin_finance_requests(
     request: Request,
     response: Response,
     organization_id: UUID,
-    cursor: UUID | None = None,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> FinanceAdminRequestPage | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
@@ -2468,7 +2483,7 @@ def list_admin_finance_requests(
         actor = workflow.actor(Audience.ADMIN, business=True)
         workflow.budget("finance_request_read", str(actor.user_id), limit=30)
 
-        def read() -> FinanceAdminRequestPage:
+        def read() -> FinanceAdminRequestPage | JSONResponse:
             selected = workflow.session_view(actor)
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
@@ -2495,46 +2510,84 @@ def list_admin_finance_requests(
                 actor, "finance.organization.request.read", resource
             ):
                 raise JourneyError("finance_request_access_denied", 403)
+            marker_id, marker_priority = (
+                _admin_request_cursor(cursor) if cursor is not None else (None, None)
+            )
             _expire_pending_requests(workflow, now=now, organization_id=organization_id)
-            # Only rank requests admitted by the existing scope and still pending at read time.
             queue_now = session.execute(select(func.clock_timestamp())).scalar_one()
+            sandbox = workflow.settings.environment == "test" or is_local_sandbox(workflow.settings)
             priority = (
                 func.uvse_finance_emergency_priority(FinanceRequest.id, queue_now)
-                if workflow.settings.environment == "test" or is_local_sandbox(workflow.settings)
+                if sandbox
                 else literal(False)
             )
-            query = select(FinanceRequest, priority.label("emergency_priority")).where(
-                FinanceRequest.source_organization_id == organization_id,
+            approved_priority_history = (
+                select(FinanceEmergencyReview.request_id)
+                .where(
+                    FinanceEmergencyReview.request_id == FinanceRequest.id,
+                    FinanceEmergencyReview.decision == "approved",
+                )
+                .exists()
+                if sandbox
+                else literal(False)
+            )
+            pending = (
                 FinanceRequest.state == "pending_approval",
                 FinanceRequest.expires_at > queue_now,
             )
-            if cursor is not None:
+            query = select(FinanceRequest, priority, approved_priority_history).where(
+                FinanceRequest.source_organization_id == organization_id, *pending
+            )
+            if marker_id is not None:
                 marker = session.execute(
-                    select(FinanceRequest.created_at, priority).where(
-                        FinanceRequest.id == cursor,
+                    select(
+                        FinanceRequest.created_at, priority, approved_priority_history, *pending
+                    ).where(
+                        FinanceRequest.id == marker_id,
                         FinanceRequest.source_organization_id == organization_id,
                     )
                 ).one_or_none()
                 if marker is None:
                     raise JourneyError("finance_request_unavailable", 404)
+                created_at, is_prioritized, has_approved_history, is_pending, is_unexpired = marker
+                # A legacy UUID can only safely represent an ordinary, unambiguously ranked row.
+                if (
+                    not is_pending
+                    or not is_unexpired
+                    or bool(has_approved_history) != (marker_priority is not None)
+                    or bool(is_prioritized) != bool(marker_priority)
+                ):
+                    # Preserve any ordinary expirations already processed in this transaction.
+                    return error_response(
+                        request, JourneyError("finance_request_cursor_stale", 409)
+                    )
                 query = query.where(
+                    FinanceRequest.id != marker_id,
                     tuple_(priority, FinanceRequest.created_at, FinanceRequest.id)
-                    < tuple_(bool(marker[1]), marker[0], cursor)
+                    < tuple_(bool(marker_priority), created_at, marker_id),
                 )
             rows = session.execute(
                 query.order_by(
                     priority.desc(), FinanceRequest.created_at.desc(), FinanceRequest.id.desc()
                 ).limit(limit + 1)
             ).all()
+            next_cursor = None
+            if len(rows) > limit:
+                boundary, boundary_priority, has_approved_history = rows[limit - 1]
+                next_cursor = (
+                    f"{int(bool(boundary_priority))}.{boundary.id}"
+                    if has_approved_history
+                    else str(boundary.id)
+                )
             return FinanceAdminRequestPage(
                 items=[
                     FinanceAdminRequestView(
                         **_view(session, row).model_dump(),
                         emergency_priority=bool(emergency_priority),
                     )
-                    for row, emergency_priority in rows[:limit]
+                    for row, emergency_priority, _ in rows[:limit]
                 ],
-                next_cursor=rows[limit - 1][0].id if len(rows) > limit else None,
+                next_cursor=next_cursor,
             )
 
         return command(request, session, read)

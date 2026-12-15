@@ -23,7 +23,11 @@ from uvse_api.domains.finance.requests.emergency_review_models import (
 )
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
-from uvse_api.domains.organizations.contracts import AssignmentSnapshot, ScopedRole
+from uvse_api.domains.organizations.contracts import (
+    AssignmentSnapshot,
+    OrganizationKind,
+    ScopedRole,
+)
 
 router = APIRouter(
     tags=["Emergency payment review"],
@@ -195,11 +199,24 @@ def _review_scope(
     workflow: RequestWorkflow,
     actor: AuthenticatedActor,
     assignment: AssignmentSnapshot,
+    payment: FinanceRequest,
     scope: FinanceEmergencyReviewScope,
+    *,
+    lock: bool = True,
 ) -> None:
     if (
         scope.branch_id != assignment.scope.organization_id
         or scope.foundation_id != assignment.scope.foundation_id
+        or payment.source_organization_id is None
+    ):
+        raise _not_found()
+    source = workflow.organizations.scope(payment.source_organization_id, lock=lock)
+    if (
+        source is None
+        or source.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+        or source.kind.value != payment.source_kind
+        or source.ancestry[-3:] != (scope.cbo_id, scope.branch_id, scope.foundation_id)
+        or _actor(workflow, Audience.ADMIN) != actor
         or not workflow.session.scalar(
             select(
                 func.uvse_finance_emergency_independent(
@@ -341,8 +358,13 @@ def list_emergency_reviews(
                 ),
             )
             query = (
-                select(FinanceEmergencyReview, FinanceEmergencyReviewScope)
-                .join(FinanceEmergencyReviewScope)
+                select(FinanceEmergencyReview, FinanceEmergencyReviewScope, FinanceRequest)
+                .select_from(FinanceEmergencyReview)
+                .join(
+                    FinanceEmergencyReviewScope,
+                    FinanceEmergencyReviewScope.request_id == FinanceEmergencyReview.request_id,
+                )
+                .join(FinanceRequest, FinanceRequest.id == FinanceEmergencyReview.request_id)
                 .where(eligible_for_review)
             )
             if cursor is not None:
@@ -361,8 +383,12 @@ def list_emergency_reviews(
                     FinanceEmergencyReview.request_id.desc(),
                 ).limit(limit + 1)
             ).all()
+            items = []
+            for row, scope, payment in rows[:limit]:
+                _review_scope(workflow, active, branch, payment, scope)
+                items.append(_view(workflow, row, scope))
             return EmergencyReviewPage(
-                items=[_view(workflow, row, scope) for row, scope in rows[:limit]],
+                items=items,
                 next_cursor=rows[limit - 1][0].request_id if len(rows) > limit else None,
             )
 
@@ -385,8 +411,8 @@ def read_emergency_review(
         def read() -> EmergencyReviewView:
             active = _actor(workflow, Audience.ADMIN)
             branch = _branch(workflow, active)
-            _, scope = _request(session, request_id, lock=False)
-            _review_scope(workflow, active, branch, scope)
+            payment, scope = _request(session, request_id, lock=False)
+            _review_scope(workflow, active, branch, payment, scope)
             return _view(workflow, _case(session, request_id), scope)
 
         return command(request, session, read)
@@ -406,12 +432,12 @@ def decide_emergency_review(
         workflow.budget("finance_emergency_review_decide", str(initial.user_id), limit=10)
 
         def decide() -> EmergencyReviewView:
-            _, scope = _request(session, request_id, lock=False)
-            _review_scope(workflow, initial, _branch(workflow, initial), scope)
-            _, scope = _request(session, request_id, lock=True)
+            payment, scope = _request(session, request_id, lock=False)
+            _review_scope(workflow, initial, _branch(workflow, initial), payment, scope, lock=False)
+            payment, scope = _request(session, request_id, lock=True)
             actor = _actor(workflow, Audience.ADMIN)
             branch = _branch(workflow, actor)
-            _review_scope(workflow, actor, branch, scope)
+            _review_scope(workflow, actor, branch, payment, scope)
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
             row = _case(session, request_id)

@@ -247,6 +247,11 @@ def test_exact_emergency_priority_only_orders_the_scoped_normal_queue(
     assert normal.status_code == 200, normal.text
     assert normal.json()["items"][0]["request_id"] == str(latest)
     assert not normal.json()["items"][0]["emergency_priority"]
+    assert normal.json()["next_cursor"] == str(latest)
+    ordinary_page = setup.client.get(
+        _QUEUE, headers=fixture.ordinary_reviewer, params={**params, "cursor": str(latest)}
+    )
+    assert [item["request_id"] for item in ordinary_page.json()["items"]] == [str(oldest)]
 
     result = _decision(setup, oldest, reviewer)
     assert result.status_code == 200, result.text
@@ -315,6 +320,15 @@ def test_exact_emergency_priority_only_orders_the_scoped_normal_queue(
     assert authorized.status_code == 200, authorized.text
     assert authorized.json()["request"]["state"] == "posted"
     assert setup.client.get(path, headers=fixture.requester).json()["priority_active"] is False
+    stale = setup.client.get(
+        _QUEUE,
+        headers=fixture.ordinary_reviewer,
+        params={**params, "cursor": prioritized.json()["next_cursor"]},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "finance_request_cursor_stale"
+    restart = setup.client.get(_QUEUE, headers=fixture.ordinary_reviewer, params=params)
+    assert restart.json()["items"][0]["request_id"] == str(latest)
 
 
 @pytest.mark.postgres
@@ -409,3 +423,89 @@ def test_emergency_case_wait_conflict_expiry_and_retained_evidence(
             )
             is False
         )
+
+
+@pytest.mark.postgres
+def test_original_and_new_branches_cannot_read_private_cases_after_reparent(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    fixture = _payment(setup, pg_engine)
+    pending = fixture.create_request(setup)
+    approved = fixture.create_request(setup)
+    _submit(setup, fixture, pending)
+    _submit(setup, fixture, approved)
+    reviewer, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    approved_before = _decision(setup, approved, reviewer)
+    assert approved_before.status_code == 200, approved_before.text
+    assert approved_before.json()["priority_active"] is True
+    assert setup.client.get(f"{_ADMIN}/{pending}", headers=reviewer).json()["reason"] == _REASON
+    with Session(pg_engine) as session, session.begin():
+        destination_branch = _branch(session, setup.foundation_id).id
+        session.get_one(Organization, setup.cbo_id).parent_id = destination_branch
+    new_reviewer, _ = _admin(pg_engine, "branch_admin", destination_branch, "branch")
+    for reviewer_headers in (reviewer, new_reviewer):
+        assert setup.client.get(_ADMIN, headers=reviewer_headers).json()["items"] == []
+        for request_id in (pending, approved):
+            detail = setup.client.get(f"{_ADMIN}/{request_id}", headers=reviewer_headers)
+            assert detail.status_code == 404, detail.text
+            assert _REASON not in detail.text
+            attempted_decision = _decision(setup, request_id, reviewer_headers)
+            assert attempted_decision.status_code == 404, attempted_decision.text
+            assert _REASON not in attempted_decision.text
+    for request_id, state in ((pending, "pending"), (approved, "approved")):
+        retained = setup.client.get(
+            f"{_CLIENT}/{request_id}/emergency-review", headers=fixture.requester
+        )
+        assert retained.status_code == 200, retained.text
+        assert retained.json()["reason"] == _REASON
+        assert retained.json()["state"] == state
+        assert retained.json()["priority_active"] is False
+
+
+@pytest.mark.postgres
+def test_priority_cursor_restarts_after_rank_changes_on_a_still_pending_payment(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    fixture = _payment(setup, pg_engine)
+    earliest = fixture.create_request(setup)
+    boundary = fixture.create_request(setup)
+    latest = fixture.create_request(setup)
+    _submit(setup, fixture, boundary)
+    reviewer, assignment_id = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    assert _decision(setup, boundary, reviewer).status_code == 200
+    params = {"organization_id": str(fixture.scope_id), "limit": 1}
+    first = setup.client.get(_QUEUE, headers=fixture.ordinary_reviewer, params=params)
+    assert first.status_code == 200, first.text
+    assert first.json()["items"][0]["request_id"] == str(boundary)
+    assert first.json()["items"][0]["emergency_priority"] is True
+    ranked_cursor = first.json()["next_cursor"]
+    assert ranked_cursor
+    with Session(pg_engine) as session, session.begin():
+        actor_id = session.get_one(AdminAssignment, assignment_id).user_id
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        for identity_id in (actor_id, fixture.recipients[0]):
+            session.add(IdentityPersonBinding(identity_id=identity_id, person_id=person.id))
+    for cursor in (ranked_cursor, str(boundary)):
+        stale = setup.client.get(
+            _QUEUE, headers=fixture.ordinary_reviewer, params={**params, "cursor": cursor}
+        )
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["error"]["code"] == "finance_request_cursor_stale"
+    restarted = setup.client.get(_QUEUE, headers=fixture.ordinary_reviewer, params=params)
+    assert restarted.json()["items"][0]["request_id"] == str(latest)
+    page = setup.client.get(
+        _QUEUE, headers=fixture.ordinary_reviewer, params={**params, "cursor": str(latest)}
+    )
+    assert page.json()["items"][0]["request_id"] == str(boundary)
+    assert page.json()["items"][0]["state"] == "pending_approval"
+    assert page.json()["items"][0]["emergency_priority"] is False
+    assert page.json()["next_cursor"]
+    final_page = setup.client.get(
+        _QUEUE,
+        headers=fixture.ordinary_reviewer,
+        params={**params, "cursor": page.json()["next_cursor"]},
+    )
+    assert final_page.status_code == 200, final_page.text
+    assert [item["request_id"] for item in final_page.json()["items"]] == [str(earliest)]
