@@ -239,6 +239,7 @@ def test_disabling_new_fixed_deposit_interest_preserves_existing_maturity(
     disabled = application.get_settings().model_copy(
         update={"finance_sandbox_fixed_deposit_interest_enabled": False}
     )
+    monkeypatch.setattr(application, "get_settings", lambda: disabled)
     monkeypatch.setattr(finance_requests, "get_settings", lambda: disabled)
     quote = setup.client.post(
         f"{_PATH}/quotes", headers=deposit.token, json={"principal_minor": 100_000}
