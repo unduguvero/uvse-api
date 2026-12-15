@@ -1868,7 +1868,9 @@ def reconcile_contribution_cycle(
                     session,
                     batch_id=batch_id,
                     source_type=COLLECTIVE_RESIDUAL_JOURNAL,
-                    source_id=residual_journal_source(proposal.closeout_id, UUID(share["wallet_id"])),
+                    source_id=residual_journal_source(
+                        proposal.closeout_id, UUID(share["wallet_id"])
+                    ),
                     audit_id=settlement.audit_id,
                     lines=(
                         JournalLine(escrow.ledger_account_id, "debit", amount),

@@ -5,7 +5,7 @@ from contextlib import closing
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import migrate, migration_config
+from conftest import downgrade_migration_step, migrate, migration_config
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -169,9 +169,14 @@ def test_collective_residual_requires_exact_quorum_and_returns_to_original_payer
         pytest.raises(RuntimeError, match="Collective residual case and journal history"),
         pg_engine.begin() as connection,
     ):
+        downgrade_migration_step(connection, "0166_collective_residual_refund")
+    with (
+        pytest.raises(RuntimeError, match="Resolve held collective residual refunds"),
+        pg_engine.begin() as connection,
+    ):
         config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "0165_welfare_private_evidence")
+        command.downgrade(config, "0167_provider_payout_costs")
     scoped = setup.client.get(
         "/api/v1/admin/grow/contribution-programs",
         headers=case.reviewer,
