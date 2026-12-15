@@ -272,7 +272,10 @@ class KycService:
     def _owner_scope(self, actor: AuthenticatedActor, case: KycCase | None = None) -> UUID | None:
         scope = self.access.owner_scope(actor)
         if case is not None and case.organization_id != scope:
-            raise PermissionError("kyc_access_denied")
+            self._authorize(
+                actor, subject_id=case.user_id, organization_id=case.organization_id, review=False
+            )
+            return case.organization_id
         return scope
 
     def _authorize(
@@ -360,7 +363,7 @@ class KycService:
         except ValueError:
             raise ValueError("kyc_document_invalid") from None
         with self.session.begin_nested():
-            scope = self._owner_scope(actor)
+            self._owner_scope(actor)
             manual_pdf = False
             if content_type in {"image/jpeg", "image/png"}:
                 image = canonical_image(content, content_type=content_type)
@@ -389,8 +392,7 @@ class KycService:
             else:
                 raise ValueError("kyc_document_invalid")
             case = self._lock_case(actor.user_id)
-            if self._owner_scope(actor, case) != scope:
-                raise PermissionError("kyc_access_denied")
+            scope = self._owner_scope(actor, case)
             self._revision(case, expected_revision)
             history = self.session.scalar(
                 select(func.count()).select_from(KycAsset).where(KycAsset.user_id == actor.user_id)
@@ -533,10 +535,11 @@ class KycService:
         if type(confirm_combined_sides) is not bool:
             raise ValueError("kyc_document_invalid")
         with self.session.begin_nested():
-            scope = self._owner_scope(actor)
+            self._owner_scope(actor)
             case = self._lock_case(actor.user_id)
-            if case is None or self._owner_scope(actor, case) != scope:
+            if case is None:
                 raise ValueError("kyc_documents_required")
+            self._owner_scope(actor, case)
             self._revision(case, expected_revision)
             active_assets = tuple(
                 self.session.scalars(
@@ -654,10 +657,11 @@ class KycService:
     ) -> KycSnapshot:
         require_transaction(self.session)
         with self.session.begin_nested():
-            scope = self._owner_scope(actor)
+            self._owner_scope(actor)
             case = self._lock_case(actor.user_id)
-            if case is None or self._owner_scope(actor, case) != scope:
+            if case is None:
                 raise PermissionError("kyc_access_denied")
+            self._owner_scope(actor, case)
             self._revision(case, expected_revision)
             asset = self.session.scalar(
                 select(KycAsset)
@@ -849,10 +853,9 @@ class KycService:
     ) -> KycSnapshot:
         require_transaction(self.session)
         with self.session.begin_nested():
-            scope = self._owner_scope(actor)
+            self._owner_scope(actor)
             case = self._lock_case(actor.user_id)
-            if self._owner_scope(actor, case) != scope:
-                raise PermissionError("kyc_access_denied")
+            scope = self._owner_scope(actor, case)
             self._revision(case, expected_revision)
             count = self.session.scalar(
                 select(func.count())

@@ -141,4 +141,26 @@ def test_verified_kyc_is_usable_after_same_foundation_transfer_without_sharing_d
     restricted = setup.client.get(eligibility, headers=current)
     assert restricted.status_code == 200, restricted.text
     assert restricted.json()["restricted"] and restricted.json()["blockers"] == ["kyc"]
-    assert setup.client.get(kyc, headers=current).json()["status"] == "needs_changes"
+    correction = setup.client.get(kyc, headers=current).json()
+    assert correction["status"] == "needs_changes"
+    resubmitted = setup.client.post(
+        f"{kyc}/submit",
+        headers=current,
+        json={
+            "document_set_type": "passport",
+            "passport_number": "X1234567",
+            "expected_revision": correction["revision"],
+            "confirm_combined_sides": False,
+        },
+    )
+    assert resubmitted.status_code == 200, resubmitted.text
+    decision = {
+        "decision": "verified",
+        "expected_revision": resubmitted.json()["revision"],
+        "reason_code": "documents_match",
+    }
+    review = f"/api/v1/admin/kyc/{owner_id}/review"
+    assert setup.client.post(review, headers=destination, json=decision).status_code in {403, 404}
+    restored = setup.client.post(review, headers=origin, json=decision)
+    assert restored.status_code == 200, restored.text
+    assert setup.client.get(eligibility, headers=current).json()["kyc_satisfied"]
