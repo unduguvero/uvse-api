@@ -49,6 +49,7 @@ def test_paid_redemption_changes_dividend_ownership_only_from_settlement(
     exact = {"request_sha256": prepared.json()["request_sha256"]}
     approval = exact | {"decision": "approved", "confirm_reserves_and_obligations": True}
     for stage, admin in (("branch", issue.branch), ("foundation", issue.foundation)):
+        case.inspect_evidence(setup, admin)
         reviewed = setup.client.post(
             f"{case.path}/review/{stage}", headers=_key(admin), json=approval
         )
