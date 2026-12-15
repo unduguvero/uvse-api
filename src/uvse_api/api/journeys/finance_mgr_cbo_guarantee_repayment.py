@@ -408,8 +408,9 @@ def read_cbo_guarantee_repayment_plan(
     def run(session: Session) -> RepaymentPlan | JSONResponse:
         workflow = RequestWorkflow(session, request)
 
+        actor = _owner(workflow)
+
         def read() -> RepaymentPlan:
-            actor = _owner(workflow)
             terms = _terms(session, commitment_id, actor.user_id)
             _, cycle_state, voided = _proven_use(session, commitment_id, for_posting=False)
             rows = session.execute(_installments(commitment_id)).all()
@@ -465,8 +466,9 @@ def repay_cbo_guarantee_installment(
     def run(session: Session) -> RepaymentReceipt | JSONResponse:
         workflow = RequestWorkflow(session, request)
 
+        actor = _owner(workflow)
+
         def repay() -> RepaymentReceipt | JSONResponse:
-            actor = _owner(workflow)
             terms = _terms(session, commitment_id, actor.user_id)
             if not body.confirm_repayment:
                 raise JourneyError("mgr_cbo_guarantee_confirm_repayment_required", 422)
