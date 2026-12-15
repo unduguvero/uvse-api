@@ -1,7 +1,7 @@
 """A full paid-up purchase becomes issued only after independent register proof."""
 
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -15,10 +15,18 @@ from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewe
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.holds.service import create_hold, release_hold
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.share_capital.dividend_models import (
     FinanceShareCapitalDividendEntitlement,
 )
+from uvse_api.domains.finance.share_capital.dividend_settlement_models import (
+    FinanceShareCapitalDividendFunding,
+    FinanceShareCapitalDividendPayment,
+)
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
@@ -198,3 +206,108 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
         )
         entitlement = session.scalars(select(FinanceShareCapitalDividendEntitlement)).one()
         assert entitlement.gross_minor == 101 and entitlement.withholding_minor == 13
+        entitlement_id = entitlement.id
+
+    with Session(pg_engine) as session, session.begin():
+        treasury = session.get_one(FinanceWallet, issuer_wallet_id)
+        issuer_asset = ensure_account(
+            session,
+            code="test:share-capital:dividend-cash",
+            name="Synthetic dividend cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.capital.synthetic_dividend_cash",
+            resource_type="finance_wallet",
+            resource_id=treasury.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.capital.synthetic_dividend_cash",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(issuer_asset, "debit", 125),
+                JournalLine(treasury.ledger_account_id, "credit", 125),
+            ),
+        )
+        hold_id = create_hold(
+            session,
+            wallet_id=treasury.id,
+            source_type="test.capital.reserve",
+            source_id=uuid4(),
+            amount_minor=15,
+        ).id
+        member_before = session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
+    approval_body = {"declaration_sha256": proposed.json()["declaration_sha256"]}
+    authorize_path = f"{view_path}/approve-funding"
+    assert setup.client.post(authorize_path, headers=maker, json=approval_body).status_code == 404
+    assert (
+        setup.client.post(
+            authorize_path,
+            headers=reviewer,
+            json={"declaration_sha256": "9" * 64},
+        ).status_code
+        == 409
+    )
+    blocked = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "capital_dividend_unencumbered_funds_required"
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            session.get(FinanceShareCapitalDividendFunding, UUID(preview_body["declaration_id"]))
+            is None
+        )
+        assert release_hold(session, hold_id=hold_id)
+    approved_funding = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
+    assert approved_funding.status_code == 200, approved_funding.text
+    assert approved_funding.json()["funded_minor"] == "101"
+    assert (
+        setup.client.post(authorize_path, headers=reviewer, json=approval_body).json()
+        == approved_funding.json()
+    )
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, issuer_wallet_id).posted_minor == 24
+        assert (
+            session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
+            == member_before
+        )
+
+    pay_path = f"{view_path}/entitlements/{entitlement_id}/pay"
+    payment = setup.client.post(pay_path, headers=reviewer, json=approval_body)
+    assert payment.status_code == 200, payment.text
+    receipt = payment.json()
+    assert (receipt["gross_minor"], receipt["withholding_minor"], receipt["net_minor"]) == (
+        "101",
+        "13",
+        "88",
+    )
+    assert setup.client.post(pay_path, headers=reviewer, json=approval_body).json() == receipt
+    receipt_path = f"/api/v1/client/finance/share-capital/dividends/{entitlement_id}/receipt"
+    assert setup.client.get(receipt_path, headers=member).json() == receipt
+    assert setup.client.get(receipt_path, headers=recovery_case.other[0]).status_code == 404
+    with Session(pg_engine) as session:
+        paid = session.get_one(FinanceShareCapitalDividendPayment, entitlement_id)
+        assert set(
+            session.execute(
+                select(
+                    FinanceJournalEntry.account_id,
+                    FinanceJournalEntry.direction,
+                    FinanceJournalEntry.amount_minor,
+                ).where(FinanceJournalEntry.journal_batch_id == paid.journal_batch_id)
+            )
+        ) == {
+            (paid.payable_ledger_id, "debit", 101),
+            (paid.destination_ledger_id, "credit", 88),
+            (paid.withholding_ledger_id, "credit", 13),
+        }
+        assert session.get_one(FinanceWalletBalance, issuer_wallet_id).posted_minor == 24
+        assert (
+            session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
+            == member_before + 88
+        )

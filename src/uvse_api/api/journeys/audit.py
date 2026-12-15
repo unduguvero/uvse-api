@@ -107,6 +107,7 @@ def list_audit(
                             "mgr_cbo_guarantee_commitment",
                             "mgr_cbo_guarantee_use",
                             "mgr_cbo_guarantee_repayment",
+                            "share_capital_dividend_payment",
                             "finance_grow_matching_claim",
                             "finance_organization_savings_member_contribution",
                             "finance_welfare_fund",

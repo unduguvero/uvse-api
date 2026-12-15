@@ -151,6 +151,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_share_capital_purchase",
         "uvse_finance_share_capital_dividend_declaration",
         "uvse_finance_share_capital_dividend_entitlement",
+        "uvse_finance_share_capital_dividend_funding",
+        "uvse_finance_share_capital_dividend_payment",
         "uvse_finance_share_capital_issuance",
         "uvse_finance_share_capital_issuance_confirmation",
         "uvse_finance_share_capital_issuer_approval",

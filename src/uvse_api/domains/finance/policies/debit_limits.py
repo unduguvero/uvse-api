@@ -35,6 +35,9 @@ from uvse_api.domains.finance.savings.organization_funding_models import (
 from uvse_api.domains.finance.savings.organization_wallet_funding_models import (
     OrganizationSavingsWalletMovement,
 )
+from uvse_api.domains.finance.share_capital.dividend_settlement_models import (
+    CAPITAL_DIVIDEND_FUNDING_SOURCE,
+)
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
 from uvse_api.domains.finance.share_capital.redemption_funding_models import (
     CAPITAL_REDEMPTION_FUNDING_HOLD,
@@ -246,6 +249,7 @@ def _remaining_wallet_debit_limits(
                         GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,
                         CAPITAL_REDEMPTION_RESERVE_SOURCE,
+                        CAPITAL_DIVIDEND_FUNDING_SOURCE,
                         WELFARE_FUNDING_SOURCE,
                         "finance.mgr.cbo_guarantee_repayment",
                     )
