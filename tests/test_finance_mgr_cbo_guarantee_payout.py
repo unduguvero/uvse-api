@@ -48,6 +48,7 @@ from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
 )
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.jobs.models import DurableJob
 
@@ -124,6 +125,9 @@ def test_payout_worker_counts_only_the_scheduled_recipients_own_payment(
             .where(MerryGoRoundRound.cycle_id == cycle_id)
         ).one()
         assert recipient.identity_id == recipient_id
+        # The real completion worker validates email syntax when writing its local outbox.
+        session.get_one(Identity, ordinary_member_id).email = "mgr-payout-member@example.com"
+        session.get_one(Identity, case.actor[1]).email = "mgr-payout-borrower@example.com"
         ordinary_wallet_id = _fund_synthetic_personal_wallet(
             session, identity_id=ordinary_member_id, amount_minor=_ASSIGNED
         )
@@ -191,17 +195,17 @@ def test_payout_worker_counts_only_the_scheduled_recipients_own_payment(
     assert dispatch_merry_go_round_payout_jobs(pg_engine, setup.crypto) == 1
     assert dispatch_merry_go_round_payout_jobs(pg_engine, setup.crypto) == 0
     with Session(pg_engine) as session:
-        payout = session.scalars(
-            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
-        ).one()
-        assert payout.beneficiary_identity_id == recipient_id and payout.amount_minor == _POT
         job = session.scalars(
             select(DurableJob).where(
                 DurableJob.job_type == "finance.merry_go_round.payout",
                 DurableJob.subject_id == cycle_id,
             )
         ).one()
-        assert job.status == "completed"
+        assert job.status == "completed", (job.status, job.last_error_code)
+        payout = session.scalars(
+            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
+        ).one()
+        assert payout.beneficiary_identity_id == recipient_id and payout.amount_minor == _POT
         balance = session.get_one(FinanceWalletBalance, recipient_wallet_id)
         journal = session.scalar(
             select(FinanceJournalBatch).where(
