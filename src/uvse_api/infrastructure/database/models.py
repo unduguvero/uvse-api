@@ -195,6 +195,7 @@ from uvse_api.domains.finance.programs.savings_funding_models import (
     FinanceGrowSavingsFunding,
 )
 from uvse_api.domains.finance.reconciliation.models import (
+    FinanceProviderPayoutCostPosting,
     FinanceProviderStatementBatch,
     FinanceProviderStatementCase,
     FinanceProviderStatementLine,
@@ -427,6 +428,7 @@ __all__ = [
     "FinanceInvestmentOpportunity",
     "FinanceInvestmentVersion",
     "FinanceReconciliationFinding",
+    "FinanceProviderPayoutCostPosting",
     "FinanceProviderStatementBatch",
     "FinanceProviderStatementCase",
     "FinanceProviderStatementLine",

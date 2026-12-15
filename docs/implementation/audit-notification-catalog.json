@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 195,
-  "literal_call_site_count": 211,
+  "literal_action_count": 196,
+  "literal_call_site_count": 212,
   "dynamic_call_site_count": 72,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2128,12 +2128,32 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.provider_payout_cost.posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_payout_costs.py",
+          "function": "persist",
+          "line": 271,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "line.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit"
+      ],
+      "recipient_channel_policy": "Verified: independent Platform review writes immutable audit and a durable internal event. No member notification or provider call."
+    },
+    {
       "action": "finance.provider_statement.imported",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 445,
+          "line": 481,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -2173,7 +2193,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 300,
+          "line": 323,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -4190,7 +4210,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_group_penalty_policy.py",
       "function": "_audit",
-      "line": 342,
+      "line": 343,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "_RESOURCE",
@@ -4202,7 +4222,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_group_penalty_waivers.py",
       "function": "_record_audit",
-      "line": 333,
+      "line": 359,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "_RESOURCE",

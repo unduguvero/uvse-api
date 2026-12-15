@@ -212,6 +212,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_merry_go_round_round",
             "uvse_finance_merry_go_round_exit",
             "uvse_finance_reconciliation_finding",
+            "uvse_finance_provider_payout_cost_posting",
             "uvse_finance_provider_statement_batch",
             "uvse_finance_provider_statement_line",
             "uvse_finance_provider_statement_reference",

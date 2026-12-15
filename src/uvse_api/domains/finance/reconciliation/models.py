@@ -114,6 +114,13 @@ class FinanceProviderStatementLine(Base):
         CheckConstraint("direction IN ('debit','credit')", name="direction"),
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="currency"),
+        CheckConstraint(
+            "(provider_charge_minor IS NULL AND provider_charge_source IS NULL) OR "
+            "(provider_charge_minor IS NOT NULL AND provider_charge_minor > 0 "
+            "AND provider_charge_source IS NOT NULL AND provider_charge_source = 'b2c_clearing' "
+            "AND record_kind = 'payout' AND direction = 'debit' AND currency = 'KES')",
+            name="payout_charge",
+        ),
         CheckConstraint("normalized_sha256 ~ '^[a-f0-9]{64}$'", name="normalized_sha256"),
         UniqueConstraint("batch_id", "source_line_number", name="uq_finance_statement_batch_line"),
         Index("ix_finance_statement_line_reference", "provider_reference"),
@@ -129,10 +136,39 @@ class FinanceProviderStatementLine(Base):
     direction: Mapped[str] = mapped_column(String(8))
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3))
+    provider_charge_minor: Mapped[int | None] = mapped_column(BigInteger)
+    provider_charge_source: Mapped[str | None] = mapped_column(String(24))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     normalized_sha256: Mapped[str] = mapped_column(String(64))
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class FinanceProviderPayoutCostPosting(Base):
+    """One independent platform expense anchored to the original payout and statement."""
+
+    __tablename__ = "uvse_finance_provider_payout_cost_posting"
+    __table_args__ = (
+        UniqueConstraint("statement_line_id", name="uq_finance_provider_payout_cost_line"),
+        UniqueConstraint("journal_batch_id", name="uq_finance_provider_payout_cost_journal"),
+        UniqueConstraint("audit_record_id", name="uq_finance_provider_payout_cost_audit"),
+    )
+
+    payout_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_intent.id", ondelete="RESTRICT"), primary_key=True
+    )
+    statement_line_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_provider_statement_line.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    reviewer_session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_session.id", ondelete="RESTRICT")
     )
 
 

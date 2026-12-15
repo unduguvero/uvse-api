@@ -53,6 +53,7 @@ _REDRIVABLE_ERRORS = (
     "temporary_unavailable",
 )
 Direction = Literal["debit", "credit"]
+type StatementMinor = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,18}$")]
 Finding = Literal[
     "ledger_mismatch",
     "unexpected_provider_success",
@@ -65,14 +66,28 @@ Finding = Literal[
 ]
 
 
+class ProviderStatementPayoutCharge(Contract):
+    amount_minor: StatementMinor
+    currency: Literal["KES"]
+    debited_from: Literal["b2c_clearing"]
+
+    @field_validator("amount_minor")
+    @classmethod
+    def signed_minor(cls, value: str) -> str:
+        if int(value) > MAX_MINOR_UNITS:
+            raise ValueError("Unsupported minor units")
+        return value
+
+
 class ProviderStatementRecord(Contract):
     line_number: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)]
     record_kind: Literal["deposit", "payout", "payout_reversal"]
     provider_reference: Annotated[str, Field(strict=True, pattern=r"^[A-Z0-9][A-Z0-9-]{5,39}$")]
     direction: Direction
-    amount_minor: Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]{0,18}$")]
+    amount_minor: StatementMinor
     currency: Annotated[str, Field(strict=True, pattern=r"^[A-Z]{3}$")]
     occurred_at: AwareDatetime
+    provider_charge: ProviderStatementPayoutCharge | None = None
 
     @field_validator("provider_reference")
     @classmethod
@@ -87,6 +102,14 @@ class ProviderStatementRecord(Contract):
         if int(value) > MAX_MINOR_UNITS:
             raise ValueError("Unsupported minor units")
         return value
+
+    @model_validator(mode="after")
+    def payout_charge_evidence(self) -> Self:
+        if self.provider_charge is not None and (
+            self.record_kind != "payout" or self.direction != "debit" or self.currency != "KES"
+        ):
+            raise ValueError("Provider charge evidence requires a KES payout debit")
+        return self
 
 
 class ProviderStatementImport(Contract):
@@ -392,6 +415,12 @@ def ingest_provider_statement(
 
         def import_command() -> ProviderStatementBatchView:
             _require_operator(workflow, actor, write=True)
+            if (
+                any(item.provider_charge is not None for item in body.records)
+                and workflow.settings.environment != "test"
+                and not is_local_sandbox(workflow.settings)
+            ):
+                raise JourneyError("finance_provider_payout_cost_unavailable", 503)
             start, end = body.window_start.astimezone(UTC), body.window_end.astimezone(UTC)
             now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
             if end > now:
@@ -405,6 +434,12 @@ def ingest_provider_statement(
                     amount_minor=int(item.amount_minor),
                     currency=item.currency,
                     occurred_at=item.occurred_at.astimezone(UTC),
+                    provider_charge_minor=int(item.provider_charge.amount_minor)
+                    if item.provider_charge is not None
+                    else None,
+                    provider_charge_source=item.provider_charge.debited_from
+                    if item.provider_charge is not None
+                    else None,
                 )
                 for item in sorted(body.records, key=lambda item: item.line_number)
             )
@@ -422,6 +457,7 @@ def ingest_provider_statement(
                         row.amount_minor,
                         row.currency,
                         row.occurred_at.isoformat(),
+                        *row.charge_fields(),
                     ]
                     for row in records
                 ],

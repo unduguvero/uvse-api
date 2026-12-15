@@ -71,6 +71,7 @@
     "uvse_finance_group_penalty_resolution",
     "uvse_finance_group_penalty_waiver",
     "uvse_finance_reconciliation_finding",
+    "uvse_finance_provider_payout_cost_posting",
     "uvse_finance_provider_statement_batch",
     "uvse_finance_provider_statement_line",
     "uvse_finance_provider_statement_reference",
