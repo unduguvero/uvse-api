@@ -208,7 +208,7 @@ def _audit(
         details={
             "assignment_id": str(grant.id),
             "terms_sha256": f"sha256:{claim.terms_sha256}",
-            "outcome": outcome,
+            "state": outcome,
         },
     ).id
 

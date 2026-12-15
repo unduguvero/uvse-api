@@ -215,7 +215,7 @@ def _install_proof() -> None:
                       AND audit.action = action_ref AND audit.resource_type = 'finance_succession_claim'
                       AND audit.resource_id = claim.id AND audit.scope_id = claim.branch_id
                       AND audit.details->>'terms_sha256' = 'sha256:' || claim.terms_sha256
-                      AND audit.details->>'outcome' = outcome_ref
+                      AND audit.details->>'state' = outcome_ref
                       AND audit.details->>'assignment_id' = assignment_ref::text
                 )
             THEN RAISE EXCEPTION 'Unproved sandbox succession case or evidence decision'
