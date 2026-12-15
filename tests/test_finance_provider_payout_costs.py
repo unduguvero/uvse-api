@@ -34,15 +34,24 @@ from uvse_api.api.journeys.finance_payouts import (
 from uvse_api.api.journeys.finance_provider_statement_worker import (
     dispatch_provider_statement_reconciliation_jobs,
 )
+from uvse_api.api.journeys.finance_reversals import (
+    ReversalCallbackResult,
+    dispatch_next_reversal,
+    record_reversal_callback,
+)
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
     FinanceJournalBatch,
     FinanceJournalEntry,
 )
-from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.reconciliation.models import FinanceProviderPayoutCostPosting
-from uvse_api.domains.finance.requests.models import FinancePayoutIntent, FinanceRequest
+from uvse_api.domains.finance.requests.models import (
+    FinancePayoutIntent,
+    FinancePayoutReversalIntent,
+    FinanceRequest,
+)
 from uvse_api.domains.finance.wallets.destinations import record_sandbox_withdrawal_destination
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
@@ -51,10 +60,16 @@ from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedP
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.infrastructure.outbox.models import OutboxEvent
-from uvse_api.integrations.payments.providers import PayoutAcceptance, WithdrawalInstruction
+from uvse_api.integrations.payments.providers import (
+    PayoutAcceptance,
+    ReversalAcceptance,
+    ReversalInstruction,
+    WithdrawalInstruction,
+)
 
 _STATEMENTS = "/api/v1/admin/finance/provider-statements"
 _RECEIPT = "SYNTHETIC-PAYOUT-134"
+_REVERSAL_RECEIPT = "SYNTHETIC-REVERSAL-134"
 _COST = {"amount_minor": "333", "currency": "KES", "debited_from": "b2c_clearing"}
 
 
@@ -65,8 +80,15 @@ class _AcceptedProvider:
         assert instruction.amount_minor == 100_000
         return PayoutAcceptance("processing", "cost-test-originator", "cost-test-conversation")
 
+    def initiate_reversal(self, instruction: ReversalInstruction) -> ReversalAcceptance:
+        assert instruction.amount_minor == 100_000
+        assert instruction.original_transaction_id == _RECEIPT
+        return ReversalAcceptance(
+            "cost-test-reversal-originator", "cost-test-reversal-conversation"
+        )
 
-def _settled_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID]:
+
+def _settled_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, dict[str, str]]:
     headers, member_id, _ = _seed_contribution_client_member(
         setup, engine, email="provider-payout-cost-member@example.com"
     )
@@ -135,10 +157,12 @@ def _settled_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID]:
             )
             == "settled"
         )
-    return payout_id, wallet_id
+    return payout_id, wallet_id, request_id, headers
 
 
-def _statement(reference: str, receipt: str = _RECEIPT) -> dict[str, object]:
+def _statement(
+    reference: str, receipt: str = _RECEIPT, *, reversal: bool = False
+) -> dict[str, object]:
     end = datetime.now(UTC) - timedelta(seconds=1)
     start = end - timedelta(minutes=15)
     return {
@@ -149,9 +173,9 @@ def _statement(reference: str, receipt: str = _RECEIPT) -> dict[str, object]:
         "records": [
             {
                 "line_number": 1,
-                "record_kind": "payout",
+                "record_kind": "payout_reversal" if reversal else "payout",
                 "provider_reference": receipt,
-                "direction": "debit",
+                "direction": "credit" if reversal else "debit",
                 "amount_minor": "100000",
                 "currency": "KES",
                 "occurred_at": (end - timedelta(seconds=1)).isoformat(),
@@ -171,10 +195,8 @@ def _import(setup: Setup, body: dict[str, object]) -> str:
     return f"{_STATEMENTS}/{imported.json()['batch_id']}/payout-costs"
 
 
-@pytest.mark.postgres
-def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def configured_sandbox_payout(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = application.get_settings().model_copy(
         update={
             "daraja_sandbox_enabled": True,
@@ -189,7 +211,14 @@ def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_custo
     )
     monkeypatch.setattr(application, "get_settings", lambda: settings)
     monkeypatch.setattr(finance_requests, "get_settings", lambda: settings)
-    payout_id, wallet_id = _settled_payout(setup, pg_engine)
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("configured_sandbox_payout")
+def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    payout_id, wallet_id, _, _ = _settled_payout(setup, pg_engine)
     _add_recent_totp_proof(pg_engine, setup.admin_headers)
     reviewer = _second_operator(pg_engine)
     cost_path = _import(setup, _statement("synthetic-payout-cost"))
@@ -264,6 +293,7 @@ def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_custo
 
     with Session(pg_engine) as session:
         posting = session.scalars(select(FinanceProviderPayoutCostPosting)).one()
+        cost_journal_id = posting.journal_batch_id
         assert posting.payout_intent_id == payout_id
         assert str(posting.journal_batch_id) == first_receipt["journal_batch_id"]
         assert session.execute(
@@ -337,6 +367,44 @@ def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_custo
                 ),
             )
 
+    with pytest.raises(DBAPIError, match="provider payout cost journal requires an exact posting"):
+        with Session(pg_engine) as session, session.begin():
+            session.add_all(
+                [
+                    FinanceJournalEntry(
+                        journal_batch_id=cost_journal_id,
+                        line_number=3,
+                        account_id=system_accounts["finance.mpesa.b2c_provider_cost"],
+                        direction="debit",
+                        amount_minor=100,
+                        currency="KES",
+                    ),
+                    FinanceJournalEntry(
+                        journal_batch_id=cost_journal_id,
+                        line_number=4,
+                        account_id=system_accounts["finance.mpesa.b2c_clearing"],
+                        direction="credit",
+                        amount_minor=100,
+                        currency="KES",
+                    ),
+                ]
+            )
+
+    with pytest.raises(
+        DBAPIError, match="provider payout cost expense account requires its dedicated journal"
+    ):
+        with Session(pg_engine) as session, session.begin():
+            post_journal(
+                session,
+                source_type="finance.test.other_expense",
+                source_id=uuid4(),
+                audit_record_id=audit_id,
+                lines=(
+                    JournalLine(system_accounts["finance.mpesa.b2c_provider_cost"], "debit", 333),
+                    JournalLine(system_accounts["finance.mpesa.b2c_clearing"], "credit", 333),
+                ),
+            )
+
     with pytest.raises(RuntimeError, match="Provider payout cost evidence must be retained"):
         with pg_engine.begin() as connection:
             config = migration_config()
@@ -383,3 +451,164 @@ def test_provider_payout_cost_posts_one_independent_expense_with_unchanged_custo
         grant.status = "revoked"
         grant.revoked_at = now
     assert setup.client.get(cost_path, headers=reviewer).status_code == 403
+
+
+def _reviewable_cost(setup: Setup, engine: Engine) -> tuple[dict[str, str], str, dict[str, str]]:
+    _add_recent_totp_proof(engine, setup.admin_headers)
+    reviewer = _second_operator(engine)
+    _add_recent_totp_proof(engine, reviewer)
+    path = _import(setup, _statement("synthetic-provider-payout-cost"))
+    assert dispatch_provider_statement_reconciliation_jobs(engine) == 1
+    listed = setup.client.get(path, headers=reviewer)
+    assert listed.status_code == 200
+    [cost] = listed.json()
+    assert cost["state"] == "pending_review" and cost["can_post"]
+    return (
+        reviewer,
+        f"{path}/{cost['statement_line_id']}/post",
+        {"evidence_sha256": cost["evidence_sha256"]},
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("configured_sandbox_payout")
+def test_provider_payout_cost_requires_exact_original_journal_after_reconciliation(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    _, wallet_id, request_id, _ = _settled_payout(setup, pg_engine)
+    reviewer, review_path, body = _reviewable_cost(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        journal_id = session.get_one(FinanceRequest, request_id).journal_batch_id
+        assert journal_id is not None
+        accounts = [
+            ensure_account(
+                session,
+                code=f"finance.test.additional_{number}",
+                name=f"Test cash {number}",
+                normal_side="debit",
+                account_type="asset",
+            )
+            for number in (1, 2)
+        ]
+        session.add_all(
+            [
+                FinanceJournalEntry(
+                    journal_batch_id=journal_id,
+                    line_number=4,
+                    account_id=accounts[0],
+                    direction="debit",
+                    amount_minor=100,
+                    currency="KES",
+                ),
+                FinanceJournalEntry(
+                    journal_batch_id=journal_id,
+                    line_number=5,
+                    account_id=accounts[1],
+                    direction="credit",
+                    amount_minor=100,
+                    currency="KES",
+                ),
+            ]
+        )
+    rejected = setup.client.post(review_path, headers=reviewer, json=body)
+    assert rejected.status_code == 409
+    assert (
+        rejected.json()["error"]["code"] == "finance_provider_payout_cost_original_journal_mismatch"
+    )
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceProviderPayoutCostPosting)) == 0
+        )
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 98_000
+
+
+def _settle_reversal(
+    setup: Setup, engine: Engine, request_id: UUID, member_headers: dict[str, str]
+) -> UUID:
+    requested = setup.client.post(
+        f"/api/v1/client/finance/withdrawals/{request_id}/reversal",
+        headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert requested.status_code == 201
+    reversal_id = UUID(requested.json()["reversal_id"])
+    assert (
+        dispatch_next_reversal(sessionmaker(engine), _AcceptedProvider(), setup.crypto)
+        == reversal_id
+    )
+    with Session(engine) as session, session.begin():
+        intent = session.get_one(FinancePayoutReversalIntent, reversal_id)
+        record_reversal_callback(
+            session,
+            protector=setup.crypto,
+            token_digest=intent.callback_token_digest,
+            body_digest="2" * 64,
+            result=ReversalCallbackResult(
+                0,
+                0,
+                "cost-test-reversal-originator",
+                "cost-test-reversal-conversation",
+                _REVERSAL_RECEIPT,
+                _RECEIPT,
+                100_000,
+            ),
+            timed_out=False,
+            request_id=uuid4(),
+        )
+        assert intent.state == "settled" and intent.journal_batch_id is not None
+        return intent.journal_batch_id
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("configured_sandbox_payout")
+@pytest.mark.parametrize("reversal_first", [True, False], ids=["reversal-first", "cost-first"])
+def test_provider_actual_charge_survives_full_customer_reversal_in_either_order(
+    setup: Setup, pg_engine: Engine, reversal_first: bool
+) -> None:
+    payout_id, wallet_id, request_id, member_headers = _settled_payout(setup, pg_engine)
+    reviewer, review_path, body = _reviewable_cost(setup, pg_engine)
+    if reversal_first:
+        reversal_journal = _settle_reversal(setup, pg_engine, request_id, member_headers)
+    posted = setup.client.post(review_path, headers=reviewer, json=body)
+    assert posted.status_code == 200
+    if not reversal_first:
+        reversal_journal = _settle_reversal(setup, pg_engine, request_id, member_headers)
+    bad_statement = setup.client.post(
+        _STATEMENTS,
+        headers={**setup.admin_headers, "Idempotency-Key": token_urlsafe(24)},
+        json=_statement(
+            "synthetic-reversal-with-a-disallowed-cost", _REVERSAL_RECEIPT, reversal=True
+        ),
+    )
+    assert bad_statement.status_code == 422
+    with Session(pg_engine) as session:
+        posting = session.get_one(FinanceProviderPayoutCostPosting, payout_id)
+        assert str(posting.journal_batch_id) == posted.json()["journal_batch_id"]
+        assert posting.journal_batch_id != reversal_journal
+        wallet = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (wallet.posted_minor, wallet.held_minor) == (200_000, 0)
+        assert session.execute(
+            select(
+                FinanceJournalBatch.source_type,
+                FinanceJournalEntry.direction,
+                FinanceJournalEntry.amount_minor,
+            )
+            .join(
+                FinanceJournalEntry, FinanceJournalEntry.journal_batch_id == FinanceJournalBatch.id
+            )
+            .join(FinanceAccount, FinanceAccount.id == FinanceJournalEntry.account_id)
+            .where(FinanceAccount.code == "finance.mpesa.b2c_provider_cost")
+        ).all() == [("finance.provider_payout_cost", "debit", 333)]
+
+
+@pytest.mark.postgres
+def test_empty_provider_payout_cost_migration_can_downgrade_and_reupgrade(
+    pg_engine: Engine,
+) -> None:
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0166_collective_residual_refund")
+        table = text("SELECT to_regclass('uvse_finance_provider_payout_cost_posting')")
+        assert connection.scalar(table) is None
+        command.upgrade(config, "head")
+        assert connection.scalar(table) is not None

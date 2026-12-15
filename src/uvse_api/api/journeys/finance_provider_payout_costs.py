@@ -19,7 +19,13 @@ from uvse_api.api.journeys.finance_provider_statements import (
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.merry_go_round.reversal_ledger import require_exact_journal
 from uvse_api.domains.finance.reconciliation.models import (
     FinanceProviderPayoutCostPosting as CostPosting,
 )
@@ -61,6 +67,7 @@ _POSTED = "finance.provider_payout_cost.posted"
 _JOURNAL_SOURCE = "finance.provider_payout_cost"
 _CLEARING = "finance.mpesa.b2c_clearing"
 _EXPENSE = "finance.mpesa.b2c_provider_cost"
+_PLATFORM_FEE = "finance.withdrawal.fee_income"
 
 
 class ProviderPayoutCostPost(Contract):
@@ -147,6 +154,101 @@ def _independent(session: Session, reviewer_id: UUID, *others: UUID) -> bool:
         session.scalar(select(func.uvse_finance_group_same_person(reviewer_id, other))) is False
         for other in others
     )
+
+
+def _require_original_payout(session: Session, payout: Payout, payment: Payment) -> None:
+    error = "finance_provider_payout_cost_original_journal_mismatch"
+    audit_id = payout.settled_audit_id
+    if (
+        audit_id is None
+        or payment.settled_audit_id != audit_id
+        or payout.settled_at is None
+        or payment.settled_at != payout.settled_at
+        or payment.total_debit_minor != payment.amount_minor + payment.platform_fee_minor
+    ):
+        raise JourneyError(error, 409)
+    audit = get_audit_reference(session, audit_id)
+    if (
+        audit is None
+        or audit.actor_type != "system"
+        or audit.action != "finance.withdrawal.settled"
+        or audit.outcome != "success"
+        or audit.resource_type != "finance_request"
+        or audit.resource_id != payment.id
+        or audit.scope_id != payment.source_organization_id
+    ):
+        raise JourneyError(error, 409)
+    source_account = session.scalar(
+        select(FinanceAccount)
+        .join(FinanceWallet, FinanceWallet.ledger_account_id == FinanceAccount.id)
+        .where(
+            FinanceWallet.id == payment.source_wallet_id,
+            FinanceAccount.currency == "KES",
+            FinanceAccount.account_type == "liability",
+            FinanceAccount.normal_side == "credit",
+        )
+    )
+    clearing = session.scalar(
+        select(FinanceAccount).where(
+            FinanceAccount.code == _CLEARING,
+            FinanceAccount.currency == "KES",
+            FinanceAccount.account_type == "asset",
+            FinanceAccount.normal_side == "debit",
+        )
+    )
+    if source_account is None or clearing is None:
+        raise JourneyError(error, 409)
+    lines = [
+        JournalLine(source_account.id, "debit", payment.total_debit_minor),
+        JournalLine(clearing.id, "credit", payment.amount_minor),
+    ]
+    if payment.platform_fee_minor:
+        fee_income = session.scalar(
+            select(FinanceAccount).where(
+                FinanceAccount.code == _PLATFORM_FEE,
+                FinanceAccount.currency == "KES",
+                FinanceAccount.account_type == "income",
+                FinanceAccount.normal_side == "credit",
+            )
+        )
+        if fee_income is None:
+            raise JourneyError(error, 409)
+        lines.append(JournalLine(fee_income.id, "credit", payment.platform_fee_minor))
+
+    # Held through cost posting so entry inserts referencing the original batch
+    # cannot cross from a separate transaction into a checked journal snapshot.
+    session.scalar(
+        select(FinanceJournalBatch.id)
+        .where(FinanceJournalBatch.id == payment.journal_batch_id)
+        .with_for_update()
+    )
+    try:
+        require_exact_journal(
+            session,
+            batch_id=payment.journal_batch_id,
+            source_type="finance.withdrawal",
+            source_id=payment.id,
+            audit_id=audit_id,
+            lines=tuple(lines),
+        )
+    except ValueError:
+        raise JourneyError(error, 409) from None
+    ordered = session.execute(
+        select(
+            FinanceJournalEntry.line_number,
+            FinanceJournalEntry.account_id,
+            FinanceJournalEntry.direction,
+            FinanceJournalEntry.amount_minor,
+            FinanceJournalEntry.currency,
+        )
+        .where(FinanceJournalEntry.journal_batch_id == payment.journal_batch_id)
+        .order_by(FinanceJournalEntry.line_number)
+    ).all()
+    if ordered != [
+        (number, line.account_id, line.direction, line.amount_minor, "KES")
+        for number, line in enumerate(sorted(lines, key=lambda line: line.account_id), start=1)
+    ]:
+        raise JourneyError(error, 409)
 
 
 def _view(
@@ -268,6 +370,8 @@ def post_provider_payout_cost(
                 amount = line.provider_charge_minor
                 if not matched or amount is None or line.provider_charge_source != "b2c_clearing":
                     raise JourneyError("finance_provider_payout_cost_unreconciled", 409)
+                _require_original_payout(session, payout, payment)
+                _retain_operator_authority(workflow, actor, write=True)
                 audit = append_audit(
                     session,
                     actor_type="user",

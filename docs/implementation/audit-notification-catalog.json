@@ -2133,7 +2133,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_payout_costs.py",
           "function": "persist",
-          "line": 271,
+          "line": 375,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "_RESOURCE",
@@ -2143,7 +2143,9 @@
         }
       ],
       "test_references": [
-        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit"
+        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit",
+        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_requires_exact_original_journal_after_reconciliation",
+        "tests/test_finance_provider_payout_costs.py::test_provider_actual_charge_survives_full_customer_reversal_in_either_order"
       ],
       "recipient_channel_policy": "Verified: independent Platform review writes immutable audit and a durable internal event. No member notification or provider call."
     },
