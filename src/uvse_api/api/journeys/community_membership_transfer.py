@@ -97,6 +97,7 @@ class MembershipActionContext(Contract):
     membership_version: int
     source_cbo_id: UUID
     destinations: list[MembershipDestination]
+    next_destination_after: UUID | None
 
 
 def _matching_destinations(
@@ -105,7 +106,9 @@ def _matching_destinations(
     source_cbo_id: UUID,
     foundation_id: UUID,
     name: str,
-) -> list[MembershipDestination]:
+    after: UUID | None,
+    limit: int,
+) -> tuple[list[MembershipDestination], UUID | None]:
     branch = aliased(Organization)
     query = (
         select(Organization.id, Organization.name, branch.name)
@@ -119,20 +122,23 @@ def _matching_destinations(
             branch.state == "active",
             branch.parent_id == foundation_id,
         )
-        .order_by(branch.name, Organization.id)
-        .limit(25)
     )
+    if after is not None:
+        query = query.where(Organization.id > after)
+    rows = list(session.execute(query.order_by(Organization.id).limit(limit + 1)))
     return [
         MembershipDestination(cbo_id=cbo_id, cbo_name=cbo_name, branch_name=branch_name)
-        for cbo_id, cbo_name, branch_name in session.execute(query)
-    ]
+        for cbo_id, cbo_name, branch_name in rows[:limit]
+    ], (rows[limit - 1][0] if len(rows) > limit else None)
 
 
 @router.get("/client/community/membership-context", response_model=MembershipActionContext)
 def read_membership_action_context(
     request: Request,
     response: Response,
-    destination_name: Annotated[str | None, Query(min_length=3, max_length=160)] = None,
+    destination_name: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=25)] = 20,
 ) -> MembershipActionContext | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
 
@@ -150,6 +156,13 @@ def read_membership_action_context(
             )
             if source is None:
                 raise JourneyError("membership_action_context_unavailable", 404)
+            cbo_scope = workflow.organizations.scope(source.cbo_id, lock=True)
+            if (
+                cbo_scope is None
+                or cbo_scope.kind is not OrganizationKind.CBO
+                or cbo_scope.foundation_id != source.scope.foundation_id
+            ):
+                raise JourneyError("membership_action_context_unavailable", 404)
             version = session.scalar(
                 select(Membership.version).where(
                     Membership.id == source.id,
@@ -160,15 +173,17 @@ def read_membership_action_context(
             if version is None:
                 raise JourneyError("membership_action_context_unavailable", 404)
             name = destination_name.strip() if destination_name else ""
-            matches = (
+            matches, next_after = (
                 _matching_destinations(
                     session,
                     source_cbo_id=source.cbo_id,
-                    foundation_id=source.scope.foundation_id,
+                    foundation_id=cbo_scope.foundation_id,
                     name=name,
+                    after=after,
+                    limit=limit,
                 )
-                if len(name) >= 3
-                else []
+                if name
+                else ([], None)
             )
             if (
                 workflow.actor(Audience.CLIENT, business=True) != actor
@@ -180,6 +195,7 @@ def read_membership_action_context(
                 membership_version=version,
                 source_cbo_id=source.cbo_id,
                 destinations=matches,
+                next_destination_after=next_after,
             )
 
         return command(request, session, read)

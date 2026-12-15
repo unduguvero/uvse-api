@@ -41,6 +41,7 @@ def test_membership_action_context_limits_destination_lookup_to_exact_active_cbo
         setup, pg_engine, email="lookup-member@example.test", group_id=setup.group_id
     )
     destination_id = uuid4()
+    short_name_destinations = sorted((uuid4(), uuid4()))
     with Session(pg_engine) as session, session.begin():
         unrelated_foundation = Organization(
             id=uuid4(), kind="foundation", name="Synthetic other Foundation"
@@ -62,6 +63,8 @@ def test_membership_action_context_limits_destination_lookup_to_exact_active_cbo
             (uuid4(), setup.branch_id, "inactive", "Synthetic named CBO"),
             (uuid4(), unrelated_branch.id, "active", "Synthetic named CBO"),
             (uuid4(), setup.branch_id, "active", "Synthetic named CBO Extra"),
+            (short_name_destinations[0], setup.branch_id, "active", "A"),
+            (short_name_destinations[1], setup.branch_id, "active", "A"),
         ):
             session.add(
                 Organization(
@@ -83,6 +86,7 @@ def test_membership_action_context_limits_destination_lookup_to_exact_active_cbo
         "membership_version": 1,
         "source_cbo_id": str(setup.cbo_id),
         "destinations": [],
+        "next_destination_after": None,
     }
     matches = setup.client.get(
         _CONTEXT, headers=member, params={"destination_name": " synthetic named cbo "}
@@ -101,6 +105,17 @@ def test_membership_action_context_limits_destination_lookup_to_exact_active_cbo
         ).json()["destinations"]
         == []
     )
+    first = setup.client.get(
+        _CONTEXT, headers=member, params={"destination_name": "a", "limit": 1}
+    ).json()
+    assert [item["cbo_id"] for item in first["destinations"]] == [str(short_name_destinations[0])]
+    second = setup.client.get(
+        _CONTEXT,
+        headers=member,
+        params={"destination_name": "a", "limit": 1, "after": first["next_destination_after"]},
+    ).json()
+    assert [item["cbo_id"] for item in second["destinations"]] == [str(short_name_destinations[1])]
+    assert second["next_destination_after"] is None
     assert setup.client.get(_CONTEXT).status_code == 401
 
 
