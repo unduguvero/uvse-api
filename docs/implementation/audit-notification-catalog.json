@@ -3706,7 +3706,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
           "function": "read",
-          "line": 189,
+          "line": 203,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'share_capital_dividend_preview'",

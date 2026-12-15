@@ -142,6 +142,47 @@ def _paid_up_ownership(
     }, members
 
 
+def build_gross_preview(
+    session: Session, terms: FinanceShareCapitalIssuerTerms, body: DividendPreviewRequest
+) -> DividendPreview:
+    budget = int(body.gross_budget_minor)
+    if budget > MAX_MINOR_UNITS:
+        raise JourneyError("capital_dividend_budget_invalid", 422)
+    weights, members = _paid_up_ownership(session, terms, body)
+    if not weights:
+        raise JourneyError("capital_dividend_no_eligible_holdings", 409)
+    amounts = allocate_gross_dividend_minor(budget, weights)
+    items = [
+        GrossDividendEntitlement(
+            entitlement_id=entitlement_id,
+            member_id=members[entitlement_id],
+            paid_up_units=weights[entitlement_id],
+            gross_minor=str(amounts[entitlement_id]),
+        )
+        for entitlement_id in sorted(weights)
+    ]
+    snapshot = [
+        "uvse.share_capital.dividend.gross_preview.v1",
+        str(body.declaration_id),
+        str(terms.id),
+        terms.terms_sha256,
+        body.record_at.astimezone(UTC).isoformat(),
+        body.gross_budget_minor,
+        [item.model_dump(mode="json") for item in items],
+    ]
+    digest = hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return DividendPreview(
+        declaration_id=body.declaration_id,
+        issuer_terms_id=terms.id,
+        record_at=body.record_at,
+        gross_budget_minor=body.gross_budget_minor,
+        snapshot_sha256=digest,
+        items=items,
+    )
+
+
 @router.post(
     "/admin/finance/share-capital/issuers/{branch_id}/dividends/preview",
     response_model=DividendPreview,
@@ -157,35 +198,8 @@ def preview_dividend(
             _selected_custody(
                 workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
             )
-            budget = int(body.gross_budget_minor)
-            if budget > MAX_MINOR_UNITS:
-                raise JourneyError("capital_dividend_budget_invalid", 422)
             terms = _terms_at_record_date(session, branch_id, body)
-            weights, members = _paid_up_ownership(session, terms, body)
-            if not weights:
-                raise JourneyError("capital_dividend_no_eligible_holdings", 409)
-            amounts = allocate_gross_dividend_minor(budget, weights)
-            items = [
-                GrossDividendEntitlement(
-                    entitlement_id=entitlement_id,
-                    member_id=members[entitlement_id],
-                    paid_up_units=weights[entitlement_id],
-                    gross_minor=str(amounts[entitlement_id]),
-                )
-                for entitlement_id in sorted(weights)
-            ]
-            snapshot = [
-                "uvse.share_capital.dividend.gross_preview.v1",
-                str(body.declaration_id),
-                str(terms.id),
-                terms.terms_sha256,
-                body.record_at.astimezone(UTC).isoformat(),
-                body.gross_budget_minor,
-                [item.model_dump(mode="json") for item in items],
-            ]
-            digest = hashlib.sha256(
-                json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
+            preview = build_gross_preview(session, terms, body)
             append_audit(
                 session,
                 actor_type="user",
@@ -197,19 +211,12 @@ def preview_dividend(
                 request_id=workflow.request_id,
                 outcome="success",
                 details={
-                    "terms_sha256": f"sha256:{digest}",
-                    "count": len(items),
-                    "amount_minor": budget,
+                    "terms_sha256": f"sha256:{preview.snapshot_sha256}",
+                    "count": len(preview.items),
+                    "amount_minor": int(preview.gross_budget_minor),
                 },
             )
-            return DividendPreview(
-                declaration_id=body.declaration_id,
-                issuer_terms_id=terms.id,
-                record_at=body.record_at,
-                gross_budget_minor=body.gross_budget_minor,
-                snapshot_sha256=digest,
-                items=items,
-            )
+            return preview
 
         return command(request, session, read)
 

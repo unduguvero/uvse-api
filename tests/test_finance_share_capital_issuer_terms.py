@@ -157,7 +157,7 @@ def test_exact_synthetic_capital_terms_remain_immutable_without_moving_money(
         )
         for mutation in (
             "UPDATE uvse_finance_share_capital_issuer_terms SET minimum_retained_units = 0",
-            "TRUNCATE uvse_finance_share_capital_issuer_approval",
+            "TRUNCATE uvse_finance_share_capital_issuer_approval CASCADE",
         ):
             with pytest.raises(DBAPIError, match="immutable"), session.begin_nested():
                 session.execute(text(mutation))

@@ -16,7 +16,12 @@ from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.share_capital.dividend_models import (
+    FinanceShareCapitalDividendEntitlement,
+)
+from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.organizations.models import Organization
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 pytestmark = pytest.mark.postgres
 
@@ -147,7 +152,49 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
         == preview.json()
     )
     assert setup.client.post(preview_path, headers=member, json=preview_body).status_code == 401
+    with Session(pg_engine) as session, session.begin():
+        authority = SqlOrganizationAuthority(session)
+        issuer_scope = authority.scope(foundation)
+        custody_scope = authority.scope(branch)
+        assert issuer_scope is not None and custody_scope is not None
+        issuer_wallet_id = ensure_organization_wallet(session, scope=issuer_scope).id
+        wrong_wallet_id = ensure_organization_wallet(session, scope=custody_scope).id
+    record_date = datetime.now(UTC).date()
+    draft_path = f"{path}/dividends/declarations"
+    declaration = preview_body | {
+        "snapshot_sha256": preview.json()["snapshot_sha256"],
+        "source_wallet_id": str(issuer_wallet_id),
+        "period_starts_on": (record_date - timedelta(days=365)).isoformat(),
+        "period_ends_on": (record_date - timedelta(days=1)).isoformat(),
+        "payment_expires_at": (datetime.now(UTC) + timedelta(days=10)).isoformat(),
+        "accounts_evidence_id": str(uuid4()),
+        "accounts_sha256": "1" * 64,
+        "resolution_evidence_id": str(uuid4()),
+        "resolution_sha256": "2" * 64,
+        "withholding_evidence_id": str(uuid4()),
+        "withholding_sha256": "3" * 64,
+        "distributable_surplus_minor": "200",
+        "issuer_reserve_floor_minor": "10",
+        "withholding_by_entitlement": {items[0]["entitlement_id"]: "13"},
+    }
+    rejected = setup.client.post(
+        draft_path,
+        headers=_key(maker),
+        json=declaration | {"source_wallet_id": str(wrong_wallet_id)},
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["error"]["code"] == "capital_dividend_issuer_wallet_required"
+    key = _key(maker)
+    proposed = setup.client.post(draft_path, headers=key, json=declaration)
+    assert proposed.status_code == 201, proposed.text
+    assert proposed.json()["gross_budget_minor"] == "101"
+    assert proposed.json()["total_withholding_minor"] == "13"
+    assert setup.client.post(draft_path, headers=key, json=declaration).json() == proposed.json()
+    view_path = f"{draft_path}/{preview_body['declaration_id']}"
+    assert setup.client.get(view_path, headers=reviewer).json() == proposed.json()
     with Session(pg_engine) as session:
         assert (
             session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
         )
+        entitlement = session.scalars(select(FinanceShareCapitalDividendEntitlement)).one()
+        assert entitlement.gross_minor == 101 and entitlement.withholding_minor == 13
