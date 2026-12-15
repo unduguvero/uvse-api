@@ -24,7 +24,7 @@ type ExitBlocker = Literal[
     "pending_member_benefits",
     "unresolved_penalties",
     "outstanding_repayment_or_guarantee",
-    "open_capital_or_succession_case",
+    "open_capital_request",
     "other_memberships_or_roles",
     "reconciliation_required",
 ]
@@ -86,8 +86,17 @@ _CHECKLIST = text("""
         SELECT 1 FROM uvse_finance_transfer_dispute d
         LEFT JOIN uvse_finance_transfer_dispute_review r ON r.dispute_id = d.id
         LEFT JOIN uvse_finance_transfer_dispute_settlement s ON s.dispute_id = d.id
-        WHERE (d.opened_by = :member OR d.destination_wallet_id IN (SELECT id FROM owner_wallet))
-          AND s.dispute_id IS NULL AND (r.dispute_id IS NULL OR r.decision = 'approved')
+        LEFT JOIN uvse_finance_transfer_dispute_consent c ON c.dispute_id = d.id
+        LEFT JOIN uvse_finance_transfer_dispute_revocation v ON v.dispute_id = d.id
+        WHERE s.dispute_id IS NULL AND v.dispute_id IS NULL
+          AND c.decision IS DISTINCT FROM 'declined'
+          AND (
+              (d.opened_by = :member AND r.dispute_id IS NULL)
+              OR (
+                  r.decision = 'approved' AND r.expires_at > clock_timestamp()
+                  AND (d.opened_by = :member OR d.destination_wallet_id IN (SELECT id FROM owner_wallet))
+              )
+          )
       ) OR EXISTS (
         SELECT 1 FROM uvse_finance_activation_fee fee
         WHERE fee.member_user_id = :member AND fee.funded_minor > 0 AND fee.completed_at IS NULL
@@ -186,11 +195,7 @@ _CHECKLIST = text("""
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_capital_redemption_quote q
         WHERE q.holder_id = :member AND uvse_capital_redemption_open(q.id, clock_timestamp())
-      ) OR EXISTS (
-        SELECT 1 FROM uvse_finance_succession_claim c
-        LEFT JOIN uvse_finance_succession_decision f ON f.claim_id = c.id AND f.lane = 'foundation'
-        WHERE c.subject_id = :member AND (f.claim_id IS NULL OR f.outcome <> 'insufficient_evidence')
-      ) THEN 'open_capital_or_succession_case' END,
+      ) THEN 'open_capital_request' END,
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_membership m WHERE m.user_id = :member AND m.id <> :membership
           AND m.state IN ('pending','active','suspended') AND (m.expires_at IS NULL OR m.expires_at > clock_timestamp())
@@ -206,6 +211,12 @@ _CHECKLIST = text("""
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_reconciliation_finding f
         JOIN owner_wallet w ON w.id = f.wallet_id WHERE f.state = 'open'
+      ) OR EXISTS (
+        SELECT 1 FROM uvse_finance_succession_claim c
+        JOIN uvse_finance_succession_decision b ON b.claim_id = c.id AND b.lane = 'branch'
+        LEFT JOIN uvse_finance_succession_decision f ON f.claim_id = c.id AND f.lane = 'foundation'
+        WHERE c.subject_id = :member AND b.outcome = 'verified'
+          AND f.outcome IS DISTINCT FROM 'insufficient_evidence'
       ) THEN 'reconciliation_required' END
     ], NULL)
 """)

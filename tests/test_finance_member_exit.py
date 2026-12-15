@@ -11,6 +11,9 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_succession import _claims, _evidence
+from test_finance_transfer_dispute_review import _open, _post_transfer
+from test_finance_welfare_uses import _admin
 from test_signup_http import (
     Setup,
     _fund_synthetic_personal_wallet,
@@ -19,6 +22,7 @@ from test_signup_http import (
 )
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.service import create_hold
@@ -118,6 +122,59 @@ def _synthetic_open_deposit(session: Session, member_id: UUID, wallet_id: UUID) 
             created_audit_id=audit.id,
         )
     )
+
+
+@pytest.mark.postgres
+def test_exit_checklist_protects_another_members_dispute_and_confidential_succession(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    transfer = _post_transfer(setup, pg_engine, cross_branch=False)
+    _add_recent_totp_proof(pg_engine, transfer.recipient)
+    request = setup.client.post(_CLIENT, headers=_key(transfer.recipient), json=_request_body())
+    assert request.status_code == 201, request.text
+    member_url = f"{_CLIENT}/{request.json()['case_id']}"
+
+    dispute = _open(setup, transfer)
+    branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    dispute_receipt = setup.client.get(
+        f"/api/v1/client/finance/transfer-disputes/{dispute}/review",
+        headers=transfer.recipient,
+    )
+    claim = setup.client.post(
+        _claims(setup.branch_id),
+        headers=_key(branch),
+        json=_evidence(transfer.membership_id) | {"posted_transfer_id": str(transfer.id)},
+    )
+    assert claim.status_code == 201, claim.text
+    private = setup.client.get(member_url, headers=transfer.recipient)
+    assert private.json()["current_blockers"] == ["personal_wallet_balance"]
+
+    offer = setup.client.post(
+        f"/api/v1/admin/finance/transfer-disputes/{dispute}/review",
+        headers=branch,
+        json={
+            "decision": "approved",
+            "amount_minor": "150",
+            "provenance_sha256": dispute_receipt.json()["provenance_sha256"],
+        },
+    )
+    assert offer.status_code == 200, offer.text
+    verified = setup.client.post(
+        f"{_claims(setup.branch_id)}/{claim.json()['claim_id']}/branch-verification",
+        headers=_key(branch),
+        json={"outcome": "verified", "terms_sha256": claim.json()["terms_sha256"]},
+    )
+    assert verified.status_code == 200, verified.text
+    updated = setup.client.get(member_url, headers=transfer.recipient)
+    assert updated.json()["current_blockers"] == [
+        "pending_financial_disputes",
+        "personal_wallet_balance",
+        "reconciliation_required",
+    ]
+    assert str(dispute) not in updated.text
+    assert claim.json()["claim_id"] not in updated.text
+    assert "succession" not in updated.text
 
 
 @pytest.mark.postgres
