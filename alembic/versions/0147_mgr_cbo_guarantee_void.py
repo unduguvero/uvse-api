@@ -71,6 +71,7 @@ def _install_void_proof() -> None:
                 JOIN {_ALLOCATION} payment ON payment.id = original.allocation_id
                 JOIN {_REFUND} refund ON refund.id = cancelled.refund_id
                 JOIN uvse_finance_mgr_cbo_guarantee_commitment terms ON terms.id = original.commitment_id
+                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = original.escrow_id
                 JOIN uvse_finance_mgr_reversal_case reversal ON reversal.id = cancelled.reversal_case_id
                 JOIN uvse_finance_mgr_reversal_approval branch_approval
                   ON branch_approval.case_id = reversal.id AND branch_approval.side = 'branch'
@@ -83,7 +84,8 @@ def _install_void_proof() -> None:
                 WHERE refund.id = refund_ref AND original.state = 'posted'
                   AND original.posted_at <= cancelled.voided_at
                   AND reversal.state = 'posted' AND reversal.cycle_id = payment.cycle_id
-                  AND reversal.group_id = terms.group_id AND reversal.branch_id = terms.branch_id
+                  AND reversal.group_id = terms.group_id AND reversal.branch_id = escrow.branch_organization_id
+                  AND escrow.ledger_account_id = original.escrow_ledger_id
                   AND cycle.state = 'cancelled' AND cycle.ended_at = cancelled.voided_at
                   AND reversal.posted_at = cancelled.voided_at AND reversal.posted_audit_id = audit.id
                   AND audit.actor_type = 'user'
@@ -116,7 +118,11 @@ def _install_void_proof() -> None:
                   AND NOT EXISTS (
                       SELECT 1 FROM {_PAYOUT} payout WHERE payout.cycle_id = cycle.id
                         AND (payout.state <> 'rejected' OR payout.journal_batch_id IS NOT NULL
-                             OR payout.posted_at IS NOT NULL OR payout.destination_wallet_id IS NOT NULL)
+                             OR payout.posted_at IS NOT NULL OR payout.destination_wallet_id IS NOT NULL
+                             OR EXISTS (
+                                 SELECT 1 FROM {_BATCH} issued WHERE issued.source_type = 'finance.contribution.payout'
+                                   AND issued.source_id = payout.id AND issued.state = 'posted'
+                             ))
                   )
             )
         $$;
@@ -127,7 +133,7 @@ def _install_void_proof() -> None:
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'MGR guarantee cancellation evidence is immutable' USING ERRCODE = '23514';
             END IF;
-            IF current_setting('transaction_isolation') <> 'read committed' THEN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
                 RAISE EXCEPTION 'MGR guarantee cancellation requires read committed isolation'
                     USING ERRCODE = '23514', CONSTRAINT = 'mgr_cbo_guarantee_void_proof';
             END IF;
