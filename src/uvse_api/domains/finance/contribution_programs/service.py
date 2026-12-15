@@ -1619,7 +1619,6 @@ def _reconcile_merry_go_round_reversal(
         or reversal.posted_at is None
         or reversal.posted_at != cycle.ended_at
         or reversal.posted_audit_id is None
-        or not allocations
         or (
             payout is not None
             and (payout.state != "rejected" or payout.journal_batch_id is not None)
@@ -1676,7 +1675,13 @@ def _reconcile_merry_go_round_reversal(
             escrow_ledger_id=escrow.ledger_account_id,
             source_ledger_id=source.ledger_account_id,
             audit_id=reversal.posted_audit_id,
+            cbo_guarantee=source.cbo_guarantee,
         )
+    if (
+        not allocations
+        and session.scalar(select(func.uvse_mgr_cycle_has_cbo_guarantee(cycle.id))) is not True
+    ):
+        raise ValueError("mgr_reversal_reconciliation_mismatch")
     return set(by_allocation.values())
 
 

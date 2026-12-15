@@ -17,6 +17,9 @@ from uvse_api.domains.finance.contribution_programs.models import (
     MerryGoRoundObligationAllocation,
 )
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_sources import (
+    CBO_GUARANTEE_REFUND_SOURCE,
+)
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
@@ -246,7 +249,13 @@ def rotation_is_settled_for_exit(session: Session, *, program_id: UUID) -> bool:
                     payment.source_wallet_id.is_not(None),
                     refund.destination_wallet_id == payment.source_wallet_id,
                     refund.destination_savings_account_id.is_(None),
-                    batch.source_type == "finance.contribution.refund",
+                    or_(
+                        batch.source_type == "finance.contribution.refund",
+                        and_(
+                            batch.source_type == CBO_GUARANTEE_REFUND_SOURCE,
+                            func.uvse_mgr_cbo_guarantee_void_proven(refund.id),
+                        ),
+                    ),
                 ),
                 and_(
                     payment.source_savings_account_id.is_not(None),

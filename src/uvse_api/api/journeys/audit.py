@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
@@ -102,6 +102,9 @@ def list_audit(
                             SAVINGS_NOTICE_RESOURCE,
                             SAVINGS_MANDATE_RESOURCE,
                             "mgr_savings_recovery_application",
+                            "mgr_cbo_guarantee_commitment",
+                            "mgr_cbo_guarantee_use",
+                            "mgr_cbo_guarantee_repayment",
                             "finance_grow_matching_claim",
                             "finance_organization_savings_member_contribution",
                             "finance_welfare_fund",
@@ -112,9 +115,20 @@ def list_audit(
                     ),
                     or_(
                         AuditRecord.action != "finance.contribution.payment_posted",
-                        AuditRecord.details["purpose"]
+                        and_(
+                            AuditRecord.details["purpose"]
+                            .as_string()
+                            .is_distinct_from("merry_go_round_savings_recovery"),
+                            AuditRecord.details["purpose"]
+                            .as_string()
+                            .is_distinct_from("merry_go_round_cbo_guarantee"),
+                        ),
+                    ),
+                    or_(
+                        AuditRecord.action != "finance.contribution.mgr_reversal_blocked",
+                        AuditRecord.details["reason_code"]
                         .as_string()
-                        .is_distinct_from("merry_go_round_savings_recovery"),
+                        .is_distinct_from("mgr_cbo_guarantee_repayment_recorded"),
                     ),
                 )
                 .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())

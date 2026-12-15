@@ -220,6 +220,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_mgr_enrollment",
         "uvse_finance_mgr_reversal_approval",
         "uvse_finance_mgr_reversal_case",
+        "uvse_finance_mgr_cbo_guarantee_void",
         "uvse_finance_mgr_terms_notice",
         "uvse_finance_mgr_terms_outcome",
         "uvse_finance_mgr_terms_proposal",

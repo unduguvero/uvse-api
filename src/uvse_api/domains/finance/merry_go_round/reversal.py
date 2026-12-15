@@ -18,6 +18,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionEscrowAccount,
     ContributionPaymentAllocation,
+    ContributionPaymentCommand,
     ContributionPayout,
     ContributionProgram,
     ContributionRefund,
@@ -30,6 +31,11 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalEntry,
 )
 from uvse_api.domains.finance.ledger.service import post_journal
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_sources import CBO_GUARANTEE_BASIS
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_void import (
+    lock_unpaid_cbo_guarantees,
+    record_cbo_guarantee_void,
+)
 from uvse_api.domains.finance.merry_go_round.funding_source import (
     MerryGoRoundFundingSource,
     require_mgr_payment_source,
@@ -84,8 +90,24 @@ class SelectedFunds:
     payments: tuple[ContributionPaymentAllocation, ...]
     splits: tuple[MerryGoRoundObligationAllocation, ...]
 
+    def has_cbo_guarantee(self, session: Session, cycle_id: UUID) -> bool:
+        return (
+            session.scalar(
+                select(ContributionPaymentCommand.id)
+                .where(
+                    ContributionPaymentCommand.cycle_id == cycle_id,
+                    ContributionPaymentCommand.state == "posted",
+                    ContributionPaymentCommand.funding_basis == CBO_GUARANTEE_BASIS,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     def digest(self, session: Session, turn: Turn) -> str:
-        if any(payment.source_savings_account_id is not None for payment in self.payments):
+        if self.has_cbo_guarantee(session, turn.cycle.id) or any(
+            payment.source_savings_account_id is not None for payment in self.payments
+        ):
             digest = session.execute(
                 text("SELECT uvse_mgr_reversal_savings_digest(:id)"), {"id": turn.cycle.id}
             ).scalar_one_or_none()
@@ -401,7 +423,7 @@ def _lock_and_prove_accounts(
         row.ledger_account_id in liability_ids
         or row.ledger_account_id != original_wallet_accounts.get(row.id)
         or row.state != "active"
-        or row.purpose != "personal"
+        or row.purpose not in {"personal", "general"}
         or row.currency != "KES"
         for row in wallets.values()
     ):
@@ -547,7 +569,7 @@ def _post_settlement(
         or escrow.branch_organization_id != turn.branch_id
     ):
         raise ValueError("turn_unavailable_for_settlement")
-    if not funds.splits:
+    if not funds.splits and not funds.has_cbo_guarantee(session, cycle.id):
         raise ValueError("no_split_funds")
     if (
         session.scalar(
@@ -567,6 +589,7 @@ def _post_settlement(
     ):
         raise ValueError("allocation_scope_changed")
     try:
+        lock_unpaid_cbo_guarantees(session, cycle.id)
         original_sources = _lock_and_prove_accounts(session, turn=turn, escrow=escrow, funds=funds)
     except OperationalError as failure:
         if not isinstance(failure.orig, LockNotAvailable):
@@ -607,7 +630,7 @@ def _post_settlement(
         refund_id = uuid4()
         batch_id = post_journal(
             session,
-            source_type=refund_source_type(payment),
+            source_type=refund_source_type(payment, cbo_guarantee=source.cbo_guarantee),
             source_id=refund_id,
             audit_record_id=audit_id,
             lines=refund_lines(
@@ -617,21 +640,29 @@ def _post_settlement(
             ),
             posted_at=posted_at,
         )
-        session.add(
-            ContributionRefund(
-                id=refund_id,
-                payment_allocation_id=payment.id,
-                destination_wallet_id=source.wallet_id,
-                destination_savings_account_id=source.savings_account_id,
-                amount_minor=payment.amount_minor,
-                branch_approved_by=approvals["branch"].identity_id,
-                owner_approved_by=approvals["group"].identity_id,
-                state="posted",
-                posted_at=posted_at,
-                journal_batch_id=batch_id,
-            )
+        refunded = ContributionRefund(
+            id=refund_id,
+            payment_allocation_id=payment.id,
+            destination_wallet_id=source.wallet_id,
+            destination_savings_account_id=source.savings_account_id,
+            amount_minor=payment.amount_minor,
+            branch_approved_by=approvals["branch"].identity_id,
+            owner_approved_by=approvals["group"].identity_id,
+            state="posted",
+            posted_at=posted_at,
+            journal_batch_id=batch_id,
         )
+        session.add(refunded)
         payment.refunded_minor = payment.amount_minor
+        if source.cbo_guarantee:
+            session.flush()
+            record_cbo_guarantee_void(
+                session,
+                payment=payment,
+                refund=refunded,
+                audit_id=audit_id,
+                reversal_case_id=row.id,
+            )
     session.flush()
     cycle.state = "cancelled"
     cycle.ended_at = posted_at
@@ -649,30 +680,29 @@ def _post_settlement(
     row.posted_audit_id = audit_id
     session.flush()
     reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
+    proof_constraints = (
+        "mgr_reversal_settlement_guard",
+        "mgr_allocation_reversal_guard",
+        "mgr_recovery_payout_rejection_guard",
+        "mgr_savings_reversal_receipt_guard",
+        "mgr_cbo_guarantee_void_proof",
+        "mgr_cbo_guarantee_refund_proof",
+        "mgr_cbo_guarantee_refunded_allocation_proof",
+        "mgr_cbo_guarantee_refund_batch_proof",
+        "mgr_cbo_guarantee_refund_entry_proof",
+    )
+    constraints = ", ".join(proof_constraints)
     try:
-        session.execute(
-            text(
-                "SET CONSTRAINTS mgr_reversal_settlement_guard, "
-                "mgr_allocation_reversal_guard, mgr_recovery_payout_rejection_guard, "
-                "mgr_savings_reversal_receipt_guard IMMEDIATE"
-            )
-        )
+        session.execute(text(f"SET CONSTRAINTS {constraints} IMMEDIATE"))
     except IntegrityError as failure:
         original = failure.orig
-        if not isinstance(original, CheckViolation) or original.diag.constraint_name not in {
-            "mgr_reversal_settlement_guard",
-            "mgr_allocation_reversal_guard",
-            "mgr_recovery_payout_rejection_guard",
-            "mgr_savings_reversal_receipt_guard",
-        }:
+        if (
+            not isinstance(original, CheckViolation)
+            or original.diag.constraint_name not in proof_constraints
+        ):
             raise
         raise ValueError("settlement_proof_failed") from None
-    session.execute(
-        text(
-            "SET CONSTRAINTS mgr_reversal_settlement_guard, mgr_allocation_reversal_guard, "
-            "mgr_recovery_payout_rejection_guard, mgr_savings_reversal_receipt_guard DEFERRED"
-        )
-    )
+    session.execute(text(f"SET CONSTRAINTS {constraints} DEFERRED"))
 
 
 def approve_reversal(
@@ -823,6 +853,7 @@ _BLOCKER_CODE = {
     "finance_wallet_unavailable": "original_wallet_unavailable",
     "financial_accounts_busy": "financial_accounts_busy",
     "merry_go_round_superseded_settlement_required": "superseded_turn",
+    "mgr_cbo_guarantee_repayment_recorded": "mgr_cbo_guarantee_repayment_recorded",
     "no_split_funds": "no_split_funds",
     "original_wallet_unavailable": "original_wallet_unavailable",
     "original_savings_unavailable": "original_savings_unavailable",

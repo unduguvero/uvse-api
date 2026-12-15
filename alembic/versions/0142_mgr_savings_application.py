@@ -103,6 +103,10 @@ def upgrade() -> None:
     )
     _install_payment_proof()
     _install_custody_dispatch()
+    op.execute("""
+        CREATE FUNCTION uvse_mgr_cbo_payout_recovery_proven(obligation_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+    """)
     _install_payout_hold(allow_savings=True)
 
 
@@ -453,6 +457,7 @@ def _install_payout_hold(*, allow_savings: bool) -> None:
                 SELECT 1 FROM {_APPLICATION} savings WHERE savings.obligation_id = attempt.obligation_id
                   AND uvse_mgr_savings_payment_proven(savings.allocation_id)
             )
+            OR uvse_mgr_cbo_payout_recovery_proven(attempt.obligation_id)
         """
     op.execute(f"""
         CREATE OR REPLACE FUNCTION uvse_mgr_recovery_payout_hold() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -539,6 +544,7 @@ def downgrade() -> None:
             RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
     """)
     _install_payout_hold(allow_savings=False)
+    op.execute("DROP FUNCTION uvse_mgr_cbo_payout_recovery_proven(uuid)")
     op.drop_table(_APPLICATION)
     op.execute("DROP FUNCTION uvse_guard_mgr_savings_posting()")
     op.execute("DROP FUNCTION uvse_guard_mgr_savings_allocation_retention()")

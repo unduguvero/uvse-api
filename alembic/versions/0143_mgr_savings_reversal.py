@@ -16,6 +16,18 @@ _REVERSAL = "uvse_finance_mgr_allocation_reversal"
 
 def _install_savings_evidence() -> None:
     op.execute("""
+        CREATE FUNCTION uvse_mgr_cycle_has_cbo_guarantee(cycle_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payment_command command
+                WHERE command.cycle_id = cycle_ref AND command.state = 'posted'
+                  AND command.funding_basis = 'overdue_cbo_guarantee'
+            )
+        $$;
+
+        CREATE FUNCTION uvse_mgr_cbo_guarantee_void_proven(refund_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+
         CREATE FUNCTION uvse_mgr_reversal_savings_digest(cycle_ref uuid)
         RETURNS text LANGUAGE sql STABLE AS $$
             SELECT encode(sha256(convert_to(jsonb_build_array(
@@ -39,9 +51,11 @@ def _install_savings_evidence() -> None:
                  FROM uvse_finance_merry_go_round_obligation_allocation split WHERE split.cycle_id = cycle.id)
             )::text, 'UTF8')), 'hex')
             FROM uvse_finance_contribution_cycle cycle
-            WHERE cycle.id = cycle_ref AND EXISTS (
-                SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
-                WHERE payment.cycle_id = cycle.id AND payment.source_savings_account_id IS NOT NULL
+            WHERE cycle.id = cycle_ref AND (
+                uvse_mgr_cycle_has_cbo_guarantee(cycle.id) OR EXISTS (
+                    SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
+                    WHERE payment.cycle_id = cycle.id AND payment.source_savings_account_id IS NOT NULL
+                )
             )
         $$;
 
@@ -117,7 +131,7 @@ def _install_savings_evidence() -> None:
                                     command.id, wallet.ledger_account_id, escrow.ledger_account_id, payment.amount_minor
                                 )
                           )
-                      )
+                      ) OR uvse_mgr_cbo_guarantee_void_proven(refund.id)
                   ) ELSE (
                       restored.posted_at = reversal.posted_at
                       AND savings.owner_type = 'identity' AND savings.owner_identity_id = payment.payer_identity_id
@@ -292,6 +306,7 @@ _SAVINGS_REFUND_PROOF = """
 
 def _install_settlement_guard(*, savings: bool) -> None:
     refund_proof = _SAVINGS_REFUND_PROOF if savings else _LEGACY_REFUND_PROOF
+    pre_split_guarantee = "OR uvse_mgr_cycle_has_cbo_guarantee(cy.id)" if savings else ""
     op.execute(f"""
         CREATE OR REPLACE FUNCTION uvse_mgr_reversal_settlement_guard() RETURNS trigger AS $$
         BEGIN
@@ -319,7 +334,7 @@ def _install_settlement_guard(*, savings: bool) -> None:
                       SELECT 1 FROM uvse_finance_contribution_payout p
                       WHERE p.cycle_id = cy.id AND (p.state <> 'rejected' OR p.journal_batch_id IS NOT NULL)
                   )
-                  AND EXISTS (SELECT 1 FROM {_REVERSAL} r WHERE r.case_id = c.id)
+                  AND (EXISTS (SELECT 1 FROM {_REVERSAL} r WHERE r.case_id = c.id) {pre_split_guarantee})
                   AND NOT EXISTS (
                       SELECT 1 FROM uvse_finance_merry_go_round_obligation_allocation original
                       WHERE original.cycle_id = cy.id AND NOT EXISTS (
@@ -383,4 +398,6 @@ def downgrade() -> None:
         DROP FUNCTION uvse_mgr_exact_reversal_refund(uuid, uuid);
         DROP FUNCTION uvse_mgr_reversal_journal_pair(uuid, uuid, text, uuid, uuid, uuid, bigint);
         DROP FUNCTION uvse_mgr_reversal_savings_digest(uuid);
+        DROP FUNCTION uvse_mgr_cbo_guarantee_void_proven(uuid);
+        DROP FUNCTION uvse_mgr_cycle_has_cbo_guarantee(uuid);
     """)

@@ -12,6 +12,9 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_sources import (
+    CBO_GUARANTEE_REFUND_SOURCE,
+)
 from uvse_api.domains.finance.merry_go_round.savings_application_models import (
     SAVINGS_RECOVERY_REFUND_SOURCE,
 )
@@ -20,7 +23,11 @@ INVERSE_ALLOCATION_SOURCE = "finance.contribution.merry_go_round_reversal"
 WALLET_REFUND_SOURCE = "finance.contribution.refund"
 
 
-def refund_source_type(payment: ContributionPaymentAllocation) -> str:
+def refund_source_type(
+    payment: ContributionPaymentAllocation, *, cbo_guarantee: bool = False
+) -> str:
+    if cbo_guarantee:
+        return CBO_GUARANTEE_REFUND_SOURCE
     return (
         SAVINGS_RECOVERY_REFUND_SOURCE
         if payment.source_savings_account_id is not None
@@ -85,6 +92,7 @@ def require_exact_refund(
     escrow_ledger_id: UUID,
     source_ledger_id: UUID,
     audit_id: UUID,
+    cbo_guarantee: bool = False,
 ) -> None:
     if (
         refund.payment_allocation_id != payment.id
@@ -99,7 +107,7 @@ def require_exact_refund(
     require_exact_journal(
         session,
         batch_id=refund.journal_batch_id,
-        source_type=refund_source_type(payment),
+        source_type=refund_source_type(payment, cbo_guarantee=cbo_guarantee),
         source_id=refund.id,
         audit_id=audit_id,
         lines=refund_lines(payment, escrow_ledger_id, source_ledger_id),
