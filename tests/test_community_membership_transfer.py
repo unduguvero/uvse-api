@@ -29,8 +29,79 @@ from uvse_api.domains.organizations.transfer_models import (
 )
 
 _CLIENT = "/api/v1/client/community/membership-transfers"
+_CONTEXT = "/api/v1/client/community/membership-context"
 _ADMIN = "/api/v1/admin/community/membership-transfers"
 pytestmark = pytest.mark.postgres
+
+
+def test_membership_action_context_limits_destination_lookup_to_exact_active_cbo(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    member, _, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="lookup-member@example.test", group_id=setup.group_id
+    )
+    destination_id = uuid4()
+    with Session(pg_engine) as session, session.begin():
+        unrelated_foundation = Organization(
+            id=uuid4(), kind="foundation", name="Synthetic other Foundation"
+        )
+        session.add(unrelated_foundation)
+        session.flush()
+        unrelated_branch = Organization(
+            id=uuid4(),
+            kind="branch",
+            parent_id=unrelated_foundation.id,
+            parent_kind="foundation",
+            name="Synthetic other Branch",
+        )
+        session.add(unrelated_branch)
+        session.flush()
+        local_branch_name = session.get_one(Organization, setup.branch_id).name
+        for organization_id, branch_id, state, name in (
+            (destination_id, setup.branch_id, "active", "Synthetic named CBO"),
+            (uuid4(), setup.branch_id, "inactive", "Synthetic named CBO"),
+            (uuid4(), unrelated_branch.id, "active", "Synthetic named CBO"),
+            (uuid4(), setup.branch_id, "active", "Synthetic named CBO Extra"),
+        ):
+            session.add(
+                Organization(
+                    id=organization_id,
+                    kind="cbo",
+                    parent_id=branch_id,
+                    parent_kind="branch",
+                    name=name,
+                    state=state,
+                    contact_email="private-directory@example.test",
+                )
+            )
+
+    own = setup.client.get(_CONTEXT, headers=member)
+    assert own.status_code == 200
+    assert own.headers["Cache-Control"] == "no-store"
+    assert own.json() == {
+        "membership_id": str(membership_id),
+        "membership_version": 1,
+        "source_cbo_id": str(setup.cbo_id),
+        "destinations": [],
+    }
+    matches = setup.client.get(
+        _CONTEXT, headers=member, params={"destination_name": " synthetic named cbo "}
+    )
+    assert matches.status_code == 200
+    assert matches.json()["destinations"] == [
+        {
+            "cbo_id": str(destination_id),
+            "cbo_name": "Synthetic named CBO",
+            "branch_name": local_branch_name,
+        }
+    ]
+    assert (
+        setup.client.get(
+            _CONTEXT, headers=member, params={"destination_name": "Synthetic named"}
+        ).json()["destinations"]
+        == []
+    )
+    assert setup.client.get(_CONTEXT).status_code == 401
 
 
 @pytest.mark.parametrize("cross_branch", [False, True])
@@ -92,9 +163,16 @@ def test_membership_transfer_requires_two_exact_admins_and_preserves_assets(
     )
     for headers in (member, source, target, foundation):
         _add_recent_totp_proof(pg_engine, headers)
+    context = setup.client.get(
+        _CONTEXT, headers=member, params={"destination_name": "Synthetic destination CBO"}
+    )
+    assert context.status_code == 200
+    version = context.json()["membership_version"]
+    assert [item["cbo_id"] for item in context.json()["destinations"]] == [str(destination_id)]
+    assert setup.client.get(_CONTEXT, headers=source).status_code in {401, 403}
     body = {
         "destination_cbo_id": str(destination_id),
-        "expected_source_version": 1,
+        "expected_source_version": version,
         "confirm_existing_ownership": True,
     }
     key = _key(member)

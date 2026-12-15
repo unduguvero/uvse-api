@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -25,7 +25,7 @@ from uvse_api.domains.organizations.contracts import (
     OrganizationScope,
     ScopedRole,
 )
-from uvse_api.domains.organizations.models import AdminAssignment, Membership
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.domains.organizations.service import _clock
 from uvse_api.domains.organizations.transfer_models import (
     MembershipTransfer,
@@ -84,6 +84,107 @@ class TransferView(Contract):
 class TransferPage(Contract):
     items: list[TransferView]
     next_after: UUID | None
+
+
+class MembershipDestination(Contract):
+    cbo_id: UUID
+    cbo_name: str
+    branch_name: str
+
+
+class MembershipActionContext(Contract):
+    membership_id: UUID
+    membership_version: int
+    source_cbo_id: UUID
+    destinations: list[MembershipDestination]
+
+
+def _matching_destinations(
+    session: Session,
+    *,
+    source_cbo_id: UUID,
+    foundation_id: UUID,
+    name: str,
+) -> list[MembershipDestination]:
+    branch = aliased(Organization)
+    query = (
+        select(Organization.id, Organization.name, branch.name)
+        .join(branch, branch.id == Organization.parent_id)
+        .where(
+            Organization.kind == "cbo",
+            Organization.state == "active",
+            Organization.id != source_cbo_id,
+            func.lower(Organization.name) == name.lower(),
+            branch.kind == "branch",
+            branch.state == "active",
+            branch.parent_id == foundation_id,
+        )
+        .order_by(branch.name, Organization.id)
+        .limit(25)
+    )
+    return [
+        MembershipDestination(cbo_id=cbo_id, cbo_name=cbo_name, branch_name=branch_name)
+        for cbo_id, cbo_name, branch_name in session.execute(query)
+    ]
+
+
+@router.get("/client/community/membership-context", response_model=MembershipActionContext)
+def read_membership_action_context(
+    request: Request,
+    response: Response,
+    destination_name: Annotated[str | None, Query(min_length=3, max_length=160)] = None,
+) -> MembershipActionContext | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> MembershipActionContext | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("membership_action_context", str(actor.user_id), limit=25)
+
+        def read() -> MembershipActionContext:
+            selected = workflow.session_view(actor)
+            if selected.role != "member" or selected.membership_id is None:
+                raise JourneyError("membership_action_context_unavailable", 404)
+            source = workflow.organizations.membership(
+                selected.membership_id, actor.user_id, now=_clock(session), lock=True
+            )
+            if source is None:
+                raise JourneyError("membership_action_context_unavailable", 404)
+            version = session.scalar(
+                select(Membership.version).where(
+                    Membership.id == source.id,
+                    Membership.user_id == actor.user_id,
+                    Membership.state == "active",
+                )
+            )
+            if version is None:
+                raise JourneyError("membership_action_context_unavailable", 404)
+            name = destination_name.strip() if destination_name else ""
+            matches = (
+                _matching_destinations(
+                    session,
+                    source_cbo_id=source.cbo_id,
+                    foundation_id=source.scope.foundation_id,
+                    name=name,
+                )
+                if len(name) >= 3
+                else []
+            )
+            if (
+                workflow.actor(Audience.CLIENT, business=True) != actor
+                or workflow.session_view(actor).membership_id != source.id
+            ):
+                raise JourneyError("membership_action_context_unavailable", 404)
+            return MembershipActionContext(
+                membership_id=source.id,
+                membership_version=version,
+                source_cbo_id=source.cbo_id,
+                destinations=matches,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 def _votes(session: Session, row: MembershipTransfer) -> list[MembershipTransferVote]:
