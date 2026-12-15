@@ -66,6 +66,7 @@ from uvse_api.api.journeys.finance_investment_governance import (
     router as finance_investment_governance_router,
 )
 from uvse_api.api.journeys.finance_loan_products import router as finance_loan_products_router
+from uvse_api.api.journeys.finance_member_exit import router as finance_member_exit_router
 from uvse_api.api.journeys.finance_merry_go_round import router as merry_go_round_router
 from uvse_api.api.journeys.finance_merry_go_round_collection import (
     router as merry_go_round_collection_router,
@@ -190,6 +191,7 @@ api_router.include_router(finance_organization_savings_funding_router)
 api_router.include_router(finance_organization_savings_wallet_funding_router)
 api_router.include_router(finance_fixed_deposits_router)
 api_router.include_router(finance_exit_inventory_router)
+api_router.include_router(finance_member_exit_router)
 api_router.include_router(finance_succession_router)
 api_router.include_router(finance_goal_continuation_router)
 api_router.include_router(finance_goal_exceptions_router)

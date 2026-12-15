@@ -82,6 +82,8 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.member_exit.models import MemberExitCase as MemberExitCase
+from uvse_api.domains.finance.member_exit.models import MemberExitReview as MemberExitReview
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
     MerryGoRoundCboGuaranteeAssent,
     MerryGoRoundCboGuaranteeCommitment,

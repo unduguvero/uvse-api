@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 188,
   "literal_call_site_count": 204,
-  "dynamic_call_site_count": 69,
+  "dynamic_call_site_count": 70,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -2213,7 +2213,7 @@
         {
           "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
           "function": "settle_fixed_deposit_maturity",
-          "line": 276,
+          "line": 279,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_fixed_deposit'",
@@ -4072,6 +4072,18 @@
       "action_expression": "action"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_member_exit.py",
+      "function": "_audit",
+      "line": 303,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "MEMBER_EXIT_RESOURCE",
+      "resource_id": "case_id",
+      "scope_id": "None",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
       "line": 1395,
@@ -4410,7 +4422,7 @@
     {
       "source": "src/uvse_api/domains/compliance/kyc/service.py",
       "function": "_record",
-      "line": 326,
+      "line": 329,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",

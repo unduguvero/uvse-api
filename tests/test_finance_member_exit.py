@@ -1,0 +1,351 @@
+"""Voluntary exit review leaves custody and account access alone."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from hashlib import sha256
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+    kyc_reviewer,
+)
+from test_signup_http import setup as setup
+
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.holds.service import create_hold
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.member_exit.models import (
+    MEMBER_EXIT_RESOURCE,
+    MemberExitCase,
+    MemberExitReview,
+)
+from uvse_api.domains.finance.requests.models import FinanceDepositIntent
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+_CLIENT = "/api/v1/client/finance/exit-requests"
+
+
+@dataclass(frozen=True)
+class ExitActors:
+    member: dict[str, str]
+    member_id: UUID
+    membership_id: UUID
+    reviewer: dict[str, str]
+    outside: dict[str, str]
+    outsider_member: dict[str, str]
+    admin_url: str
+
+
+@pytest.fixture
+def actors(setup: Setup, pg_engine: Engine) -> ExitActors:
+    member, member_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="voluntary-exit-owner@example.test"
+    )
+    outsider_member, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="voluntary-exit-other-member@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        other_branch = Organization(
+            kind="branch",
+            name="Outside reviewer Branch",
+            parent_id=setup.foundation_id,
+            parent_kind="foundation",
+        )
+        session.add(other_branch)
+        session.flush()
+        other_branch_id = other_branch.id
+    reviewer, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    outside, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=other_branch_id, kind="branch"
+    )
+    return ExitActors(
+        member,
+        member_id,
+        membership_id,
+        reviewer,
+        outside,
+        outsider_member,
+        f"/api/v1/admin/finance/branches/{setup.branch_id}/exit-requests",
+    )
+
+
+def _key(headers: dict[str, str]) -> dict[str, str]:
+    return {**headers, "Idempotency-Key": token_urlsafe(24)}
+
+
+def _request_body() -> dict[str, int | bool]:
+    return {"expected_membership_version": 1, "confirm_voluntary_exit": True}
+
+
+def _synthetic_open_deposit(session: Session, member_id: UUID, wallet_id: UUID) -> None:
+    deposit_id = uuid4()
+    audit = append_audit(
+        session,
+        action="finance.test.deposit_pending",
+        actor_type="system",
+        resource_type="finance_deposit_intent",
+        resource_id=deposit_id,
+        request_id=uuid4(),
+        outcome="success",
+    )
+    session.add(
+        FinanceDepositIntent(
+            id=deposit_id,
+            provider_key="mpesa_daraja_stk",
+            member_id=member_id,
+            wallet_id=wallet_id,
+            amount_minor=15_000,
+            payer_ciphertext="unused-synthetic",
+            payer_digest="a" * 64,
+            callback_token_ciphertext="unused-synthetic",
+            callback_token_digest="b" * 64,
+            created_audit_id=audit.id,
+        )
+    )
+
+
+@pytest.mark.postgres
+def test_exit_review_classifies_current_blockers_without_exposing_assets_or_moving_value(
+    setup: Setup,
+    pg_engine: Engine,
+    actors: ExitActors,
+) -> None:
+    denied = setup.client.post(_CLIENT, headers=_key(actors.member), json=_request_body())
+    assert denied.status_code == 403
+    _add_recent_totp_proof(pg_engine, actors.member)
+    _add_recent_totp_proof(pg_engine, actors.reviewer)
+    request_key = _key(actors.member)
+
+    def file_case() -> tuple[int, dict[str, object]]:
+        result = setup.client.post(_CLIENT, headers=request_key, json=_request_body())
+        return result.status_code, result.json()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(file_case)
+        replay = executor.submit(file_case)
+        opened_code, opened = first.result()
+        replay_code, replayed = replay.result()
+    assert opened_code == replay_code == 201, (opened, replayed)
+    assert opened == replayed
+    case_id = UUID(str(opened["case_id"]))
+    member_url = f"{_CLIENT}/{case_id}"
+    reviewer_url = f"{actors.admin_url}/{case_id}"
+    assert setup.client.get(member_url, headers=actors.outsider_member).status_code == 404
+    assert setup.client.get(reviewer_url, headers=actors.outside).status_code == 404
+    assert setup.client.get(reviewer_url, headers=actors.member).status_code == 401
+    assert (
+        setup.client.post(_CLIENT, headers=_key(actors.member), json=_request_body()).status_code
+        == 409
+    )
+    expected = setup.client.get(reviewer_url, headers=actors.reviewer)
+    assert expected.status_code == 200, expected.text
+    assert expected.headers["Cache-Control"] == "no-store"
+    assert expected.json()["current_status"] == "no_known_blockers"
+    stale = {
+        "expected_review_number": expected.json()["next_review_number"],
+        "expected_checklist_sha256": expected.json()["checklist_sha256"],
+    }
+
+    with Session(pg_engine) as session, session.begin():
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=actors.member_id, amount_minor=12_345
+        )
+        hold_id = create_hold(
+            session,
+            wallet_id=wallet_id,
+            source_type="test_exit_hold",
+            source_id=uuid4(),
+            amount_minor=2_345,
+        ).id
+        _synthetic_open_deposit(session, actors.member_id, wallet_id)
+        journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    rejected = setup.client.post(
+        f"{reviewer_url}/reviews", headers=_key(actors.reviewer), json=stale
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["error"]["code"] == "finance_member_exit_checklist_changed"
+    observed = setup.client.get(member_url, headers=actors.member)
+    assert observed.status_code == 200, observed.text
+    assert observed.json()["current_blockers"] == [
+        "pending_provider_operations",
+        "personal_wallet_balance",
+        "wallet_holds",
+    ]
+    reviewer_observed = setup.client.get(reviewer_url, headers=actors.reviewer)
+    assert reviewer_observed.status_code == 200, reviewer_observed.text
+    assert "current_blockers" not in reviewer_observed.json()
+    assert (
+        "12345" not in reviewer_observed.text
+        and "pending_provider_operations" not in reviewer_observed.text
+    )
+
+    linked, linked_assignment = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+    )
+    assert linked_assignment is not None
+    _add_recent_totp_proof(pg_engine, linked)
+    with Session(pg_engine) as session, session.begin():
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        linked_id = session.get_one(AdminAssignment, linked_assignment).user_id
+        session.add_all(
+            [
+                IdentityPersonBinding(identity_id=actors.member_id, person_id=person.id),
+                IdentityPersonBinding(identity_id=linked_id, person_id=person.id),
+            ]
+        )
+    same_person = setup.client.post(
+        f"{reviewer_url}/reviews",
+        headers=_key(linked),
+        json=stale
+        | {
+            "expected_checklist_sha256": reviewer_observed.json()["checklist_sha256"],
+        },
+    )
+    assert same_person.status_code == 403, same_person.text
+    assert (
+        same_person.json()["error"]["code"] == "finance_member_exit_independent_reviewer_required"
+    )
+
+    review_key = _key(actors.reviewer)
+    refreshed = stale | {"expected_checklist_sha256": reviewer_observed.json()["checklist_sha256"]}
+    reviewed = setup.client.post(f"{reviewer_url}/reviews", headers=review_key, json=refreshed)
+    again = setup.client.post(f"{reviewer_url}/reviews", headers=review_key, json=refreshed)
+    assert reviewed.status_code == again.status_code == 200, (reviewed.text, again.text)
+    assert reviewed.json() == again.json()
+    assert reviewed.json()["outcome"] == "resolution_required"
+    assert (
+        setup.client.get(member_url, headers=actors.member).json()["latest_review_blockers"]
+        == observed.json()["current_blockers"]
+    )
+
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 2_345
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 12_345
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journals
+        row = session.get_one(MemberExitReview, (case_id, 1))
+        audit = session.get_one(AuditRecord, row.audit_id)
+        assert audit.scope_id is None
+        assert audit.details == {
+            "state": "resolution_required",
+            "terms_sha256": f"sha256:{row.checklist_sha256}",
+        }
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(OutboxEvent)
+                .where(OutboxEvent.resource_type == MEMBER_EXIT_RESOURCE)
+            )
+            == 2
+        )
+        assert hold_id is not None
+
+
+@pytest.mark.postgres
+def test_clear_review_is_immutable_point_in_time_evidence_and_member_can_withdraw(
+    setup: Setup,
+    pg_engine: Engine,
+    actors: ExitActors,
+) -> None:
+    _add_recent_totp_proof(pg_engine, actors.member)
+    _add_recent_totp_proof(pg_engine, actors.reviewer)
+    opened = setup.client.post(_CLIENT, headers=_key(actors.member), json=_request_body())
+    assert opened.status_code == 201, opened.text
+    case_id = UUID(opened.json()["case_id"])
+    reviewer_url = f"{actors.admin_url}/{case_id}"
+    snapshot = setup.client.get(reviewer_url, headers=actors.reviewer)
+    assert snapshot.status_code == 200, snapshot.text
+    review = setup.client.post(
+        f"{reviewer_url}/reviews",
+        headers=_key(actors.reviewer),
+        json={
+            "expected_review_number": 1,
+            "expected_checklist_sha256": snapshot.json()["checklist_sha256"],
+        },
+    )
+    assert review.status_code == 200, review.text
+    assert review.json()["outcome"] == "reviewed_clear"
+    with Session(pg_engine) as session:
+        assert session.get_one(Identity, actors.member_id).status == "active"
+        assert session.get_one(Membership, actors.membership_id).state == "active"
+        assert (
+            session.scalar(
+                select(FinanceWallet.id).where(FinanceWallet.identity_id == actors.member_id)
+            )
+            is None
+        )
+    with pytest.raises(IntegrityError, match="Voluntary exit evidence is immutable"):
+        with Session(pg_engine) as session, session.begin():
+            session.execute(
+                text("DELETE FROM uvse_finance_member_exit_review WHERE case_id = :case"),
+                {"case": case_id},
+            )
+
+    member_url = f"{_CLIENT}/{case_id}"
+    withdrawn = setup.client.post(
+        f"{member_url}/withdraw", headers=_key(actors.member), json={"expected_review_number": 2}
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["outcome"] == "withdrawn"
+    assert (
+        setup.client.get(member_url, headers=actors.member).json()["current_status"] == "withdrawn"
+    )
+    reopened = setup.client.post(_CLIENT, headers=_key(actors.member), json=_request_body())
+    assert reopened.status_code == 201, reopened.text
+    assert reopened.json()["case_id"] != str(case_id)
+
+    with Session(pg_engine) as session, session.begin():
+        case = session.get_one(MemberExitCase, UUID(reopened.json()["case_id"]))
+        assert case.membership_id == actors.membership_id
+        new_foundation = Organization(kind="foundation", name="Replacement Foundation")
+        session.add(new_foundation)
+        session.flush()
+        session.get_one(Organization, setup.branch_id).parent_id = new_foundation.id
+    moved_case = f"{actors.admin_url}/{reopened.json()['case_id']}"
+    assert setup.client.get(moved_case, headers=actors.reviewer).status_code == 404
+    assert (
+        setup.client.get(f"{_CLIENT}/{reopened.json()['case_id']}", headers=actors.member).json()[
+            "current_status"
+        ]
+        == "scope_changed"
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        bearer = actors.reviewer["Authorization"].partition(" ")[2]
+        reviewer_session = session.scalars(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == sha256(bearer.encode()).hexdigest()
+            )
+        ).one()
+        reviewer_session.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+    assert (
+        setup.client.get(
+            f"{actors.admin_url}/{reopened.json()['case_id']}", headers=actors.reviewer
+        ).status_code
+        == 401
+    )
+    assert (
+        setup.client.get("/api/v1/client/finance/exit-inventory", headers=actors.member).status_code
+        == 200
+    )
