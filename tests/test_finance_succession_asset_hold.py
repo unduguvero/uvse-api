@@ -97,8 +97,8 @@ def test_verified_claim_blocks_existing_redemption_and_keeps_asset_held_on_legal
     _verify(setup, second_path, second_terms, second_reviewer)
     with Session(pg_engine) as session, session.begin():
         primary = session.get_one(AdminAssignment, first_id)
-        primary.state = "revoked"
-        primary.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        primary.state, primary.revoked_at = "revoked", revoked_at
         person = VerifiedPerson(verification_method="manual_photo_id")
         session.add(person)
         session.flush()
