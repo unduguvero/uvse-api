@@ -70,6 +70,34 @@ def _ballot(terms: str, office: str) -> dict[str, str | bool]:
     return {"terms_digest": terms, "office": office, "approve": True}
 
 
+@pytest.mark.postgres
+def test_policy_proposal_detail_reports_only_the_current_callers_available_seats(
+    setup: Setup, group_waiver: GroupFixture, policy_path: str
+) -> None:
+    group = group_waiver
+    path, terms = _propose(setup, policy_path, group.proposer)
+
+    assert setup.client.get(path, headers=group.proposer[0]).json()["available_offices"] == []
+    for member, expected in (
+        (group.beneficiary, ["secretary"]),
+        (group.treasurer, ["treasurer"]),
+        (group.observer, ["chairperson"]),
+    ):
+        response = setup.client.get(path, headers=member[0])
+        assert response.status_code == 200, response.text
+        assert response.json()["available_offices"] == expected
+
+    first_vote = setup.client.post(
+        f"{path}/approve",
+        json=_ballot(terms, "secretary"),
+        headers=_key(group.beneficiary),
+    )
+    assert first_vote.status_code == 200, first_vote.text
+    assert first_vote.json()["available_offices"] == []
+    assert setup.client.get(path, headers=group.beneficiary[0]).json()["available_offices"] == []
+    assert setup.client.get(path, headers=group.outsider[0]).status_code == 404
+
+
 def _wait_for_lock(session: Session, holding_pid: int, *, locktype: str | None = None) -> None:
     deadline = monotonic() + 8
     while monotonic() < deadline:

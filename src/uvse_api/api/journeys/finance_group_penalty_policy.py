@@ -101,6 +101,7 @@ class GroupPenaltyProposalView(Contract):
     terms_digest: str
     state: Literal["pending", "published", "superseded"]
     approved_offices: list[ExecutiveOffice]
+    available_offices: list[ExecutiveOffice] = Field(default_factory=list)
     proposed_at: datetime
     published_at: datetime | None
 
@@ -417,14 +418,43 @@ def read_group_penalty_proposal(
     request: Request,
     response: Response,
 ) -> GroupPenaltyProposalView | JSONResponse:
-    return _read(
-        request,
-        response,
-        group_id,
-        lambda session: _view(
-            session, _proposal(session, group_id, proposal_id), _votes(session, proposal_id)
-        ),
-    )
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> GroupPenaltyProposalView | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _require_sandbox(workflow)
+        workflow.budget("finance_group_penalty_policy_read", str(actor.user_id), limit=30)
+
+        def read() -> GroupPenaltyProposalView:
+            hint = _member_hint(workflow, actor, group_id)
+            _read_authority(workflow, actor, hint)
+            proposal = _proposal(session, group_id, proposal_id)
+            votes = _votes(session, proposal_id)
+            now = _clock(session)
+            context = GroupWaiverContext(
+                actor,
+                hint,
+                _current_seats(
+                    workflow,
+                    _executives(session, group_id, lock=False),
+                    group_id,
+                    now,
+                    lock=False,
+                ),
+            )
+            view = _view(session, proposal, votes)
+            return view.model_copy(
+                update={
+                    "available_offices": _available_policy_offices(
+                        workflow, proposal, context, votes, view.state, now=now
+                    )
+                }
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 @router.post(f"{_PATH}/proposals", status_code=201, response_model=GroupPenaltyProposalView)
@@ -513,6 +543,42 @@ def _prior_votes_current(
         ):
             return False
     return not any(conflicts.same_person(a.voter_id, b.voter_id) for a, b in combinations(votes, 2))
+
+
+def _available_policy_offices(
+    workflow: RequestWorkflow,
+    proposal: Proposal,
+    context: GroupWaiverContext,
+    votes: list[Vote],
+    state: Literal["pending", "published", "superseded"],
+    *,
+    now: datetime,
+) -> list[ExecutiveOffice]:
+    conflicts = GroupDecisionConflicts(workflow.person_links, {proposal.proposer_id})
+    if (
+        state != "pending"
+        or set(context.seats) != set(ExecutiveOffice)
+        or proposal.proposed_at > now
+        or not any(seat.id == proposal.appointment_id for seat in context.seats.values())
+        or any(conflicts.same_person(vote.voter_id, context.actor.user_id) for vote in votes)
+    ):
+        return []
+    available = sorted(
+        office
+        for office, seat in context.seats.items()
+        if office not in {ExecutiveOffice(vote.office) for vote in votes}
+        and conflicts.may_vote(
+            voter_id=context.actor.user_id,
+            membership_id=context.membership.id,
+            seat=seat,
+            seats=context.seats.values(),
+        )
+    )
+    return (
+        available
+        if available and _prior_votes_current(workflow, context, votes, conflicts, now)
+        else []
+    )
 
 
 @router.post(f"{_PATH}/proposals/{{proposal_id}}/approve", response_model=GroupPenaltyProposalView)

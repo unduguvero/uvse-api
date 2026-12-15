@@ -220,6 +220,42 @@ def _propose(
 
 
 @pytest.mark.postgres
+def test_waiver_discovery_is_bounded_scoped_and_omits_private_case_reason(
+    setup: Setup, group_waiver: GroupFixture
+) -> None:
+    group = group_waiver
+    first_path, _ = _propose(setup, group)
+    second_path, _ = _propose(setup, group, reason="A separate synthetic exception")
+
+    first_page = setup.client.get(f"{group.path}?limit=1", headers=group.observer[0])
+    assert first_page.status_code == 200, first_page.text
+    assert first_page.headers["Cache-Control"] == "no-store"
+    first = first_page.json()
+    assert len(first["items"]) == 1 and first["next_before"]
+    item = first["items"][0]
+    assert item["state"] == "pending"
+    assert item["available_offices"] == ["chairperson", "secretary"]
+    assert item["assessment_id"] == str(group.assessment_id)
+    assert "reason" not in item and "member_id" not in item
+
+    second_page = setup.client.get(
+        f"{group.path}?limit=1&before={first['next_before']}", headers=group.observer[0]
+    )
+    assert second_page.status_code == 200, second_page.text
+    second = second_page.json()
+    assert len(second["items"]) == 1 and second["next_before"] is None
+    assert second["items"][0]["case_id"] != item["case_id"]
+    for case_path in (first_path, second_path):
+        detail = setup.client.get(case_path, headers=group.observer[0])
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["reason"]
+
+    hidden_anchor = setup.client.get(f"{group.path}?before={uuid4()}", headers=group.observer[0])
+    assert hidden_anchor.status_code == 422
+    assert setup.client.get(group.path, headers=group.outsider[0]).status_code == 404
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("expiry_source", ["membership", "session"])
 def test_waiver_reason_requires_current_authority_after_membership_lock(
     setup: Setup, pg_engine: Engine, group_waiver: GroupFixture, expiry_source: str

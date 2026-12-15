@@ -8,10 +8,10 @@ from itertools import combinations
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -100,6 +100,15 @@ class GroupPenaltyWaiverReceipt(Contract):
 class GroupPenaltyWaiverReview(GroupPenaltyWaiverReceipt):
     reason: str
     available_offices: list[ExecutiveOffice]
+
+
+class GroupPenaltyWaiverListItem(GroupPenaltyWaiverReceipt):
+    available_offices: list[ExecutiveOffice]
+
+
+class GroupPenaltyWaiverPage(Contract):
+    items: list[GroupPenaltyWaiverListItem]
+    next_before: UUID | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +416,142 @@ def _receipt(
 def _require_sandbox(workflow: RequestWorkflow) -> None:
     if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
         raise JourneyError("finance_group_penalty_waiver_disabled", 503)
+
+
+def _list_item(
+    workflow: RequestWorkflow,
+    decision: FinanceGroupGovernanceCase,
+    context: GroupWaiverContext,
+    *,
+    now: datetime,
+) -> GroupPenaltyWaiverListItem | None:
+    votes = _votes(workflow.session, decision.id)
+    receipt = _receipt(workflow.session, decision, votes)
+    offices = _available_offices(workflow, decision, context, votes, receipt, now=now)
+    if not offices and not _may_read_waiver_history(workflow, decision, context, votes, now=now):
+        return None
+    return GroupPenaltyWaiverListItem(
+        **receipt.model_dump(),
+        available_offices=offices,
+    )
+
+
+@router.get(_PATH, response_model=GroupPenaltyWaiverPage)
+def read_group_penalty_waivers(
+    group_id: UUID,
+    request: Request,
+    response: Response,
+    before: UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> GroupPenaltyWaiverPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> GroupPenaltyWaiverPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        _require_sandbox(workflow)
+        workflow.budget("finance_group_penalty_waiver_read", str(actor.user_id), limit=30)
+
+        def read() -> GroupPenaltyWaiverPage:
+            hint = _selected_group_hint(workflow, actor, group_id)
+            selected = _selected_member_scope(workflow, actor, _clock(session), lock=True)
+            now = _clock(session)
+            membership = _selected_member_scope(workflow, actor, now)
+            if (
+                selected.id != hint.id
+                or membership.id != hint.id
+                or membership.group_id != group_id
+            ):
+                raise JourneyError("finance_group_penalty_waiver_unavailable", 404)
+
+            context = GroupWaiverContext(
+                actor,
+                membership,
+                _current_seats(
+                    workflow,
+                    _executives(session, group_id, lock=False),
+                    group_id,
+                    now,
+                    lock=False,
+                ),
+            )
+            decision = FinanceGroupGovernanceCase
+            resolution_exists = exists(
+                select(FinanceGroupPenaltyResolution.assessment_id).where(
+                    FinanceGroupPenaltyResolution.assessment_id == decision.subject_id
+                )
+            )
+            actor_voted = exists(
+                select(FinanceGroupGovernanceVote.case_id).where(
+                    FinanceGroupGovernanceVote.case_id == decision.id,
+                    FinanceGroupGovernanceVote.voter_id == actor.user_id,
+                    FinanceGroupGovernanceVote.voter_membership_id == membership.id,
+                )
+            )
+            candidates = select(decision).where(
+                decision.group_id == group_id,
+                decision.kind == "penalty_waiver",
+                or_(
+                    ~resolution_exists,
+                    decision.proposer_id == actor.user_id,
+                    decision.beneficiary_id == actor.user_id,
+                    actor_voted,
+                ),
+            )
+
+            position: tuple[datetime, UUID] | None = None
+            if before is not None:
+                anchor = session.scalar(
+                    select(FinanceGroupGovernanceCase).where(
+                        FinanceGroupGovernanceCase.id == before,
+                        FinanceGroupGovernanceCase.group_id == group_id,
+                        FinanceGroupGovernanceCase.kind == "penalty_waiver",
+                    )
+                )
+                if anchor is None or _list_item(workflow, anchor, context, now=now) is None:
+                    raise JourneyError("finance_group_penalty_waiver_cursor_invalid", 422)
+                position = (anchor.proposed_at, anchor.id)
+
+            items: list[GroupPenaltyWaiverListItem] = []
+            scanned = 0
+            while len(items) <= limit:
+                statement = candidates
+                if position is not None:
+                    statement = statement.where(
+                        tuple_(decision.proposed_at, decision.id) < position
+                    )
+                batch = list(
+                    session.scalars(
+                        statement.order_by(decision.proposed_at.desc(), decision.id.desc()).limit(
+                            100
+                        )
+                    )
+                )
+                if not batch:
+                    break
+                for row in batch:
+                    scanned += 1
+                    position = (row.proposed_at, row.id)
+                    item = _list_item(workflow, row, context, now=now)
+                    if item is not None:
+                        items.append(item)
+                        if len(items) > limit:
+                            break
+                if len(items) > limit or len(batch) < 100:
+                    break
+                if scanned >= 2_000:
+                    raise JourneyError("finance_group_penalty_waiver_queue_busy", 503)
+
+            has_more = len(items) > limit
+            page_items = items[:limit]
+            return GroupPenaltyWaiverPage(
+                items=page_items,
+                next_before=page_items[-1].case_id if has_more and page_items else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 @router.post(_PATH, status_code=201, response_model=GroupPenaltyWaiverReceipt)
