@@ -427,7 +427,7 @@ class ContributionPaymentCommand(Base):
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency = 'KES'", name="currency"),
         CheckConstraint(
-            "(funding_basis IN ('owner_wallet','overdue_wallet_recovery') AND "
+            "(funding_basis IN ('owner_wallet','overdue_wallet_recovery','overdue_cbo_guarantee') AND "
             "source_wallet_id IS NOT NULL AND source_savings_account_id IS NULL) OR "
             "(funding_basis = 'overdue_savings_recovery' AND "
             "source_wallet_id IS NULL AND source_savings_account_id IS NOT NULL)",

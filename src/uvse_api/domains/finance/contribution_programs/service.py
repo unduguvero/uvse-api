@@ -47,6 +47,10 @@ from uvse_api.domains.finance.ledger.service import (
     ensure_account,
     post_journal,
 )
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_sources import (
+    CBO_GUARANTEE_BASIS,
+    CBO_GUARANTEE_PAYMENT_SOURCE,
+)
 from uvse_api.domains.finance.merry_go_round.funding_source import require_mgr_payment_source
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
@@ -390,13 +394,19 @@ def post_contribution_payment(
     recover_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
     source_savings_account_id: UUID | None = None,
     recover_from_savings: Callable[[SavingsRecoveryPayment], int] | None = None,
+    source_cbo_id: UUID | None = None,
+    recover_from_cbo_guarantee: Callable[
+        [WalletCollectionPayment], tuple[int, UUID | None, datetime]
+    ]
+    | None = None,
     admit_collective_goal: Callable[[WalletCollectionPayment, int], tuple[UUID | None, datetime]]
     | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one installment to cycle escrow from the authorized original account."""
     require_transaction(session)
     savings_recovery = recover_from_savings is not None
-    recovering = recover_from_mandate is not None or savings_recovery
+    cbo_recovery = recover_from_cbo_guarantee is not None
+    recovering = recover_from_mandate is not None or savings_recovery or cbo_recovery
     if (
         (recovering and collect_from_mandate is not None)
         or (admit_collective_goal is not None and admit_manual_merry_go_round is not None)
@@ -404,11 +414,13 @@ def post_contribution_payment(
             savings_recovery != (source_savings_account_id is not None)
             or savings_recovery == (source_wallet_id is not None)
             or (savings_recovery and recover_from_mandate is not None)
+            or cbo_recovery != (source_cbo_id is not None)
+            or (cbo_recovery and (savings_recovery or recover_from_mandate is not None))
         )
     ):
         raise ValueError("contribution_payment_authority_invalid")
     automation = recover_from_mandate or collect_from_mandate
-    automated = automation is not None or savings_recovery
+    automated = automation is not None or savings_recovery or cbo_recovery
     if not automated:
         if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
             raise ValueError("contribution_payment_amount_invalid")
@@ -519,13 +531,25 @@ def post_contribution_payment(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    wallet_scope = (
+        (
+            FinanceWallet.organization_id == source_cbo_id,
+            FinanceWallet.organization_kind == "cbo",
+            FinanceWallet.identity_id.is_(None),
+            FinanceWallet.purpose == "general",
+        )
+        if cbo_recovery
+        else (
+            FinanceWallet.identity_id == payer_identity_id,
+            FinanceWallet.purpose == "personal",
+        )
+    )
     wallet = (
         session.scalar(
             select(FinanceWallet)
             .where(
                 FinanceWallet.id == source_wallet_id,
-                FinanceWallet.identity_id == payer_identity_id,
-                FinanceWallet.purpose == "personal",
+                *wallet_scope,
                 FinanceWallet.state == "active",
                 FinanceWallet.currency == "KES",
             )
@@ -602,6 +626,8 @@ def post_contribution_payment(
             )
             if automation is not None:
                 amount_minor = automation(context)
+            elif recover_from_cbo_guarantee is not None:
+                amount_minor, limit_policy_id, admitted_at = recover_from_cbo_guarantee(context)
             elif admit_manual_merry_go_round is not None and amount_minor is not None:
                 admit_manual_merry_go_round(context, amount_minor)
             elif admit_collective_goal is not None and amount_minor is not None:
@@ -619,7 +645,10 @@ def post_contribution_payment(
 
     funding_basis = "overdue_wallet_recovery" if recovering else "owner_wallet"
     purpose = "contribution_payment"
-    if savings_recovery:
+    if cbo_recovery:
+        funding_basis = CBO_GUARANTEE_BASIS
+        purpose = "merry_go_round_cbo_guarantee"
+    elif savings_recovery:
         funding_basis = SAVINGS_RECOVERY_BASIS
         purpose = "merry_go_round_savings_recovery"
     elif recovering:
@@ -658,11 +687,14 @@ def post_contribution_payment(
     )
     session.add(command)
     session.flush()
+    payment_source = "finance.contribution.payment"
+    if cbo_recovery:
+        payment_source = CBO_GUARANTEE_PAYMENT_SOURCE
+    elif savings_recovery:
+        payment_source = SAVINGS_RECOVERY_PAYMENT_SOURCE
     journal_id = post_journal(
         session,
-        source_type=SAVINGS_RECOVERY_PAYMENT_SOURCE
-        if savings_recovery
-        else "finance.contribution.payment",
+        source_type=payment_source,
         source_id=command.id,
         audit_record_id=audit.id,
         posted_at=admitted_at or (deadline_clock if governed else None),
@@ -1337,7 +1369,10 @@ def _reconcile_merry_go_round_allocations(
             or payment.payer_identity_id != participation.identity_id
         ):
             raise ValueError("merry_go_round_allocation_payer_mismatch")
-        if payment.source_savings_account_id is not None:
+        command = session.get(ContributionPaymentCommand, payment.payment_command_id)
+        if payment.source_savings_account_id is not None or (
+            command is not None and command.funding_basis == CBO_GUARANTEE_BASIS
+        ):
             require_mgr_payment_source(session, payment, escrow)
         else:
             wallet = session.get(FinanceWallet, payment.source_wallet_id)
@@ -2707,6 +2742,17 @@ def request_contribution_refunds(
         raise ValueError("contribution_program_unavailable")
     if program.program_type == "merry_go_round":
         require_current_turn_for_refund(session, cycle=cycle)
+        guarantee = session.scalar(
+            select(ContributionPaymentCommand.id)
+            .where(
+                ContributionPaymentCommand.cycle_id == cycle.id,
+                ContributionPaymentCommand.state == "posted",
+                ContributionPaymentCommand.funding_basis == CBO_GUARANTEE_BASIS,
+            )
+            .limit(1)
+        )
+        if guarantee is not None:
+            raise ValueError("merry_go_round_cbo_guarantee_settlement_required")
         allocated_obligation_id = session.scalar(
             select(MerryGoRoundObligationAllocation.id)
             .where(MerryGoRoundObligationAllocation.cycle_id == cycle.id)

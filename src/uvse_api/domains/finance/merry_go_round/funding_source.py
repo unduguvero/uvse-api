@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.finance.contribution_programs.models import (
@@ -13,6 +13,10 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_sources import (
+    CBO_GUARANTEE_BASIS,
+    CBO_GUARANTEE_PAYMENT_SOURCE,
+)
 from uvse_api.domains.finance.merry_go_round.reversal_ledger import require_exact_journal
 from uvse_api.domains.finance.merry_go_round.savings_application_models import (
     SAVINGS_RECOVERY_BASIS,
@@ -28,6 +32,7 @@ class MerryGoRoundFundingSource:
     ledger_account_id: UUID
     wallet_id: UUID | None = None
     savings_account_id: UUID | None = None
+    cbo_guarantee: bool = False
 
 
 def require_mgr_payment_source(
@@ -96,6 +101,26 @@ def require_mgr_payment_source(
         source = MerryGoRoundFundingSource(account.ledger_account_id, savings_account_id=account.id)
         code = f"finance:savings:personal:{owner}"
         journal_source = SAVINGS_RECOVERY_PAYMENT_SOURCE
+    elif command.funding_basis == CBO_GUARANTEE_BASIS and payment.source_wallet_id is not None:
+        wallet = session.get(FinanceWallet, payment.source_wallet_id, populate_existing=True)
+        if (
+            wallet is None
+            or wallet.organization_id is None
+            or wallet.organization_kind != "cbo"
+            or wallet.identity_id is not None
+            or wallet.purpose != "general"
+            or wallet.currency != "KES"
+            or (require_active and wallet.state != "active")
+            or payment.source_savings_account_id is not None
+            or session.scalar(select(func.uvse_mgr_cbo_guarantee_payment_proven(payment.id)))
+            is not True
+        ):
+            raise ValueError(error)
+        source = MerryGoRoundFundingSource(
+            wallet.ledger_account_id, wallet_id=wallet.id, cbo_guarantee=True
+        )
+        code = f"wallet:organization:{wallet.organization_id}:general"
+        journal_source = CBO_GUARANTEE_PAYMENT_SOURCE
     elif (
         command.funding_basis in {"owner_wallet", "overdue_wallet_recovery"}
         and payment.source_wallet_id is not None

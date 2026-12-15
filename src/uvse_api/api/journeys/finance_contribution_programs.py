@@ -4245,6 +4245,7 @@ def request_refunds(
                     "contribution_cycle_not_refundable",
                     "contribution_cycle_target_met",
                     "merry_go_round_allocated_obligation_settlement_required",
+                    "merry_go_round_cbo_guarantee_settlement_required",
                     "finance_collective_refund_original_payment_unverified",
                 }:
                     raise JourneyError(code, 409) from error
