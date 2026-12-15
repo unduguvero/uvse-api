@@ -10,13 +10,20 @@ from uuid import uuid4
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from conftest import migration_config
+from conftest import downgrade_migration_step, migration_config
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from test_finance_collective_goal_plans import Case, _case, _key, _proposal, _wait_for_workers
+from test_finance_collective_goal_plans import (
+    Case,
+    _case,
+    _key,
+    _proposal,
+    _upload_evidence,
+    _wait_for_workers,
+)
 from test_finance_lending_api import _add_recent_totp_proof
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
@@ -45,7 +52,7 @@ def _propose(setup: Setup, case: Case, *, prior: int = 0) -> dict[str, object]:
     response = setup.client.post(
         case.path,
         headers=_key(case.proposer[0]),
-        json={**_proposal(), "expected_plan_revision": prior},
+        json={**_proposal(setup, case), "expected_plan_revision": prior},
     )
     assert response.status_code == 201, response.text
     result: dict[str, object] = response.json()
@@ -74,17 +81,36 @@ def _admin(path: str) -> str:
     return path.replace("/client/", "/admin/", 1)
 
 
-def _body(plan: dict[str, object], amount: int) -> dict[str, object]:
-    evidence = uuid4()
+def _body(
+    plan: dict[str, object],
+    amount: int,
+    evidence: dict[str, str] | None = None,
+) -> dict[str, object]:
+    if evidence is None:
+        invalid_ref = uuid4()
+        evidence = {
+            "reference_id": str(invalid_ref),
+            "sha256": sha256(invalid_ref.bytes).hexdigest(),
+        }
     return {
         "expected_plan_revision": plan["revision"],
         "plan_terms_digest": plan["terms_digest"],
         "amount_minor": str(amount),
         "purpose": "Approved equipment “delivery” — tranche based on the signed quote.",
         "installment_reference_id": str(uuid4()),
-        "evidence_reference_id": str(evidence),
-        "evidence_sha256": sha256(evidence.bytes).hexdigest(),
+        "evidence_reference_id": evidence["reference_id"],
+        "evidence_sha256": evidence["sha256"],
     }
+
+
+def _uploaded_body(
+    setup: Setup,
+    path: str,
+    headers: dict[str, str],
+    plan: dict[str, object],
+    amount: int,
+) -> dict[str, object]:
+    return _body(plan, amount, _upload_evidence(setup, path, headers))
 
 
 def _decision(path: str, receipt: dict[str, object]) -> str:
@@ -113,7 +139,8 @@ def test_collective_installments_reserve_and_review_exact_evidence_with_no_custo
     denied = setup.client.post(path, headers=_key(case.outsider[0]), json=pending_body)
     assert denied.status_code in (403, 404), denied.text
 
-    first_body, other_body = pending_body, _body(plan, 60_000)
+    first_body = _uploaded_body(setup, path, case.proposer[0], plan, 60_000)
+    other_body = _uploaded_body(setup, path, case.secretary[0], plan, 60_000)
     first_key, other_key = _key(case.proposer[0]), _key(case.secretary[0])
     with (
         ThreadPoolExecutor(max_workers=2) as executor,
@@ -220,7 +247,11 @@ def test_collective_installments_reserve_and_review_exact_evidence_with_no_custo
     )
     assert denied_receipt.status_code == 404
 
-    second = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 30_000))
+    second = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 30_000),
+    )
     assert second.status_code == 201, second.text
     second_receipt = second.json()
     declined = setup.client.post(
@@ -253,9 +284,7 @@ def test_collective_installments_reserve_and_review_exact_evidence_with_no_custo
         pytest.raises(RuntimeError, match="Collective installment evidence must be retained"),
         pg_engine.begin() as connection,
     ):
-        config = migration_config()
-        config.attributes["connection"] = connection
-        command.downgrade(config, _previous(config))
+        downgrade_migration_step(connection, "0120_collective_installments")
 
 
 @pytest.mark.postgres
@@ -291,7 +320,7 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
     first = _propose(setup, case)
     _approve_business_plan(setup, case, first)
     before = _request_path(case, first)
-    old_evidence = _body(first, 60_000)
+    old_evidence = _uploaded_body(setup, before, case.proposer[0], first, 60_000)
     booked = setup.client.post(before, headers=_key(case.proposer[0]), json=old_evidence)
     assert booked.status_code == 201, booked.text
     receipt = booked.json()
@@ -310,7 +339,9 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
     )
     assert approved.status_code == 200, approved.text
     old_pending = setup.client.post(
-        before, headers=_key(case.proposer[0]), json=_body(first, 30_000)
+        before,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, before, case.proposer[0], first, 30_000),
     )
     assert old_pending.status_code == 201, old_pending.text
 
@@ -347,9 +378,17 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
         used_ref.json()["error"]["code"]
         == "finance_collective_installment_evidence_already_reserved"
     )
-    exceeded = setup.client.post(after, headers=_key(case.proposer[0]), json=_body(revised, 36_001))
+    exceeded = setup.client.post(
+        after,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, after, case.proposer[0], revised, 36_001),
+    )
     assert exceeded.status_code == 409, exceeded.text
-    final = setup.client.post(after, headers=_key(case.proposer[0]), json=_body(revised, 36_000))
+    final = setup.client.post(
+        after,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, after, case.proposer[0], revised, 36_000),
+    )
     assert final.status_code == 201, final.text
     confirmed = setup.client.post(
         _decision(after, final.json()), headers=_key(case.reviewer), json=_review_body(final.json())
@@ -369,7 +408,11 @@ def test_collective_installment_stale_admin_approval_rolls_back_after_outbox_wai
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
-    reserved = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 25_000))
+    reserved = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 25_000),
+    )
     assert reserved.status_code == 201, reserved.text
     receipt = reserved.json()
     with Session(pg_engine) as session, session.begin():

@@ -190,6 +190,7 @@
     "uvse_finance_contribution_payout",
     "uvse_finance_contribution_refund",
     "uvse_finance_goal_withdrawal_quota",
+    "uvse_finance_collective_goal_evidence",
     "uvse_finance_collective_goal_plan",
     "uvse_finance_collective_goal_plan_vote",
     "uvse_finance_collective_installment",

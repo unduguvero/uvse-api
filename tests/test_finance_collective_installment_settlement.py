@@ -20,11 +20,11 @@ from sqlalchemy.orm import Session
 from test_finance_collective_goal_installments import (
     _admin,
     _approve_business_plan,
-    _body,
     _decision,
     _propose,
     _request_path,
     _review_body,
+    _uploaded_body,
 )
 from test_finance_collective_goal_plans import Case, _case, _key, _wait_for_workers
 from test_finance_lending_api import _add_recent_totp_proof
@@ -164,7 +164,9 @@ def _installment(
 ) -> tuple[str, dict[str, object], str, dict[str, object]]:
     path = _request_path(funded.case, plan)
     request = setup.client.post(
-        path, headers=_key(funded.case.proposer[0]), json=_body(plan, amount)
+        path,
+        headers=_key(funded.case.proposer[0]),
+        json=_uploaded_body(setup, path, funded.case.proposer[0], plan, amount),
     )
     assert request.status_code == 201, request.text
     receipt: dict[str, object] = request.json()

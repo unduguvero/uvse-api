@@ -5,15 +5,17 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from secrets import token_urlsafe
+from io import BytesIO
+from secrets import token_bytes, token_urlsafe
 from time import monotonic, sleep
 from uuid import UUID
 
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from conftest import migration_config
+from conftest import downgrade_migration_step, migration_config
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import Engine, func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -185,7 +187,30 @@ def _case(
     )
 
 
-def _proposal() -> dict[str, object]:
+def _image(image_format: str = "PNG", *, width: int = 8) -> bytes:
+    buffer = BytesIO()
+    with Image.frombytes("RGB", (width, width), token_bytes(width * width * 3)) as image:
+        image.save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+def _upload_evidence(setup: Setup, path: str, headers: dict[str, str]) -> dict[str, str]:
+    upload = setup.client.post(
+        f"{path}/evidence", headers={**headers, "Content-Type": "image/png"}, content=_image()
+    )
+    assert upload.status_code == 201, upload.text
+    return {
+        "reference_id": str(upload.json()["reference_id"]),
+        "sha256": str(upload.json()["sha256"]),
+    }
+
+
+def _proposal(
+    setup: Setup,
+    case: Case,
+    *,
+    evidence: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
     day = datetime.now(UTC).date()
     return {
         "expected_goal_version": 2,
@@ -195,9 +220,11 @@ def _proposal() -> dict[str, object]:
         "budget_minor": "96000",
         "starts_on": day.isoformat(),
         "ends_on": (day + timedelta(days=40)).isoformat(),
-        "evidence_refs": [
-            {"reference_id": "f86141f1-3ee9-46c3-8d20-ae502970af07", "sha256": "a" * 64},
-            {"reference_id": "dde141f1-3ee9-46c3-8d20-ae502970af07", "sha256": "b" * 64},
+        "evidence_refs": evidence
+        if evidence is not None
+        else [
+            _upload_evidence(setup, case.path, case.proposer[0]),
+            _upload_evidence(setup, case.path, case.proposer[0]),
         ],
     }
 
@@ -208,7 +235,7 @@ def test_collective_plan_binds_three_current_independent_exact_scope_votes(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     case = _case(setup, pg_engine, monkeypatch, kind=kind)
-    proposal = _proposal()
+    proposal = _proposal(setup, case)
     assert (
         setup.client.post(case.path, headers=_key(case.reviewer), json=proposal).status_code == 401
     )
@@ -343,9 +370,7 @@ def test_collective_plan_binds_three_current_independent_exact_scope_votes(
         pytest.raises(RuntimeError, match="Collective goal business evidence must be retained"),
         pg_engine.begin() as connection,
     ):
-        config = migration_config()
-        config.attributes["connection"] = connection
-        command.downgrade(config, _previous_revision(config))
+        downgrade_migration_step(connection, "0116_collective_goal_plan")
 
 
 @pytest.mark.postgres
@@ -360,7 +385,9 @@ def test_empty_collective_goal_plan_migration_round_trip(pg_engine: Engine) -> N
 
 
 def _open_test_plan(setup: Setup, case: Case) -> tuple[str, str]:
-    response = setup.client.post(case.path, headers=_key(case.proposer[0]), json=_proposal())
+    response = setup.client.post(
+        case.path, headers=_key(case.proposer[0]), json=_proposal(setup, case)
+    )
     assert response.status_code == 201, response.text
     receipt = response.json()
     return f"{case.path}/{receipt['plan_id']}/votes", str(receipt["terms_digest"])

@@ -14,6 +14,11 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_collective_goal_evidence_storage import (
+    EvidenceOwner,
+    EvidenceReference,
+    require_uploaded_evidence,
+)
 from uvse_api.api.journeys.finance_collective_goal_plan_service import (
     active_identity,
     audit_plan,
@@ -67,11 +72,6 @@ _MAX_REVISION = 2_147_483_647
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Decision = Literal["approve", "decline"]
 PlanState = Literal["pending_governance", "business_approved", "declined", "stale"]
-
-
-class EvidenceReference(Contract):
-    reference_id: UUID
-    sha256: Digest
 
 
 class CollectiveGoalProposal(Contract):
@@ -431,6 +431,13 @@ def propose_collective_goal_plan(
                     and goal.beneficiary_organization_id != context.scope.organization_id
                 ) or (goal.beneficiary_type == "member" and context.beneficiary is None):
                     raise JourneyError("finance_collective_goal_beneficiary_unavailable", 409)
+                require_uploaded_evidence(
+                    session,
+                    goal_id=goal.id,
+                    plan_id=None,
+                    owner=EvidenceOwner(actor.user_id, context.member.id, seat.id),
+                    references=body.evidence_refs,
+                )
                 plan = CollectiveGoalPlan(
                     id=uuid4(),
                     goal_id=goal.id,

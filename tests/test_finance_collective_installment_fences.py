@@ -16,12 +16,12 @@ from sqlalchemy.orm import Session
 from test_finance_collective_goal_installments import (
     _admin,
     _approve_business_plan,
-    _body,
     _decision,
     _previous,
     _propose,
     _request_path,
     _review_body,
+    _uploaded_body,
 )
 from test_finance_collective_goal_plans import _case, _key, _proposal, _wait_for_workers
 from test_finance_lending_api import _add_recent_totp_proof
@@ -120,7 +120,11 @@ def test_independent_installment_review_excludes_a_linked_nonvoting_proposer(
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
     # The signer requests, the proposer never voted and is not the beneficiary.
-    request = setup.client.post(path, headers=_key(case.secretary[0]), json=_body(plan, 12_000))
+    request = setup.client.post(
+        path,
+        headers=_key(case.secretary[0]),
+        json=_uploaded_body(setup, path, case.secretary[0], plan, 12_000),
+    )
     assert request.status_code == 201, request.text
     receipt = request.json()
     rejected = setup.client.post(
@@ -179,7 +183,11 @@ def test_collective_budget_floor_survives_both_approval_revision_lock_orders(
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
-    prior = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 20_000))
+    prior = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 20_000),
+    )
     assert prior.status_code == 201, prior.text
     prior_receipt = prior.json()
     approved = setup.client.post(
@@ -188,7 +196,11 @@ def test_collective_budget_floor_survives_both_approval_revision_lock_orders(
         json=_review_body(prior_receipt),
     )
     assert approved.status_code == 200, approved.text
-    pending = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 50_000))
+    pending = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 50_000),
+    )
     assert pending.status_code == 201, pending.text
     pending_receipt = pending.json()
 
@@ -202,11 +214,13 @@ def test_collective_budget_floor_survives_both_approval_revision_lock_orders(
             assert response.json()["error"]["code"] == "finance_collective_installment_plan_stale"
         return response.status_code
 
+    revision_body = {**_proposal(setup, case), "expected_plan_revision": 1, "budget_minor": "30000"}
+
     def revise() -> int:
         response = setup.client.post(
             case.path,
             headers=_key(case.proposer[0]),
-            json={**_proposal(), "expected_plan_revision": 1, "budget_minor": "30000"},
+            json=revision_body,
         )
         if response.status_code == 409:
             assert (
@@ -262,7 +276,11 @@ def test_collective_installment_private_read_rechecks_scope_after_goal_snapshot_
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
-    booked = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 12_000))
+    booked = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 12_000),
+    )
     assert booked.status_code == 201, booked.text
     with Session(pg_engine) as session, session.begin():
         expires = session.execute(select(func.clock_timestamp())).scalar_one() + timedelta(
@@ -487,7 +505,11 @@ def test_collective_installment_queue_keeps_review_rows_and_budget_in_one_snapsh
     plan = _propose(setup, case)
     _approve_business_plan(setup, case, plan)
     path = _request_path(case, plan)
-    booked = setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 12_000))
+    booked = setup.client.post(
+        path,
+        headers=_key(case.proposer[0]),
+        json=_uploaded_body(setup, path, case.proposer[0], plan, 12_000),
+    )
     assert booked.status_code == 201, booked.text
     reader_pid: Queue[int] = Queue(maxsize=1)
     ready = Event()
