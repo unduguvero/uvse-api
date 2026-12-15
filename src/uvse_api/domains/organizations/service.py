@@ -27,6 +27,8 @@ from uvse_api.domains.iam.contracts import (
     SessionPurpose,
 )
 from uvse_api.domains.organizations.contracts import (
+    PLATFORM_PERMISSIONS,
+    ROLE_PERMISSIONS,
     AssignmentSnapshot,
     EnrollmentPlacementSnapshot,
     ExecutiveAppointmentSnapshot,
@@ -82,6 +84,14 @@ class OrganizationArchiveBlocked(ValueError):
 
     def __init__(self, blockers: list[str]) -> None:
         super().__init__("organization_archive_blocked")
+        self.blockers = blockers
+
+
+class OrganizationRestoreBlocked(ValueError):
+    """A safe restore is blocked by unresolved hierarchy or lifecycle state."""
+
+    def __init__(self, blockers: list[str]) -> None:
+        super().__init__("organization_restore_blocked")
         self.blockers = blockers
 
 
@@ -366,6 +376,20 @@ def _required_scope(session: Session, organization_id: UUID) -> OrganizationScop
     return scope
 
 
+def _required_restore_parent_scope(
+    session: Session,
+    parent_id: UUID,
+    expected_parent_kind: OrganizationKind,
+) -> OrganizationScope:
+    try:
+        scope = _required_scope(session, parent_id)
+    except OrganizationInvalid as error:
+        raise OrganizationRestoreBlocked(["inactive_ancestor_organizations"]) from error
+    if scope.kind != expected_parent_kind:
+        raise OrganizationInvalid("Organization parent is unavailable")
+    return scope
+
+
 def _effects(
     session: Session,
     *,
@@ -623,6 +647,124 @@ def archive_organization(
         resource_type="organization",
         resource_id=row.id,
         scope_id=row.id,
+        state=row.state,
+        version=row.version,
+    )
+    return row
+
+
+def restore_organization(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    organization_id: UUID,
+    expected_version: int,
+) -> Organization:
+    """Restore one archived organization under its current archive authority."""
+    require_transaction(session)
+    row = session.scalar(
+        select(Organization)
+        .where(Organization.id == organization_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.state != "inactive":
+        raise OrganizationInvalid("Inactive organization is unavailable")
+
+    kind = OrganizationKind(row.kind)
+    authorization_action = f"organizations.archive.{kind}"
+    expected_parent_kind = _PARENT_KINDS[kind]
+    parent_id: UUID | None = None
+    if expected_parent_kind is None:
+        if row.parent_id is not None or row.parent_kind is not None:
+            raise OrganizationInvalid("Foundation hierarchy is unavailable")
+        if authorization_action not in PLATFORM_PERMISSIONS or any(
+            authorization_action in permissions for permissions in ROLE_PERMISSIONS.values()
+        ):
+            raise OrganizationDenied("Foundation archive authority is not platform-only")
+        # Platform grants are checked globally through the same current-grant
+        # path used by workspace bootstrap and root organization operations.
+        _authorize(session, actor, authorizer, "organizations.create", None)
+        scope_id = row.id
+    else:
+        if row.parent_id is None or row.parent_kind != expected_parent_kind.value:
+            raise OrganizationInvalid("Organization hierarchy is unavailable")
+        parent_id = row.parent_id
+        parent_scope = _required_restore_parent_scope(session, parent_id, expected_parent_kind)
+        _authorize(session, actor, authorizer, authorization_action, parent_scope)
+        scope_id = row.id
+
+    if row.version != expected_version:
+        raise OrganizationRevisionConflict("organization_revision_conflict")
+
+    organization_ids = _descendant_ids(session, row.id)
+    descendants = organization_ids[1:]
+    now = _clock(session)
+    blockers: list[str] = []
+    if (
+        session.scalar(
+            select(AdminAssignment.id)
+            .where(
+                AdminAssignment.organization_id.in_(organization_ids),
+                AdminAssignment.state.in_(("pending", "active")),
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("unresolved_staff_assignments")
+    if (
+        session.scalar(
+            select(Membership.id)
+            .where(
+                Membership.cbo_id.in_(organization_ids) | Membership.group_id.in_(organization_ids),
+                Membership.state.in_(("pending", "active")),
+                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("unresolved_memberships")
+    active_descendant = (
+        session.scalar(
+            select(Organization.id)
+            .where(Organization.id.in_(descendants), Organization.state == "active")
+            .limit(1)
+        )
+        if descendants
+        else None
+    )
+    if active_descendant is not None:
+        blockers.append("active_descendant_organizations")
+    if blockers:
+        raise OrganizationRestoreBlocked(blockers)
+
+    # Revalidate the selected authority after hierarchy reads and lock waits.
+    if parent_id is None:
+        _authorize(session, actor, authorizer, "organizations.create", None)
+    else:
+        if expected_parent_kind is None:
+            raise OrganizationInvalid("Organization parent is unavailable")
+        current_parent_scope = _required_restore_parent_scope(
+            session, parent_id, expected_parent_kind
+        )
+        _authorize(session, actor, authorizer, authorization_action, current_parent_scope)
+    row.state = "active"
+    row.version += 1
+    session.flush()
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action=f"organizations.restore.{kind}",
+        event_type="organization.restored",
+        resource_type="organization",
+        resource_id=row.id,
+        scope_id=scope_id,
         state=row.state,
         version=row.version,
     )

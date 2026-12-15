@@ -12,7 +12,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "change_assignment_role",
-          "line": 874,
+          "line": 1016,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'admin_assignment'",
@@ -3159,7 +3159,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 943,
+          "line": 1085,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3177,7 +3177,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "request_group_transfer",
-          "line": 1562,
+          "line": 1704,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3310,7 +3310,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1746,
+          "line": 1888,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -3330,7 +3330,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1658,
+          "line": 1800,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3341,7 +3341,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1787,
+          "line": 1929,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -3437,7 +3437,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2021,
+          "line": 2163,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -4380,7 +4380,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "_effects",
-      "line": 382,
+      "line": 406,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "resource_type",
@@ -4392,7 +4392,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "decide_group_placement_request",
-      "line": 1431,
+      "line": 1573,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'group_placement_request'",
@@ -4457,6 +4457,17 @@
       "recipient_channel_policy": "The exact requester and eligible scoped financial reviewer can use private receipt and queue routes. Audit records contain installment references; no ledger movement or email is generated.",
       "test_references": [
         "tests/test_finance_collective_goal_installments.py::test_collective_installments_reserve_and_review_exact_evidence_with_no_custody"
+      ]
+    },
+    {
+      "action_family": "organizations.restore.{foundation,branch,cbo,group}",
+      "source": "src/uvse_api/domains/organizations/service.py",
+      "function": "restore_organization",
+      "recipient_channel_policy": "The exact restored organization receives same-transaction immutable audit and reference-only outbox evidence. The command changes only that organization, never activates descendants or assignments, and remains blocked while unexpired pending or active assignments or memberships could regain authority.",
+      "test_references": [
+        "tests/test_organization_admin_http.py::test_group_restore_uses_active_cbo_authority_and_replays_exact_revision",
+        "tests/test_organization_admin_http.py::test_restore_waits_for_active_ancestors_and_never_restores_descendants",
+        "tests/test_organization_admin_http.py::test_platform_grant_restores_foundation_but_scoped_admin_cannot"
       ]
     }
   ]
