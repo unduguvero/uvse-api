@@ -140,6 +140,7 @@
     "uvse_finance_transfer_dispute_review",
     "uvse_finance_transfer_dispute_revocation",
     "uvse_finance_transfer_dispute_scope",
+    "uvse_finance_member_transfer_posting",
     "uvse_finance_transfer_dispute_settlement",
     "uvse_finance_approval_decision",
     "uvse_finance_deposit_intent",

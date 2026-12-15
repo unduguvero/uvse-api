@@ -25,7 +25,10 @@ from uvse_api.domains.finance.policies.debit_limits import (
     lock_debit_limit_policy_admission,
     lock_wallet_debit_admission,
 )
-from uvse_api.domains.finance.requests.dispute_models import FinanceTransferDispute
+from uvse_api.domains.finance.requests.dispute_models import (
+    FinanceTransferDispute,
+    FinanceTransferDisputeConsent,
+)
 from uvse_api.domains.finance.requests.dispute_settlement_models import (
     DISPUTE_SETTLEMENT_SOURCE,
     FinanceTransferDisputeSettlement,
@@ -69,6 +72,8 @@ class _Proof(_Reviewer):
     recipient_membership_id: UUID
     source_wallet_id: UUID
     destination_wallet_id: UUID
+    source_ledger_id: UUID
+    destination_ledger_id: UUID
     terms_sha256: EvidenceDigest
     amount_minor: int
     authorized_at: AwareDatetime
@@ -88,7 +93,8 @@ def _proof(session: Session, dispute_id: UUID) -> _Proof | None:
             text("""
             SELECT reviewer_id, reviewer_assignment_id, scope_id, scope_kind, sender_id, recipient_id,
                 recipient_membership_id, source_wallet_id, destination_wallet_id, terms_sha256,
-                amount_minor, authorized_at, expires_at, review_audit_id, consent_audit_id
+                amount_minor, authorized_at, expires_at, review_audit_id, consent_audit_id,
+                source_ledger_id, destination_ledger_id
             FROM uvse_finance_transfer_dispute_authorized(:dispute)
         """),
             {"dispute": dispute_id},
@@ -100,7 +106,7 @@ def _proof(session: Session, dispute_id: UUID) -> _Proof | None:
 
 
 def _require_reviewer(
-    workflow: CompletionWorkflow, actor: AuthenticatedActor, reviewer: _Reviewer
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, dispute_id: UUID, reviewer: _Reviewer
 ) -> None:
     if workflow.actor(Audience.ADMIN, business=True) != actor:
         raise JourneyError("authentication_required", 401)
@@ -126,6 +132,16 @@ def _require_reviewer(
         raise JourneyError("finance_transfer_dispute_compensation_not_available", 404)
     if not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
+    if workflow.actor(Audience.ADMIN, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
+    if not workflow.session.scalar(
+        select(
+            func.uvse_finance_transfer_dispute_reviewer(
+                dispute_id, actor.user_id, reviewer.reviewer_assignment_id, _clock(workflow.session)
+            )
+        )
+    ):
+        raise JourneyError("finance_transfer_dispute_compensation_not_available", 404)
 
 
 def _require_current_recipient(workflow: CompletionWorkflow, proof: _Proof) -> None:
@@ -178,7 +194,8 @@ def _lock_wallets(session: Session, proof: _Proof) -> tuple[FinanceWallet, Finan
         or recipient is None
         or not sender.is_active_personal_for(proof.sender_id)
         or not recipient.is_active_personal_for(proof.recipient_id)
-        or sender.ledger_account_id == recipient.ledger_account_id
+        or sender.ledger_account_id != proof.source_ledger_id
+        or recipient.ledger_account_id != proof.destination_ledger_id
     ):
         raise JourneyError("finance_transfer_dispute_wallet_unavailable", 409)
     for wallet in (sender, recipient):
@@ -254,8 +271,38 @@ def compensate_member_transfer_dispute(
                 raise JourneyError("finance_transfer_dispute_compensation_not_available", 404)
             existing = session.get(FinanceTransferDisputeSettlement, dispute_id)
             if existing is not None:
+                immutable_parties = session.execute(
+                    text("""
+                    SELECT sender_id, recipient_id
+                    FROM uvse_finance_transfer_dispute_provenance(:dispute)
+                """),
+                    {"dispute": dispute_id},
+                ).one_or_none()
+                if immutable_parties is None:
+                    raise JourneyError("finance_transfer_dispute_compensation_not_available", 404)
+                session.scalars(
+                    select(Identity.id)
+                    .where(
+                        Identity.id.in_(
+                            {
+                                immutable_parties.sender_id,
+                                immutable_parties.recipient_id,
+                                actor.user_id,
+                            }
+                        )
+                    )
+                    .order_by(Identity.id)
+                    .with_for_update(nowait=True)
+                ).all()
+                session.execute(
+                    text("SELECT uvse_finance_transfer_dispute_lock_provenance(:dispute)"),
+                    {"dispute": dispute_id},
+                )
                 _require_reviewer(
-                    workflow, actor, _Reviewer.model_validate(existing, from_attributes=True)
+                    workflow,
+                    actor,
+                    dispute_id,
+                    _Reviewer.model_validate(existing, from_attributes=True),
                 )
                 if existing.terms_sha256 != body.terms_sha256:
                     raise JourneyError("finance_transfer_dispute_terms_conflict", 409)
@@ -276,7 +323,7 @@ def compensate_member_transfer_dispute(
             )
             if _proof(session, dispute_id) != proof:
                 raise JourneyError("finance_transfer_dispute_authority_changed", 409)
-            _require_reviewer(workflow, actor, proof)
+            _require_reviewer(workflow, actor, dispute_id, proof)
             if proof.terms_sha256 != body.terms_sha256:
                 raise JourneyError("finance_transfer_dispute_terms_conflict", 409)
             if not lock_debit_limit_policy_admission(session, wait=False):
@@ -301,7 +348,7 @@ def compensate_member_transfer_dispute(
                 raise
             if _proof(session, dispute_id) != proof:
                 raise JourneyError("finance_transfer_dispute_authority_changed", 409)
-            _require_reviewer(workflow, actor, proof)
+            _require_reviewer(workflow, actor, dispute_id, proof)
             audit = append_audit(
                 session,
                 actor_type="user",
@@ -367,7 +414,7 @@ def compensate_member_transfer_dispute(
                                 finance_transfer_dispute_entry_proof IMMEDIATE
             """)
             )
-            _require_reviewer(workflow, actor, proof)
+            _require_reviewer(workflow, actor, dispute_id, proof)
             if _proof(session, dispute_id) != proof:
                 raise JourneyError("finance_transfer_dispute_authority_changed", 409)
             return _view(receipt)
@@ -406,13 +453,21 @@ def read_own_dispute_compensation(
                     FinanceTransferDispute.id == FinanceTransferDisputeSettlement.dispute_id,
                 )
                 .join(
-                    FinanceWallet, FinanceWallet.id == FinanceTransferDispute.destination_wallet_id
+                    FinanceTransferDisputeConsent,
+                    (
+                        FinanceTransferDisputeConsent.dispute_id
+                        == FinanceTransferDisputeSettlement.dispute_id
+                    )
+                    & (
+                        FinanceTransferDisputeConsent.audit_id
+                        == FinanceTransferDisputeSettlement.consent_audit_id
+                    ),
                 )
                 .where(
                     FinanceTransferDisputeSettlement.dispute_id == dispute_id,
                     or_(
                         FinanceTransferDispute.opened_by == actor.user_id,
-                        FinanceWallet.identity_id == actor.user_id,
+                        FinanceTransferDisputeConsent.recipient_id == actor.user_id,
                     ),
                 )
             )

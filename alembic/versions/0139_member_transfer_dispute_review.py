@@ -13,6 +13,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _DISPUTE = "uvse_finance_transfer_dispute"
+_POSTING = "uvse_finance_member_transfer_posting"
 _SCOPE = "uvse_finance_transfer_dispute_scope"
 _REVIEW = "uvse_finance_transfer_dispute_review"
 _CONSENT = "uvse_finance_transfer_dispute_consent"
@@ -43,7 +44,50 @@ def _digest_constraint(name: str = "terms_sha256") -> sa.CheckConstraint:
     return sa.CheckConstraint(f"{name} ~ '^[0-9a-f]{{64}}$'", name="digest")
 
 
+def _create_posting_evidence() -> None:
+    def optional(name: str, target: str) -> sa.Column[UUID]:
+        return sa.Column(name, sa.Uuid(), sa.ForeignKey(f"{target}.id", ondelete="RESTRICT"))
+
+    op.create_table(
+        _POSTING,
+        _ref("allocation_id", "uvse_finance_request_allocation", primary=True),
+        _ref("transfer_id", "uvse_finance_request"),
+        _ref("original_batch_id", "uvse_finance_journal_batch"),
+        _ref("source_wallet_id", "uvse_finance_wallet"),
+        _ref("destination_wallet_id", "uvse_finance_wallet"),
+        _ref("source_ledger_id", "uvse_finance_account"),
+        _ref("destination_ledger_id", "uvse_finance_account"),
+        _ref("sender_id", "uvse_identity"),
+        _ref("recipient_id", "uvse_identity"),
+        _ref("sender_session_id", "uvse_session"),
+        _ref("sender_membership_id", "uvse_membership"),
+        optional("recipient_membership_id", "uvse_membership"),
+        _ref("sender_cbo_id", "uvse_organization"),
+        optional("recipient_cbo_id", "uvse_organization"),
+        _ref("sender_branch_id", "uvse_organization"),
+        optional("recipient_branch_id", "uvse_organization"),
+        _ref("foundation_id", "uvse_organization"),
+        sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+        sa.Column("settled_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("journal_entry_count", sa.Integer(), nullable=False),
+        sa.UniqueConstraint(
+            "transfer_id", "destination_wallet_id", name="uq_member_transfer_posting_leg"
+        ),
+        sa.CheckConstraint("amount_minor > 0", name="amount"),
+        sa.CheckConstraint("journal_entry_count >= 2", name="journal_shape"),
+        sa.CheckConstraint(
+            "sender_id <> recipient_id AND source_ledger_id <> destination_ledger_id",
+            name="parties",
+        ),
+        sa.CheckConstraint(
+            "num_nonnulls(recipient_membership_id, recipient_cbo_id, recipient_branch_id) IN (0, 3)",
+            name="recipient_scope",
+        ),
+    )
+
+
 def upgrade() -> None:
+    _create_posting_evidence()
     op.create_table(
         _SCOPE,
         _ref("dispute_id", _DISPUTE, primary=True),
@@ -95,9 +139,153 @@ def upgrade() -> None:
         _audit(),
         _digest_constraint(),
     )
+    _posting_functions()
     _scope_functions()
     _decision_functions()
     _install_guards()
+
+
+def _posting_functions() -> None:
+    op.execute(f"""
+        ALTER FUNCTION uvse_finance_member_transfer_leg(uuid, uuid, uuid)
+            RENAME TO uvse_finance_member_transfer_legacy_leg;
+
+        CREATE FUNCTION uvse_finance_member_transfer_posting_candidate(allocation_ref uuid, session_ref uuid)
+        RETURNS SETOF {_POSTING} LANGUAGE sql STABLE AS $$
+            SELECT allocation.id, transfer.id, leg.batch_id, transfer.source_wallet_id,
+                   allocation.destination_wallet_id, source_wallet.ledger_account_id,
+                   destination_wallet.ledger_account_id, transfer.requester_id, leg.recipient_id,
+                   login.id, payer.id, payee.id, payer.cbo_id, payee.cbo_id,
+                   payer_branch.id, payee.branch_id, foundation.id, leg.amount_minor, leg.settled_at,
+                   (SELECT count(*)::integer FROM uvse_finance_journal_entry WHERE journal_batch_id = leg.batch_id)
+            FROM uvse_finance_request_allocation allocation
+            JOIN uvse_finance_request transfer ON transfer.id = allocation.request_id
+            CROSS JOIN LATERAL uvse_finance_member_transfer_legacy_leg(
+                transfer.id, allocation.destination_wallet_id, transfer.requester_id
+            ) leg
+            JOIN uvse_finance_wallet source_wallet ON source_wallet.id = transfer.source_wallet_id
+            JOIN uvse_finance_wallet destination_wallet ON destination_wallet.id = allocation.destination_wallet_id
+            JOIN uvse_audit_record audit ON audit.id = transfer.settled_audit_id
+            JOIN uvse_session login ON login.id = session_ref AND login.user_id = transfer.requester_id
+            JOIN uvse_membership payer ON payer.id = login.membership_id AND payer.user_id = login.user_id
+            JOIN uvse_organization payer_cbo ON payer_cbo.id = payer.cbo_id
+            JOIN uvse_organization payer_branch ON payer_branch.id = payer_cbo.parent_id
+            JOIN uvse_organization foundation ON foundation.id = payer_branch.parent_id
+            LEFT JOIN LATERAL (
+                SELECT * FROM (
+                    SELECT member.id, cbo.id AS cbo_id, branch.id AS branch_id, count(*) OVER () AS choices
+                    FROM uvse_membership member
+                    JOIN uvse_organization cbo ON cbo.id = member.cbo_id
+                    JOIN uvse_organization branch ON branch.id = cbo.parent_id
+                    WHERE member.user_id = leg.recipient_id AND member.state = 'active'
+                      AND member.starts_at <= leg.settled_at AND (member.expires_at IS NULL OR member.expires_at > leg.settled_at)
+                      AND cbo.kind = 'cbo' AND cbo.state = 'active' AND branch.kind = 'branch' AND branch.state = 'active'
+                      AND branch.parent_id = foundation.id
+                      AND (member.group_id IS NULL OR EXISTS (
+                        SELECT 1 FROM uvse_organization member_group WHERE member_group.id = member.group_id
+                          AND member_group.kind = 'group' AND member_group.parent_id = cbo.id AND member_group.state = 'active'
+                      ))
+                ) matching WHERE matching.choices = 1
+            ) payee ON true
+            WHERE allocation.id = allocation_ref AND audit.occurred_at = transaction_timestamp()
+              AND login.audience = 'client' AND login.purpose = 'business' AND login.revoked_at IS NULL
+              AND login.created_at <= leg.settled_at AND login.expires_at > leg.settled_at
+              AND payer.state = 'active' AND payer.starts_at <= leg.settled_at
+              AND (payer.expires_at IS NULL OR payer.expires_at > leg.settled_at)
+              AND payer_cbo.kind = 'cbo' AND payer_cbo.state = 'active'
+              AND payer_branch.kind = 'branch' AND payer_branch.state = 'active'
+              AND foundation.kind = 'foundation' AND foundation.state = 'active'
+              AND (payer.group_id IS NULL OR EXISTS (
+                SELECT 1 FROM uvse_organization payer_group WHERE payer_group.id = payer.group_id
+                  AND payer_group.kind = 'group' AND payer_group.parent_id = payer_cbo.id AND payer_group.state = 'active'
+              ))
+        $$;
+
+        CREATE FUNCTION uvse_finance_guard_member_transfer_posting() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            expected {_POSTING}%ROWTYPE;
+        BEGIN
+            IF TG_OP <> 'INSERT' THEN
+                RAISE EXCEPTION 'Original member transfer posting evidence is immutable' USING ERRCODE = '23514';
+            END IF;
+            SELECT * INTO expected FROM uvse_finance_member_transfer_posting_candidate(NEW.allocation_id, NEW.sender_session_id);
+            IF NOT FOUND OR NEW IS DISTINCT FROM expected THEN
+                RAISE EXCEPTION 'Member transfer evidence requires the exact original posting transaction'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+
+        CREATE TRIGGER finance_member_transfer_posting_proof
+        BEFORE INSERT OR UPDATE OR DELETE ON {_POSTING}
+        FOR EACH ROW EXECUTE FUNCTION uvse_finance_guard_member_transfer_posting();
+
+        CREATE TRIGGER finance_member_transfer_posting_retain
+        BEFORE TRUNCATE ON {_POSTING}
+        FOR EACH STATEMENT EXECUTE FUNCTION uvse_finance_guard_member_transfer_posting();
+
+        CREATE FUNCTION uvse_finance_capture_member_transfer_posting(transfer_ref uuid, session_ref uuid)
+        RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE
+            captured jsonb;
+        BEGIN
+            -- Use the transfer's already locked participant scope. NOWAIT keeps independent
+            -- membership and hierarchy edits from deadlocking with wallet admission.
+            PERFORM member.id FROM uvse_membership member WHERE member.user_id IN (
+                SELECT transfer.requester_id FROM uvse_finance_request transfer WHERE transfer.id = transfer_ref
+                UNION
+                SELECT wallet.identity_id FROM uvse_finance_request_allocation allocation
+                JOIN uvse_finance_wallet wallet ON wallet.id = allocation.destination_wallet_id
+                WHERE allocation.request_id = transfer_ref
+            ) ORDER BY member.id FOR SHARE NOWAIT;
+
+            SELECT coalesce(jsonb_agg(to_jsonb(proof) ORDER BY proof.allocation_id), '[]'::jsonb)
+                INTO captured
+            FROM uvse_finance_request_allocation allocation
+            CROSS JOIN LATERAL uvse_finance_member_transfer_posting_candidate(allocation.id, session_ref) proof
+            WHERE allocation.request_id = transfer_ref;
+
+            PERFORM org.id FROM uvse_organization org WHERE org.id IN (
+                SELECT scope_id FROM jsonb_populate_recordset(NULL::{_POSTING}, captured) proof
+                LEFT JOIN uvse_membership payer ON payer.id = proof.sender_membership_id
+                LEFT JOIN uvse_membership payee ON payee.id = proof.recipient_membership_id
+                CROSS JOIN LATERAL unnest(ARRAY[
+                    proof.sender_cbo_id, proof.recipient_cbo_id, proof.sender_branch_id,
+                    proof.recipient_branch_id, proof.foundation_id, payer.group_id, payee.group_id
+                ]) scope_id
+            ) ORDER BY org.id FOR SHARE NOWAIT;
+
+            IF captured IS DISTINCT FROM (
+                SELECT coalesce(jsonb_agg(to_jsonb(proof) ORDER BY proof.allocation_id), '[]'::jsonb)
+                FROM uvse_finance_request_allocation allocation
+                CROSS JOIN LATERAL uvse_finance_member_transfer_posting_candidate(allocation.id, session_ref) proof
+                WHERE allocation.request_id = transfer_ref
+            ) THEN
+                RAISE EXCEPTION 'Member transfer posting scope changed while locking' USING ERRCODE = '55P03';
+            END IF;
+
+            INSERT INTO {_POSTING}
+            SELECT * FROM jsonb_populate_recordset(NULL::{_POSTING}, captured)
+            ON CONFLICT (allocation_id) DO NOTHING;
+        END;
+        $$;
+
+        -- Legacy history may identify an ordinary receipt, but supplies no routing facts.
+        CREATE FUNCTION uvse_finance_member_transfer_leg(transfer_ref uuid, wallet_ref uuid, sender_ref uuid)
+        RETURNS TABLE (batch_id uuid, recipient_id uuid, amount_minor bigint, settled_at timestamptz)
+        LANGUAGE sql STABLE AS $$
+            SELECT proof.original_batch_id, proof.recipient_id, proof.amount_minor, proof.settled_at
+            FROM {_POSTING} proof
+            WHERE proof.transfer_id = transfer_ref AND proof.destination_wallet_id = wallet_ref AND proof.sender_id = sender_ref
+              AND proof.journal_entry_count = (SELECT count(*) FROM uvse_finance_journal_entry
+                   WHERE journal_batch_id = proof.original_batch_id)
+            UNION ALL
+            SELECT legacy.* FROM uvse_finance_member_transfer_legacy_leg(transfer_ref, wallet_ref, sender_ref) legacy
+            WHERE NOT EXISTS (SELECT 1 FROM {_POSTING} proof
+                WHERE proof.transfer_id = transfer_ref AND proof.destination_wallet_id = wallet_ref)
+        $$;
+    """)
 
 
 def _scope_functions() -> None:
@@ -107,92 +295,42 @@ def _scope_functions() -> None:
             SELECT encode(sha256(convert_to(array_to_string(material, '|'), 'UTF8')), 'hex')
         $$;
 
-        -- Any overlapping membership whose state at transfer time cannot be reconstructed
-        -- makes legacy routing ambiguous. Group transfers preserve the same CBO ancestry.
-        CREATE FUNCTION uvse_finance_transfer_dispute_history(subject uuid, settled timestamptz)
-        RETURNS TABLE (member_id uuid, cbo_id uuid, branch_id uuid, foundation_id uuid,
-                       proved boolean)
-        LANGUAGE sql STABLE AS $$
-            SELECT member.id, cbo.id, branch.id, foundation.id, (
-                cbo.id IS NOT NULL AND branch.id IS NOT NULL AND foundation.id IS NOT NULL
-                AND (
-                    last_state.state = 'active'
-                    OR (last_state.state IS NULL AND member.state = 'active' AND member.version = 1)
-                )
-            ) IS TRUE
-            FROM uvse_membership member
-            LEFT JOIN uvse_organization cbo
-              ON cbo.id = member.cbo_id AND cbo.kind = 'cbo' AND cbo.state = 'active'
-             AND cbo.created_at <= settled
-            LEFT JOIN uvse_organization branch
-              ON branch.id = cbo.parent_id AND branch.kind = 'branch' AND branch.state = 'active'
-             AND branch.created_at <= settled
-            LEFT JOIN uvse_organization foundation
-              ON foundation.id = branch.parent_id AND foundation.kind = 'foundation'
-             AND foundation.state = 'active' AND foundation.created_at <= settled
-            LEFT JOIN LATERAL (
-                SELECT audit.details ->> 'state' AS state
-                FROM uvse_audit_record audit
-                WHERE audit.resource_type = 'membership' AND audit.resource_id = member.id
-                  AND audit.outcome = 'success' AND audit.occurred_at <= settled
-                  AND audit.action IN ('memberships.manage', 'membership.approved', 'onboarding.placement_activated',
-                      'membership.rejected', 'memberships.suspend', 'memberships.reactivate',
-                      'memberships.end')
-                ORDER BY audit.occurred_at DESC, audit.id DESC LIMIT 1
-            ) last_state ON true
-            WHERE member.user_id = subject AND member.starts_at <= settled
-              AND (member.expires_at IS NULL OR member.expires_at > settled)
-              AND (member.revoked_at IS NULL OR member.revoked_at > settled)
-        $$;
-
         CREATE FUNCTION uvse_finance_transfer_dispute_scope_candidate(dispute_ref uuid)
         RETURNS TABLE (sender_id uuid, recipient_id uuid, source_wallet_id uuid,
             destination_wallet_id uuid, amount_minor bigint, original_batch_id uuid,
             settled_at timestamptz, sender_membership_id uuid, recipient_membership_id uuid,
             sender_cbo_id uuid, recipient_cbo_id uuid, sender_branch_id uuid,
             recipient_branch_id uuid, foundation_id uuid, scope_id uuid, scope_kind text,
-            provenance_sha256 text)
+            provenance_sha256 text, source_ledger_id uuid, destination_ledger_id uuid)
         LANGUAGE sql STABLE AS $$
-            WITH original AS (
-                SELECT dispute.*, transfer.source_wallet_id, leg.recipient_id, leg.settled_at
-                FROM uvse_finance_transfer_dispute dispute
-                JOIN uvse_finance_request transfer ON transfer.id = dispute.transfer_id
-                CROSS JOIN LATERAL uvse_finance_member_transfer_leg(
-                    dispute.transfer_id, dispute.destination_wallet_id, dispute.opened_by
-                ) leg
-                WHERE dispute.id = dispute_ref AND dispute.original_batch_id = leg.batch_id
-                  AND dispute.amount_minor = leg.amount_minor
-            ), sender_path AS (
-                SELECT path.* FROM original
-                CROSS JOIN LATERAL uvse_finance_transfer_dispute_history(
-                    original.opened_by, original.settled_at
-                ) path
-            ), recipient_path AS (
-                SELECT path.* FROM original
-                CROSS JOIN LATERAL uvse_finance_transfer_dispute_history(
-                    original.recipient_id, original.settled_at
-                ) path
-            )
-            SELECT original.opened_by, original.recipient_id, original.source_wallet_id,
-                original.destination_wallet_id, original.amount_minor, original.original_batch_id,
-                original.settled_at, sender.member_id, recipient.member_id, sender.cbo_id, recipient.cbo_id,
-                sender.branch_id, recipient.branch_id, sender.foundation_id,
-                CASE WHEN sender.branch_id = recipient.branch_id THEN sender.branch_id
-                     ELSE sender.foundation_id END,
-                CASE WHEN sender.branch_id = recipient.branch_id THEN 'branch' ELSE 'foundation' END,
+            SELECT proof.sender_id, proof.recipient_id, proof.source_wallet_id,
+                proof.destination_wallet_id, proof.amount_minor, proof.original_batch_id,
+                proof.settled_at, proof.sender_membership_id, proof.recipient_membership_id,
+                proof.sender_cbo_id, proof.recipient_cbo_id, proof.sender_branch_id,
+                proof.recipient_branch_id, proof.foundation_id,
+                CASE WHEN proof.sender_branch_id = proof.recipient_branch_id THEN proof.sender_branch_id
+                     ELSE proof.foundation_id END,
+                CASE WHEN proof.sender_branch_id = proof.recipient_branch_id THEN 'branch' ELSE 'foundation' END,
                 uvse_finance_transfer_dispute_digest(ARRAY[
-                    'uvse_transfer_dispute_original_v1', original.id::text,
-                    original.transfer_id::text, original.original_batch_id::text,
-                    original.opened_by::text, original.recipient_id::text,
-                    original.source_wallet_id::text, original.destination_wallet_id::text,
-                    original.amount_minor::text, extract(epoch FROM original.settled_at)::text,
-                    sender.member_id::text, recipient.member_id::text, sender.cbo_id::text,
-                    recipient.cbo_id::text, sender.branch_id::text, recipient.branch_id::text,
-                    sender.foundation_id::text
-                ])
-            FROM original CROSS JOIN sender_path sender CROSS JOIN recipient_path recipient
-            WHERE (SELECT count(*) FROM sender_path) = 1 AND (SELECT count(*) FROM recipient_path) = 1
-              AND sender.proved AND recipient.proved AND sender.foundation_id = recipient.foundation_id
+                    'uvse_transfer_dispute_original_v2', dispute.id::text,
+                    proof.transfer_id::text, proof.allocation_id::text, proof.original_batch_id::text,
+                    proof.sender_id::text, proof.recipient_id::text,
+                    proof.source_wallet_id::text, proof.destination_wallet_id::text,
+                    proof.source_ledger_id::text, proof.destination_ledger_id::text,
+                    proof.amount_minor::text, extract(epoch FROM proof.settled_at)::text,
+                    proof.sender_membership_id::text, proof.recipient_membership_id::text,
+                    proof.sender_cbo_id::text, proof.recipient_cbo_id::text,
+                    proof.sender_branch_id::text, proof.recipient_branch_id::text, proof.foundation_id::text,
+                    proof.journal_entry_count::text
+                ]), proof.source_ledger_id, proof.destination_ledger_id
+            FROM uvse_finance_transfer_dispute dispute
+            JOIN uvse_finance_member_transfer_posting proof ON proof.transfer_id = dispute.transfer_id
+                AND proof.destination_wallet_id = dispute.destination_wallet_id
+                AND proof.original_batch_id = dispute.original_batch_id
+                AND proof.sender_id = dispute.opened_by AND proof.amount_minor = dispute.amount_minor
+            WHERE dispute.id = dispute_ref AND proof.recipient_membership_id IS NOT NULL
+              AND proof.journal_entry_count = (SELECT count(*) FROM uvse_finance_journal_entry
+                   WHERE journal_batch_id = proof.original_batch_id)
         $$;
 
         CREATE FUNCTION uvse_finance_transfer_dispute_provenance(dispute_ref uuid)
@@ -201,7 +339,7 @@ def _scope_functions() -> None:
             settled_at timestamptz, sender_membership_id uuid, recipient_membership_id uuid,
             sender_cbo_id uuid, recipient_cbo_id uuid, sender_branch_id uuid,
             recipient_branch_id uuid, foundation_id uuid, scope_id uuid, scope_kind text,
-            provenance_sha256 text)
+            provenance_sha256 text, source_ledger_id uuid, destination_ledger_id uuid)
         LANGUAGE sql STABLE AS $$
             SELECT candidate.*
             FROM uvse_finance_transfer_dispute_scope_candidate(dispute_ref) candidate
@@ -255,7 +393,12 @@ def _scope_functions() -> None:
                 SELECT 1 FROM uvse_finance_transfer_dispute_provenance(dispute_ref) evidence
                 JOIN uvse_admin_assignment grant_row ON grant_row.id = assignment_ref
                 JOIN uvse_identity reviewer ON reviewer.id = reviewer_ref
-                WHERE grant_row.user_id = reviewer.id AND grant_row.organization_id = evidence.scope_id
+                JOIN uvse_organization original_scope ON original_scope.id = evidence.scope_id
+                JOIN uvse_organization foundation ON foundation.id = evidence.foundation_id
+                WHERE original_scope.state = 'active' AND original_scope.kind = evidence.scope_kind
+                  AND foundation.kind = 'foundation' AND foundation.state = 'active'
+                  AND (evidence.scope_kind = 'foundation' OR original_scope.parent_id = evidence.foundation_id)
+                  AND grant_row.user_id = reviewer.id AND grant_row.organization_id = evidence.scope_id
                   AND grant_row.scope_kind = evidence.scope_kind
                   AND grant_row.role = evidence.scope_kind || '_admin'
                   AND reviewer.status = 'active'
@@ -345,7 +488,7 @@ def _decision_functions() -> None:
             destination_wallet_id uuid, scope_id uuid, scope_kind text, reviewer_id uuid,
             reviewer_assignment_id uuid, terms_sha256 text, amount_minor bigint,
             authorized_at timestamptz, expires_at timestamptz, review_audit_id uuid,
-            consent_audit_id uuid, recipient_membership_id uuid)
+            consent_audit_id uuid, recipient_membership_id uuid, source_ledger_id uuid, destination_ledger_id uuid)
         LANGUAGE sql VOLATILE AS $$
             WITH decision_clock AS MATERIALIZED (SELECT clock_timestamp() AS at_time)
             SELECT evidence.sender_id, evidence.recipient_id,
@@ -353,7 +496,7 @@ def _decision_functions() -> None:
                    evidence.scope_id, evidence.scope_kind, review.reviewer_id,
                    review.reviewer_assignment_id, review.terms_sha256::text, evidence.amount_minor,
                    consent.authorized_at, consent.expires_at, review.audit_id, consent.audit_id,
-                   evidence.recipient_membership_id
+                   evidence.recipient_membership_id, evidence.source_ledger_id, evidence.destination_ledger_id
             FROM uvse_finance_transfer_dispute_provenance(dispute_ref) evidence
             JOIN uvse_finance_transfer_dispute_review review ON review.dispute_id = dispute_ref
             JOIN uvse_finance_transfer_dispute_consent consent ON consent.dispute_id = dispute_ref
@@ -539,15 +682,18 @@ def _install_guards() -> None:
 
 def downgrade() -> None:
     op.execute(f"""
-        LOCK TABLE {_DISPUTE}, {_SCOPE}, {_REVIEW}, {_CONSENT}, {_REVOCATION} IN ACCESS EXCLUSIVE MODE;
+        LOCK TABLE {_DISPUTE}, {_POSTING}, {_SCOPE}, {_REVIEW}, {_CONSENT}, {_REVOCATION} IN ACCESS EXCLUSIVE MODE;
         DO $$ BEGIN
             IF EXISTS (SELECT 1 FROM {_REVIEW}) OR EXISTS (SELECT 1 FROM {_CONSENT})
                OR EXISTS (SELECT 1 FROM {_REVOCATION}) OR EXISTS (SELECT 1 FROM {_SCOPE})
+               OR EXISTS (SELECT 1 FROM {_POSTING})
             THEN
                 RAISE EXCEPTION 'Transfer dispute review and original scope evidence require retention';
             END IF;
         END $$;
         DROP TRIGGER finance_transfer_dispute_capture_scope ON {_DISPUTE};
+        DROP TRIGGER finance_member_transfer_posting_proof ON {_POSTING};
+        DROP TRIGGER finance_member_transfer_posting_retain ON {_POSTING};
     """)
     for table in (_REVOCATION, _CONSENT, _REVIEW, _SCOPE):
         op.drop_table(table)
@@ -568,6 +714,12 @@ def downgrade() -> None:
         DROP FUNCTION uvse_finance_transfer_dispute_lock_provenance(uuid);
         DROP FUNCTION uvse_finance_transfer_dispute_provenance(uuid);
         DROP FUNCTION uvse_finance_transfer_dispute_scope_candidate(uuid);
-        DROP FUNCTION uvse_finance_transfer_dispute_history(uuid, timestamptz);
         DROP FUNCTION uvse_finance_transfer_dispute_digest(text[]);
+        DROP FUNCTION uvse_finance_capture_member_transfer_posting(uuid, uuid);
+        DROP FUNCTION uvse_finance_guard_member_transfer_posting();
+        DROP FUNCTION uvse_finance_member_transfer_posting_candidate(uuid, uuid);
+        DROP FUNCTION uvse_finance_member_transfer_leg(uuid, uuid, uuid);
+        ALTER FUNCTION uvse_finance_member_transfer_legacy_leg(uuid, uuid, uuid)
+            RENAME TO uvse_finance_member_transfer_leg;
     """)
+    op.drop_table(_POSTING)

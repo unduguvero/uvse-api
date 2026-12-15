@@ -24,6 +24,7 @@ from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDisputeReview,
     FinanceTransferDisputeRevocation,
 )
+from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
@@ -314,54 +315,94 @@ def test_exact_dispute_scope_and_revocable_original_recipient_consent(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("ambiguous_at_intake", [True, False])
-def test_dispute_scope_anchor_denies_ambiguous_or_changed_original_branch(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, ambiguous_at_intake: bool
+@pytest.mark.parametrize("cross_branch", [False, True])
+def test_pre_intake_cbo_reparenting_and_backdated_membership_keep_original_scope(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, cross_branch: bool
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    transfer = _post_transfer(setup, pg_engine, cross_branch=cross_branch)
     with Session(pg_engine) as session, session.begin():
-        second_branch = _branch(session, setup.foundation_id)
-        other_cbo = Organization(
+        frozen = session.scalars(
+            select(FinanceMemberTransferPosting).where(
+                FinanceMemberTransferPosting.transfer_id == transfer.id
+            )
+        ).one()
+        assert frozen.recipient_id == transfer.recipient_id
+        assert frozen.recipient_membership_id == transfer.membership_id
+        assert frozen.recipient_branch_id == transfer.recipient_branch
+        assert frozen.sender_branch_id == setup.branch_id
+        assert frozen.foundation_id == setup.foundation_id
+        origin = session.get_one(Membership, transfer.membership_id)
+        other_branch_id = _branch(session, setup.foundation_id).id
+        # A shared original Branch would reroute to the new Branch. Separate original
+        # Branches would be incorrectly narrowed to a shared Branch after this move.
+        session.get_one(Organization, origin.cbo_id).parent_id = (
+            setup.branch_id if cross_branch else other_branch_id
+        )
+        changed_cbo = Organization(
             kind="cbo",
-            name="Other synthetic CBO",
-            parent_id=second_branch.id,
+            name="Synthetic late membership",
+            parent_id=other_branch_id,
             parent_kind="branch",
         )
-        session.add(other_cbo)
+        session.add(changed_cbo)
         session.flush()
-        second_branch_id, other_cbo_id = second_branch.id, other_cbo.id
-    transfer = _post_transfer(setup, pg_engine, cross_branch=False)
-    if ambiguous_at_intake:
-        with Session(pg_engine) as session, session.begin():
-            membership = session.get_one(Membership, transfer.membership_id)
-            session.add(
-                Membership(
-                    user_id=transfer.recipient_id,
-                    cbo_id=other_cbo_id,
-                    state="active",
-                    starts_at=membership.starts_at + timedelta(milliseconds=1),
-                )
+        session.add(
+            Membership(
+                user_id=transfer.recipient_id,
+                cbo_id=changed_cbo.id,
+                state="active",
+                starts_at=origin.starts_at + timedelta(milliseconds=1),
             )
+        )
     dispute = _open(setup, transfer)
-    if not ambiguous_at_intake:
-        with Session(pg_engine) as session, session.begin():
-            session.get_one(Organization, setup.cbo_id).parent_id = second_branch_id
     participant = f"/api/v1/client/finance/transfer-disputes/{dispute}/review"
     admin = f"/api/v1/admin/finance/transfer-disputes/{dispute}/review"
-    branch_reviewer, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
-    new_branch_reviewer, _ = _admin(pg_engine, "branch_admin", second_branch_id, "branch")
+    branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    other, _ = _admin(pg_engine, "branch_admin", other_branch_id, "branch")
+    foundation, _ = _admin(pg_engine, "foundation_admin", setup.foundation_id, "foundation")
+    owner, out_of_scope = (foundation, branch) if cross_branch else (branch, foundation)
     receipt = setup.client.get(participant, headers=transfer.recipient)
-    assert receipt.status_code == 200 and receipt.json()["state"] == "pending_unrouted", (
-        receipt.text
+    assert receipt.status_code == 200 and receipt.json()["state"] == "pending_review", receipt.text
+    assert receipt.json()["review_scope_id"] == str(
+        setup.foundation_id if cross_branch else setup.branch_id
     )
-    assert setup.client.get(admin, headers=branch_reviewer).status_code == 404
-    assert setup.client.get(admin, headers=new_branch_reviewer).status_code == 404
-    with Session(pg_engine) as session:
-        assert not _is_authorized(session, dispute)
+    assert receipt.json()["review_scope_kind"] == ("foundation" if cross_branch else "branch")
+    assert setup.client.get(admin, headers=owner).status_code == 200
+    assert setup.client.get(admin, headers=out_of_scope).status_code == 404
+    assert setup.client.get(admin, headers=other).status_code == 404
+    with (
+        pytest.raises(DBAPIError, match="Original member transfer posting evidence is immutable"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        immutable = session.scalars(
+            select(FinanceMemberTransferPosting).where(
+                FinanceMemberTransferPosting.transfer_id == transfer.id
+            )
+        ).one()
+        immutable.recipient_branch_id = other_branch_id
+    if cross_branch:
+        with pg_engine.begin() as connection:
+            # Simulate imported journal drift on this disposable database. Such drift
+            # cannot authorize a review even when the new lines balance each other.
+            connection.execute(
+                text("""
+                INSERT INTO uvse_finance_journal_entry
+                    (id, journal_batch_id, line_number, account_id, direction, amount_minor, currency)
+                SELECT gen_random_uuid(), original_batch_id, line.number, line.account, line.direction, 1, 'KES'
+                FROM uvse_finance_member_transfer_posting proof
+                CROSS JOIN LATERAL (VALUES (91, proof.source_ledger_id, 'debit'),
+                                           (92, proof.destination_ledger_id, 'credit')) line(number, account, direction)
+                WHERE proof.transfer_id = :transfer
+            """),
+                {"transfer": transfer.id},
+            )
+        assert setup.client.get(admin, headers=owner).status_code == 404
 
 
 @pytest.mark.postgres
-def test_legacy_dispute_keeps_original_receipt_and_gains_exact_scope_evidence(
+def test_legacy_dispute_retains_its_receipt_without_inferred_routing(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from conftest import migrate, migration_config
@@ -369,7 +410,13 @@ def test_legacy_dispute_keeps_original_receipt_and_gains_exact_scope_evidence(
     from alembic import command
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
-    transfer = _post_transfer(setup, pg_engine, cross_branch=False)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            finance_requests,
+            "_capture_member_transfer_posting",
+            lambda _session, _transfer, _actor: None,
+        )
+        transfer = _post_transfer(setup, pg_engine, cross_branch=False)
     with pg_engine.begin() as connection:
         config = migration_config()
         config.attributes["connection"] = connection
@@ -378,14 +425,39 @@ def test_legacy_dispute_keeps_original_receipt_and_gains_exact_scope_evidence(
     migrate(pg_engine)
     url = f"/api/v1/client/finance/transfer-disputes/{dispute}/review"
     review = setup.client.get(url, headers=transfer.recipient)
-    assert review.status_code == 200 and review.json()["state"] == "pending_review", review.text
-    assert review.json()["review_scope_id"] == str(setup.branch_id)
+    assert review.status_code == 200 and review.json()["state"] == "pending_unrouted", review.text
+    assert review.json()["review_scope_id"] is None
     assert review.json()["transfer_id"] == str(transfer.id)
+    branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    assert (
+        setup.client.get(
+            f"/api/v1/admin/finance/transfer-disputes/{dispute}/review", headers=branch
+        ).status_code
+        == 404
+    )
     with pytest.raises(DBAPIError, match="original scope evidence require retention"):
         with pg_engine.begin() as connection:
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0138_member_transfer_dispute")
+
+
+@pytest.mark.postgres
+def test_original_posting_evidence_blocks_downgrade_even_without_a_dispute(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import migration_config
+
+    from alembic import command
+
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    transfer = _post_transfer(setup, pg_engine, cross_branch=False)
+    with pytest.raises(DBAPIError, match="original scope evidence require retention"):
+        with pg_engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0138_member_transfer_dispute")
+    assert _open(setup, transfer)
 
 
 @pytest.mark.postgres

@@ -190,6 +190,7 @@ from uvse_api.domains.finance.requests.models import (
     FinanceRequestAllocation,
     FinanceStatusQuery,
 )
+from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
 from uvse_api.domains.finance.savings.fixed_deposit_models import (
     FinanceFixedDeposit,
     FinanceFixedDepositRollover,
@@ -399,6 +400,7 @@ __all__ = [
     "FinanceQuoteAllocation",
     "FinanceRequest",
     "FinanceRequestAllocation",
+    "FinanceMemberTransferPosting",
     "FinanceTransferDispute",
     "FinanceTransferDisputeConsent",
     "FinanceTransferDisputeReview",

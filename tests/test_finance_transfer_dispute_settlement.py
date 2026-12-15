@@ -9,7 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_welfare_contributions import prepare_welfare_payer
-from test_signup_http import Setup, kyc_reviewer
+from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
@@ -21,7 +21,9 @@ from uvse_api.domains.finance.requests.dispute_settlement_models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.organizations.models import AdminAssignment
 
 
 @pytest.mark.postgres
@@ -31,7 +33,7 @@ def test_transfer_dispute_posts_one_compensation_only_with_recipient_consent_and
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     sender, source_wallet = prepare_welfare_payer(setup, pg_engine, amount_minor=500)
     recipient, destination_wallet = prepare_welfare_payer(setup, pg_engine, amount_minor=100)
-    reviewer, _ = kyc_reviewer(
+    reviewer, reviewer_assignment = kyc_reviewer(
         pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
     )
     alternative, _ = kyc_reviewer(
@@ -147,6 +149,14 @@ def test_transfer_dispute_posts_one_compensation_only_with_recipient_consent_and
     assert setup.client.get(f"{client}/settlement", headers=sender).json() == receipt
     assert setup.client.get(f"{client}/settlement", headers=recipient).json() == receipt
     assert setup.client.get(f"{client}/settlement", headers=reviewer).status_code == 401
+    general_audit = setup.client.get(
+        "/api/v1/admin/audit", headers=reviewer, params={"organization_id": str(setup.branch_id)}
+    )
+    assert general_audit.status_code == 200, general_audit.text
+    assert all(
+        event["resource_type"] != "finance_transfer_dispute"
+        for event in general_audit.json()["events"]
+    )
     assert (
         setup.client.post(
             f"{client}/recipient-consent/revoke",
@@ -198,3 +208,49 @@ def test_transfer_dispute_posts_one_compensation_only_with_recipient_consent_and
                 """),
                 {"journal": UUID(receipt["journal_batch_id"])},
             )
+
+    replacement, replacement_id, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="dispute-posted-wallet-replacement@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        # Synthetic historical drift after settlement. Current wallet ownership carries
+        # no authority to read the already posted private compensation receipt.
+        session.get_one(FinanceWallet, destination_wallet).identity_id = replacement_id
+        for table, trigger, stamp in (
+            ("review", "finance_transfer_dispute_review_proof", "reviewed_at"),
+            ("consent", "finance_transfer_dispute_consent_proof", "authorized_at"),
+        ):
+            session.execute(
+                text(f"ALTER TABLE uvse_finance_transfer_dispute_{table} DISABLE TRIGGER {trigger}")
+            )
+            session.execute(
+                text(f"""
+                UPDATE uvse_finance_transfer_dispute_{table}
+                SET {stamp} = clock_timestamp() - interval '2 hours',
+                    expires_at = clock_timestamp() - interval '1 hour'
+                WHERE dispute_id = :dispute
+            """),
+                {"dispute": UUID(dispute_id)},
+            )
+            session.execute(
+                text(f"ALTER TABLE uvse_finance_transfer_dispute_{table} ENABLE TRIGGER {trigger}")
+            )
+    assert setup.client.get(f"{client}/settlement", headers=recipient).json() == receipt
+    assert setup.client.get(f"{client}/settlement", headers=replacement).status_code == 404
+    assert setup.client.post(f"{admin}/settlement", headers=reviewer, json=settle).json() == receipt
+
+    assert reviewer_assignment is not None
+    with Session(pg_engine) as session, session.begin():
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        actor_id = session.get_one(AdminAssignment, reviewer_assignment).user_id
+        session.add_all(
+            [
+                IdentityPersonBinding(identity_id=actor_id, person_id=person.id),
+                IdentityPersonBinding(identity_id=recipient_id, person_id=person.id),
+            ]
+        )
+    denied_replay = setup.client.post(f"{admin}/settlement", headers=reviewer, json=settle)
+    assert denied_replay.status_code == 404, denied_replay.text
+    assert setup.client.get(f"{client}/settlement", headers=recipient).json() == receipt

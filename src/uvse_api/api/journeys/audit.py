@@ -94,6 +94,7 @@ def list_audit(
                     AuditRecord.resource_type.not_in(
                         (
                             DISCIPLINE_RESOURCE,
+                            "finance_transfer_dispute",
                             "finance_grow_matching_claim",
                             "finance_organization_savings_member_contribution",
                             "finance_welfare_fund",

@@ -15,6 +15,7 @@ from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.requests.dispute_models import FinanceTransferDispute
+from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.models import Identity
@@ -89,6 +90,23 @@ def test_sender_disputes_one_exact_posted_wallet_leg(
     )
     assert transfer.status_code == 201 and transfer.json()["state"] == "posted", transfer.text
     receipt = transfer.json()
+    with Session(pg_engine) as session:
+        posting = session.scalars(
+            select(FinanceMemberTransferPosting).where(
+                FinanceMemberTransferPosting.transfer_id == UUID(receipt["request_id"])
+            )
+        ).all()
+        expected_legs = {recipient_wallet: (recipient_id, 150)}
+        if split:
+            expected_legs[other_wallet] = (other_id, 75)
+        assert {
+            leg.destination_wallet_id: (leg.recipient_id, leg.amount_minor) for leg in posting
+        } == expected_legs
+        assert all(
+            str(leg.original_batch_id) == receipt["journal_batch_id"]
+            and leg.journal_entry_count == len(expected_legs) + 1
+            for leg in posting
+        )
     path = f"{requests}/{receipt['request_id']}/disputes"
     dispute = {**destination, "reason": "incorrect_recipient"}
     assert setup.client.post(path, headers=recipient, json=dispute).status_code == 404

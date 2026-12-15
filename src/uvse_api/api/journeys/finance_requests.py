@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, StrictBool, field_validator, model_validator
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -784,6 +785,17 @@ def _revalidate_quote(
     return source, destination, scope, appointment
 
 
+def _capture_member_transfer_posting(session: Session, transfer_id: UUID, session_id: UUID) -> None:
+    try:
+        session.execute(
+            select(func.uvse_finance_capture_member_transfer_posting(transfer_id, session_id))
+        )
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise JourneyError("finance_transfer_participant_busy", 409) from None
+        raise
+
+
 def _post_internal_transfer(
     workflow: RequestWorkflow,
     row: FinanceRequest,
@@ -791,6 +803,7 @@ def _post_internal_transfer(
     actor_id: UUID,
     request_id: UUID,
     now: datetime,
+    source_client_session_id: UUID | None = None,
 ) -> UUID:
     legs = list(
         workflow.session.scalars(
@@ -871,6 +884,8 @@ def _post_internal_transfer(
     row.settled_at = now
     row.revision += 1
     workflow.session.flush()
+    if source_client_session_id is not None:
+        _capture_member_transfer_posting(workflow.session, row.id, source_client_session_id)
     notified_ids: set[UUID] = set()
     for destination in destinations:
         if destination is not None and destination.identity_id is not None:
@@ -1226,7 +1241,12 @@ def create_finance_request(
                 if destination is None:
                     raise JourneyError("finance_transfer_destination_invalid", 409)
                 posted_audit = _post_internal_transfer(
-                    workflow, row, actor_id=actor.user_id, request_id=workflow.request_id, now=now
+                    workflow,
+                    row,
+                    actor_id=actor.user_id,
+                    request_id=workflow.request_id,
+                    now=now,
+                    source_client_session_id=actor.session_id,
                 )
                 if contribution_obligation is not None:
                     if row.journal_batch_id is None or destination is None:

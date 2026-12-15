@@ -160,7 +160,8 @@ def upgrade() -> None:
             SELECT ledger_account_id INTO credit_account FROM uvse_finance_wallet
                 WHERE id = proof.source_wallet_id AND identity_id = proof.sender_id
                   AND purpose = 'personal' AND currency = 'KES' AND state = 'active';
-            IF debit_account IS NULL OR credit_account IS NULL OR debit_account = credit_account
+            IF debit_account IS DISTINCT FROM proof.destination_ledger_id
+                OR credit_account IS DISTINCT FROM proof.source_ledger_id
                 OR (SELECT count(*) FROM {_ENTRY} WHERE journal_batch_id = batch_ref) <> 2
                 OR NOT EXISTS (
                     SELECT 1 FROM {_ENTRY} WHERE journal_batch_id = batch_ref AND account_id = debit_account
