@@ -7,7 +7,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.investments.models import (
     FinanceInvestmentDraft,
     FinanceInvestmentOpportunity,
