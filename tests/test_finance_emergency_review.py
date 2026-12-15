@@ -113,6 +113,10 @@ def _payment(setup: Setup, engine: Engine, *, kind: str = "group") -> PaymentFix
         requester_id = session.get_one(FinanceWallet, requester_wallet_id).identity_id
         assert requester_id is not None
         session.get_one(Identity, requester_id).email = f"emergency-requester-{uuid4()}@example.com"
+        reviewer_identity = session.get_one(AdminAssignment, assignment_id).user_id
+        session.get_one(
+            Identity, reviewer_identity
+        ).email = f"emergency-source-reviewer-{uuid4()}@example.com"
         membership = session.execute(
             select(Membership).where(Membership.user_id == requester_id)
         ).scalar_one()
@@ -124,7 +128,7 @@ def _payment(setup: Setup, engine: Engine, *, kind: str = "group") -> PaymentFix
                 organization_kind=kind,
                 office="secretary",
                 state="active",
-                appointed_by=session.get_one(AdminAssignment, assignment_id).user_id,
+                appointed_by=reviewer_identity,
             )
         )
         wallets: list[UUID] = []
