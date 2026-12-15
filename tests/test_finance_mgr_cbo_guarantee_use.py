@@ -115,6 +115,24 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
     assert accepted.status_code == 200 and accepted.json()["state"] == "ready_for_admin", (
         accepted.text
     )
+    queue = "/api/v1/admin/grow/merry-go-round/cbo-guarantee-queue"
+    reviewed = setup.client.get(queue, headers=reviewer)
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json() == {
+        "items": [
+            {
+                "commitment_id": str(commitment_id),
+                "obligation_id": str(case.obligation_id),
+                "principal_minor": str(principal),
+                "terms_sha256": digest,
+                "state": "ready_for_admin",
+                "office": None,
+            }
+        ],
+        "next_after": None,
+    }
+    assert setup.client.get(queue, headers=author).json()["items"] == []
+    assert setup.client.get(queue, headers=branch).status_code == 404
     with Session(pg_engine) as session, session.begin():
         person = VerifiedPerson(verification_method="manual_photo_id")
         session.add(person)
@@ -148,6 +166,8 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
             == original_journal_count
         )
         assert release_hold(session, hold_id=hold_id)
+    assert setup.client.get(queue, headers=reviewer).json()["items"] == reviewed.json()["items"]
+    assert setup.client.get(queue, headers=linked).json()["items"] == []
     savings = "/api/v1/client/finance/personal-savings"
     savings_body = {"amount_minor": 1000, "wallet_pin": "123456"}
     funded = setup.client.post(f"{savings}/funding", headers=_key(case.actor), json=savings_body)

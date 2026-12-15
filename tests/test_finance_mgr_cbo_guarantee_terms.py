@@ -241,6 +241,29 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
     commitment_id = UUID(disclosed["commitment_id"])
     client = f"/api/v1/client/grow/merry-go-round/cbo-guarantees/{commitment_id}"
     admin_view = client.replace("/client/", "/admin/")
+    queue = "/api/v1/client/grow/merry-go-round/cbo-guarantee-queue"
+    chair_queue = setup.client.get(queue, headers=officers[0][0])
+    assert chair_queue.status_code == 200, chair_queue.text
+    assert chair_queue.headers["cache-control"] == "no-store"
+    assert chair_queue.json() == {
+        "items": [
+            {
+                "commitment_id": str(commitment_id),
+                "obligation_id": str(case.obligation_id),
+                "principal_minor": "30000",
+                "terms_sha256": disclosed["terms_sha256"],
+                "state": "pending_votes",
+                "office": "chairperson",
+            }
+        ],
+        "next_after": None,
+    }
+    _add_recent_totp_proof(pg_engine, group_waiver.outsider[0])
+    assert setup.client.get(queue, headers=group_waiver.outsider[0]).status_code == 404
+    assert (
+        setup.client.get(queue, headers=officers[0][0], params={"after": str(uuid4())}).status_code
+        == 404
+    )
     assert setup.client.get(client, headers=group_waiver.outsider[0]).status_code == 404
     assert setup.client.get(client, headers=admin).status_code == 401
     assert setup.client.get(admin_view, headers=admin).json() == disclosed
@@ -288,6 +311,13 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
             )
         accepted = setup.client.post(f"{client}/vote", headers=officer[0], json=ballot)
         assert accepted.status_code == 200, accepted.text
+        assert setup.client.get(queue, headers=officer[0]).json()["items"] == []
+        assert (
+            setup.client.get(
+                queue, headers=officer[0], params={"after": str(commitment_id)}
+            ).status_code
+            == 404
+        )
         last_ballot = ballot
     quorum = setup.client.get(client, headers=case.actor[0])
     assert quorum.status_code == 200 and quorum.json()["state"] == "awaiting_member", quorum.text
