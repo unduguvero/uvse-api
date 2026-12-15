@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from test_finance_group_penalty_waivers import GroupFixture
+from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_mgr_cbo_guarantee_terms import (
@@ -37,6 +37,7 @@ from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
 )
 from uvse_api.domains.finance.merry_go_round.recovery_attempt import current_rotation_strikes
 from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+from uvse_api.domains.finance.savings.personal import read_personal_savings_position
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.organizations.models import AdminAssignment
@@ -137,8 +138,26 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
             == original_journal_count
         )
         assert release_hold(session, hold_id=hold_id)
+    savings = "/api/v1/client/finance/personal-savings"
+    savings_body = {"amount_minor": 1000, "wallet_pin": "123456"}
+    funded = setup.client.post(f"{savings}/funding", headers=_key(case.actor), json=savings_body)
+    assert funded.status_code == 201, funded.text
+    changed = setup.client.post(path, headers=reviewer, json=approval)
+    assert (
+        changed.status_code == 409
+        and changed.json()["error"]["code"] == "mgr_cbo_guarantee_terms_not_ready"
+    )
+    with Session(pg_engine) as session:
+        assert session.get(MerryGoRoundCboGuaranteeUse, commitment_id) is None
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 50_000
+        position = read_personal_savings_position(session, owner_identity_id=case.actor[1])
+        assert position.principal_minor == 1000
+    withdrew = setup.client.post(
+        f"{savings}/withdrawals", headers=_key(case.actor), json=savings_body
+    )
+    assert withdrew.status_code == 201, withdrew.text
+
     _limits(pg_engine, organization_limit=40_000)
-    _add_recent_totp_proof(pg_engine, reviewer)
     original_post = finance_mgr_cbo_guarantee_use.post_contribution_payment
 
     def reject_orphan(session: Session, **_kwargs: object) -> ContributionPaymentAllocation:
