@@ -46,8 +46,13 @@ _CHECKLIST = text("""
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_contribution_program p
         JOIN uvse_finance_contribution_cycle c ON c.program_id = p.id
-        WHERE p.program_type = 'personal_goal' AND p.owner_identity_id = :member
+        WHERE p.program_type = 'personal_goal'
           AND c.state NOT IN ('completed','cancelled') AND c.collected_minor > 0
+          AND (p.owner_identity_id = :member OR EXISTS (
+            SELECT 1 FROM uvse_finance_contribution_payment_allocation a
+            WHERE a.cycle_id = c.id AND a.payer_identity_id = :member
+              AND a.amount_minor > a.refunded_minor
+          ))
       ) OR EXISTS (
         SELECT 1 FROM uvse_finance_goal_exception e WHERE e.member_identity_id = :member AND e.state = 'pending'
       ) THEN 'personal_goal_settlement' END,

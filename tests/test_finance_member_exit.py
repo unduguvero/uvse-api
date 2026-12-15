@@ -10,6 +10,8 @@ import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from test_finance_goal_exceptions import Goal
+from test_finance_goal_exceptions import goal as goal
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_succession import _claims, _evidence
 from test_finance_transfer_dispute_review import _open, _post_transfer
@@ -17,6 +19,7 @@ from test_finance_welfare_uses import _admin
 from test_signup_http import (
     Setup,
     _fund_synthetic_personal_wallet,
+    _prepare_synthetic_goal_payment,
     _seed_contribution_client_member,
     kyc_reviewer,
 )
@@ -25,6 +28,10 @@ from test_signup_http import setup as setup
 from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionParticipation,
+    ContributionProgram,
+)
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.member_exit.models import (
@@ -122,6 +129,53 @@ def _synthetic_open_deposit(session: Session, member_id: UUID, wallet_id: UUID) 
             created_audit_id=audit.id,
         )
     )
+
+
+@pytest.mark.postgres
+def test_exit_checklist_keeps_unsettled_co_saver_funds_visible(
+    setup: Setup, pg_engine: Engine, goal: Goal
+) -> None:
+    cosaver, member_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="voluntary-exit-cosaver@example.test"
+    )
+    _prepare_synthetic_goal_payment(pg_engine, cosaver, member_id)
+    with Session(pg_engine) as session, session.begin():
+        participation = ContributionParticipation(
+            program_id=goal.program_id,
+            identity_id=member_id,
+            target_type="member",
+            state="accepted",
+        )
+        session.add(participation)
+        session.flush()
+        participation_id = participation.id
+        program_version = session.get_one(ContributionProgram, goal.program_id).version
+    assignment = setup.client.post(
+        f"/api/v1/admin/grow/contribution-programs/{goal.program_id}/participants/{membership_id}/approve",
+        headers=_key(goal.cbo),
+        json={"assigned_minor": "1000", "expected_program_version": program_version},
+    )
+    assert assignment.status_code == 200, assignment.text
+    opened = setup.client.post(_CLIENT, headers=_key(cosaver), json=_request_body())
+    assert opened.status_code == 201, opened.text
+    assert opened.json()["current_blockers"] == []
+
+    with Session(pg_engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=1_000)
+    payment = setup.client.post(
+        f"{goal.cycle_path}/payments",
+        headers=_key(cosaver),
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "1000",
+            "wallet_pin": "123456",
+        },
+    )
+    assert payment.status_code == 201, payment.text
+    case_id = opened.json()["case_id"]
+    case = setup.client.get(f"{_CLIENT}/{case_id}", headers=cosaver)
+    assert case.status_code == 200, case.text
+    assert case.json()["current_blockers"] == ["personal_goal_settlement"]
 
 
 @pytest.mark.postgres
