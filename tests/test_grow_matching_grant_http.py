@@ -244,7 +244,7 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
     )
     assert funded.status_code == 200 and funded.json()["state"] == "funded", funded.text
     if expire_first:
-        _publish_ttl(pg_engine, 7)
+        _publish_ttl(pg_engine, 20)
     accepted = setup.client.put(f"{case_url}/grant-approval", headers=sponsor, json=approval)
     assert accepted.status_code == 200, accepted.text
     authority = accepted.json()
@@ -259,12 +259,10 @@ def test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification(
     if expire_first:
         original = authority
         renewal = {**approval, "renew_expired_approval_sha256": original["approval_sha256"]}
-        assert (
-            setup.client.put(
-                f"{case_url}/grant-approval", headers=sponsor, json=renewal
-            ).status_code
-            == 409
+        premature_renewal = setup.client.put(
+            f"{case_url}/grant-approval", headers=sponsor, json=renewal
         )
+        assert premature_renewal.status_code == 409, premature_renewal.text
         expiry = datetime.fromisoformat(original["expires_at"])
         with pg_engine.begin() as connection:
             connection.execute(

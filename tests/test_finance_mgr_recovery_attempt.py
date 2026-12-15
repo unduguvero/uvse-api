@@ -311,7 +311,9 @@ def test_recovery_expiry_while_receipt_waits_rolls_back_payment_and_strike(
             FOR EACH ROW EXECUTE FUNCTION uvse_test_mgr_recovery_receipt_wait()
         """)
         )
-    expires_at = datetime.now(UTC) + timedelta(seconds=4)
+    with Session(pg_engine) as session:
+        expires_at = session.scalar(select(func.clock_timestamp() + text("interval '20 seconds'")))
+    assert isinstance(expires_at, datetime)
     _grant(
         setup,
         member=case.actor,
