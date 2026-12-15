@@ -566,11 +566,12 @@ def test_provider_actual_charge_survives_full_customer_reversal_in_either_order(
 ) -> None:
     payout_id, wallet_id, request_id, member_headers = _settled_payout(setup, pg_engine)
     reviewer, review_path, body = _reviewable_cost(setup, pg_engine)
-    if reversal_first:
-        reversal_journal = _settle_reversal(setup, pg_engine, request_id, member_headers)
+    reversal_journal = (
+        _settle_reversal(setup, pg_engine, request_id, member_headers) if reversal_first else None
+    )
     posted = setup.client.post(review_path, headers=reviewer, json=body)
     assert posted.status_code == 200
-    if not reversal_first:
+    if reversal_journal is None:
         reversal_journal = _settle_reversal(setup, pg_engine, request_id, member_headers)
     bad_statement = setup.client.post(
         _STATEMENTS,
