@@ -151,6 +151,7 @@ jobs:
         ports:
           - 5544:5432
         options: >-
+          --shm-size 256m
           --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
           --health-interval 5s
           --health-timeout 3s
@@ -165,6 +166,10 @@ jobs:
             uv.lock
           prune-cache: true
       - run: uv sync --locked --group dev
+      - name: Set disposable PostgreSQL migration lock capacity
+        env:
+          UVSE_CI_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/configure_ci_postgres.sh
       - name: Migration and database-backed HTTP contract tests
         env:
           UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
@@ -196,6 +201,7 @@ jobs:
         ports:
           - 5544:5432
         options: >-
+          --shm-size 256m
           --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
           --health-interval 5s
           --health-timeout 3s
@@ -210,6 +216,10 @@ jobs:
             uv.lock
           prune-cache: true
       - run: uv sync --locked --group dev
+      - name: Set disposable PostgreSQL migration lock capacity
+        env:
+          UVSE_CI_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/configure_ci_postgres.sh
       - name: Warning-strict full regression on PostgreSQL 17
         env:
           UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
@@ -245,6 +255,7 @@ jobs:
         ports:
           - 5544:5432
         options: >-
+          --shm-size 256m
           --health-cmd "pg_isready -U uvse_test_admin -d uvse_foundation_test"
           --health-interval 5s
           --health-timeout 3s
@@ -259,6 +270,10 @@ jobs:
             uv.lock
           prune-cache: true
       - run: uv sync --locked --group dev
+      - name: Set disposable PostgreSQL migration lock capacity
+        env:
+          UVSE_CI_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/configure_ci_postgres.sh
       - name: Full warning-strict candidate regression on PostgreSQL ${{ matrix.version }}
         env:
           UVSE_TEST_DATABASE_URL: postgresql+psycopg://uvse_test_admin:temporary-ci-only@127.0.0.1:5544/uvse_foundation_test
