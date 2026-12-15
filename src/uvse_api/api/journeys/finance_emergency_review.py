@@ -445,7 +445,7 @@ def decide_emergency_review(
             row.reviewer_session_id = actor.session_id
             row.reviewer_assignment_id = branch.id
             row.decision_audit_id = audit.id
-            row.decided_at = _now(session)
+            # The database stamps decided_at in this single terminal write.
             session.flush()
             session.refresh(row)
             return _view(workflow, row, scope)
