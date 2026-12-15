@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from test_finance_goal_exceptions import Goal
 from test_finance_goal_exceptions import goal as goal
 from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_lending_schema import _enabled_synthetic_policy, _loan_application
 from test_finance_succession import _claims, _evidence
 from test_finance_transfer_dispute_review import _open, _post_transfer
 from test_finance_welfare_uses import _admin
@@ -29,11 +30,20 @@ from uvse_api.api.journeys import application, finance_requests
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
     ContributionParticipation,
+    ContributionPaymentAllocation,
     ContributionProgram,
+    ContributionRefund,
 )
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.lending.guarantees import (
+    decide_loan_guarantee_offer,
+    offer_loan_guarantee,
+    withdraw_loan_guarantee_consent,
+)
+from uvse_api.domains.finance.lending.models import FinanceLoan, FinanceLoanApplication
 from uvse_api.domains.finance.member_exit.models import (
     MEMBER_EXIT_RESOURCE,
     MemberExitCase,
@@ -45,6 +55,7 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 _CLIENT = "/api/v1/client/finance/exit-requests"
@@ -179,6 +190,156 @@ def test_exit_checklist_keeps_unsettled_co_saver_funds_visible(
     case = setup.client.get(case_url, headers=cosaver)
     assert case.status_code == 200, case.text
     assert case.json()["current_blockers"] == ["personal_goal_settlement"]
+
+    # Simulate retained legacy summaries with no individual refund evidence.
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        collected_minor = cycle.collected_minor
+        cycle.collected_minor = 0
+        allocation = session.scalars(
+            select(ContributionPaymentAllocation).where(
+                ContributionPaymentAllocation.participation_id == participation_id,
+                ContributionPaymentAllocation.cycle_id == goal.cycle_id,
+            )
+        ).one()
+        allocation_id = allocation.id
+    assert setup.client.get(case_url, headers=cosaver).json()["current_blockers"] == [
+        "personal_goal_settlement"
+    ]
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        cycle.state = "completed"
+        cycle.ended_at = session.scalar(select(func.clock_timestamp()))
+        session.get_one(ContributionPaymentAllocation, allocation_id).refunded_minor = 1_000
+    assert setup.client.get(case_url, headers=cosaver).json()["current_blockers"] == [
+        "personal_goal_settlement"
+    ]
+
+    with Session(pg_engine) as session, session.begin():
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        cycle.collected_minor = collected_minor
+        cycle.state = "active"
+        cycle.ended_at = None
+        session.get_one(ContributionPaymentAllocation, allocation_id).refunded_minor = 0
+    requested = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{goal.cycle_id}/refunds",
+        headers=_key(goal.cbo),
+    )
+    assert requested.status_code == 200, requested.text
+    with Session(pg_engine) as session:
+        refund_id = session.scalars(
+            select(ContributionRefund.id).where(
+                ContributionRefund.payment_allocation_id == allocation_id
+            )
+        ).one()
+    refund_path = f"/api/v1/admin/grow/contribution-refunds/{refund_id}/approve"
+    branch = setup.client.post(f"{refund_path}/branch_custodian", headers=_key(goal.branch))
+    assert branch.status_code == 200 and branch.json()["state"] == "approved", branch.text
+    assert (
+        "personal_goal_settlement"
+        in setup.client.get(case_url, headers=cosaver).json()["current_blockers"]
+    )
+    returned = setup.client.post(f"{refund_path}/owner_admin", headers=_key(goal.cbo))
+    assert returned.status_code == 200 and returned.json()["state"] == "posted", returned.text
+    assert setup.client.get(case_url, headers=cosaver).json()["current_blockers"] == [
+        "personal_wallet_balance"
+    ]
+
+
+@pytest.mark.postgres
+def test_exit_checklist_covers_both_guarantee_parties_and_unfunded_loan_review(
+    setup: Setup, pg_engine: Engine, actors: ExitActors
+) -> None:
+    guarantor, guarantor_id, guarantor_membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="voluntary-exit-guarantor@example.test"
+    )
+    parties = [actors.member, guarantor]
+    urls: list[str] = []
+    for headers in parties:
+        _add_recent_totp_proof(pg_engine, headers)
+        opened = setup.client.post(_CLIENT, headers=_key(headers), json=_request_body())
+        assert opened.status_code == 201, opened.text
+        urls.append(f"{_CLIENT}/{opened.json()['case_id']}")
+
+    def assert_checklists(*, borrower_blocked: bool, guarantor_blocked: bool) -> None:
+        for headers, url, blocked in zip(
+            parties, urls, (borrower_blocked, guarantor_blocked), strict=True
+        ):
+            response = setup.client.get(url, headers=headers)
+            assert response.status_code == 200, response.text
+            assert response.json()["current_blockers"] == (
+                ["outstanding_repayment_or_guarantee"] if blocked else []
+            )
+
+    with Session(pg_engine) as session, session.begin():
+        policy, audit_id = _enabled_synthetic_policy(
+            session,
+            foundation=session.get_one(Organization, setup.foundation_id),
+            branch=session.get_one(Organization, setup.branch_id),
+            cbo=session.get_one(Organization, setup.cbo_id),
+        )
+        loan_application = _loan_application(
+            policy=policy,
+            audit_id=audit_id,
+            identity=session.get_one(Identity, actors.member_id),
+            membership=session.get_one(Membership, actors.membership_id),
+        )
+        session.add(loan_application)
+        session.flush()
+        application_id = loan_application.id
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        authority = SqlOrganizationAuthority(session)
+        borrower = authority.membership(actors.membership_id, actors.member_id, now=now)
+        assert borrower is not None
+        offer = offer_loan_guarantee(
+            session,
+            authority=authority,
+            application_id=application_id,
+            borrower=borrower,
+            guarantor_id=guarantor_id,
+            guarantor_membership_id=guarantor_membership_id,
+            maximum_liability_minor=20_000,
+            now=now,
+            request_id=uuid4(),
+        )
+        offer_id, disclosure = offer.id, offer.disclosure_digest
+    assert_checklists(borrower_blocked=False, guarantor_blocked=False)
+
+    with Session(pg_engine) as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        authority = SqlOrganizationAuthority(session)
+        target = authority.membership(guarantor_membership_id, guarantor_id, now=now)
+        assert target is not None
+        decide_loan_guarantee_offer(
+            session,
+            authority=authority,
+            offer_id=offer_id,
+            guarantor=target,
+            decision="accepted",
+            disclosure_digest=disclosure,
+            now=now,
+            request_id=uuid4(),
+        )
+    assert_checklists(borrower_blocked=True, guarantor_blocked=True)
+    assert setup.client.get(urls[1], headers=actors.member).status_code == 404
+
+    with Session(pg_engine) as session, session.begin():
+        withdraw_loan_guarantee_consent(
+            session,
+            offer_id=offer_id,
+            guarantor_identity_id=guarantor_id,
+            now=session.execute(select(func.clock_timestamp())).scalar_one(),
+            request_id=uuid4(),
+        )
+    assert_checklists(borrower_blocked=False, guarantor_blocked=False)
+
+    for state in ("review_pending", "approved", "cancelled"):
+        with Session(pg_engine) as session, session.begin():
+            session.get_one(FinanceLoanApplication, application_id).state = state
+        assert_checklists(borrower_blocked=state != "cancelled", guarantor_blocked=False)
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceLoan)) == 0
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 0
 
 
 @pytest.mark.postgres

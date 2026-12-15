@@ -46,12 +46,38 @@ _CHECKLIST = text("""
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_contribution_program p
         JOIN uvse_finance_contribution_cycle c ON c.program_id = p.id
-        WHERE p.program_type = 'personal_goal'
+        WHERE p.program_type = 'personal_goal' AND p.owner_identity_id = :member
           AND c.state NOT IN ('completed','cancelled') AND c.collected_minor > 0
-          AND (p.owner_identity_id = :member OR EXISTS (
-            SELECT 1 FROM uvse_finance_contribution_payment_allocation a
-            WHERE a.cycle_id = c.id AND a.payer_identity_id = :member
-              AND a.amount_minor > a.refunded_minor
+      ) OR EXISTS (
+        -- A cycle total or terminal state cannot settle an individual co-saver's payment.
+        SELECT 1 FROM uvse_finance_contribution_payment_allocation a
+        JOIN uvse_finance_contribution_program p ON p.id = a.program_id
+        WHERE a.payer_identity_id = :member AND p.program_type = 'personal_goal'
+          AND p.owner_identity_id IS DISTINCT FROM :member
+          AND (a.refunded_minor <> a.amount_minor OR NOT EXISTS (
+            SELECT 1 FROM uvse_finance_contribution_refund r
+            JOIN uvse_finance_contribution_escrow e ON e.id = a.escrow_account_id
+            JOIN uvse_finance_wallet w ON w.id = a.source_wallet_id
+              AND w.identity_id = a.payer_identity_id AND w.purpose = 'personal'
+              AND w.organization_id IS NULL
+            JOIN uvse_finance_journal_batch j ON j.id = r.journal_batch_id
+              AND j.source_type = 'finance.contribution.refund' AND j.source_id = r.id
+            JOIN uvse_audit_record audit ON audit.id = j.audit_record_id
+              AND audit.action = 'finance.contribution.refund_posted' AND audit.outcome = 'success'
+              AND audit.resource_type = 'contribution_cycle' AND audit.resource_id = a.cycle_id
+              AND audit.scope_id = p.scope_organization_id
+            JOIN uvse_finance_journal_entry debit ON debit.journal_batch_id = j.id
+              AND debit.account_id = e.ledger_account_id AND debit.direction = 'debit'
+              AND debit.amount_minor = a.amount_minor
+            JOIN uvse_finance_journal_entry credit ON credit.journal_batch_id = j.id
+              AND credit.account_id = w.ledger_account_id AND credit.direction = 'credit'
+              AND credit.amount_minor = a.amount_minor
+            WHERE r.payment_allocation_id = a.id AND r.state = 'posted'
+              AND r.destination_wallet_id = w.id AND r.amount_minor = a.amount_minor
+              AND 2 = (
+                  SELECT count(*) FROM uvse_finance_journal_entry entry
+                  WHERE entry.journal_batch_id = j.id
+              )
           ))
       ) OR EXISTS (
         SELECT 1 FROM uvse_finance_goal_exception e WHERE e.member_identity_id = :member AND e.state = 'pending'
@@ -188,12 +214,19 @@ _CHECKLIST = text("""
         SELECT 1 FROM uvse_finance_loan l
         WHERE l.borrower_identity_id = :member AND l.state NOT IN ('closed','cancelled')
       ) OR EXISTS (
+        SELECT 1 FROM uvse_finance_loan_application a
+        WHERE a.borrower_identity_id = :member AND a.state IN ('review_pending','approved')
+          AND NOT EXISTS (
+              SELECT 1 FROM uvse_finance_loan l WHERE l.loan_application_id = a.id
+          )
+      ) OR EXISTS (
         SELECT 1 FROM uvse_finance_loan_guarantee_offer o
         JOIN uvse_finance_loan_guarantee_decision d ON d.offer_id = o.id
         JOIN uvse_finance_loan_application a ON a.id = o.application_id
         LEFT JOIN uvse_finance_loan l ON l.loan_application_id = a.id
         LEFT JOIN uvse_finance_loan_guarantee_withdrawal w ON w.offer_id = o.id
-        WHERE o.guarantor_identity_id = :member AND d.state = 'accepted' AND w.offer_id IS NULL
+        WHERE (a.borrower_identity_id = :member OR o.guarantor_identity_id = :member)
+          AND d.state = 'accepted' AND w.offer_id IS NULL
           AND a.state NOT IN ('rejected','cancelled','expired')
           AND (l.id IS NULL OR l.state NOT IN ('closed','cancelled'))
       ) THEN 'outstanding_repayment_or_guarantee' END,
