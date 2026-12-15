@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 179,
-  "literal_call_site_count": 195,
-  "dynamic_call_site_count": 60,
+  "literal_action_count": 181,
+  "literal_call_site_count": 197,
+  "dynamic_call_site_count": 64,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1173,7 +1173,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1255,
+          "line": 1273,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -2155,7 +2155,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1870,
+          "line": 1888,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -2352,6 +2352,45 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.share_capital.dividend_preview_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
+          "function": "read",
+          "line": 210,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'share_capital_dividend_preview'",
+          "resource_id": "body.declaration_id",
+          "scope_id": "branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_quoted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
+          "function": "save",
+          "line": 419,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_quotes.py::test_member_and_independent_approvals_reserve_only_exact_capital_without_posting",
+        "tests/test_share_capital_redemption_quotes.py::test_competing_quotes_and_rejection_release_only_their_lot_reservations"
+      ],
+      "recipient_channel_policy": "An exact scoped audit and private receipt record the lot reservation. No external notification or payment is issued."
+    },
+    {
       "action": "finance.transfer.dispute_compensated",
       "call_sites": [
         {
@@ -2471,7 +2510,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 844,
+          "line": 862,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -2491,7 +2530,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1915,
+          "line": 1933,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2574,7 +2613,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1475,
+          "line": 1493,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -2585,7 +2624,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1826,
+          "line": 1844,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -3159,7 +3198,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 943,
+          "line": 1085,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3310,7 +3349,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1746,
+          "line": 1888,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -3330,7 +3369,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1658,
+          "line": 1800,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3341,7 +3380,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1787,
+          "line": 1929,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -3437,7 +3476,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2021,
+          "line": 2163,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3673,45 +3712,6 @@
           "resource_type": "'session'",
           "resource_id": "record.id",
           "scope_id": null,
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.share_capital.redemption_quoted",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
-          "function": "save",
-          "line": 419,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
-          "resource_id": "quote.id",
-          "scope_id": "quote.branch_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_share_capital_redemption_quotes.py::test_member_and_independent_approvals_reserve_only_exact_capital_without_posting",
-        "tests/test_share_capital_redemption_quotes.py::test_competing_quotes_and_rejection_release_only_their_lot_reservations"
-      ],
-      "recipient_channel_policy": "An exact scoped audit and private receipt record the lot reservation. No external notification or payment is issued."
-    },
-    {
-      "action": "finance.share_capital.dividend_preview_read",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
-          "function": "read",
-          "line": 203,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'share_capital_dividend_preview'",
-          "resource_id": "body.declaration_id",
-          "scope_id": "branch_id",
           "outcome": "'success'"
         }
       ],
@@ -4139,6 +4139,54 @@
       "scope_id": null,
       "outcome": "'failure'",
       "action_expression": "'finance.withdrawal.reversal.failed' if next_state == 'failed' else 'finance.withdrawal.reversal.reconciliation_required'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_declarations.py",
+      "function": "persist",
+      "line": 242,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
+      "resource_id": "body.declaration_id",
+      "scope_id": "branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_DIVIDEND_DRAFTED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_issuance.py",
+      "function": "_record",
+      "line": 130,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_ISSUANCE_RESOURCE",
+      "resource_id": "source.purchase.id",
+      "scope_id": "source.policy.custody_branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_ISSUANCE_CONFIRMED if confirmed else CAPITAL_ISSUANCE_PROPOSED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_issuer_terms.py",
+      "function": "_record",
+      "line": 236,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_POLICY_DRAFT_RESOURCE",
+      "resource_id": "terms_id",
+      "scope_id": "branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_POLICY_APPROVAL_ACTION if approved else CAPITAL_POLICY_DRAFT_ACTION"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
+      "function": "_record_decision",
+      "line": 317,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+      "resource_id": "quote.id",
+      "scope_id": "quote.branch_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.share_capital.redemption_accepted' if lane == 'holder' else 'finance.share_capital.redemption_rejected' if disposition == 'rejected' else 'finance.share_capital.redemption_approved'"
     },
     {
       "source": "src/uvse_api/api/journeys/identity_links.py",

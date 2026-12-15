@@ -115,6 +115,7 @@ def _paid_up_ownership(
         select(
             purchase.member_identity_id,
             purchase.units,
+            func.uvse_capital_redeemed_units(purchase.id, body.record_at),
             issue.terms_sha256,
             confirmation.terms_sha256,
             exact_proof,
@@ -131,10 +132,16 @@ def _paid_up_ownership(
         )
     )
     units: Counter[UUID] = Counter()
-    for member_id, paid_up_units, proposal_hash, approval_hash, proved_hash in rows:
-        if proposal_hash != approval_hash or approval_hash != proved_hash:
+    for member_id, paid_up_units, retired_units, proposal_hash, approval_hash, proved_hash in rows:
+        if (
+            proposal_hash != approval_hash
+            or approval_hash != proved_hash
+            or retired_units is None
+            or not 0 <= retired_units <= paid_up_units
+        ):
             raise JourneyError("capital_dividend_entitlement_unproved", 409)
-        units[member_id] += paid_up_units
+        if paid_up_units > retired_units:
+            units[member_id] += paid_up_units - retired_units
 
     members = {uuid5(body.declaration_id, str(member_id)): member_id for member_id in units}
     return {

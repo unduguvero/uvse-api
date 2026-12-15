@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0153_capital_dividend_draft"
-down_revision: str | None = "0151_share_capital_issuance"
+down_revision: str | None = "0152_capital_redemption_quote"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -113,6 +113,62 @@ def upgrade() -> None:
 
 def _install_guards() -> None:
     op.execute(f"""
+        CREATE FUNCTION uvse_capital_dividend_ownership_proven(declaration_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            WITH declaration AS (
+                SELECT draft.id, draft.gross_budget_minor, draft.record_at, terms.issuer_id,
+                       terms.custody_branch_id, terms.class_code
+                FROM {_DECLARATION} draft JOIN {_TERMS} terms ON terms.id = draft.issuer_terms_id
+                WHERE draft.id = declaration_ref
+            ), issued AS (
+                SELECT bought.member_identity_id, bought.units,
+                       uvse_capital_redeemed_units(bought.id, draft.record_at) AS retired,
+                       (
+                           issued.terms_sha256 = confirmed.terms_sha256
+                           AND confirmed.terms_sha256 IS NOT DISTINCT FROM uvse_capital_issuance_digest(
+                               issued.purchase_id, issued.proposal_revision, issued.issuer_terms_id,
+                               issued.register_evidence_id, issued.register_evidence_sha256,
+                               issued.issued_at, confirmed.confirmed_at
+                           )
+                       ) AS proven
+                FROM declaration draft
+                JOIN uvse_finance_share_capital_purchase bought
+                  ON bought.branch_organization_id = draft.custody_branch_id
+                JOIN uvse_finance_share_capital_issuance_confirmation confirmed ON confirmed.purchase_id = bought.id
+                JOIN uvse_finance_share_capital_issuance issued
+                  ON issued.purchase_id = confirmed.purchase_id AND issued.proposal_revision = confirmed.proposal_revision
+                JOIN {_TERMS} original ON original.id = issued.issuer_terms_id
+                WHERE confirmed.confirmed_at <= draft.record_at AND issued.issued_at <= draft.record_at
+                  AND original.issuer_id = draft.issuer_id AND original.class_code = draft.class_code
+            ), expected AS (
+                SELECT member_identity_id, sum(units - retired) AS paid_up_units
+                FROM issued GROUP BY member_identity_id HAVING sum(units - retired) > 0
+            ), recorded AS (
+                SELECT id, member_id, paid_up_units, gross_minor FROM {_ENTITLEMENT}
+                WHERE declaration_id = declaration_ref
+            ), fractions AS (
+                SELECT line.id, line.gross_minor, draft.gross_budget_minor,
+                       floor(draft.gross_budget_minor::numeric * line.paid_up_units / totals.units) AS base_minor,
+                       mod(draft.gross_budget_minor::numeric * line.paid_up_units, totals.units) AS remainder
+                FROM recorded line CROSS JOIN declaration draft
+                CROSS JOIN (SELECT sum(paid_up_units) AS units FROM expected) totals
+                WHERE totals.units > 0
+            ), allocation AS (
+                SELECT gross_minor, base_minor, gross_budget_minor - sum(base_minor) OVER () AS remaining_minor,
+                       row_number() OVER (ORDER BY remainder DESC, id) AS rank
+                FROM fractions
+            )
+            SELECT EXISTS (SELECT 1 FROM expected)
+                AND NOT EXISTS (SELECT 1 FROM issued WHERE NOT proven OR retired IS NULL OR retired < 0 OR retired > units)
+                AND NOT EXISTS (
+                    SELECT 1 FROM expected FULL JOIN recorded ON recorded.member_id = expected.member_identity_id
+                    WHERE recorded.paid_up_units IS DISTINCT FROM expected.paid_up_units
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM allocation WHERE gross_minor <> base_minor + (rank <= remaining_minor)::integer
+                )
+        $$;
+
         CREATE FUNCTION uvse_capital_dividend_declaration_digest(
             declaration_ref uuid, terms_ref uuid, wallet_ref uuid, period_from date, period_to date,
             record_ref timestamptz, payment_expires_ref timestamptz, accounts_id uuid, accounts_digest text,
@@ -189,6 +245,7 @@ def _install_guards() -> None:
             SELECT gross_budget_minor, declaration_sha256 INTO budget, digest
             FROM {_DECLARATION} draft WHERE draft.id = draft_id;
             IF digest IS DISTINCT FROM uvse_capital_dividend_recorded_schedule(draft_id)
+                OR NOT uvse_capital_dividend_ownership_proven(draft_id)
                 OR budget IS DISTINCT FROM (
                     SELECT sum(gross_minor) FROM {_ENTITLEMENT} entitlement WHERE entitlement.declaration_id = draft_id
                 )
@@ -237,6 +294,7 @@ def downgrade() -> None:
         DROP FUNCTION uvse_guard_capital_dividend_schedule();
         DROP FUNCTION uvse_guard_capital_dividend_draft();
         DROP FUNCTION uvse_capital_dividend_recorded_schedule(uuid);
+        DROP FUNCTION uvse_capital_dividend_ownership_proven(uuid);
         DROP FUNCTION uvse_capital_dividend_declaration_digest(
             uuid, uuid, uuid, date, date, timestamptz, timestamptz, uuid, text, uuid, text,
             uuid, text, bigint, bigint, bigint, text, jsonb
