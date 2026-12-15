@@ -62,7 +62,7 @@ def issued_redemption_lot(
     reviewer, _ = kyc_reviewer(
         pg_engine, role="foundation_admin", organization_id=foundation, kind="foundation"
     )
-    for auth in (registrar, reviewer, holder[0]):
+    for auth in (registrar, reviewer):
         _add_recent_totp_proof(pg_engine, auth)
     purchased = setup.client.post(
         "/api/v1/client/finance/share-capital/purchases",

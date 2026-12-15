@@ -115,11 +115,22 @@ def _install_entitlement_functions() -> None:
         CREATE FUNCTION uvse_capital_redeemed_units(purchase_ref uuid, record_at timestamptz) RETURNS bigint
         LANGUAGE sql STABLE AS $$ SELECT 0::bigint $$;
 
+        CREATE FUNCTION uvse_capital_redemption_posted(quote_ref uuid, record_at timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+
+        CREATE FUNCTION uvse_capital_redemption_settled_in_year(
+            policy_ref uuid, holder_ref uuid, excluded_quote uuid, checked_at timestamptz
+        ) RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT 0::bigint $$;
+
+        CREATE FUNCTION uvse_capital_redemption_capital_debit(entry_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+
         CREATE FUNCTION uvse_capital_redemption_open(quote_ref uuid, record_at timestamptz)
         RETURNS boolean LANGUAGE sql STABLE AS $$
             SELECT EXISTS (
                 SELECT 1 FROM {_QUOTE} quote WHERE quote.id = quote_ref
                   AND quote.opened_at <= record_at AND quote.expires_at > record_at
+                  AND NOT uvse_capital_redemption_posted(quote.id, record_at)
                   AND NOT EXISTS (
                       SELECT 1 FROM {_DECISION} decision WHERE decision.quote_id = quote.id
                         AND decision.disposition = 'rejected' AND decision.decided_at <= record_at
@@ -143,6 +154,7 @@ def _install_entitlement_functions() -> None:
             policy_ref uuid, holder_ref uuid, excluded_quote uuid, checked_at timestamptz
         ) RETURNS bigint LANGUAGE sql STABLE AS $$
             SELECT coalesce(sum(quote.units), 0)::bigint
+                + uvse_capital_redemption_settled_in_year(policy_ref, holder_ref, excluded_quote, checked_at)
             FROM {_TERMS} policy
             JOIN {_TERMS} historical ON historical.issuer_id = policy.issuer_id
               AND historical.class_code = policy.class_code
@@ -260,6 +272,7 @@ def _install_proof_functions() -> None:
                   AND NOT EXISTS (
                       SELECT 1 FROM uvse_finance_journal_entry movement
                       WHERE movement.account_id = original.id AND movement.direction = 'debit'
+                        AND NOT uvse_capital_redemption_capital_debit(movement.id)
                         AND NOT EXISTS (
                             SELECT 1 FROM uvse_finance_mgr_allocation_reversal inverse
                             JOIN uvse_finance_mgr_reversal_case settled ON settled.id = inverse.case_id
@@ -445,6 +458,9 @@ def downgrade() -> None:
         "uvse_capital_redemption_unavailable_in_year(uuid,uuid,uuid,timestamptz)",
         "uvse_capital_redemption_lot_available(uuid,uuid,timestamptz)",
         "uvse_capital_redemption_open(uuid,timestamptz)",
+        "uvse_capital_redemption_capital_debit(uuid)",
+        "uvse_capital_redemption_settled_in_year(uuid,uuid,uuid,timestamptz)",
+        "uvse_capital_redemption_posted(uuid,timestamptz)",
         "uvse_capital_redeemed_units(uuid,timestamptz)",
         "uvse_capital_redemption_expiry(timestamptz)",
         "uvse_capital_redemption_lock(uuid)",
