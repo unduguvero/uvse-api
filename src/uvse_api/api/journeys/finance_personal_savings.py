@@ -23,6 +23,7 @@ from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.personal import (
     PersonalSavingsReceipt,
     SavingsMovement,
+    SavingsReceiptMovement,
     SavingsState,
     move_personal_savings,
     read_personal_savings_statement,
@@ -59,7 +60,7 @@ class PersonalSavingsReceiptView(Contract):
     journal_batch_id: UUID
     amount_minor: str
     posted_at: datetime
-    movement: SavingsMovement
+    movement: SavingsReceiptMovement
 
 
 class PersonalSavingsMovementView(PersonalSavingsReceiptView):

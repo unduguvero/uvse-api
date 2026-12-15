@@ -14,6 +14,7 @@ from uvse_api.domains.iam.contracts import AuthenticatedActor
 from uvse_api.domains.notifications.contracts import (
     MGR_DISCIPLINE_NOTICE_KIND,
     MGR_RECOVERY_NOTICE_KIND,
+    MGR_SAVINGS_RECOVERY_NOTICE_KIND,
     NOTIFICATION_COPY,
     NotificationEvent,
 )
@@ -47,6 +48,15 @@ def _owner_filter(actor: AuthenticatedActor) -> tuple[ColumnElement[bool], ...]:
         or_(
             NotificationInboxItem.notice_kind != MGR_DISCIPLINE_NOTICE_KIND,
             func.uvse_mgr_discipline_notice_visible(
+                NotificationInboxItem.id,
+                actor.user_id,
+                actor.session_id,
+                actor.credential_generation,
+            ),
+        ),
+        or_(
+            NotificationInboxItem.notice_kind != MGR_SAVINGS_RECOVERY_NOTICE_KIND,
+            func.uvse_mgr_savings_notice_visible(
                 NotificationInboxItem.id,
                 actor.user_id,
                 actor.session_id,
@@ -92,6 +102,14 @@ class NotificationInboxService:
             or (require_matching_resource and not resource_matches)
         ):
             raise ValueError("notification_event_invalid")
+        message = content.message
+        if event.notice_kind == MGR_SAVINGS_RECOVERY_NOTICE_KIND:
+            if type(event.maximum_minor) is not int or event.maximum_minor <= 0:
+                raise ValueError("notification_event_invalid")
+            shillings, cents = divmod(event.maximum_minor, 100)
+            message = message.format(maximum=f"{shillings}.{cents:02d}")
+        elif event.maximum_minor is not None:
+            raise ValueError("notification_event_invalid")
         dedupe_key = hashlib.sha256(
             b"uvse.notification.v1\0"
             + event.event_id.bytes
@@ -110,7 +128,7 @@ class NotificationInboxService:
                 notice_kind=event.notice_kind,
                 category=content.category,
                 title=content.title,
-                message=content.message,
+                message=message,
                 severity=content.severity,
                 resource_type=event.resource_type,
                 resource_id=event.resource_id,
@@ -118,7 +136,12 @@ class NotificationInboxService:
                 dedupe_key=dedupe_key,
                 **(
                     {"created_at": func.clock_timestamp()}
-                    if event.notice_kind in {MGR_RECOVERY_NOTICE_KIND, MGR_DISCIPLINE_NOTICE_KIND}
+                    if event.notice_kind
+                    in {
+                        MGR_RECOVERY_NOTICE_KIND,
+                        MGR_DISCIPLINE_NOTICE_KIND,
+                        MGR_SAVINGS_RECOVERY_NOTICE_KIND,
+                    }
                     else {}
                 ),
             )

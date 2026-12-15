@@ -42,6 +42,9 @@ from uvse_api.domains.finance.merry_go_round.recovery_models import (
     MerryGoRoundRecoveryNotice,
     MerryGoRoundRecoveryVisibility,
 )
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    MerryGoRoundSavingsRecoveryApplication,
+)
 from uvse_api.domains.finance.policies.debit_limits import lock_member_wallet_for_movement
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
@@ -117,6 +120,12 @@ class RecoveryAttemptView(Contract):
     reason: str
 
 
+class SavingsRecoveryApplicationView(Contract):
+    savings_account_id: UUID
+    applied_minor: str
+    posted_at: datetime
+
+
 class RecoveryReviewView(Contract):
     obligation_id: UUID
     program_id: UUID
@@ -128,6 +137,7 @@ class RecoveryReviewView(Contract):
     outstanding_minor: str | None
     mandate: RecoveryMandateView | None
     attempt: RecoveryAttemptView | None
+    savings_application: SavingsRecoveryApplicationView | None = None
     unavailable_reason: Literal["attempt_consumed", "turn_not_collecting"] | None
 
 
@@ -399,9 +409,23 @@ def _review(context: RecoveryContext) -> RecoveryReviewView:
         else None
     )
     outcome = None
+    savings_application = None
     unavailable: Literal["attempt_consumed", "turn_not_collecting"] | None = None
     if attempted is not None:
-        outstanding = str(attempted.remaining_minor)
+        application = session.get(MerryGoRoundSavingsRecoveryApplication, notice.obligation_id)
+        if application is None:
+            outstanding = str(attempted.remaining_minor)
+        else:
+            savings_application = SavingsRecoveryApplicationView(
+                savings_account_id=application.savings_account_id,
+                applied_minor=str(application.applied_minor),
+                posted_at=application.posted_at,
+            )
+            if (
+                outstanding is None
+                and application.applied_minor == application.outstanding_before_minor
+            ):
+                outstanding = "0"
         unavailable = "attempt_consumed"
         outcome = RecoveryAttemptView(
             attempted_at=attempted.attempted_at,
@@ -430,6 +454,7 @@ def _review(context: RecoveryContext) -> RecoveryReviewView:
             else None
         ),
         attempt=outcome,
+        savings_application=savings_application,
         unavailable_reason=unavailable,
     )
 

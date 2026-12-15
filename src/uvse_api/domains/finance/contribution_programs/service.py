@@ -47,6 +47,7 @@ from uvse_api.domains.finance.ledger.service import (
     ensure_account,
     post_journal,
 )
+from uvse_api.domains.finance.merry_go_round.funding_source import require_mgr_payment_source
 from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRecipient,
     MerryGoRoundRound,
@@ -60,6 +61,11 @@ from uvse_api.domains.finance.merry_go_round.reversal_ledger import (
 from uvse_api.domains.finance.merry_go_round.reversal_models import (
     MerryGoRoundAllocationReversal,
     MerryGoRoundReversalCase,
+)
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    SAVINGS_RECOVERY_BASIS,
+    SAVINGS_RECOVERY_PAYMENT_SOURCE,
+    SAVINGS_RECOVERY_REFUND_SOURCE,
 )
 from uvse_api.domains.finance.merry_go_round.service import (
     cancel_round_after_refunds,
@@ -315,11 +321,24 @@ class WalletCollectionPayment:
     remaining_minor: int
 
 
+@dataclass(frozen=True, slots=True)
+class SavingsRecoveryPayment:
+    """Locked installment and savings custody for an overdue recovery application."""
+
+    program: ContributionProgram
+    cycle: ContributionCycle
+    participation: ContributionParticipation
+    snapshot: ContributionCycleParticipation
+    escrow: ContributionEscrowAccount
+    savings: FinanceSavingsAccount
+    remaining_minor: int
+
+
 def contribution_payment_receipt(
     session: Session,
     *,
     payer_identity_id: UUID,
-    source_wallet_id: UUID,
+    source_wallet_id: UUID | None,
     participation_id: UUID,
     cycle_id: UUID,
     amount_minor: int | None,
@@ -342,6 +361,7 @@ def contribution_payment_receipt(
     )
     if (
         not allow_receipt
+        or source_wallet_id is None
         or command.state != "posted"
         or command.funding_basis != "owner_wallet"
         or allocation is None
@@ -358,7 +378,7 @@ def post_contribution_payment(
     session: Session,
     *,
     payer_identity_id: UUID,
-    source_wallet_id: UUID,
+    source_wallet_id: UUID | None,
     participation_id: UUID,
     cycle_id: UUID,
     amount_minor: int | None,
@@ -368,18 +388,28 @@ def post_contribution_payment(
     collect_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
     admit_manual_merry_go_round: Callable[[WalletCollectionPayment, int], None] | None = None,
     recover_from_mandate: Callable[[WalletCollectionPayment], int] | None = None,
+    source_savings_account_id: UUID | None = None,
+    recover_from_savings: Callable[[SavingsRecoveryPayment], int] | None = None,
     admit_collective_goal: Callable[[WalletCollectionPayment, int], tuple[UUID | None, datetime]]
     | None = None,
 ) -> ContributionPaymentAllocation:
-    """Post one member installment from their personal wallet to the cycle escrow."""
+    """Post one installment to cycle escrow from the authorized original account."""
     require_transaction(session)
-    recovering = recover_from_mandate is not None
-    if (recovering and collect_from_mandate is not None) or (
-        admit_collective_goal is not None and admit_manual_merry_go_round is not None
+    savings_recovery = recover_from_savings is not None
+    recovering = recover_from_mandate is not None or savings_recovery
+    if (
+        (recovering and collect_from_mandate is not None)
+        or (admit_collective_goal is not None and admit_manual_merry_go_round is not None)
+        or (
+            savings_recovery != (source_savings_account_id is not None)
+            or savings_recovery == (source_wallet_id is not None)
+            or (savings_recovery and recover_from_mandate is not None)
+        )
     ):
         raise ValueError("contribution_payment_authority_invalid")
     automation = recover_from_mandate or collect_from_mandate
-    if automation is None:
+    automated = automation is not None or savings_recovery
+    if not automated:
         if type(amount_minor) is not int or not 1 <= amount_minor <= MAX_MINOR_UNITS:
             raise ValueError("contribution_payment_amount_invalid")
     elif (
@@ -403,7 +433,7 @@ def post_contribution_payment(
         cycle_id=cycle_id,
         amount_minor=amount_minor,
         idempotency_key=idempotency_key,
-        allow_receipt=automation is None,
+        allow_receipt=not automated,
     )
     if existing is not None:
         return existing
@@ -489,19 +519,41 @@ def post_contribution_payment(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    wallet = session.scalar(
-        select(FinanceWallet)
-        .where(
-            FinanceWallet.id == source_wallet_id,
-            FinanceWallet.identity_id == payer_identity_id,
-            FinanceWallet.purpose == "personal",
-            FinanceWallet.state == "active",
-            FinanceWallet.currency == "KES",
+    wallet = (
+        session.scalar(
+            select(FinanceWallet)
+            .where(
+                FinanceWallet.id == source_wallet_id,
+                FinanceWallet.identity_id == payer_identity_id,
+                FinanceWallet.purpose == "personal",
+                FinanceWallet.state == "active",
+                FinanceWallet.currency == "KES",
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        .with_for_update()
-        .execution_options(populate_existing=True)
+        if source_wallet_id is not None
+        else None
     )
-    if escrow is None or wallet is None:
+    savings = (
+        session.scalar(
+            select(FinanceSavingsAccount)
+            .where(
+                FinanceSavingsAccount.id == source_savings_account_id,
+                FinanceSavingsAccount.owner_identity_id == payer_identity_id,
+                FinanceSavingsAccount.owner_type == "identity",
+                FinanceSavingsAccount.purpose == "personal_savings",
+                FinanceSavingsAccount.state == "active",
+                FinanceSavingsAccount.currency == "KES",
+            )
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+        if source_savings_account_id is not None
+        else None
+    )
+    source = wallet if wallet is not None else savings
+    if escrow is None or source is None:
         raise PermissionError("contribution_payment_account_unavailable")
     collective = program.program_type == "organization_goal"
     if collective:
@@ -528,31 +580,32 @@ def post_contribution_payment(
             or 0
         )
     net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
-    automated = automation is not None
     governed = automated or admit_manual_merry_go_round is not None or collective
     limit_policy_id = None
     admitted_at = None
     if governed:
         if not collective and program.program_type != "merry_go_round":
             raise ValueError("contribution_payment_mandate_product_invalid")
-        context = WalletCollectionPayment(
-            program,
-            cycle,
-            participation,
-            cycle_participation,
-            escrow,
-            wallet,
-            min(
-                cycle_participation.assigned_minor - net_paid,
-                cycle.target_minor - cycle.collected_minor,
-            ),
+        remaining = min(
+            cycle_participation.assigned_minor - net_paid,
+            cycle.target_minor - cycle.collected_minor,
         )
-        if automation is not None:
-            amount_minor = automation(context)
-        elif admit_manual_merry_go_round is not None and amount_minor is not None:
-            admit_manual_merry_go_round(context, amount_minor)
-        elif admit_collective_goal is not None and amount_minor is not None:
-            limit_policy_id, admitted_at = admit_collective_goal(context, amount_minor)
+        if recover_from_savings is not None and savings is not None:
+            amount_minor = recover_from_savings(
+                SavingsRecoveryPayment(
+                    program, cycle, participation, cycle_participation, escrow, savings, remaining
+                )
+            )
+        elif wallet is not None:
+            context = WalletCollectionPayment(
+                program, cycle, participation, cycle_participation, escrow, wallet, remaining
+            )
+            if automation is not None:
+                amount_minor = automation(context)
+            elif admit_manual_merry_go_round is not None and amount_minor is not None:
+                admit_manual_merry_go_round(context, amount_minor)
+            elif admit_collective_goal is not None and amount_minor is not None:
+                limit_policy_id, admitted_at = admit_collective_goal(context, amount_minor)
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
         if not recovering and cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")
@@ -566,7 +619,10 @@ def post_contribution_payment(
 
     funding_basis = "overdue_wallet_recovery" if recovering else "owner_wallet"
     purpose = "contribution_payment"
-    if recovering:
+    if savings_recovery:
+        funding_basis = SAVINGS_RECOVERY_BASIS
+        purpose = "merry_go_round_savings_recovery"
+    elif recovering:
         purpose = "merry_go_round_wallet_recovery"
     elif automated:
         purpose = "merry_go_round_wallet_collection"
@@ -591,7 +647,8 @@ def post_contribution_payment(
         cycle_id=cycle.id,
         participation_id=participation.id,
         payer_identity_id=payer_identity_id,
-        source_wallet_id=wallet.id,
+        source_wallet_id=source_wallet_id,
+        source_savings_account_id=source_savings_account_id,
         idempotency_key=idempotency_key,
         amount_minor=amount_minor,
         currency="KES",
@@ -603,12 +660,14 @@ def post_contribution_payment(
     session.flush()
     journal_id = post_journal(
         session,
-        source_type="finance.contribution.payment",
+        source_type=SAVINGS_RECOVERY_PAYMENT_SOURCE
+        if savings_recovery
+        else "finance.contribution.payment",
         source_id=command.id,
         audit_record_id=audit.id,
         posted_at=admitted_at or (deadline_clock if governed else None),
         lines=(
-            JournalLine(wallet.ledger_account_id, "debit", amount_minor),
+            JournalLine(source.ledger_account_id, "debit", amount_minor),
             JournalLine(escrow.ledger_account_id, "credit", amount_minor),
         ),
     )
@@ -620,7 +679,8 @@ def post_contribution_payment(
         cycle_id=cycle.id,
         participation_id=participation.id,
         payer_identity_id=payer_identity_id,
-        source_wallet_id=wallet.id,
+        source_wallet_id=source_wallet_id,
+        source_savings_account_id=source_savings_account_id,
         escrow_account_id=escrow.id,
         payment_command_id=command.id,
         journal_batch_id=journal_id,
@@ -1272,16 +1332,22 @@ def _reconcile_merry_go_round_allocations(
         if participant_pair is None:
             raise ValueError("merry_go_round_allocation_participation_mismatch")
         _, participation = participant_pair
-        wallet = session.get(FinanceWallet, payment.source_wallet_id)
         if (
             participation.identity_id is None
             or payment.payer_identity_id != participation.identity_id
-            or wallet is None
-            or wallet.identity_id != participation.identity_id
-            or wallet.purpose != "personal"
-            or wallet.currency != "KES"
         ):
             raise ValueError("merry_go_round_allocation_payer_mismatch")
+        if payment.source_savings_account_id is not None:
+            require_mgr_payment_source(session, payment, escrow)
+        else:
+            wallet = session.get(FinanceWallet, payment.source_wallet_id)
+            if (
+                wallet is None
+                or wallet.identity_id != participation.identity_id
+                or wallet.purpose != "personal"
+                or wallet.currency != "KES"
+            ):
+                raise ValueError("merry_go_round_allocation_payer_mismatch")
         paid_by_participation[payment.participation_id] = (
             paid_by_participation.get(payment.participation_id, 0) + payment.amount_minor
         )
@@ -1548,15 +1614,32 @@ def _reconcile_merry_go_round_reversal(
             lines=inverse_allocation_lines(allocation, escrow.ledger_account_id),
         )
     for payment in payments:
-        wallet = session.get(FinanceWallet, payment.source_wallet_id)
-        if wallet is None:
-            raise ValueError("mgr_reversal_reconciliation_mismatch")
+        source = require_mgr_payment_source(session, payment, escrow)
+        refund = by_payment[payment.id]
+        if source.savings_account_id is not None:
+            if (
+                refund.destination_savings_account_id != source.savings_account_id
+                or refund.journal_batch_id is None
+            ):
+                raise ValueError("mgr_reversal_reconciliation_mismatch")
+            require_exact_journal(
+                session,
+                batch_id=refund.journal_batch_id,
+                source_type=SAVINGS_RECOVERY_REFUND_SOURCE,
+                source_id=refund.id,
+                audit_id=reversal.posted_audit_id,
+                lines=(
+                    JournalLine(escrow.ledger_account_id, "debit", payment.amount_minor),
+                    JournalLine(source.ledger_account_id, "credit", payment.amount_minor),
+                ),
+            )
+            continue
         require_exact_refund(
             session,
-            refund=by_payment[payment.id],
+            refund=refund,
             payment=payment,
             escrow_ledger_id=escrow.ledger_account_id,
-            wallet_ledger_id=wallet.ledger_account_id,
+            source_ledger_id=source.ledger_account_id,
             audit_id=reversal.posted_audit_id,
         )
     return set(by_allocation.values())
@@ -1861,14 +1944,8 @@ def _require_merry_go_round_recipient_obligation(
     ):
         raise ValueError("merry_go_round_recipient_obligation_unsettled")
     for payment, command in payments:
-        wallet = session.get(FinanceWallet, payment.source_wallet_id, populate_existing=True)
         if (
-            wallet is None
-            or wallet.identity_id != recipient_identity_id
-            or wallet.organization_id is not None
-            or wallet.purpose != "personal"
-            or wallet.currency != "KES"
-            or payment.payer_identity_id != recipient_identity_id
+            payment.payer_identity_id != recipient_identity_id
             or payment.refunded_minor != 0
             or payment.program_id != cycle.program_id
             or payment.escrow_account_id != escrow.id
@@ -1878,23 +1955,12 @@ def _require_merry_go_round_recipient_obligation(
             or command.cycle_id != cycle.id
             or command.participation_id != participation.id
             or command.payer_identity_id != recipient_identity_id
-            or command.source_wallet_id != wallet.id
             or command.amount_minor != payment.amount_minor
             or command.journal_batch_id != payment.journal_batch_id
         ):
             raise ValueError("merry_go_round_recipient_obligation_unsettled")
         try:
-            require_exact_journal(
-                session,
-                batch_id=command.journal_batch_id,
-                source_type="finance.contribution.payment",
-                source_id=command.id,
-                audit_id=command.audit_record_id,
-                lines=(
-                    JournalLine(wallet.ledger_account_id, "debit", payment.amount_minor),
-                    JournalLine(escrow.ledger_account_id, "credit", payment.amount_minor),
-                ),
-            )
+            require_mgr_payment_source(session, payment, escrow)
         except ValueError as failure:
             raise ValueError("merry_go_round_recipient_obligation_unsettled") from failure
     if any(command.funding_basis != "owner_wallet" for _payment, command in payments):
@@ -2720,6 +2786,7 @@ def request_contribution_refunds(
         ContributionRefund(
             payment_allocation_id=payment.id,
             destination_wallet_id=payment.source_wallet_id,
+            destination_savings_account_id=payment.source_savings_account_id,
             amount_minor=payment.amount_minor,
             state="pending_approval",
         )
@@ -2813,6 +2880,7 @@ def approve_contribution_refund(
         or refund.state not in {"pending_approval", "approved", "posted"}
         or (refund.state != "posted" and cycle.state != "refund_pending")
         or refund.destination_wallet_id != payment.source_wallet_id
+        or refund.destination_savings_account_id != payment.source_savings_account_id
         or payment.escrow_account_id != cycle.escrow_account_id
         or (
             refund.state != "posted"
@@ -2995,7 +3063,10 @@ def approve_contribution_refund(
         resource_id=cycle.id,
     )
     if complete:
-        if refund.destination_wallet_id != payment.source_wallet_id:
+        if (
+            refund.destination_wallet_id != payment.source_wallet_id
+            or refund.destination_savings_account_id != payment.source_savings_account_id
+        ):
             raise ValueError("contribution_refund_source_conflict")
         outstanding_refunds = session.scalar(
             select(func.coalesce(func.sum(ContributionRefund.amount_minor), 0))
@@ -3013,17 +3084,43 @@ def approve_contribution_refund(
         ):
             raise ValueError("contribution_refund_reconciliation_mismatch")
         escrow = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
-        destination = session.get(FinanceWallet, payment.source_wallet_id)
-        if escrow is None or destination is None or destination.state != "active":
+        if escrow is None:
             raise ValueError("contribution_refund_account_unavailable")
+        if payment.source_savings_account_id is not None:
+            if program.program_type != "merry_go_round":
+                raise ValueError("contribution_refund_source_conflict")
+            savings = session.get(
+                FinanceSavingsAccount,
+                payment.source_savings_account_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+            if savings is None:
+                raise ValueError("contribution_refund_account_unavailable")
+            source = require_mgr_payment_source(session, payment, escrow, require_active=True)
+            principal = session.scalar(
+                select(
+                    func.uvse_mgr_savings_ordinary_principal(savings.id, payment.payer_identity_id)
+                )
+            )
+            if principal is None or principal + refund.amount_minor > MAX_MINOR_UNITS:
+                raise ValueError("contribution_refund_account_unavailable")
+            destination_ledger_id = source.ledger_account_id
+            refund_source = SAVINGS_RECOVERY_REFUND_SOURCE
+        else:
+            destination = session.get(FinanceWallet, payment.source_wallet_id)
+            if destination is None or destination.state != "active":
+                raise ValueError("contribution_refund_account_unavailable")
+            destination_ledger_id = destination.ledger_account_id
+            refund_source = "finance.contribution.refund"
         journal_id = post_journal(
             session,
-            source_type="finance.contribution.refund",
+            source_type=refund_source,
             source_id=refund.id,
             audit_record_id=audit.id,
             lines=(
                 JournalLine(escrow.ledger_account_id, "debit", refund.amount_minor),
-                JournalLine(destination.ledger_account_id, "credit", refund.amount_minor),
+                JournalLine(destination_ledger_id, "credit", refund.amount_minor),
             ),
         )
         posted_at = session.execute(select(func.clock_timestamp())).scalar_one()

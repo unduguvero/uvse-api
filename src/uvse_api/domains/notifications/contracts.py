@@ -46,9 +46,11 @@ class NotificationEvent:
     resource_type: str
     resource_id: UUID
     organization_id: UUID | None = None
+    maximum_minor: int | None = None
 
 
 MGR_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.recovery_notice"
+MGR_SAVINGS_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.savings_recovery_notice"
 MGR_DISCIPLINE_NOTICE_KIND = "finance.contribution.mgr.discipline_notice"
 
 
@@ -103,6 +105,12 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "finance",
         "Merry-go-round participation review",
         "Your Group may review your future merry-go-round participation after you respond or seven calendar days after this notice becomes available. Review the case in Grow.",
+        "action_required",
+    ),
+    MGR_SAVINGS_RECOVERY_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Review personal savings recovery",
+        "Your ordinary personal savings are the source. The maximum is KES {maximum}. A separate mandate is required. Recovery can start no sooner than 24 hours after this notice is available.",
         "action_required",
     ),
     MGR_RECOVERY_NOTICE_KIND: NotificationCopy(

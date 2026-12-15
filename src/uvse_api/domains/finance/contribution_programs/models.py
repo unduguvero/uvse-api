@@ -427,7 +427,11 @@ class ContributionPaymentCommand(Base):
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency = 'KES'", name="currency"),
         CheckConstraint(
-            "funding_basis IN ('owner_wallet','overdue_wallet_recovery')", name="funding_basis"
+            "(funding_basis IN ('owner_wallet','overdue_wallet_recovery') AND "
+            "source_wallet_id IS NOT NULL AND source_savings_account_id IS NULL) OR "
+            "(funding_basis = 'overdue_savings_recovery' AND "
+            "source_wallet_id IS NULL AND source_savings_account_id IS NOT NULL)",
+            name="funding_basis",
         ),
         CheckConstraint("state IN ('pending','posted','cancelled')", name="state"),
         CheckConstraint(
@@ -446,6 +450,9 @@ class ContributionPaymentCommand(Base):
         ForeignKeyConstraint(["payer_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
         ForeignKeyConstraint(["source_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"),
         ForeignKeyConstraint(
+            ["source_savings_account_id"], ["uvse_finance_savings_account.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
             ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
         ),
         ForeignKeyConstraint(["audit_record_id"], ["uvse_audit_record.id"], ondelete="RESTRICT"),
@@ -458,7 +465,8 @@ class ContributionPaymentCommand(Base):
     cycle_id: Mapped[UUID]
     participation_id: Mapped[UUID]
     payer_identity_id: Mapped[UUID]
-    source_wallet_id: Mapped[UUID]
+    source_wallet_id: Mapped[UUID | None]
+    source_savings_account_id: Mapped[UUID | None]
     idempotency_key: Mapped[UUID]
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
@@ -477,6 +485,9 @@ class ContributionPaymentAllocation(Base):
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("refunded_minor >= 0 AND refunded_minor <= amount_minor", name="refunded"),
         CheckConstraint("currency = 'KES'", name="currency"),
+        CheckConstraint(
+            "(source_wallet_id IS NULL) <> (source_savings_account_id IS NULL)", name="source"
+        ),
         ForeignKeyConstraint(
             ["program_id"], ["uvse_finance_contribution_program.id"], ondelete="RESTRICT"
         ),
@@ -490,6 +501,9 @@ class ContributionPaymentAllocation(Base):
         ),
         ForeignKeyConstraint(["payer_identity_id"], ["uvse_identity.id"], ondelete="RESTRICT"),
         ForeignKeyConstraint(["source_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["source_savings_account_id"], ["uvse_finance_savings_account.id"], ondelete="RESTRICT"
+        ),
         ForeignKeyConstraint(
             ["escrow_account_id"], ["uvse_finance_contribution_escrow.id"], ondelete="RESTRICT"
         ),
@@ -509,7 +523,8 @@ class ContributionPaymentAllocation(Base):
     cycle_id: Mapped[UUID]
     participation_id: Mapped[UUID]
     payer_identity_id: Mapped[UUID]
-    source_wallet_id: Mapped[UUID]
+    source_wallet_id: Mapped[UUID | None]
+    source_savings_account_id: Mapped[UUID | None]
     escrow_account_id: Mapped[UUID]
     payment_command_id: Mapped[UUID]
     journal_batch_id: Mapped[UUID]
@@ -688,6 +703,10 @@ class ContributionRefund(Base):
     __table_args__ = (
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint(
+            "(destination_wallet_id IS NULL) <> (destination_savings_account_id IS NULL)",
+            name="destination",
+        ),
+        CheckConstraint(
             "state IN ('pending_approval','approved','posted','rejected')", name="state"
         ),
         CheckConstraint(
@@ -706,6 +725,11 @@ class ContributionRefund(Base):
         ),
         ForeignKeyConstraint(
             ["destination_wallet_id"], ["uvse_finance_wallet.id"], ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["destination_savings_account_id"],
+            ["uvse_finance_savings_account.id"],
+            ondelete="RESTRICT",
         ),
         ForeignKeyConstraint(
             ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
@@ -727,7 +751,8 @@ class ContributionRefund(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     payment_allocation_id: Mapped[UUID]
-    destination_wallet_id: Mapped[UUID]
+    destination_wallet_id: Mapped[UUID | None]
+    destination_savings_account_id: Mapped[UUID | None]
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(
         String(24), default="pending_approval", server_default="pending_approval"

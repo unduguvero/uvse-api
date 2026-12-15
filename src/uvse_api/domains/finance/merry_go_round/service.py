@@ -22,6 +22,9 @@ from uvse_api.domains.finance.merry_go_round.models import (
     MerryGoRoundRound,
     MerryGoRoundVoluntaryExit,
 )
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    SAVINGS_RECOVERY_REFUND_SOURCE,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 
 
@@ -238,8 +241,20 @@ def rotation_is_settled_for_exit(session: Session, *, program_id: UUID) -> bool:
             refund.payment_allocation_id == payment.id,
             refund.state == "posted",
             refund.amount_minor == payment.amount_minor,
-            refund.destination_wallet_id == payment.source_wallet_id,
-            batch.source_type == "finance.contribution.refund",
+            or_(
+                and_(
+                    payment.source_wallet_id.is_not(None),
+                    refund.destination_wallet_id == payment.source_wallet_id,
+                    refund.destination_savings_account_id.is_(None),
+                    batch.source_type == "finance.contribution.refund",
+                ),
+                and_(
+                    payment.source_savings_account_id.is_not(None),
+                    refund.destination_savings_account_id == payment.source_savings_account_id,
+                    refund.destination_wallet_id.is_(None),
+                    batch.source_type == SAVINGS_RECOVERY_REFUND_SOURCE,
+                ),
+            ),
             batch.source_id == refund.id,
         )
         .correlate(payment)
@@ -357,7 +372,7 @@ def cancel_round_after_refunds(
     cycle_id: UUID,
     program: ContributionProgram,
 ) -> None:
-    """Close an unsettled MGR round only after the source-wallet refunds post."""
+    """Close an unsettled MGR round only after exact original-source refunds post."""
     round_row = session.scalar(
         select(MerryGoRoundRound)
         .where(MerryGoRoundRound.cycle_id == cycle_id)

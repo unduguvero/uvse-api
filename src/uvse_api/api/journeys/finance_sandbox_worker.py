@@ -24,6 +24,7 @@ _COMMANDS = (
     "uvse-assess-group-penalties",
     "uvse-notify-mgr-overdue-recovery",
     "uvse-recover-overdue-mgr-wallet",
+    "uvse-recover-overdue-mgr-savings",
     "uvse-notify-mgr-discipline",
     "uvse-collect-merry-go-round-wallet",
     "uvse-dispatch-merry-go-round-payouts",

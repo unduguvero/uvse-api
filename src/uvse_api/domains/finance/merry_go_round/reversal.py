@@ -29,13 +29,17 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalBatch,
     FinanceJournalEntry,
 )
-from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
+from uvse_api.domains.finance.ledger.service import post_journal
+from uvse_api.domains.finance.merry_go_round.funding_source import (
+    MerryGoRoundFundingSource,
+    require_mgr_payment_source,
+)
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.reversal_ledger import (
     INVERSE_ALLOCATION_SOURCE,
     inverse_allocation_lines,
     refund_lines,
-    require_exact_journal,
+    refund_source_type,
 )
 from uvse_api.domains.finance.merry_go_round.reversal_models import (
     MerryGoRoundAllocationReversal,
@@ -43,6 +47,7 @@ from uvse_api.domains.finance.merry_go_round.reversal_models import (
     MerryGoRoundReversalCase,
 )
 from uvse_api.domains.finance.merry_go_round.service import require_current_turn_for_refund
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.finance.savings.organization_wallet_funding import (
     proven_ordinary_withdrawal_batches,
@@ -79,7 +84,15 @@ class SelectedFunds:
     payments: tuple[ContributionPaymentAllocation, ...]
     splits: tuple[MerryGoRoundObligationAllocation, ...]
 
-    def digest(self, turn: Turn) -> str:
+    def digest(self, session: Session, turn: Turn) -> str:
+        if any(payment.source_savings_account_id is not None for payment in self.payments):
+            digest = session.execute(
+                text("SELECT uvse_mgr_reversal_savings_digest(:id)"), {"id": turn.cycle.id}
+            ).scalar_one_or_none()
+            if not isinstance(digest, str):
+                raise ValueError("settlement_evidence_changed")
+            return digest
+        # Preserve the original v1 evidence of wallet-only pending and posted cases.
         evidence = [
             f"{turn.cycle.id}:{turn.cycle.version}:{turn.cycle.state}:{turn.program.version}",
             *(
@@ -195,7 +208,7 @@ def request_reversal(
     _require_assignment(actor, "group", turn.group_id)
     funds = _selected_funds(session, cycle_id)
     case_id = uuid4()
-    digest = funds.digest(turn)
+    digest = funds.digest(session, turn)
     audit_id = _record_event(
         session,
         action="finance.contribution.mgr_reversal_requested",
@@ -290,7 +303,7 @@ def _lock_and_prove_accounts(
     turn: Turn,
     escrow: ContributionEscrowAccount,
     funds: SelectedFunds,
-) -> dict[UUID, FinanceWallet]:
+) -> dict[UUID, MerryGoRoundFundingSource]:
     savings_ids = {row.cbo_savings_account_id for row in funds.splits}
     savings = list(
         session.scalars(
@@ -310,7 +323,29 @@ def _lock_and_prove_accounts(
     if len(savings) != len(savings_ids):
         raise ValueError("unencumbered_balance_unproved")
 
-    source_ids = {payment.source_wallet_id for payment in funds.payments}
+    source_savings_ids = {
+        payment.source_savings_account_id
+        for payment in funds.payments
+        if payment.source_savings_account_id is not None
+    }
+    original_savings = {
+        row.id: row.ledger_account_id
+        for row in session.scalars(
+            select(FinanceSavingsAccount)
+            .where(FinanceSavingsAccount.id.in_(source_savings_ids))
+            .order_by(FinanceSavingsAccount.id)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+    }
+    if set(original_savings) != source_savings_ids:
+        raise ValueError("original_savings_unavailable")
+
+    source_ids = {
+        payment.source_wallet_id
+        for payment in funds.payments
+        if payment.source_wallet_id is not None
+    }
     original_wallet_accounts: dict[UUID, UUID] = {
         wallet_id: account_id
         for wallet_id, account_id in session.execute(
@@ -326,7 +361,14 @@ def _lock_and_prove_accounts(
                 required[line.account_id] += line.amount_minor
     split_account_ids = set(required)
     liability_ids = {*split_account_ids, escrow.ledger_account_id}
-    all_account_ids = {*liability_ids, *original_wallet_accounts.values()}
+    original_savings_ledgers = set(original_savings.values())
+    if original_savings_ledgers & (liability_ids | set(original_wallet_accounts.values())):
+        raise ValueError("original_savings_unavailable")
+    all_account_ids = {
+        *liability_ids,
+        *original_wallet_accounts.values(),
+        *original_savings_ledgers,
+    }
     accounts = list(
         session.scalars(
             select(FinanceAccount)
@@ -373,26 +415,37 @@ def _lock_and_prove_accounts(
         .execution_options(populate_existing=True)
     ).all()
 
+    original_sources: dict[UUID, MerryGoRoundFundingSource] = {}
+    savings_restorations: Counter[tuple[UUID, UUID]] = Counter()
     for payment in funds.payments:
-        wallet = wallets[payment.source_wallet_id]
-        if (
-            payment.escrow_account_id != escrow.id
-            or payment.program_id != turn.program.id
-            or payment.payer_identity_id != wallet.identity_id
-            or payment.currency != "KES"
-            or payment.refunded_minor != 0
-        ):
+        if payment.program_id != turn.program.id or payment.refunded_minor != 0:
             raise ValueError("payment_attribution_unproved")
-        require_exact_journal(
-            session,
-            batch_id=payment.journal_batch_id,
-            source_type="finance.contribution.payment",
-            source_id=payment.payment_command_id,
-            lines=(
-                JournalLine(wallet.ledger_account_id, "debit", payment.amount_minor),
-                JournalLine(escrow.ledger_account_id, "credit", payment.amount_minor),
-            ),
+        try:
+            source = require_mgr_payment_source(session, payment, escrow, require_active=True)
+        except ValueError:
+            error = (
+                "original_savings_unavailable"
+                if payment.source_savings_account_id is not None
+                else "payment_attribution_unproved"
+            )
+            raise ValueError(error) from None
+        expected_id = None
+        if source.savings_account_id is not None:
+            expected_id = original_savings.get(source.savings_account_id)
+            savings_restorations[(source.savings_account_id, payment.payer_identity_id)] += (
+                payment.amount_minor
+            )
+        elif source.wallet_id is not None:
+            expected_id = original_wallet_accounts.get(source.wallet_id)
+        if expected_id != source.ledger_account_id:
+            raise ValueError("payment_attribution_unproved")
+        original_sources[payment.id] = source
+    for (savings_id, payer_id), amount in savings_restorations.items():
+        principal = session.scalar(
+            select(func.uvse_mgr_savings_ordinary_principal(savings_id, payer_id))
         )
+        if principal is None or principal + amount > MAX_MINOR_UNITS:
+            raise ValueError("original_savings_unavailable")
     # Pooled credits have no per-obligation spend allocation. A positive net balance
     # alone cannot establish that an unattributed debit spared the selected credits.
     attributed_debits = set(
@@ -434,7 +487,7 @@ def _lock_and_prove_accounts(
         )
         required[escrow.ledger_account_id] = unsplit_minor
     _require_balances(session, required)
-    return wallets
+    return original_sources
 
 
 def _post_settlement(
@@ -505,7 +558,7 @@ def _post_settlement(
         is not None
     ):
         raise ValueError("existing_refund_review")
-    if funds.digest(turn) != row.snapshot_digest:
+    if funds.digest(session, turn) != row.snapshot_digest:
         raise ValueError("settlement_evidence_changed")
     if any(
         allocation.branch_organization_id != turn.branch_id
@@ -514,7 +567,7 @@ def _post_settlement(
     ):
         raise ValueError("allocation_scope_changed")
     try:
-        wallets = _lock_and_prove_accounts(session, turn=turn, escrow=escrow, funds=funds)
+        original_sources = _lock_and_prove_accounts(session, turn=turn, escrow=escrow, funds=funds)
     except OperationalError as failure:
         if not isinstance(failure.orig, LockNotAvailable):
             raise
@@ -528,7 +581,11 @@ def _post_settlement(
         group_id=turn.group_id,
         actor_id=actor_id,
         request_id=request_id,
-        details={"state": "posted", "amount_minor": cycle.collected_minor},
+        details={
+            "state": "posted",
+            "amount_minor": cycle.collected_minor,
+            "terms_sha256": f"sha256:{row.snapshot_digest}",
+        },
     )
     posted_at = session.execute(select(func.clock_timestamp())).scalar_one()
     for allocation in funds.splits:
@@ -546,16 +603,17 @@ def _post_settlement(
             )
         )
     for payment in funds.payments:
+        source = original_sources[payment.id]
         refund_id = uuid4()
         batch_id = post_journal(
             session,
-            source_type="finance.contribution.refund",
+            source_type=refund_source_type(payment),
             source_id=refund_id,
             audit_record_id=audit_id,
             lines=refund_lines(
                 payment,
                 escrow.ledger_account_id,
-                wallets[payment.source_wallet_id].ledger_account_id,
+                source.ledger_account_id,
             ),
             posted_at=posted_at,
         )
@@ -563,7 +621,8 @@ def _post_settlement(
             ContributionRefund(
                 id=refund_id,
                 payment_allocation_id=payment.id,
-                destination_wallet_id=payment.source_wallet_id,
+                destination_wallet_id=source.wallet_id,
+                destination_savings_account_id=source.savings_account_id,
                 amount_minor=payment.amount_minor,
                 branch_approved_by=approvals["branch"].identity_id,
                 owner_approved_by=approvals["group"].identity_id,
@@ -594,7 +653,8 @@ def _post_settlement(
         session.execute(
             text(
                 "SET CONSTRAINTS mgr_reversal_settlement_guard, "
-                "mgr_allocation_reversal_guard, mgr_recovery_payout_rejection_guard IMMEDIATE"
+                "mgr_allocation_reversal_guard, mgr_recovery_payout_rejection_guard, "
+                "mgr_savings_reversal_receipt_guard IMMEDIATE"
             )
         )
     except IntegrityError as failure:
@@ -603,13 +663,14 @@ def _post_settlement(
             "mgr_reversal_settlement_guard",
             "mgr_allocation_reversal_guard",
             "mgr_recovery_payout_rejection_guard",
+            "mgr_savings_reversal_receipt_guard",
         }:
             raise
         raise ValueError("settlement_proof_failed") from None
     session.execute(
         text(
             "SET CONSTRAINTS mgr_reversal_settlement_guard, mgr_allocation_reversal_guard, "
-            "mgr_recovery_payout_rejection_guard DEFERRED"
+            "mgr_recovery_payout_rejection_guard, mgr_savings_reversal_receipt_guard DEFERRED"
         )
     )
 
@@ -764,6 +825,7 @@ _BLOCKER_CODE = {
     "merry_go_round_superseded_settlement_required": "superseded_turn",
     "no_split_funds": "no_split_funds",
     "original_wallet_unavailable": "original_wallet_unavailable",
+    "original_savings_unavailable": "original_savings_unavailable",
     "payment_attribution_unproved": "payment_attribution_unproved",
     "payout_already_issued": "payout_already_issued",
     "settlement_evidence_changed": "settlement_evidence_changed",

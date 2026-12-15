@@ -12,8 +12,20 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    SAVINGS_RECOVERY_REFUND_SOURCE,
+)
 
 INVERSE_ALLOCATION_SOURCE = "finance.contribution.merry_go_round_reversal"
+WALLET_REFUND_SOURCE = "finance.contribution.refund"
+
+
+def refund_source_type(payment: ContributionPaymentAllocation) -> str:
+    return (
+        SAVINGS_RECOVERY_REFUND_SOURCE
+        if payment.source_savings_account_id is not None
+        else WALLET_REFUND_SOURCE
+    )
 
 
 def inverse_allocation_lines(
@@ -28,11 +40,11 @@ def inverse_allocation_lines(
 
 
 def refund_lines(
-    payment: ContributionPaymentAllocation, escrow_ledger_id: UUID, wallet_ledger_id: UUID
+    payment: ContributionPaymentAllocation, escrow_ledger_id: UUID, source_ledger_id: UUID
 ) -> tuple[JournalLine, ...]:
     return (
         JournalLine(escrow_ledger_id, "debit", payment.amount_minor),
-        JournalLine(wallet_ledger_id, "credit", payment.amount_minor),
+        JournalLine(source_ledger_id, "credit", payment.amount_minor),
     )
 
 
@@ -71,7 +83,7 @@ def require_exact_refund(
     refund: ContributionRefund,
     payment: ContributionPaymentAllocation,
     escrow_ledger_id: UUID,
-    wallet_ledger_id: UUID,
+    source_ledger_id: UUID,
     audit_id: UUID,
 ) -> None:
     if (
@@ -79,6 +91,7 @@ def require_exact_refund(
         or refund.state != "posted"
         or refund.posted_at is None
         or refund.destination_wallet_id != payment.source_wallet_id
+        or refund.destination_savings_account_id != payment.source_savings_account_id
         or refund.amount_minor != payment.amount_minor
         or payment.refunded_minor != payment.amount_minor
     ):
@@ -86,8 +99,8 @@ def require_exact_refund(
     require_exact_journal(
         session,
         batch_id=refund.journal_batch_id,
-        source_type="finance.contribution.refund",
+        source_type=refund_source_type(payment),
         source_id=refund.id,
         audit_id=audit_id,
-        lines=refund_lines(payment, escrow_ledger_id, wallet_ledger_id),
+        lines=refund_lines(payment, escrow_ledger_id, source_ledger_id),
     )

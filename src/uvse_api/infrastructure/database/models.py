@@ -115,6 +115,13 @@ from uvse_api.domains.finance.merry_go_round.rotation_terms_models import (
     MerryGoRoundTermsProposal,
     MerryGoRoundTermsVote,
 )
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    MerryGoRoundSavingsRecoveryApplication,
+)
+from uvse_api.domains.finance.merry_go_round.savings_recovery_models import (
+    MerryGoRoundSavingsRecoveryMandate,
+    MerryGoRoundSavingsRecoveryNotice,
+)
 from uvse_api.domains.finance.policies.models import (
     FinanceApprovalPolicy,
     FinanceApprovalTier,
@@ -457,9 +464,12 @@ __all__ = [
     "MerryGoRoundDisciplineRosterSeal",
     "MerryGoRoundDisciplineVote",
     "MerryGoRoundRecoveryAttempt",
+    "MerryGoRoundSavingsRecoveryApplication",
     "MerryGoRoundRecoveryMandate",
     "MerryGoRoundRecoveryNotice",
     "MerryGoRoundRecoveryVisibility",
+    "MerryGoRoundSavingsRecoveryMandate",
+    "MerryGoRoundSavingsRecoveryNotice",
     "MerryGoRoundRecipient",
     "MerryGoRoundAllocationReversal",
     "MerryGoRoundEnrollment",

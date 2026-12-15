@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
@@ -14,6 +14,10 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import command, execute
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.merry_go_round.discipline_models import DISCIPLINE_RESOURCE
+from uvse_api.domains.finance.merry_go_round.savings_recovery_models import (
+    SAVINGS_MANDATE_RESOURCE,
+    SAVINGS_NOTICE_RESOURCE,
+)
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 
 router = APIRouter(
@@ -95,6 +99,9 @@ def list_audit(
                         (
                             DISCIPLINE_RESOURCE,
                             "finance_transfer_dispute",
+                            SAVINGS_NOTICE_RESOURCE,
+                            SAVINGS_MANDATE_RESOURCE,
+                            "mgr_savings_recovery_application",
                             "finance_grow_matching_claim",
                             "finance_organization_savings_member_contribution",
                             "finance_welfare_fund",
@@ -102,6 +109,12 @@ def list_audit(
                             "finance_welfare_fund_proposal",
                             "finance_welfare_use_case",
                         )
+                    ),
+                    or_(
+                        AuditRecord.action != "finance.contribution.payment_posted",
+                        AuditRecord.details["purpose"]
+                        .as_string()
+                        .is_distinct_from("merry_go_round_savings_recovery"),
                     ),
                 )
                 .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
