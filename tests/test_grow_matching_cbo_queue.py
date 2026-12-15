@@ -263,9 +263,20 @@ def test_denied_matching_evidence_downloads_consume_the_rate_budget(
     setup: Setup, pg_engine: Engine
 ) -> None:
     fixture = _matching_request(setup, pg_engine)
-    unknown_case = UUID("00000000-0000-4000-8000-000000000010")
-    path = (
-        f"/api/v1/admin/grow/programs/{fixture.program_id}/matching-claims/{unknown_case}/evidence"
+    unproved_reviewer, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
     )
-    statuses = [setup.client.get(path, headers=fixture.reviewer).status_code for _ in range(26)]
-    assert statuses == [404] * 25 + [429]
+    submitted = setup.client.post(
+        fixture.submission, headers=_key(fixture.member), json=fixture.request
+    )
+    assert submitted.status_code == 201, submitted.text
+    prefix = f"/api/v1/admin/grow/programs/{fixture.program_id}/matching-claims"
+    no_proof = setup.client.get(
+        f"{prefix}/{submitted.json()['claim_id']}/evidence", headers=unproved_reviewer
+    )
+    assert no_proof.status_code == 403, no_proof.text
+    assert no_proof.json()["error"]["code"] == "mfa_recent_proof_required"
+    unknown_case = UUID("00000000-0000-4000-8000-000000000010")
+    path = f"{prefix}/{unknown_case}/evidence"
+    statuses = [setup.client.get(path, headers=unproved_reviewer).status_code for _ in range(25)]
+    assert statuses == [404] * 24 + [429]
