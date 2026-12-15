@@ -273,11 +273,72 @@ def test_cbo_guarantee_uses_exact_independent_approval_once_and_retains_original
         installment.amount_minor += 1
     with Session(pg_engine) as session, session.begin():
         reviewer_grant = session.get_one(AdminAssignment, reviewer_assignment)
+        revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
         reviewer_grant.state = "revoked"
-        reviewer_grant.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        reviewer_grant.revoked_at = revoked_at
     assert setup.client.post(path, headers=reviewer, json=approval).status_code == 404
     assert setup.client.get(client, headers=case.actor[0]).json() == saved
     with Session(pg_engine) as session:
+        use = session.get_one(MerryGoRoundCboGuaranteeUse, commitment_id)
+        assert (
+            session.scalar(select(func.uvse_mgr_cbo_guarantee_payment_proven(use.allocation_id)))
+            is True
+        )
+
+
+def test_cbo_guarantee_leaves_available_ordinary_savings_untouched(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    group_waiver: GroupFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    case = recovery_case
+    wallet_id, officers = _seed_cbo(setup, pg_engine, group_waiver)
+    _run_wallet_recovery(setup, pg_engine, case)
+    savings = setup.client.post(
+        "/api/v1/client/finance/personal-savings/funding",
+        headers=_key(case.actor),
+        json={"amount_minor": 5000, "wallet_pin": "123456"},
+    )
+    assert savings.status_code == 201, savings.text
+    principal = 32_655
+    proposal = setup.client.post(_route(case), headers=case.actor[0], json=_terms_body(principal))
+    assert proposal.status_code == 200, proposal.text
+    agreement = proposal.json()
+    commitment_id = UUID(agreement["commitment_id"])
+    ref = {"terms_sha256": agreement["terms_sha256"]}
+    client = f"/api/v1/client/grow/merry-go-round/cbo-guarantees/{commitment_id}"
+    for office, officer in zip(("chairperson", "secretary", "treasurer"), officers, strict=True):
+        voted = setup.client.post(
+            f"{client}/vote",
+            headers=officer[0],
+            json={"office": office, "decision": "approved", **ref},
+        )
+        assert voted.status_code == 200, voted.text
+    accepted = setup.client.post(
+        f"{client}/assent",
+        headers=case.actor[0],
+        json={"decision": "accepted", "wallet_pin": "123456", **ref},
+    )
+    assert accepted.status_code == 200 and accepted.json()["state"] == "ready_for_admin", (
+        accepted.text
+    )
+    approver, _ = _approver(pg_engine, setup)
+    used = setup.client.post(
+        f"{client.replace('/client/', '/admin/')}/use", headers=approver, json=ref
+    )
+    assert used.status_code == 200, used.text
+    assert used.json()["principal_minor"] == str(principal)
+    with Session(pg_engine) as session:
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 50_000 - principal
+        assert session.get_one(FinanceWalletBalance, case.wallet_id).posted_minor == 7_655
+        assert (
+            read_personal_savings_position(session, owner_identity_id=case.actor[1]).principal_minor
+            == 5000
+        )
+        assert session.get_one(ContributionCycle, case.cycle_id).collected_minor == 45_000
         use = session.get_one(MerryGoRoundCboGuaranteeUse, commitment_id)
         assert (
             session.scalar(select(func.uvse_mgr_cbo_guarantee_payment_proven(use.allocation_id)))
