@@ -1,6 +1,7 @@
 """Review exact private dividend terms and discover paid member receipts."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -9,7 +10,9 @@ from capital_case_evidence_helpers import (
     inspect_dividend_sources,
     upload_dividend_sources,
 )
+from conftest import migrate, migration_config
 from sqlalchemy import Engine, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
@@ -22,6 +25,15 @@ from test_share_capital_redemption_quotes import issued_redemption_lot as issued
 from test_signup_http import Setup
 from test_signup_http import setup as setup
 
+from alembic import command
+from uvse_api.api.journeys import (
+    finance_share_capital_dividend_declarations,
+    finance_share_capital_dividend_settlement,
+)
+from uvse_api.domains.finance.share_capital.dividend_settlement_models import (
+    FinanceShareCapitalDividendFunding,
+    FinanceShareCapitalDividendPayment,
+)
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.integrations.private_storage.cipher import MAX_DOCUMENT_BYTES
 
@@ -310,3 +322,122 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
         "items": [],
         "next_after": None,
     }
+
+
+@pytest.mark.parametrize("legacy_phase", ["draft", "funded", "paid"])
+def test_rollback_retains_private_evidence_guards_for_open_legacy_dividends(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+    legacy_phase: Literal["draft", "funded", "paid"],
+) -> None:
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0168_collective_residual_gates")
+
+    issue = issued_redemption_lot
+    issuer_path = f"/api/v1/admin/finance/share-capital/issuers/{issue.custody_id}"
+    declarations_path = f"{issuer_path}/dividends/declarations"
+    declaration_id = uuid4()
+    detail_path = f"{declarations_path}/{declaration_id}"
+    old_receipt = None
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            "test_share_capital_redemption_funding.upload_source",
+            lambda *_args: ("", {"evidence_id": str(uuid4()), "evidence_sha256": "d" * 64}),
+        )
+        legacy.setattr(
+            finance_share_capital_dividend_declarations,
+            "require_bound_material",
+            lambda *_args: None,
+        )
+        legacy.setattr(
+            finance_share_capital_dividend_settlement, "require_bound_material", lambda *_args: None
+        )
+        legacy.setattr(
+            finance_share_capital_dividend_settlement,
+            "require_review_delivery",
+            lambda *_args: None,
+        )
+        treasury = _funding_case(setup, pg_engine, recovery_case, issue, short_ttl=False)
+        with pg_engine.connect() as connection:
+            record_at = connection.execute(select(func.clock_timestamp())).scalar_one()
+        assert isinstance(record_at, datetime)
+        record_day = record_at.astimezone(UTC).date()
+        preview_request = {
+            "declaration_id": str(declaration_id),
+            "issuer_terms_id": str(issue.policy_id),
+            "record_at": record_at.isoformat(),
+            "gross_budget_minor": "101",
+        }
+        preview = setup.client.post(
+            f"{issuer_path}/dividends/preview", headers=issue.branch, json=preview_request
+        )
+        assert preview.status_code == 200, preview.text
+        entitlement = preview.json()["items"][0]["entitlement_id"]
+        created = setup.client.post(
+            declarations_path,
+            headers=_key(issue.branch),
+            json=preview_request
+            | {
+                "snapshot_sha256": preview.json()["snapshot_sha256"],
+                "source_wallet_id": str(treasury.treasury_id),
+                "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
+                "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
+                "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
+                "distributable_surplus_minor": "200",
+                "issuer_reserve_floor_minor": "10",
+                "withholding_by_entitlement": {entitlement: "13"},
+                "accounts_evidence_id": str(uuid4()),
+                "accounts_sha256": "a" * 64,
+                "resolution_evidence_id": str(uuid4()),
+                "resolution_sha256": "b" * 64,
+                "withholding_evidence_id": str(uuid4()),
+                "withholding_sha256": "c" * 64,
+            },
+        )
+        assert created.status_code == 201, created.text
+        approval = {"declaration_sha256": created.json()["declaration_sha256"]}
+        funding_path = f"{detail_path}/approve-funding"
+        payment_path = f"{detail_path}/entitlements/{entitlement}/pay"
+        funding_key = _key(issue.foundation)
+        payment_key = _key(issue.foundation)
+        if legacy_phase != "draft":
+            funded = setup.client.post(funding_path, headers=funding_key, json=approval)
+            assert funded.status_code == 200, funded.text
+        if legacy_phase == "paid":
+            old_receipt = setup.client.post(payment_path, headers=payment_key, json=approval)
+            assert old_receipt.status_code == 200, old_receipt.text
+
+    migrate(pg_engine)
+    if legacy_phase == "paid":
+        receipt = setup.client.post(payment_path, headers=payment_key, json=approval)
+        assert old_receipt is not None
+        assert receipt.json() == old_receipt.json()
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0168_collective_residual_gates")
+        return
+
+    action_path = funding_path if legacy_phase == "draft" else payment_path
+    action_key = funding_key if legacy_phase == "draft" else payment_key
+    blocked = setup.client.post(action_path, headers=action_key, json=approval)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "capital_case_evidence_unavailable"
+    with (
+        pytest.raises(IntegrityError, match="Unresolved legacy dividend payments"),
+        pg_engine.begin() as connection,
+    ):
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0168_collective_residual_gates")
+    with Session(pg_engine) as session:
+        assert (session.get(FinanceShareCapitalDividendFunding, declaration_id) is not None) == (
+            legacy_phase == "funded"
+        )
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceShareCapitalDividendPayment))
+            == 0
+        )

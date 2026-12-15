@@ -643,3 +643,15 @@ def test_previous_redemption_receipts_survive_custody_upgrade_and_open_cases_hol
             assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before
+    config = migration_config()
+    if historically_posted:
+        with pg_engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0168_collective_residual_gates")
+    else:
+        with (
+            pytest.raises(IntegrityError, match="Unresolved legacy redemption funding"),
+            pg_engine.begin() as connection,
+        ):
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0168_collective_residual_gates")

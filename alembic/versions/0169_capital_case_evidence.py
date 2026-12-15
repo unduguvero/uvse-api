@@ -360,9 +360,37 @@ def _install_binding_checks() -> None:
 
 
 def downgrade() -> None:
-    op.execute(f"LOCK TABLE {_DOC}, {_READ} IN ACCESS EXCLUSIVE MODE")
-    if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_DOC})")):
-        raise RuntimeError("Retain private capital evidence before downgrade")
+    op.execute(f"""
+        DO $$ BEGIN
+            LOCK TABLE {_INTENT}, {_VOTE}, {_REDEMPTION}, {_DRAFT}, {_ENTITLEMENT},
+                {_FUND}, {_PAY}, {_DOC}, {_READ} IN ACCESS EXCLUSIVE MODE;
+            IF EXISTS (SELECT 1 FROM {_DOC}) THEN
+                RAISE EXCEPTION 'Retain private capital evidence before downgrade'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM {_INTENT} intent
+                WHERE intent.expires_at > clock_timestamp()
+                  AND NOT EXISTS (SELECT 1 FROM {_REDEMPTION} posted WHERE posted.quote_id = intent.quote_id)
+                  AND NOT EXISTS (SELECT 1 FROM {_VOTE} veto
+                                  WHERE veto.quote_id = intent.quote_id AND veto.decision = 'rejected')
+            ) THEN
+                RAISE EXCEPTION 'Unresolved legacy redemption funding requires private evidence guards'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM {_DRAFT} draft
+                JOIN {_ENTITLEMENT} entitlement ON entitlement.declaration_id = draft.id
+                WHERE entitlement.gross_minor > 0
+                  AND (draft.payment_expires_at > clock_timestamp()
+                       OR EXISTS (SELECT 1 FROM {_FUND} funded WHERE funded.declaration_id = draft.id))
+                  AND NOT EXISTS (SELECT 1 FROM {_PAY} paid WHERE paid.entitlement_id = entitlement.id)
+            ) THEN
+                RAISE EXCEPTION 'Unresolved legacy dividend payments require private evidence guards'
+                    USING ERRCODE = '23514';
+            END IF;
+        END $$;
+    """)
     for table in (_INTENT, _VOTE, _REDEMPTION, _DRAFT, _FUND, _PAY):
         op.execute(f"DROP TRIGGER capital_case_evidence_proof ON {table}")
     for table in (_DOC, _READ):
