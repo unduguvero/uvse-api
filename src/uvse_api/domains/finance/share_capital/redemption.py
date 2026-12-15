@@ -77,6 +77,7 @@ def select_redemption_lots(
         text("""
             SELECT purchase_id, uvse_capital_redemption_lot_available(purchase_id, NULL, :now)
             FROM uvse_capital_redemption_proved_lots(:policy, :holder, :wallet, :now)
+            WHERE NOT uvse_succession_purchase_held(purchase_id)
             ORDER BY issued_at, purchase_id
         """),
         {"policy": terms.id, "holder": holder_id, "wallet": wallet_id, "now": now},

@@ -275,6 +275,8 @@ def _funding_record(
         or quote.net_minor > MAX_MINOR_UNITS // 2
     ):
         raise JourneyError("capital_redemption_funding_unavailable", 409)
+    if session.scalar(select(func.uvse_succession_redemption_clear(quote.id))) is not True:
+        raise JourneyError("capital_redemption_asset_unavailable", 409)
     floor = int(body.reserve_floor_minor)
     if floor > MAX_MINOR_UNITS:
         raise JourneyError("capital_redemption_funding_floor_invalid", 422)
@@ -369,7 +371,11 @@ def _funding_record(
         )
     )
     session.flush()
-    session.execute(text("SET CONSTRAINTS capital_redemption_funding_hold_proof IMMEDIATE"))
+    session.execute(
+        text(
+            "SET CONSTRAINTS capital_redemption_funding_hold_proof, estate_redemption_funding_fence IMMEDIATE"
+        )
+    )
     return StoredResult(201, {"quote_id": str(quote.id)})
 
 
@@ -617,6 +623,8 @@ def _post(
         is not True
     ):
         raise JourneyError("capital_redemption_settlement_unavailable", 409)
+    if session.scalar(select(func.uvse_succession_redemption_clear(quote.id))) is not True:
+        raise JourneyError("capital_redemption_asset_unavailable", 409)
     _require_existing_eligible_redemption(workflow, quote, now)
     issuer = _require_wallet(session, terms.issuer_id)
     holder = session.get(FinanceWallet, quote.wallet_id, populate_existing=True)
@@ -771,7 +779,8 @@ def _post(
     session.execute(
         text(
             "SET CONSTRAINTS capital_redemption_posting_proof, capital_redemption_batch_proof, "
-            "capital_redemption_reserve_proof, capital_redemption_funding_hold_proof IMMEDIATE"
+            "capital_redemption_reserve_proof, capital_redemption_funding_hold_proof, "
+            "estate_redemption_payment_fence IMMEDIATE"
         )
     )
     return StoredResult(200, {"quote_id": str(quote.id)})

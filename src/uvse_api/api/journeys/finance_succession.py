@@ -426,6 +426,19 @@ def _review(
                     conflicts.extend((claim.opened_by, prior.reviewer_id))
                 workflow.person_links.lock_identities((actor.user_id, *conflicts))
                 _require_independent(current, actor.user_id, *conflicts)
+                if (
+                    lane == "foundation"
+                    and body.outcome == "evidence_reviewed"
+                    and current.scalar(
+                        select(
+                            func.uvse_succession_branch_verification_current(
+                                claim.id, _clock(current)
+                            )
+                        )
+                    )
+                    is not True
+                ):
+                    raise JourneyError("succession_branch_verification_stale", 409)
                 audit_id = _audit(
                     workflow,
                     actor,

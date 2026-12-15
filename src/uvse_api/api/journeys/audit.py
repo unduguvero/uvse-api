@@ -19,6 +19,7 @@ from uvse_api.domains.finance.merry_go_round.savings_recovery_models import (
     SAVINGS_NOTICE_RESOURCE,
 )
 from uvse_api.domains.finance.requests.emergency_review_models import EMERGENCY_REVIEW_RESOURCE
+from uvse_api.domains.finance.succession.models import SUCCESSION_RESOURCE
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 
 router = APIRouter(
@@ -114,6 +115,8 @@ def list_audit(
                             "finance_welfare_contribution",
                             "finance_welfare_fund_proposal",
                             "finance_welfare_use_case",
+                            "membership_transfer",
+                            SUCCESSION_RESOURCE,
                         )
                     ),
                     or_(

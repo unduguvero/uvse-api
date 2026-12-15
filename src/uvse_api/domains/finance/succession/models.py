@@ -29,6 +29,7 @@ class FinanceSuccessionClaim(Base):
         CheckConstraint("evidence_sha256 ~ '^[0-9a-f]{64}$'", name="evidence_digest"),
         CheckConstraint("terms_sha256 ~ '^[0-9a-f]{64}$'", name="terms_digest"),
         Index("ix_succession_claim_custody", "branch_id", "foundation_id", "id"),
+        Index("ix_succession_claim_purchase", "confirmed_purchase_id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)

@@ -15,6 +15,16 @@ depends_on: str | Sequence[str] | None = None
 _CLAIM = "uvse_finance_succession_claim"
 _DECISION = "uvse_finance_succession_decision"
 _POSTING = "uvse_finance_member_transfer_posting"
+_REDEMPTION_LOT = "uvse_finance_capital_redemption_lot"
+_REDEMPTION_FUNDING = "uvse_finance_capital_redemption_funding"
+_REDEMPTION_PAYMENT = "uvse_finance_capital_redemption_posting"
+_DIVIDEND_PAYMENT = "uvse_finance_share_capital_dividend_payment"
+_FENCES = (
+    (_REDEMPTION_LOT, "estate_redemption_lot_fence"),
+    (_REDEMPTION_FUNDING, "estate_redemption_funding_fence"),
+    (_REDEMPTION_PAYMENT, "estate_redemption_payment_fence"),
+    (_DIVIDEND_PAYMENT, "estate_dividend_payment_fence"),
+)
 
 
 def _ref(
@@ -62,6 +72,7 @@ def upgrade() -> None:
         ),
     )
     op.create_index("ix_succession_claim_custody", _CLAIM, ["branch_id", "foundation_id", "id"])
+    op.create_index("ix_succession_claim_purchase", _CLAIM, ["confirmed_purchase_id"])
     op.create_table(
         _DECISION,
         _ref("claim_id", f"{_CLAIM}.id", primary=True),
@@ -83,6 +94,7 @@ def upgrade() -> None:
         sa.UniqueConstraint("audit_id"),
     )
     _install_proof()
+    _install_asset_fences()
 
 
 def _install_proof() -> None:
@@ -131,6 +143,19 @@ def _install_proof() -> None:
                 'uvse.succession.sandbox_claim.v1', claim_ref, posting_ref, purchase_ref, member_ref, subject_ref,
                 branch_ref, foundation_ref, evidence_ref, evidence_digest
             )::text, 'UTF8')), 'hex')
+        $$;
+
+        CREATE FUNCTION uvse_succession_branch_verification_current(claim_ref uuid, checked_at timestamptz)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM {_DECISION} verified
+                JOIN {_CLAIM} claim ON claim.id = verified.claim_id
+                WHERE claim.id = claim_ref AND verified.lane = 'branch' AND verified.outcome = 'verified'
+                  AND verified.terms_sha256 = claim.terms_sha256 AND verified.decided_at <= checked_at
+                  AND uvse_share_capital_issuer_staff(
+                      verified.assignment_id, verified.reviewer_id, claim.branch_id, 'branch_admin', checked_at)
+                  AND NOT uvse_finance_group_same_person(verified.reviewer_id, claim.subject_id)
+            )
         $$;
 
         CREATE FUNCTION uvse_guard_succession_claim() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -189,6 +214,9 @@ def _install_proof() -> None:
                 actor_ref, claim.subject_id, verified.reviewer_id,
                 CASE WHEN role_ref = 'foundation_admin' THEN claim.opened_by END
             ) ORDER BY id FOR UPDATE;
+            IF role_ref = 'foundation_admin' AND outcome_ref = 'evidence_reviewed' THEN
+                PERFORM id FROM uvse_admin_assignment WHERE id = verified.assignment_id FOR SHARE;
+            END IF;
             clock_at := clock_timestamp();
             IF claim.id IS NULL OR original_foundation IS DISTINCT FROM claim.foundation_id
                 OR recorded_at < greatest(claim.opened_at, transaction_timestamp()) OR recorded_at > clock_at
@@ -202,7 +230,8 @@ def _install_proof() -> None:
                 OR uvse_finance_group_same_person(actor_ref, claim.subject_id)
                 OR (role_ref = 'foundation_admin' AND (
                     verified.claim_id IS NULL OR recorded_at < verified.decided_at
-                    OR (outcome_ref = 'evidence_reviewed' AND verified.outcome <> 'verified')
+                    OR (outcome_ref = 'evidence_reviewed'
+                        AND NOT uvse_succession_branch_verification_current(claim.id, clock_at))
                     OR uvse_finance_group_same_person(actor_ref, claim.opened_by)
                     OR uvse_finance_group_same_person(actor_ref, verified.reviewer_id)
                 ))
@@ -220,6 +249,9 @@ def _install_proof() -> None:
                 )
             THEN RAISE EXCEPTION 'Unproved sandbox succession case or evidence decision'
                 USING ERRCODE = '23514', CONSTRAINT = 'succession_evidence_proof'; END IF;
+            IF TG_TABLE_NAME = '{_DECISION}' AND role_ref = 'branch_admin' AND outcome_ref = 'verified' THEN
+                PERFORM uvse_succession_lock_purchase(claim.confirmed_purchase_id);
+            END IF;
             RETURN NEW;
         END;
         $$;
@@ -241,13 +273,114 @@ def _install_proof() -> None:
         """)
 
 
+def _install_asset_fences() -> None:
+    op.execute(f"""
+        CREATE FUNCTION uvse_succession_lock_purchase(purchase_ref uuid) RETURNS void
+        LANGUAGE sql VOLATILE STRICT AS $$
+            SELECT pg_advisory_xact_lock(hashtextextended('uvse.estate.purchase:' || purchase_ref::text, 0))
+        $$;
+
+        CREATE FUNCTION uvse_succession_purchase_held(purchase_ref uuid) RETURNS boolean
+        LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM {_CLAIM} claim JOIN {_DECISION} verified ON verified.claim_id = claim.id
+                WHERE claim.confirmed_purchase_id = purchase_ref AND verified.lane = 'branch'
+                  AND verified.outcome = 'verified' AND verified.terms_sha256 = claim.terms_sha256
+            )
+        $$;
+
+        CREATE FUNCTION uvse_succession_redemption_clear(quote_ref uuid) RETURNS boolean
+        LANGUAGE plpgsql VOLATILE AS $$
+        DECLARE purchase_ref uuid;
+        BEGIN
+            FOR purchase_ref IN SELECT lot.purchase_id FROM {_REDEMPTION_LOT} lot
+                WHERE lot.quote_id = quote_ref ORDER BY lot.purchase_id
+            LOOP
+                PERFORM uvse_succession_lock_purchase(purchase_ref);
+            END LOOP;
+            RETURN NOT EXISTS (
+                SELECT 1 FROM {_REDEMPTION_LOT} lot
+                WHERE lot.quote_id = quote_ref AND uvse_succession_purchase_held(lot.purchase_id)
+            );
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_succession_dividend_purchases(entitlement_ref uuid) RETURNS SETOF uuid
+        LANGUAGE sql STABLE AS $$
+            SELECT purchase.id
+            FROM uvse_finance_share_capital_dividend_entitlement due
+            JOIN uvse_finance_share_capital_dividend_declaration draft ON draft.id = due.declaration_id
+            JOIN uvse_finance_share_capital_issuer_terms terms ON terms.id = draft.issuer_terms_id
+            JOIN uvse_finance_share_capital_purchase purchase ON purchase.member_identity_id = due.member_id
+              AND purchase.branch_organization_id = terms.custody_branch_id
+            JOIN uvse_finance_share_capital_issuance_confirmation confirmed ON confirmed.purchase_id = purchase.id
+            JOIN uvse_finance_share_capital_issuance issued ON issued.purchase_id = confirmed.purchase_id
+              AND issued.proposal_revision = confirmed.proposal_revision
+            JOIN uvse_finance_share_capital_issuer_terms original ON original.id = issued.issuer_terms_id
+            WHERE due.id = entitlement_ref AND original.issuer_id = terms.issuer_id
+              AND original.class_code = terms.class_code
+              AND confirmed.confirmed_at <= draft.record_at AND issued.issued_at <= draft.record_at
+              AND purchase.units > uvse_capital_redeemed_units(purchase.id, draft.record_at)
+        $$;
+
+        CREATE FUNCTION uvse_succession_dividend_clear(entitlement_ref uuid) RETURNS boolean
+        LANGUAGE plpgsql VOLATILE AS $$
+        DECLARE purchase_ref uuid;
+        BEGIN
+            FOR purchase_ref IN
+                SELECT lot.purchase_id FROM uvse_succession_dividend_purchases(entitlement_ref) AS lot(purchase_id)
+                ORDER BY lot.purchase_id
+            LOOP
+                PERFORM uvse_succession_lock_purchase(purchase_ref);
+            END LOOP;
+            RETURN NOT EXISTS (
+                SELECT 1 FROM uvse_succession_dividend_purchases(entitlement_ref) AS lot(purchase_id)
+                WHERE uvse_succession_purchase_held(lot.purchase_id)
+            );
+        END;
+        $$;
+
+        CREATE FUNCTION uvse_guard_succession_asset_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE asset_clear boolean;
+        BEGIN
+            IF TG_TABLE_NAME = '{_DIVIDEND_PAYMENT}' THEN
+                asset_clear := uvse_succession_dividend_clear(NEW.entitlement_id);
+            ELSE
+                asset_clear := uvse_succession_redemption_clear(NEW.quote_id);
+            END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted')
+                OR asset_clear IS NOT TRUE
+            THEN
+                RAISE EXCEPTION 'Capital asset is held for succession review'
+                    USING ERRCODE = '23514', CONSTRAINT = 'succession_capital_asset_held';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+    """)
+    for table, trigger in _FENCES:
+        op.execute(f"""
+            CREATE CONSTRAINT TRIGGER {trigger} AFTER INSERT ON {table}
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_guard_succession_asset_fence();
+        """)
+
+
 def downgrade() -> None:
     op.execute(f"LOCK TABLE {_CLAIM}, {_DECISION} IN ACCESS EXCLUSIVE MODE")
     if op.get_bind().scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {_CLAIM})")):
         raise RuntimeError("Succession evidence must be retained before downgrade.")
+    for table, trigger in _FENCES:
+        op.execute(f"DROP TRIGGER {trigger} ON {table}")
+    op.execute("DROP FUNCTION uvse_guard_succession_asset_fence()")
+    op.execute("DROP FUNCTION uvse_succession_dividend_clear(uuid)")
+    op.execute("DROP FUNCTION uvse_succession_dividend_purchases(uuid)")
+    op.execute("DROP FUNCTION uvse_succession_redemption_clear(uuid)")
+    op.execute("DROP FUNCTION uvse_succession_purchase_held(uuid)")
     op.drop_table(_DECISION)
     op.drop_table(_CLAIM)
     op.execute("DROP FUNCTION uvse_guard_succession_immutable()")
     op.execute("DROP FUNCTION uvse_guard_succession_claim()")
+    op.execute("DROP FUNCTION uvse_succession_lock_purchase(uuid)")
+    op.execute("DROP FUNCTION uvse_succession_branch_verification_current(uuid,timestamptz)")
     op.execute("DROP FUNCTION uvse_succession_digest(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,text)")
     op.execute("DROP FUNCTION uvse_succession_subject(uuid,uuid,uuid,uuid,uuid,timestamptz)")

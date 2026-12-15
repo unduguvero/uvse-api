@@ -295,7 +295,10 @@ def _known_conflicts(error: DBAPIError) -> None:
     orig = error.orig
     if getattr(orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
         raise JourneyError("capital_redemption_busy", 409, retry_after=1) from None
-    if getattr(getattr(orig, "diag", None), "constraint_name", None) in {
+    constraint = getattr(getattr(orig, "diag", None), "constraint_name", None)
+    if constraint == "succession_capital_asset_held":
+        raise JourneyError("capital_redemption_asset_unavailable", 409) from None
+    if constraint in {
         "capital_redemption_quote_proof",
         "capital_redemption_lot_proof",
         "capital_redemption_decision_proof",
@@ -474,7 +477,8 @@ def quote_capital_redemption(
                 current.flush()
                 current.execute(
                     text(
-                        "SET CONSTRAINTS capital_redemption_quote_proof, capital_redemption_lot_proof IMMEDIATE"
+                        "SET CONSTRAINTS capital_redemption_quote_proof, capital_redemption_lot_proof, "
+                        "estate_redemption_lot_fence IMMEDIATE"
                     )
                 )
                 return StoredResult(201, {"quote_id": str(quote.id)})

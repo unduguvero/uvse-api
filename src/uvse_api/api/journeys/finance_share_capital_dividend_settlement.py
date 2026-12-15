@@ -183,6 +183,8 @@ def _posting_error(error: DBAPIError) -> JourneyError:
     if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
         return JourneyError("capital_dividend_posting_busy", 409, retry_after=1)
     constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    if constraint == "succession_capital_asset_held":
+        return JourneyError("capital_dividend_payment_held", 409)
     if constraint in _CONSTRAINTS:
         return JourneyError("capital_dividend_posting_unproved", 409)
     raise error
@@ -420,6 +422,8 @@ def _pay(
     session = workflow.session
     if due.gross_minor <= 0 or _now(session) >= draft.payment_expires_at:
         raise JourneyError("capital_dividend_entitlement_not_payable", 409)
+    if session.scalar(select(func.uvse_succession_dividend_clear(due.id))) is not True:
+        raise JourneyError("capital_dividend_payment_held", 409)
     workflow.person_links.lock_identities((actor.user_id, due.member_id))
     if _same_person(workflow, actor.user_id, due.member_id):
         raise JourneyError("capital_dividend_independent_approval_required", 403)
@@ -521,7 +525,7 @@ def _pay(
     session.execute(
         text("""
         SET CONSTRAINTS capital_dividend_payment_proof, capital_dividend_batch_proof,
-            capital_dividend_entry_proof IMMEDIATE
+            capital_dividend_entry_proof, estate_dividend_payment_fence IMMEDIATE
     """)
     )
     return payment
