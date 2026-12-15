@@ -175,6 +175,9 @@ from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDisputeRevocation,
     FinanceTransferDisputeScope,
 )
+from uvse_api.domains.finance.requests.dispute_settlement_models import (
+    FinanceTransferDisputeSettlement,
+)
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinanceDepositCallbackReceipt,
@@ -401,6 +404,7 @@ __all__ = [
     "FinanceTransferDisputeReview",
     "FinanceTransferDisputeRevocation",
     "FinanceTransferDisputeScope",
+    "FinanceTransferDisputeSettlement",
     "FinanceApprovalDecision",
     "FinanceDepositCallbackReceipt",
     "FinanceDepositIntent",

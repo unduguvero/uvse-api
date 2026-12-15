@@ -169,6 +169,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_transfer_dispute_review",
         "uvse_finance_transfer_dispute_revocation",
         "uvse_finance_transfer_dispute_scope",
+        "uvse_finance_transfer_dispute_settlement",
         "uvse_finance_approval_decision",
         "uvse_finance_payout_intent",
         "uvse_finance_payout_reversal_intent",

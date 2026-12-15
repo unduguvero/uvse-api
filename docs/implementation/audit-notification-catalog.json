@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 165,
-  "literal_call_site_count": 181,
+  "literal_action_count": 166,
+  "literal_call_site_count": 182,
   "dynamic_call_site_count": 57,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2148,6 +2148,24 @@
       "test_references": [
         "tests/test_signup_http.py::test_member_direct_share_purchase_posts_full_approved_capital_allocation"
       ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.dispute_compensated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_settlement.py",
+          "function": "settle",
+          "line": 305,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": "proof.scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
       "recipient_channel_policy": "review_required"
     },
     {

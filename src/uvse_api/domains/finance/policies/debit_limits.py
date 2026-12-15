@@ -22,6 +22,7 @@ from uvse_api.domains.finance.programs.matching_budget_models import (
     GrowMatchingBudgetPosting,
 )
 from uvse_api.domains.finance.programs.savings_funding_models import GROW_SAVINGS_FUNDING_SOURCE
+from uvse_api.domains.finance.requests.dispute_settlement_models import DISPUTE_SETTLEMENT_SOURCE
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.savings.fixed_deposit_models import FIXED_DEPOSIT_FUNDING_SOURCE
 from uvse_api.domains.finance.savings.models import PERSONAL_SAVINGS_FUNDING_SOURCE
@@ -46,9 +47,17 @@ def lock_debit_limit_policy_publication(session: Session) -> None:
     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LIMIT_POLICY_LOCK})
 
 
-def lock_debit_limit_policy_admission(session: Session) -> None:
+def lock_debit_limit_policy_admission(session: Session, *, wait: bool = True) -> bool:
     require_transaction(session)
+    if not wait:
+        return (
+            session.scalar(
+                text("SELECT pg_try_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK}
+            )
+            is True
+        )
     session.execute(text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _LIMIT_POLICY_LOCK})
+    return True
 
 
 def lock_wallet_debit_admission(session: Session, wallet_id: UUID, *, wait: bool = True) -> bool:
@@ -223,6 +232,7 @@ def _remaining_wallet_debit_limits(
             or_(
                 batch.source_type.in_(
                     (
+                        DISPUTE_SETTLEMENT_SOURCE,
                         PERSONAL_SAVINGS_FUNDING_SOURCE,
                         ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
                         FIXED_DEPOSIT_FUNDING_SOURCE,
