@@ -97,7 +97,11 @@ def _install_proof() -> None:
             WHERE purchase_ref IS NULL AND posting.allocation_id = posting_ref
               AND posting.foundation_id = foundation_ref
               AND posting.settled_at <= checked_at AND journal.state = 'posted'
-              AND journal.posted_at = posting.settled_at
+              AND journal.source_type = 'finance.transfer' AND journal.source_id = posting.transfer_id
+              AND posting.journal_entry_count = (
+                  SELECT count(*) FROM uvse_finance_journal_entry entry
+                  WHERE entry.journal_batch_id = journal.id
+              )
               AND (
                   (posting.sender_membership_id = member.id AND posting.sender_id = member.user_id
                     AND posting.sender_branch_id = branch_ref)
@@ -148,8 +152,7 @@ def _install_proof() -> None:
                 scope_ref := claim.branch_id;
                 role_ref := 'branch_admin';
             ELSE
-                SELECT * INTO claim FROM {_CLAIM} WHERE id = NEW.claim_id FOR UPDATE;
-                SELECT * INTO verified FROM {_DECISION} WHERE claim_id = claim.id AND lane = 'branch';
+                SELECT * INTO claim FROM {_CLAIM} WHERE id = NEW.claim_id;
                 actor_ref := NEW.reviewer_id;
                 outcome_ref := NEW.outcome;
                 recorded_at := NEW.decided_at;
@@ -161,12 +164,6 @@ def _install_proof() -> None:
                     scope_ref := claim.foundation_id;
                     role_ref := 'foundation_admin';
                     action_ref := 'finance.succession.foundation_evidence_reviewed';
-                    IF verified.claim_id IS NULL OR NEW.decided_at < verified.decided_at
-                        OR (NEW.outcome = 'evidence_reviewed' AND verified.outcome <> 'verified')
-                        OR uvse_finance_group_same_person(actor_ref, claim.opened_by)
-                        OR uvse_finance_group_same_person(actor_ref, verified.reviewer_id)
-                    THEN RAISE EXCEPTION 'Unproved independent Foundation evidence decision'
-                        USING ERRCODE = '23514', CONSTRAINT = 'succession_evidence_proof'; END IF;
                 END IF;
                 IF NEW.terms_sha256 IS DISTINCT FROM claim.terms_sha256 THEN
                     RAISE EXCEPTION 'Succession decision does not match the exact claim'
@@ -177,14 +174,21 @@ def _install_proof() -> None:
             assignment_ref := NEW.assignment_id;
             login_ref := NEW.session_id;
             audit_ref := NEW.audit_id;
-            PERFORM id FROM uvse_identity WHERE id IN (
-                actor_ref, claim.subject_id, claim.opened_by, verified.reviewer_id
-            ) ORDER BY id FOR UPDATE;
             SELECT branch.parent_id INTO original_foundation FROM uvse_organization branch
             JOIN uvse_organization foundation ON foundation.id = branch.parent_id
             WHERE branch.id = claim.branch_id AND branch.kind = 'branch' AND branch.state = 'active'
               AND foundation.kind = 'foundation' AND foundation.state = 'active'
             FOR SHARE OF branch, foundation;
+            IF TG_TABLE_NAME = '{_DECISION}' THEN
+                PERFORM id FROM {_CLAIM} WHERE id = claim.id FOR UPDATE;
+            END IF;
+            IF role_ref = 'foundation_admin' THEN
+                SELECT * INTO verified FROM {_DECISION} WHERE claim_id = claim.id AND lane = 'branch';
+            END IF;
+            PERFORM id FROM uvse_identity WHERE id IN (
+                actor_ref, claim.subject_id, verified.reviewer_id,
+                CASE WHEN role_ref = 'foundation_admin' THEN claim.opened_by END
+            ) ORDER BY id FOR UPDATE;
             clock_at := clock_timestamp();
             IF claim.id IS NULL OR original_foundation IS DISTINCT FROM claim.foundation_id
                 OR recorded_at < greatest(claim.opened_at, transaction_timestamp()) OR recorded_at > clock_at
@@ -196,6 +200,12 @@ def _install_proof() -> None:
                     claim.id, claim.posting_id, claim.confirmed_purchase_id, claim.membership_id, claim.subject_id,
                     claim.branch_id, claim.foundation_id, claim.evidence_id, claim.evidence_sha256)
                 OR uvse_finance_group_same_person(actor_ref, claim.subject_id)
+                OR (role_ref = 'foundation_admin' AND (
+                    verified.claim_id IS NULL OR recorded_at < verified.decided_at
+                    OR (outcome_ref = 'evidence_reviewed' AND verified.outcome <> 'verified')
+                    OR uvse_finance_group_same_person(actor_ref, claim.opened_by)
+                    OR uvse_finance_group_same_person(actor_ref, verified.reviewer_id)
+                ))
                 OR NOT uvse_share_capital_issuer_staff(
                     assignment_ref, actor_ref, scope_ref, role_ref, clock_at)
                 OR NOT uvse_mgr_cbo_guarantee_step_up(login_ref, actor_ref, 'admin', assignment_ref, clock_at)
