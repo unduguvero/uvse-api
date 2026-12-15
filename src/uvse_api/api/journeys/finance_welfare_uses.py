@@ -5,10 +5,10 @@ from hashlib import sha256
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -17,6 +17,7 @@ from uvse_api.api.journeys.finance_welfare_funds import (
     EvidenceDigest,
     IdempotencyKey,
     _beneficiary,
+    _beneficiary_is_verified,
     _group_leader,
     _now,
     _operator,
@@ -26,7 +27,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.welfare.custody import welfare_use_capacity
+from uvse_api.domains.finance.welfare.custody import welfare_fund_amounts, welfare_use_capacity
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.finance.welfare.settlement_models import WelfareSettlement
 from uvse_api.domains.finance.welfare.use_models import (
@@ -50,6 +51,11 @@ WELFARE_USES_PATH = (
 router = APIRouter(
     prefix=WELFARE_USES_PATH,
     tags=["Welfare fund decisions"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
+)
+review_queue_router = APIRouter(
+    prefix="/admin/finance/welfare",
+    tags=["Welfare fund review discovery"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
 )
 
@@ -88,6 +94,36 @@ class WelfareUseView(WelfareUseRequest):
     requested_at: datetime
     settled_at: datetime | None = None
     journal_batch_id: UUID | None = None
+
+
+class WelfareReviewQueueItem(Contract):
+    case_id: UUID
+    proposal_id: UUID
+    group_id: UUID
+    kind: UseKind
+    amount_minor: str
+    case_sha256: EvidenceDigest
+    state: Literal["pending"] = "pending"
+    requested_at: datetime
+    purpose: Literal["medical", "bereavement", "disaster", "education", "other"]
+    target_minor: str
+    target_met: bool
+    recognized_funding_minor: str
+    restricted_balance_minor: str
+    fund_state: Literal["open", "closed"]
+    beneficiary_verified: bool
+    allow_partial_before_target: bool
+    residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+    residual_disposition: Literal["pay_verified_beneficiary"] | None
+    cbo_decision: Literal["approved", "declined"] | None
+    branch_decision: Literal["approved", "declined"] | None
+
+
+class WelfareReviewQueuePage(Contract):
+    review_side: UseSide
+    items: list[WelfareReviewQueueItem]
+    has_more: bool
+    next_before_case_id: UUID | None
 
 
 def _proposal_and_fund(
@@ -270,6 +306,263 @@ def _assignment_is_current(
         and current.role is role
         and current.scope.organization_id == organization_id
     )
+
+
+def _selected_review_scope(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor
+) -> tuple[UseSide, UUID, UUID]:
+    selected = workflow.session_view(actor)
+    if selected.assignment_id is None:
+        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    current = workflow.organizations.assignment(
+        selected.assignment_id, actor.user_id, now=_now(workflow.session)
+    )
+    if current is None:
+        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    live_scope = workflow.organizations.scope(current.scope.organization_id)
+    if (
+        live_scope is None
+        or live_scope.kind is not current.scope.kind
+        or live_scope.ancestry != current.scope.ancestry
+    ):
+        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    if (
+        current.role is ScopedRole.CBO_ADMIN
+        and current.scope.kind is OrganizationKind.CBO
+        and len(current.scope.ancestry) >= 3
+    ):
+        side: UseSide = "cbo"
+    elif (
+        current.role is ScopedRole.BRANCH_ADMIN
+        and current.scope.kind is OrganizationKind.BRANCH
+        and len(current.scope.ancestry) >= 2
+    ):
+        side = "branch"
+    else:
+        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    if not workflow.authorizer.authorize(
+        actor,
+        "finance.contribution.manage",
+        ResourceScope(
+            "organization",
+            resource_id=current.scope.organization_id,
+            organization_id=current.scope.organization_id,
+            tenant_id=current.scope.foundation_id,
+        ),
+    ):
+        raise JourneyError("finance_welfare_review_scope_denied", 403)
+    if not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
+    return side, current.id, current.scope.organization_id
+
+
+@review_queue_router.get("/review-queue", response_model=WelfareReviewQueuePage)
+def list_welfare_review_queue(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_case_id: UUID | None = None,
+) -> WelfareReviewQueuePage | JSONResponse:
+    """Discover only current, pending cases for the selected CBO/Branch approval side."""
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareReviewQueuePage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> WelfareReviewQueuePage:
+            actor = _operator(workflow)
+            side, assignment_id, organization_id = _selected_review_scope(workflow, actor)
+            workflow.budget("finance_welfare_review_queue", str(actor.user_id), limit=60)
+            scope_filter = (
+                WelfareFundProposal.cbo_id == organization_id
+                if side == "cbo"
+                else WelfareFundProposal.branch_id == organization_id
+            )
+            now = _now(session)
+            query = (
+                select(WelfareUseCase, WelfareFundProposal, WelfareFund)
+                .join(
+                    WelfareFundProposal,
+                    WelfareFundProposal.id == WelfareUseCase.fund_id,
+                )
+                .join(WelfareFund, WelfareFund.proposal_id == WelfareFundProposal.id)
+                .where(scope_filter)
+                .where(
+                    ~exists(
+                        select(WelfareUseDecision.id).where(
+                            WelfareUseDecision.case_id == WelfareUseCase.id,
+                            WelfareUseDecision.side == side,
+                        )
+                    ),
+                    ~exists(
+                        select(WelfareUseDecision.id).where(
+                            WelfareUseDecision.case_id == WelfareUseCase.id,
+                            WelfareUseDecision.decision == "declined",
+                        )
+                    ),
+                    ~exists(
+                        select(WelfareSettlement.case_id).where(
+                            WelfareSettlement.case_id == WelfareUseCase.id
+                        )
+                    ),
+                    or_(
+                        WelfareUseCase.kind != "payout",
+                        and_(
+                            WelfareFund.closed_at.is_(None),
+                            WelfareFundProposal.closes_at > now,
+                        ),
+                    ),
+                    or_(
+                        WelfareUseCase.kind != "residual_beneficiary",
+                        and_(
+                            WelfareFund.closed_at.is_not(None),
+                            exists(
+                                select(WelfareResidualTerms.proposal_id).where(
+                                    WelfareResidualTerms.proposal_id == WelfareFundProposal.id,
+                                    WelfareResidualTerms.disposition == "pay_verified_beneficiary",
+                                )
+                            ),
+                        ),
+                    ),
+                )
+            )
+            if before_case_id is not None:
+                cursor_requested_at = session.scalar(
+                    select(WelfareUseCase.requested_at)
+                    .join(
+                        WelfareFundProposal,
+                        WelfareFundProposal.id == WelfareUseCase.fund_id,
+                    )
+                    .where(
+                        WelfareUseCase.id == before_case_id,
+                        scope_filter,
+                    )
+                )
+                if cursor_requested_at is None:
+                    raise JourneyError("finance_welfare_use_not_found", 404)
+                query = query.where(
+                    or_(
+                        WelfareUseCase.requested_at < cursor_requested_at,
+                        and_(
+                            WelfareUseCase.requested_at == cursor_requested_at,
+                            WelfareUseCase.id < before_case_id,
+                        ),
+                    )
+                )
+            rows = list(
+                session.execute(
+                    query.order_by(
+                        WelfareUseCase.requested_at.desc(), WelfareUseCase.id.desc()
+                    ).limit(limit + 1)
+                )
+            )
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            items: list[WelfareReviewQueueItem] = []
+            for record, proposal, fund in page_rows:
+                group_scope = workflow.organizations.scope(proposal.group_id)
+                if (
+                    group_scope is None
+                    or group_scope.ancestry[:3]
+                    != (proposal.group_id, proposal.cbo_id, proposal.branch_id)
+                    or _review_authority(workflow, actor, proposal, lock=False)
+                    != (side, assignment_id)
+                    or not _assignment_is_current(
+                        workflow,
+                        record.requester_id,
+                        record.requester_assignment_id,
+                        ScopedRole.GROUP_LEADER,
+                        proposal.group_id,
+                    )
+                ):
+                    continue
+                choices = _decisions(session, record.id)
+                if _status(record, proposal, choices, now) != "pending":
+                    continue
+                interested = {
+                    record.requester_id,
+                    proposal.beneficiary_id,
+                    proposal.proposer_id,
+                }
+                other_choices = [choice for choice in choices if choice.side != side]
+                conflicts = GroupDecisionConflicts(workflow.person_links, interested)
+                if conflicts.interested(actor.user_id) or any(
+                    conflicts.same_person(actor.user_id, choice.reviewer_id)
+                    for choice in other_choices
+                ):
+                    continue
+                try:
+                    amounts = welfare_fund_amounts(session, fund)
+                except ValueError:
+                    raise JourneyError(
+                        "finance_welfare_custody_reconciliation_required", 409
+                    ) from None
+                residual = session.get(WelfareResidualTerms, proposal.id)
+                items.append(
+                    WelfareReviewQueueItem(
+                        case_id=record.id,
+                        proposal_id=proposal.id,
+                        group_id=proposal.group_id,
+                        kind=cast(UseKind, record.kind),
+                        amount_minor=str(record.amount_minor),
+                        case_sha256=record.case_sha256,
+                        requested_at=record.requested_at,
+                        purpose=cast(
+                            Literal["medical", "bereavement", "disaster", "education", "other"],
+                            proposal.purpose,
+                        ),
+                        target_minor=str(proposal.target_minor),
+                        target_met=amounts.funded_minor >= proposal.target_minor,
+                        recognized_funding_minor=str(amounts.funded_minor),
+                        restricted_balance_minor=str(amounts.balance_minor),
+                        fund_state=(
+                            "closed"
+                            if fund.closed_at is not None or proposal.closes_at <= now
+                            else "open"
+                        ),
+                        beneficiary_verified=_beneficiary_is_verified(
+                            workflow,
+                            proposal,
+                            residual.terms_sha256 if residual else None,
+                        ),
+                        allow_partial_before_target=proposal.allow_partial_before_target,
+                        residual_disposition=(
+                            "pay_verified_beneficiary" if residual is not None else None
+                        ),
+                        cbo_decision=next(
+                            (
+                                cast(Literal["approved", "declined"], choice.decision)
+                                for choice in choices
+                                if choice.side == "cbo"
+                            ),
+                            None,
+                        ),
+                        branch_decision=next(
+                            (
+                                cast(Literal["approved", "declined"], choice.decision)
+                                for choice in choices
+                                if choice.side == "branch"
+                            ),
+                            None,
+                        ),
+                    )
+                )
+            if _selected_review_scope(workflow, actor) != (
+                side,
+                assignment_id,
+                organization_id,
+            ):
+                raise JourneyError("finance_welfare_review_scope_denied", 403)
+            return WelfareReviewQueuePage(
+                review_side=side,
+                items=items,
+                has_more=has_more,
+                next_before_case_id=(page_rows[-1][0].id if has_more and page_rows else None),
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 @router.post("", response_model=WelfareUseView, status_code=201)

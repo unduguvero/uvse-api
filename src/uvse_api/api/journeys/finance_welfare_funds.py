@@ -5,14 +5,15 @@ from hashlib import sha256
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, JsonValue, StrictBool, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
@@ -43,6 +44,12 @@ router = APIRouter(
 type WelfarePurpose = Literal["medical", "bereavement", "disaster", "education", "other"]
 type IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
 type EvidenceDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+client_router = APIRouter(
+    prefix="/client/finance/welfare-funds",
+    tags=["Welfare fund discovery"],
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
+)
 
 
 class WelfareFundProposalRequest(Contract):
@@ -91,6 +98,54 @@ class WelfareFundView(Contract):
     residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
 
 
+class WelfareFundDiscoveryItem(Contract):
+    proposal_id: UUID
+    group_id: UUID
+    purpose: WelfarePurpose
+    target_minor: str
+    closes_at: AwareDatetime
+    state: Literal["proposed", "open", "closed"]
+    recognized_funding_minor: str
+    target_met: bool
+    restricted_balance_minor: str
+    beneficiary_verified: bool
+    allow_partial_before_target: bool
+    residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+    residual_disposition: Literal["pay_verified_beneficiary"] | None
+
+
+class WelfareFundDiscoveryPage(Contract):
+    items: list[WelfareFundDiscoveryItem]
+    has_more: bool
+    next_before_proposal_id: UUID | None
+
+
+class WelfareClientFundDiscoveryItem(Contract):
+    fund_id: UUID
+    currency: Literal["KES"] = "KES"
+    target_minor: str
+    recognized_funding_minor: str
+    target_met: bool
+    restricted_balance_minor: str
+    closes_at: AwareDatetime
+    state: Literal["open", "closed"]
+    allow_partial_before_target: bool
+    residual_handling: Literal["case_specific_hold"] = "case_specific_hold"
+    residual_disposition: Literal["pay_verified_beneficiary"] | None
+    approval_roles: tuple[Literal["cbo_admin"], Literal["branch_admin"]] = (
+        "cbo_admin",
+        "branch_admin",
+    )
+    disclosure_sha256: EvidenceDigest
+    beneficiary_verified: bool
+
+
+class WelfareClientFundDiscoveryPage(Contract):
+    items: list[WelfareClientFundDiscoveryItem]
+    has_more: bool
+    next_before_fund_id: UUID | None
+
+
 def _now(session: Session) -> datetime:
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     return clock
@@ -115,6 +170,140 @@ def _view(row: WelfareFundProposal, residual_digest: str | None = None) -> Welfa
         residual_terms_sha256=residual_digest,
         proposed_at=row.proposed_at,
     )
+
+
+def _beneficiary_is_verified(
+    workflow: CompletionWorkflow, proposal: WelfareFundProposal, residual_digest: str | None
+) -> bool:
+    try:
+        _beneficiary(
+            workflow,
+            proposal.group_id,
+            proposal.cbo_id,
+            _view(proposal, residual_digest),
+        )
+    except JourneyError as error:
+        if error.code == "finance_welfare_beneficiary_unavailable":
+            return False
+        raise
+    return True
+
+
+def _admin_fund_discovery_item(
+    session: Session,
+    workflow: CompletionWorkflow,
+    proposal: WelfareFundProposal,
+    now: datetime,
+) -> WelfareFundDiscoveryItem:
+    residual = session.get(WelfareResidualTerms, proposal.id)
+    fund = session.get(WelfareFund, proposal.id)
+    if fund is None:
+        funded_minor = 0
+        balance_minor = 0
+        target_met = False
+        state: Literal["proposed", "open", "closed"] = (
+            "closed" if proposal.closes_at <= now else "proposed"
+        )
+    else:
+        try:
+            amounts = welfare_fund_amounts(session, fund)
+        except ValueError:
+            raise JourneyError("finance_welfare_custody_reconciliation_required", 409) from None
+        funded_minor = amounts.funded_minor
+        balance_minor = amounts.balance_minor
+        target_met = funded_minor >= proposal.target_minor
+        state = "closed" if fund.closed_at is not None or proposal.closes_at <= now else "open"
+    return WelfareFundDiscoveryItem(
+        proposal_id=proposal.id,
+        group_id=proposal.group_id,
+        purpose=cast(WelfarePurpose, proposal.purpose),
+        target_minor=str(proposal.target_minor),
+        closes_at=proposal.closes_at,
+        state=state,
+        recognized_funding_minor=str(funded_minor),
+        target_met=target_met,
+        restricted_balance_minor=str(balance_minor),
+        beneficiary_verified=_beneficiary_is_verified(
+            workflow, proposal, residual.terms_sha256 if residual else None
+        ),
+        allow_partial_before_target=proposal.allow_partial_before_target,
+        residual_disposition=("pay_verified_beneficiary" if residual is not None else None),
+    )
+
+
+def _welfare_disclosure_digest(
+    proposal: WelfareFundProposal, residual: WelfareResidualTerms | None
+) -> str:
+    return sha256(
+        "\0".join(
+            (
+                "uvse.welfare.contribution.v1",
+                proposal.terms_sha256,
+                residual.terms_sha256 if residual else "",
+            )
+        ).encode("ascii")
+    ).hexdigest()
+
+
+@router.get("", response_model=WelfareFundDiscoveryPage)
+def list_welfare_fund_proposals(
+    group_id: UUID,
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_proposal_id: UUID | None = None,
+) -> WelfareFundDiscoveryPage | JSONResponse:
+    """List only the selected Group Leader's own Group proposals and ring-fenced balances."""
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareFundDiscoveryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> WelfareFundDiscoveryPage:
+            actor = _operator(workflow)
+            leader = _group_leader(workflow, actor, group_id)
+            workflow.budget("finance_welfare_proposal_list", str(actor.user_id), limit=60)
+            now = _now(session)
+            query = select(WelfareFundProposal).where(WelfareFundProposal.group_id == group_id)
+            if before_proposal_id is not None:
+                cursor = session.scalar(
+                    select(WelfareFundProposal).where(
+                        WelfareFundProposal.id == before_proposal_id,
+                        WelfareFundProposal.group_id == group_id,
+                    )
+                )
+                if cursor is None:
+                    raise JourneyError("finance_welfare_proposal_not_found", 404)
+                query = query.where(
+                    or_(
+                        WelfareFundProposal.proposed_at < cursor.proposed_at,
+                        and_(
+                            WelfareFundProposal.proposed_at == cursor.proposed_at,
+                            WelfareFundProposal.id < cursor.id,
+                        ),
+                    )
+                )
+            rows = list(
+                session.scalars(
+                    query.order_by(
+                        WelfareFundProposal.proposed_at.desc(), WelfareFundProposal.id.desc()
+                    ).limit(limit + 1)
+                )
+            )
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            items = [_admin_fund_discovery_item(session, workflow, row, now) for row in page_rows]
+            return WelfareFundDiscoveryPage(
+                items=items,
+                has_more=has_more,
+                next_before_proposal_id=page_rows[-1].id if has_more and page_rows else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 def _operator(workflow: CompletionWorkflow) -> AuthenticatedActor:
@@ -452,5 +641,120 @@ def read_or_open_welfare_fund(
             return detail
 
         return command(request, session, operate)
+
+    return execute(request, run)
+
+
+@client_router.get("", response_model=WelfareClientFundDiscoveryPage)
+def list_client_welfare_funds(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before_fund_id: UUID | None = None,
+) -> WelfareClientFundDiscoveryPage | JSONResponse:
+    """Discover only open funds inside the selected Client membership's own Group/CBO."""
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareClientFundDiscoveryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def read() -> WelfareClientFundDiscoveryPage:
+            actor = workflow.actor(Audience.CLIENT, business=True)
+            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+                raise JourneyError("finance_welfare_contributions_unavailable", 503)
+            workflow.budget("finance_welfare_fund_discovery", str(actor.user_id), limit=60)
+            membership = _selected_member_scope(workflow, actor, _now(session))
+            if membership.group_id is None or len(membership.scope.ancestry) != 4:
+                return WelfareClientFundDiscoveryPage(
+                    items=[], has_more=False, next_before_fund_id=None
+                )
+            now = _now(session)
+            query = (
+                select(WelfareFundProposal, WelfareFund)
+                .join(WelfareFund, WelfareFund.proposal_id == WelfareFundProposal.id)
+                .where(
+                    WelfareFundProposal.group_id == membership.group_id,
+                    WelfareFundProposal.cbo_id == membership.cbo_id,
+                    WelfareFundProposal.branch_id == membership.scope.ancestry[2],
+                    WelfareFund.closed_at.is_(None),
+                    WelfareFundProposal.closes_at > now,
+                )
+            )
+            if before_fund_id is not None:
+                cursor = session.execute(
+                    select(WelfareFundProposal, WelfareFund)
+                    .join(WelfareFund, WelfareFund.proposal_id == WelfareFundProposal.id)
+                    .where(
+                        WelfareFundProposal.id == before_fund_id,
+                        WelfareFundProposal.group_id == membership.group_id,
+                        WelfareFundProposal.cbo_id == membership.cbo_id,
+                        WelfareFundProposal.branch_id == membership.scope.ancestry[2],
+                        WelfareFund.closed_at.is_(None),
+                        WelfareFundProposal.closes_at > now,
+                    )
+                ).one_or_none()
+                if cursor is None:
+                    raise JourneyError("finance_welfare_fund_not_found", 404)
+                cursor_proposal, _ = cursor
+                query = query.where(
+                    or_(
+                        WelfareFundProposal.proposed_at < cursor_proposal.proposed_at,
+                        and_(
+                            WelfareFundProposal.proposed_at == cursor_proposal.proposed_at,
+                            WelfareFundProposal.id < cursor_proposal.id,
+                        ),
+                    )
+                )
+            rows = list(
+                session.execute(
+                    query.order_by(
+                        WelfareFundProposal.proposed_at.desc(), WelfareFundProposal.id.desc()
+                    ).limit(limit + 1)
+                )
+            )
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            current = _selected_member_scope(workflow, actor, _now(session))
+            if current != membership:
+                raise JourneyError("finance_welfare_fund_not_found", 404)
+            items: list[WelfareClientFundDiscoveryItem] = []
+            for proposal, fund in page_rows:
+                residual = session.get(WelfareResidualTerms, proposal.id)
+                try:
+                    amounts = welfare_fund_amounts(session, fund)
+                except ValueError:
+                    raise JourneyError(
+                        "finance_welfare_custody_reconciliation_required", 409
+                    ) from None
+                items.append(
+                    WelfareClientFundDiscoveryItem(
+                        fund_id=fund.proposal_id,
+                        target_minor=str(proposal.target_minor),
+                        recognized_funding_minor=str(amounts.funded_minor),
+                        target_met=amounts.funded_minor >= proposal.target_minor,
+                        restricted_balance_minor=str(amounts.balance_minor),
+                        closes_at=proposal.closes_at,
+                        state="open",
+                        allow_partial_before_target=proposal.allow_partial_before_target,
+                        residual_disposition=(
+                            "pay_verified_beneficiary" if residual is not None else None
+                        ),
+                        disclosure_sha256=_welfare_disclosure_digest(proposal, residual),
+                        beneficiary_verified=_beneficiary_is_verified(
+                            workflow,
+                            proposal,
+                            residual.terms_sha256 if residual else None,
+                        ),
+                    )
+                )
+            return WelfareClientFundDiscoveryPage(
+                items=items,
+                has_more=has_more,
+                next_before_fund_id=(
+                    page_rows[-1][1].proposal_id if has_more and page_rows else None
+                ),
+            )
+
+        return command(request, session, read)
 
     return execute(request, run)
