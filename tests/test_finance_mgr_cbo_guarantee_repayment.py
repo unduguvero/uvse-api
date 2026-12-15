@@ -156,9 +156,9 @@ def test_owner_repays_agreed_installments_once_with_private_exact_journal(
         legs = session.execute(
             select(
                 FinanceJournalEntry.account_id,
-                FinanceJournalEntry.side,
+                FinanceJournalEntry.direction,
                 FinanceJournalEntry.amount_minor,
-            ).where(FinanceJournalEntry.batch_id == receipt.journal_batch_id)
+            ).where(FinanceJournalEntry.journal_batch_id == receipt.journal_batch_id)
         ).all()
         assert set(legs) == {
             (receipt.source_ledger_id, "debit", _INSTALLMENT),
