@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
+from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_mgr_recovery import RecoveryFixture
 from test_finance_mgr_recovery import recovery_case as recovery_case
