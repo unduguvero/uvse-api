@@ -311,6 +311,29 @@ def _assignment_is_current(
     )
 
 
+def _prior_review_is_current(
+    workflow: CompletionWorkflow,
+    proposal: WelfareFundProposal,
+    choice: WelfareUseDecision,
+    conflicts: GroupDecisionConflicts,
+    *,
+    lock: bool = True,
+) -> bool:
+    role, organization_id = (
+        (ScopedRole.CBO_ADMIN, proposal.cbo_id)
+        if choice.side == "cbo"
+        else (ScopedRole.BRANCH_ADMIN, proposal.branch_id)
+    )
+    return not conflicts.interested(choice.reviewer_id) and _assignment_is_current(
+        workflow,
+        choice.reviewer_id,
+        choice.reviewer_assignment_id,
+        role,
+        organization_id,
+        lock=lock,
+    )
+
+
 def _selected_review_scope(
     workflow: CompletionWorkflow, actor: AuthenticatedActor
 ) -> tuple[UseSide, UUID, UUID]:
@@ -474,6 +497,11 @@ def list_welfare_review_queue(
                 )
                 if conflicts.interested(actor.user_id) or any(
                     conflicts.same_person(actor.user_id, choice.reviewer_id) for choice in choices
+                ):
+                    return None
+                if any(
+                    not _prior_review_is_current(workflow, proposal, choice, conflicts, lock=False)
+                    for choice in choices
                 ):
                     return None
                 return choices
@@ -809,14 +837,7 @@ def decide_welfare_use(
                 ):
                     raise JourneyError("finance_welfare_use_requester_stale", 409)
                 for choice in other_choices:
-                    role, org_id = (
-                        (ScopedRole.CBO_ADMIN, proposal.cbo_id)
-                        if choice.side == "cbo"
-                        else (ScopedRole.BRANCH_ADMIN, proposal.branch_id)
-                    )
-                    if conflicts.interested(choice.reviewer_id) or not _assignment_is_current(
-                        workflow, choice.reviewer_id, choice.reviewer_assignment_id, role, org_id
-                    ):
+                    if not _prior_review_is_current(workflow, proposal, choice, conflicts):
                         raise JourneyError("finance_welfare_review_stale", 409)
                 _check_funds(
                     session,

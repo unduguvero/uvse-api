@@ -131,7 +131,7 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
     setup: Setup, pg_engine
 ) -> None:
     leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
-    cbo, _ = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+    cbo, cbo_grant = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
     branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
     fund_path, fund_id, _, _ = _open(setup, pg_engine, leader, target=1000)
     record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
@@ -193,6 +193,20 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
     assert cbo_after.json()["items"] == []
     assert len(branch_after.json()["items"]) == 1
     assert branch_after.json()["items"][0]["cbo_decision"] == "approved"
+
+    with Session(pg_engine) as session, session.begin():
+        prior = session.get_one(AdminAssignment, cbo_grant)
+        prior.state = "revoked"
+        prior.revoked_at = datetime.now(UTC)
+        prior.version += 1
+    stale = setup.client.get(queue_path, headers=branch)
+    assert stale.status_code == 200, stale.text
+    assert stale.json()["items"] == []
+    stale_cursor = setup.client.get(queue_path, headers=branch, params={"before_case_id": case_id})
+    assert stale_cursor.status_code == 404, stale_cursor.text
+    branch_decision = setup.client.put(case_path, headers=branch, json=decision)
+    assert branch_decision.status_code == 409, branch_decision.text
+    assert branch_decision.json()["error"]["code"] == "finance_welfare_review_stale"
 
     without_recent_mfa, _ = kyc_reviewer(
         pg_engine, role="cbo_admin", organization_id=setup.cbo_id, kind="cbo"
