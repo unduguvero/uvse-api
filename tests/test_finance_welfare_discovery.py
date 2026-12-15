@@ -19,6 +19,8 @@ from test_signup_http import setup as setup
 from uvse_api.domains.finance.welfare.models import WelfareFund
 from uvse_api.domains.finance.welfare.settlement_models import WelfareSettlement
 from uvse_api.domains.finance.welfare.use_models import WelfareUseCase, WelfareUseDecision
+from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
+from uvse_api.domains.organizations.models import AdminAssignment
 
 pytestmark = pytest.mark.usefixtures("welfare_pin_settings")
 
@@ -199,3 +201,51 @@ def test_reviewer_queue_is_selected_side_scoped_read_only_and_tracks_exact_pendi
     assert no_proof.status_code == 403
     assert no_proof.json()["error"]["code"] == "mfa_recent_proof_required"
     assert setup.client.get(queue_path, headers=leader).status_code == 403
+
+
+@pytest.mark.postgres
+def test_welfare_review_paginates_only_visible_cases_and_rejects_hidden_cursor(
+    setup: Setup, pg_engine
+) -> None:
+    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    cbo, cbo_grant = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+
+    def create_case() -> tuple[str, UUID]:
+        path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=1000)
+        record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
+        created = setup.client.post(f"{path}/use-cases", headers=_key(leader), json=_body(1000))
+        assert created.status_code == 201, created.text
+        return created.json()["case_id"], beneficiary
+
+    oldest, _ = create_case()
+    hidden, conflicted_beneficiary = create_case()
+    newest, _ = create_case()
+    with Session(pg_engine) as session, session.begin():
+        linked = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(linked)
+        session.flush()
+        reviewer = session.get_one(AdminAssignment, cbo_grant)
+        session.add_all(
+            (
+                IdentityPersonBinding(identity_id=reviewer.user_id, person_id=linked.id),
+                IdentityPersonBinding(identity_id=conflicted_beneficiary, person_id=linked.id),
+            )
+        )
+
+    queue_path = "/api/v1/admin/finance/welfare/review-queue"
+    first = setup.client.get(queue_path, headers=cbo, params={"limit": 1})
+    assert first.status_code == 200, first.text
+    assert [item["case_id"] for item in first.json()["items"]] == [newest]
+    assert first.json()["has_more"] is True
+    assert first.json()["next_before_case_id"] == newest
+    second = setup.client.get(
+        queue_path, headers=cbo, params={"limit": 1, "before_case_id": newest}
+    )
+    assert second.status_code == 200, second.text
+    assert [item["case_id"] for item in second.json()["items"]] == [oldest]
+    assert second.json()["has_more"] is False
+    assert second.json()["next_before_case_id"] is None
+    denied = setup.client.get(queue_path, headers=cbo, params={"before_case_id": hidden})
+    unknown = setup.client.get(queue_path, headers=cbo, params={"before_case_id": str(uuid4())})
+    assert denied.status_code == unknown.status_code == 404
+    assert denied.json()["error"]["code"] == unknown.json()["error"]["code"]

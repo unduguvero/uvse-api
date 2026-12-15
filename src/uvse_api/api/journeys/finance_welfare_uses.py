@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
+from time import monotonic
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
@@ -297,9 +298,11 @@ def _assignment_is_current(
     assignment_id: UUID,
     role: ScopedRole,
     organization_id: UUID,
+    *,
+    lock: bool = True,
 ) -> bool:
     current = workflow.organizations.assignment(
-        assignment_id, user_id, now=_now(workflow.session), lock=True
+        assignment_id, user_id, now=_now(workflow.session), lock=lock
     )
     return (
         current is not None
@@ -368,11 +371,10 @@ def list_welfare_review_queue(
 
     def run(session: Session) -> WelfareReviewQueuePage | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_review_queue", limit=60)
 
         def read() -> WelfareReviewQueuePage:
-            actor = _operator(workflow)
             side, assignment_id, organization_id = _selected_review_scope(workflow, actor)
-            workflow.budget("finance_welfare_review_queue", str(actor.user_id), limit=60)
             scope_filter = (
                 WelfareFundProposal.cbo_id == organization_id
                 if side == "cbo"
@@ -426,20 +428,64 @@ def list_welfare_review_queue(
                     ),
                 )
             )
-            if before_case_id is not None:
-                cursor_requested_at = session.scalar(
-                    select(WelfareUseCase.requested_at)
-                    .join(
-                        WelfareFundProposal,
-                        WelfareFundProposal.id == WelfareUseCase.fund_id,
+
+            def visible(
+                record: WelfareUseCase, proposal: WelfareFundProposal, fund: WelfareFund
+            ) -> list[WelfareUseDecision] | None:
+                group_scope = workflow.organizations.scope(proposal.group_id)
+                if (
+                    group_scope is None
+                    or group_scope.ancestry[:3]
+                    != (proposal.group_id, proposal.cbo_id, proposal.branch_id)
+                    or not _assignment_is_current(
+                        workflow,
+                        record.requester_id,
+                        record.requester_assignment_id,
+                        ScopedRole.GROUP_LEADER,
+                        proposal.group_id,
+                        lock=False,
                     )
-                    .where(
-                        WelfareUseCase.id == before_case_id,
-                        scope_filter,
-                    )
+                ):
+                    return None
+                try:
+                    if _review_authority(workflow, actor, proposal, lock=False) != (
+                        side,
+                        assignment_id,
+                    ):
+                        return None
+                except JourneyError as error:
+                    if error.code == "finance_welfare_review_scope_denied":
+                        return None
+                    raise
+                checked_at = _now(session)
+                if record.kind == "payout" and (
+                    fund.closed_at is not None or proposal.closes_at <= checked_at
+                ):
+                    return None
+                choices = _decisions(session, record.id)
+                if (
+                    any(choice.side == side for choice in choices)
+                    or _status(record, proposal, choices, checked_at) != "pending"
+                ):
+                    return None
+                conflicts = GroupDecisionConflicts(
+                    workflow.person_links,
+                    {record.requester_id, proposal.beneficiary_id, proposal.proposer_id},
                 )
-                if cursor_requested_at is None:
+                if conflicts.interested(actor.user_id) or any(
+                    conflicts.same_person(actor.user_id, choice.reviewer_id) for choice in choices
+                ):
+                    return None
+                return choices
+
+            cursor = None
+            if before_case_id is not None:
+                cursor = session.execute(
+                    query.where(WelfareUseCase.id == before_case_id)
+                ).one_or_none()
+                if cursor is None or visible(*cursor) is None:
                     raise JourneyError("finance_welfare_use_not_found", 404)
+                cursor_requested_at = cursor[0].requested_at
                 query = query.where(
                     or_(
                         WelfareUseCase.requested_at < cursor_requested_at,
@@ -449,48 +495,29 @@ def list_welfare_review_queue(
                         ),
                     )
                 )
-            rows = list(
-                session.execute(
-                    query.order_by(
-                        WelfareUseCase.requested_at.desc(), WelfareUseCase.id.desc()
-                    ).limit(limit + 1)
-                )
+
+            # Look ahead only for a visible case and retain an exposed case as the cursor.
+            # Keep the potentially sparse scan bounded within this request.
+            rows = session.execute(
+                query.order_by(WelfareUseCase.requested_at.desc(), WelfareUseCase.id.desc())
+                .limit(1001)
+                .execution_options(yield_per=50, populate_existing=True)
             )
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
+            page_rows: list[tuple[WelfareUseCase, WelfareFundProposal, WelfareFund]] = []
             items: list[WelfareReviewQueueItem] = []
-            for record, proposal, fund in page_rows:
-                group_scope = workflow.organizations.scope(proposal.group_id)
-                if (
-                    group_scope is None
-                    or group_scope.ancestry[:3]
-                    != (proposal.group_id, proposal.cbo_id, proposal.branch_id)
-                    or _review_authority(workflow, actor, proposal, lock=False)
-                    != (side, assignment_id)
-                    or not _assignment_is_current(
-                        workflow,
-                        record.requester_id,
-                        record.requester_assignment_id,
-                        ScopedRole.GROUP_LEADER,
-                        proposal.group_id,
-                    )
-                ):
+            has_more = False
+            scan_deadline = monotonic() + 5
+            for scanned, (record, proposal, fund) in enumerate(rows, start=1):
+                if scanned > 1000 or monotonic() >= scan_deadline:
+                    raise JourneyError("finance_welfare_review_queue_busy", 503)
+                choices = visible(record, proposal, fund)
+                if choices is None:
                     continue
-                choices = _decisions(session, record.id)
-                if _status(record, proposal, choices, now) != "pending":
-                    continue
-                interested = {
-                    record.requester_id,
-                    proposal.beneficiary_id,
-                    proposal.proposer_id,
-                }
-                other_choices = [choice for choice in choices if choice.side != side]
-                conflicts = GroupDecisionConflicts(workflow.person_links, interested)
-                if conflicts.interested(actor.user_id) or any(
-                    conflicts.same_person(actor.user_id, choice.reviewer_id)
-                    for choice in other_choices
-                ):
-                    continue
+                if len(items) == limit:
+                    has_more = True
+                    page_rows.append((record, proposal, fund))
+                    break
+                page_rows.append((record, proposal, fund))
                 try:
                     amounts = welfare_fund_amounts(session, fund)
                 except ValueError:
@@ -547,6 +574,13 @@ def list_welfare_review_queue(
                         ),
                     )
                 )
+            rows.close()
+            if cursor is not None:
+                page_rows.append((cursor[0], cursor[1], cursor[2]))
+            for record, proposal, _ in page_rows:
+                refreshed = session.get(WelfareFund, proposal.id, populate_existing=True)
+                if refreshed is None or visible(record, proposal, refreshed) is None:
+                    raise JourneyError("finance_welfare_review_queue_changed", 409)
             if _selected_review_scope(workflow, actor) != (
                 side,
                 assignment_id,
@@ -557,7 +591,7 @@ def list_welfare_review_queue(
                 review_side=side,
                 items=items,
                 has_more=has_more,
-                next_before_case_id=(page_rows[-1][0].id if has_more and page_rows else None),
+                next_before_case_id=items[-1].case_id if has_more else None,
             )
 
         return command(request, session, read)

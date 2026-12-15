@@ -182,6 +182,7 @@ def _beneficiary_is_verified(
             proposal.group_id,
             proposal.cbo_id,
             _view(proposal, residual_digest),
+            lock=False,
         )
     except JourneyError as error:
         if error.code == "finance_welfare_beneficiary_unavailable":
@@ -259,20 +260,19 @@ def list_welfare_fund_proposals(
 
     def run(session: Session) -> WelfareFundDiscoveryPage | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_proposal_list", limit=60)
 
         def read() -> WelfareFundDiscoveryPage:
-            actor = _operator(workflow)
             leader = _group_leader(workflow, actor, group_id)
-            workflow.budget("finance_welfare_proposal_list", str(actor.user_id), limit=60)
-            now = _now(session)
-            query = select(WelfareFundProposal).where(WelfareFundProposal.group_id == group_id)
+            _, cbo_id, branch_id, _ = leader.scope.ancestry
+            scoped = select(WelfareFundProposal).where(
+                WelfareFundProposal.group_id == group_id,
+                WelfareFundProposal.cbo_id == cbo_id,
+                WelfareFundProposal.branch_id == branch_id,
+            )
+            query = scoped
             if before_proposal_id is not None:
-                cursor = session.scalar(
-                    select(WelfareFundProposal).where(
-                        WelfareFundProposal.id == before_proposal_id,
-                        WelfareFundProposal.group_id == group_id,
-                    )
-                )
+                cursor = session.scalar(scoped.where(WelfareFundProposal.id == before_proposal_id))
                 if cursor is None:
                     raise JourneyError("finance_welfare_proposal_not_found", 404)
                 query = query.where(
@@ -293,9 +293,12 @@ def list_welfare_fund_proposals(
             )
             has_more = len(rows) > limit
             page_rows = rows[:limit]
+            items = [
+                _admin_fund_discovery_item(session, workflow, row, _now(session))
+                for row in page_rows
+            ]
             if _group_leader(workflow, actor, group_id) != leader:
                 raise JourneyError("finance_welfare_scope_denied", 403)
-            items = [_admin_fund_discovery_item(session, workflow, row, now) for row in page_rows]
             return WelfareFundDiscoveryPage(
                 items=items,
                 has_more=has_more,
@@ -307,11 +310,13 @@ def list_welfare_fund_proposals(
     return execute(request, run)
 
 
-def _operator(workflow: CompletionWorkflow) -> AuthenticatedActor:
+def _operator(
+    workflow: CompletionWorkflow, *, operation: str = "finance_welfare_proposal", limit: int = 25
+) -> AuthenticatedActor:
     actor = workflow.actor(Audience.ADMIN, business=True)
     if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
         raise JourneyError("finance_welfare_proposals_unavailable", 503)
-    workflow.budget("finance_welfare_proposal", str(actor.user_id), limit=25)
+    workflow.budget(operation, str(actor.user_id), limit=limit)
     return actor
 
 
@@ -350,11 +355,16 @@ def _group_leader(
 
 
 def _beneficiary(
-    workflow: CompletionWorkflow, group_id: UUID, cbo_id: UUID, body: WelfareFundProposalRequest
+    workflow: CompletionWorkflow,
+    group_id: UUID,
+    cbo_id: UUID,
+    body: WelfareFundProposalRequest,
+    *,
+    lock: bool = True,
 ) -> None:
     now = _now(workflow.session)
     member = workflow.organizations.membership(
-        body.beneficiary_membership_id, body.beneficiary_id, now=now, lock=True
+        body.beneficiary_membership_id, body.beneficiary_id, now=now, lock=lock
     )
     identity = workflow.session.get(Identity, body.beneficiary_id, populate_existing=True)
     if (
@@ -538,7 +548,10 @@ def read_welfare_fund_proposal(
             leader = _group_leader(workflow, actor, group_id)
             proposal = session.scalar(
                 select(WelfareFundProposal).where(
-                    WelfareFundProposal.id == proposal_id, WelfareFundProposal.group_id == group_id
+                    WelfareFundProposal.id == proposal_id,
+                    WelfareFundProposal.group_id == group_id,
+                    WelfareFundProposal.cbo_id == leader.scope.ancestry[1],
+                    WelfareFundProposal.branch_id == leader.scope.ancestry[2],
                 )
             )
             if proposal is None:
@@ -589,7 +602,10 @@ def read_or_open_welfare_fund(
             leader = _group_leader(workflow, actor, group_id)
             opening = request.method == "PUT"
             query = select(WelfareFundProposal).where(
-                WelfareFundProposal.id == proposal_id, WelfareFundProposal.group_id == group_id
+                WelfareFundProposal.id == proposal_id,
+                WelfareFundProposal.group_id == group_id,
+                WelfareFundProposal.cbo_id == leader.scope.ancestry[1],
+                WelfareFundProposal.branch_id == leader.scope.ancestry[2],
             )
             if opening:
                 query = query.with_for_update()
@@ -601,8 +617,6 @@ def read_or_open_welfare_fund(
                 if not opening:
                     raise JourneyError("finance_welfare_fund_not_found", 404)
                 _beneficiary(workflow, group_id, proposal.cbo_id, _view(proposal))
-                if leader.scope.ancestry[1:3] != (proposal.cbo_id, proposal.branch_id):
-                    raise JourneyError("finance_welfare_scope_denied", 403)
                 now = _now(session)
                 if proposal.closes_at <= now:
                     raise JourneyError("finance_welfare_deadline_elapsed", 422)
@@ -658,12 +672,12 @@ def list_client_welfare_funds(
 
     def run(session: Session) -> WelfareClientFundDiscoveryPage | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
+            raise JourneyError("finance_welfare_contributions_unavailable", 503)
+        workflow.budget("finance_welfare_fund_discovery", str(actor.user_id), limit=60)
 
         def read() -> WelfareClientFundDiscoveryPage:
-            actor = workflow.actor(Audience.CLIENT, business=True)
-            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
-                raise JourneyError("finance_welfare_contributions_unavailable", 503)
-            workflow.budget("finance_welfare_fund_discovery", str(actor.user_id), limit=60)
             membership = _selected_member_scope(workflow, actor, _now(session))
             if membership.group_id is None or len(membership.scope.ancestry) != 4:
                 return WelfareClientFundDiscoveryPage(
@@ -715,9 +729,6 @@ def list_client_welfare_funds(
             )
             has_more = len(rows) > limit
             page_rows = rows[:limit]
-            current = _selected_member_scope(workflow, actor, _now(session))
-            if current != membership:
-                raise JourneyError("finance_welfare_fund_not_found", 404)
             items: list[WelfareClientFundDiscoveryItem] = []
             for proposal, fund in page_rows:
                 residual = session.get(WelfareResidualTerms, proposal.id)
@@ -749,6 +760,27 @@ def list_client_welfare_funds(
                         ),
                     )
                 )
+            candidate_ids = {fund.proposal_id for _, fund in rows}
+            if before_fund_id is not None:
+                candidate_ids.add(before_fund_id)
+            if candidate_ids:
+                still_open = set(
+                    session.scalars(
+                        select(WelfareFund.proposal_id)
+                        .join(
+                            WelfareFundProposal, WelfareFundProposal.id == WelfareFund.proposal_id
+                        )
+                        .where(
+                            WelfareFund.proposal_id.in_(candidate_ids),
+                            WelfareFund.closed_at.is_(None),
+                            WelfareFundProposal.closes_at > _now(session),
+                        )
+                    )
+                )
+                if still_open != candidate_ids:
+                    raise JourneyError("finance_welfare_fund_discovery_changed", 409)
+            if _selected_member_scope(workflow, actor, _now(session)) != membership:
+                raise JourneyError("finance_welfare_fund_not_found", 404)
             return WelfareClientFundDiscoveryPage(
                 items=items,
                 has_more=has_more,
