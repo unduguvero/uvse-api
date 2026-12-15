@@ -127,6 +127,10 @@ def _install_void_proof() -> None:
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'MGR guarantee cancellation evidence is immutable' USING ERRCODE = '23514';
             END IF;
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'MGR guarantee cancellation requires read committed isolation'
+                    USING ERRCODE = '23514', CONSTRAINT = 'mgr_cbo_guarantee_void_proof';
+            END IF;
             PERFORM 1 FROM {_USE} WHERE commitment_id = NEW.commitment_id AND state = 'posted' FOR UPDATE NOWAIT;
             IF NOT FOUND OR uvse_mgr_cbo_guarantee_has_repayment(NEW.commitment_id) IS DISTINCT FROM false THEN
                 RAISE EXCEPTION 'A repaid or unproved MGR guarantee cannot be voided' USING ERRCODE = '23514',
@@ -192,8 +196,9 @@ def _install_refund_guards() -> None:
         CREATE CONSTRAINT TRIGGER mgr_cbo_guarantee_refund_proof AFTER INSERT OR UPDATE ON {_REFUND}
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.state = 'posted')
             EXECUTE FUNCTION uvse_guard_mgr_cbo_guarantee_refund();
-        CREATE CONSTRAINT TRIGGER mgr_cbo_guarantee_refunded_allocation_proof AFTER UPDATE ON {_ALLOCATION}
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION uvse_guard_mgr_cbo_guarantee_refund();
+        CREATE CONSTRAINT TRIGGER mgr_cbo_guarantee_refunded_allocation_proof AFTER INSERT OR UPDATE ON {_ALLOCATION}
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.refunded_minor <> 0)
+            EXECUTE FUNCTION uvse_guard_mgr_cbo_guarantee_refund();
         CREATE CONSTRAINT TRIGGER mgr_cbo_guarantee_refund_batch_proof AFTER INSERT OR UPDATE ON {_BATCH}
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_type = '{_REFUND_SOURCE}')
             EXECUTE FUNCTION uvse_guard_mgr_cbo_guarantee_refund();

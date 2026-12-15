@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 171,
-  "literal_call_site_count": 187,
-  "dynamic_call_site_count": 58,
+  "literal_action_count": 175,
+  "literal_call_site_count": 191,
+  "dynamic_call_site_count": 59,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -526,7 +526,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2790,
+          "line": 2795,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -864,6 +864,86 @@
       "recipient_channel_policy": "The authenticated member receives the exact idempotent receipt; the same transaction stores the scoped audit event and internal outbox."
     },
     {
+      "action": "finance.contribution.mgr.cbo_guarantee_assent",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "assent",
+          "line": 705,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_proposed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "_propose",
+          "line": 418,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "commitment_id",
+          "scope_id": "facts.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_repaid",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_repayment.py",
+          "function": "_pay_installment",
+          "line": 342,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CBO_GUARANTEE_REPAYMENT_RESOURCE",
+          "resource_id": "terms.id",
+          "scope_id": "terms.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_repayment.py::test_owner_repays_agreed_installments_once_with_private_exact_journal"
+      ],
+      "recipient_channel_policy": "Original debtor reads the private Client repayment receipt. Reference-only outbox, with no external delivery."
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_voted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "vote",
+          "line": 634,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "finance.contribution.mgr.penalty_assessed",
       "test_references": [
         "tests/test_finance_group_penalties.py::test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle"
@@ -1093,7 +1173,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1235,
+          "line": 1255,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -1152,7 +1232,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "auto_post_merry_go_round_payout",
-          "line": 2202,
+          "line": 2207,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'contribution_cycle'",
@@ -1172,7 +1252,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 2357,
+          "line": 2362,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1246,7 +1326,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2819,
+          "line": 2824,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1992,7 +2072,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1850,
+          "line": 1870,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -2212,7 +2292,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
           "function": "create",
-          "line": 147,
+          "line": 148,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_transfer_dispute'",
@@ -2308,7 +2388,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 831,
+          "line": 844,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -2328,7 +2408,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1895,
+          "line": 1915,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2411,7 +2491,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1455,
+          "line": 1475,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -2422,7 +2502,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1806,
+          "line": 1826,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -3515,86 +3595,6 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.contribution.mgr.cbo_guarantee_assent",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
-          "function": "assent",
-          "line": 705,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'mgr_cbo_guarantee_commitment'",
-          "resource_id": "row.id",
-          "scope_id": "row.cbo_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
-      ],
-      "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.contribution.mgr.cbo_guarantee_proposed",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
-          "function": "_propose",
-          "line": 418,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'mgr_cbo_guarantee_commitment'",
-          "resource_id": "commitment_id",
-          "scope_id": "facts.cbo_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
-      ],
-      "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.contribution.mgr.cbo_guarantee_voted",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
-          "function": "vote",
-          "line": 634,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'mgr_cbo_guarantee_commitment'",
-          "resource_id": "row.id",
-          "scope_id": "row.cbo_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
-      ],
-      "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.contribution.mgr.cbo_guarantee_repaid",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_repayment.py",
-          "function": "_pay_installment",
-          "line": 342,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "CBO_GUARANTEE_REPAYMENT_RESOURCE",
-          "resource_id": "terms.id",
-          "scope_id": "terms.cbo_id",
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [
-        "tests/test_finance_mgr_cbo_guarantee_repayment.py::test_owner_repays_agreed_installments_once_with_private_exact_journal"
-      ],
-      "recipient_channel_policy": "Original debtor reads the private Client repayment receipt. Reference-only outbox, with no external delivery."
     }
   ],
   "dynamic_call_sites": [
@@ -3827,6 +3827,18 @@
       "action_expression": "f'{TERMS_ACTION}.{action}'"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_use.py",
+      "function": "post",
+      "line": 384,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CBO_GUARANTEE_USE_RESOURCE",
+      "resource_id": "commitment_id",
+      "scope_id": "terms.cbo_id",
+      "outcome": "'success'",
+      "action_expression": "CBO_GUARANTEE_USE_ACTION"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_mgr_discipline.py",
       "function": "_record",
       "line": 453,
@@ -4045,7 +4057,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_payout",
-      "line": 2606,
+      "line": 2611,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -4057,7 +4069,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_refund",
-      "line": 3086,
+      "line": 3091,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -4105,7 +4117,7 @@
     {
       "source": "src/uvse_api/domains/finance/merry_go_round/reversal.py",
       "function": "_record_event",
-      "line": 175,
+      "line": 197,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'merry_go_round_reversal'",
