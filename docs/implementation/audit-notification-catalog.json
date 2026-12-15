@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 164,
-  "literal_call_site_count": 180,
+  "literal_action_count": 165,
+  "literal_call_site_count": 181,
   "dynamic_call_site_count": 57,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2151,6 +2151,24 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.transfer.dispute_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
+          "function": "create",
+          "line": 147,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "finance.transfer.expired",
       "call_sites": [
         {
@@ -3375,24 +3393,6 @@
           "actor_id": "actor.user_id",
           "resource_type": "'session'",
           "resource_id": "record.id",
-          "scope_id": null,
-          "outcome": "'success'"
-        }
-      ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
-    },
-    {
-      "action": "finance.transfer.dispute_opened",
-      "call_sites": [
-        {
-          "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
-          "function": "create",
-          "line": 147,
-          "actor_type": "'user'",
-          "actor_id": "actor.user_id",
-          "resource_type": "'finance_transfer_dispute'",
-          "resource_id": "dispute_id",
           "scope_id": null,
           "outcome": "'success'"
         }
