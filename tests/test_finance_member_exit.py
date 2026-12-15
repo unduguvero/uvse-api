@@ -136,7 +136,7 @@ def test_exit_checklist_keeps_unsettled_co_saver_funds_visible(
     setup: Setup, pg_engine: Engine, goal: Goal
 ) -> None:
     cosaver, member_id, membership_id = _seed_contribution_client_member(
-        setup, pg_engine, email="voluntary-exit-cosaver@example.test"
+        setup, pg_engine, email="voluntary-exit-cosaver@example.com"
     )
     _prepare_synthetic_goal_payment(pg_engine, cosaver, member_id)
     with Session(pg_engine) as session, session.begin():

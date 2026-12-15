@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from alembic import op
 
 revision: str = "0161_member_exit_review"
-down_revision: str | None = "0158_personal_goal_portability"
+down_revision: str | None = "0159_goal_exception_portability"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
