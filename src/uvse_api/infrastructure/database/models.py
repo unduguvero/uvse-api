@@ -201,6 +201,10 @@ from uvse_api.domains.finance.requests.dispute_models import (
 from uvse_api.domains.finance.requests.dispute_settlement_models import (
     FinanceTransferDisputeSettlement,
 )
+from uvse_api.domains.finance.requests.emergency_review_models import (
+    FinanceEmergencyReview,
+    FinanceEmergencyReviewScope,
+)
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinanceDepositCallbackReceipt,
@@ -422,6 +426,8 @@ __all__ = [
     "FinanceActivationFeeRecovery",
     "FinanceQuote",
     "FinanceQuoteAllocation",
+    "FinanceEmergencyReview",
+    "FinanceEmergencyReviewScope",
     "FinanceRequest",
     "FinanceRequestAllocation",
     "FinanceMemberTransferPosting",

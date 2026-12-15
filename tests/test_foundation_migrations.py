@@ -165,6 +165,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_quote_allocation",
         "uvse_finance_request",
         "uvse_finance_request_allocation",
+        "uvse_finance_emergency_review_scope",
+        "uvse_finance_emergency_review",
         "uvse_finance_transfer_dispute",
         "uvse_finance_transfer_dispute_consent",
         "uvse_finance_transfer_dispute_review",

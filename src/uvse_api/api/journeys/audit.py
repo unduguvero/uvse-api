@@ -18,6 +18,7 @@ from uvse_api.domains.finance.merry_go_round.savings_recovery_models import (
     SAVINGS_MANDATE_RESOURCE,
     SAVINGS_NOTICE_RESOURCE,
 )
+from uvse_api.domains.finance.requests.emergency_review_models import EMERGENCY_REVIEW_RESOURCE
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 
 router = APIRouter(
@@ -98,6 +99,7 @@ def list_audit(
                     AuditRecord.resource_type.not_in(
                         (
                             DISCIPLINE_RESOURCE,
+                            EMERGENCY_REVIEW_RESOURCE,
                             "finance_transfer_dispute",
                             SAVINGS_NOTICE_RESOURCE,
                             SAVINGS_MANDATE_RESOURCE,

@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, StrictBool, field_validator, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, literal, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,7 @@ from uvse_api.api.journeys.finance import (
     _selected_member_scope,
 )
 from uvse_api.api.journeys.finance_restrictions import selected_member_eligibility
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
@@ -148,6 +149,7 @@ class FinanceRequestView(Contract):
     created_at: datetime
     expires_at: datetime
     settled_at: datetime | None
+    revision: int | None = None
 
 
 class FinanceRequestAllocationView(Contract):
@@ -158,6 +160,15 @@ class FinanceRequestAllocationView(Contract):
 
 class FinanceRequestPage(Contract):
     items: list[FinanceRequestView]
+    next_cursor: UUID | None
+
+
+class FinanceAdminRequestView(FinanceRequestView):
+    emergency_priority: bool
+
+
+class FinanceAdminRequestPage(Contract):
+    items: list[FinanceAdminRequestView]
     next_cursor: UUID | None
 
 
@@ -388,6 +399,7 @@ def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
         created_at=row.created_at,
         expires_at=row.expires_at,
         settled_at=row.settled_at,
+        revision=row.revision,
     )
 
 
@@ -2440,23 +2452,23 @@ def lookup_finance_recipients(
     return execute(request, run)
 
 
-@router.get("/admin/finance/requests", response_model=FinanceRequestPage)
+@router.get("/admin/finance/requests", response_model=FinanceAdminRequestPage)
 def list_admin_finance_requests(
     request: Request,
     response: Response,
     organization_id: UUID,
     cursor: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
-) -> FinanceRequestPage | JSONResponse:
+) -> FinanceAdminRequestPage | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
 
-    def run(session: Session) -> FinanceRequestPage | JSONResponse:
+    def run(session: Session) -> FinanceAdminRequestPage | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.ADMIN, business=True)
         workflow.budget("finance_request_read", str(actor.user_id), limit=30)
 
-        def read() -> FinanceRequestPage:
+        def read() -> FinanceAdminRequestPage:
             selected = workflow.session_view(actor)
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
@@ -2484,27 +2496,45 @@ def list_admin_finance_requests(
             ):
                 raise JourneyError("finance_request_access_denied", 403)
             _expire_pending_requests(workflow, now=now, organization_id=organization_id)
-            query = select(FinanceRequest).where(
+            # Only rank requests admitted by the existing scope and still pending at read time.
+            queue_now = session.execute(select(func.clock_timestamp())).scalar_one()
+            priority = (
+                func.uvse_finance_emergency_priority(FinanceRequest.id, queue_now)
+                if workflow.settings.environment == "test" or is_local_sandbox(workflow.settings)
+                else literal(False)
+            )
+            query = select(FinanceRequest, priority.label("emergency_priority")).where(
                 FinanceRequest.source_organization_id == organization_id,
                 FinanceRequest.state == "pending_approval",
+                FinanceRequest.expires_at > queue_now,
             )
             if cursor is not None:
-                marker = session.get(FinanceRequest, cursor)
-                if marker is None or marker.source_organization_id != organization_id:
+                marker = session.execute(
+                    select(FinanceRequest.created_at, priority).where(
+                        FinanceRequest.id == cursor,
+                        FinanceRequest.source_organization_id == organization_id,
+                    )
+                ).one_or_none()
+                if marker is None:
                     raise JourneyError("finance_request_unavailable", 404)
-                query = query.where(FinanceRequest.created_at < marker.created_at)
-            rows = list(
-                session.scalars(
-                    query.order_by(
-                        FinanceRequest.created_at.desc(), FinanceRequest.id.desc()
-                    ).limit(limit + 1)
+                query = query.where(
+                    tuple_(priority, FinanceRequest.created_at, FinanceRequest.id)
+                    < tuple_(bool(marker[1]), marker[0], cursor)
                 )
-            )
-            has_more = len(rows) > limit
-            rows = rows[:limit]
-            return FinanceRequestPage(
-                items=[_view(session, row) for row in rows],
-                next_cursor=rows[-1].id if has_more and rows else None,
+            rows = session.execute(
+                query.order_by(
+                    priority.desc(), FinanceRequest.created_at.desc(), FinanceRequest.id.desc()
+                ).limit(limit + 1)
+            ).all()
+            return FinanceAdminRequestPage(
+                items=[
+                    FinanceAdminRequestView(
+                        **_view(session, row).model_dump(),
+                        emergency_priority=bool(emergency_priority),
+                    )
+                    for row, emergency_priority in rows[:limit]
+                ],
+                next_cursor=rows[limit - 1][0].id if len(rows) > limit else None,
             )
 
         return command(request, session, read)

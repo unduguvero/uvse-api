@@ -1173,7 +1173,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1255,
+          "line": 1267,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -2135,7 +2135,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1870,
+          "line": 1882,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -2451,7 +2451,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 844,
+          "line": 856,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -2471,7 +2471,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1915,
+          "line": 1927,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2554,7 +2554,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1475,
+          "line": 1487,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -2565,7 +2565,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1826,
+          "line": 1838,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -3658,6 +3658,26 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.emergency_review.opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_emergency_review.py",
+          "function": "create",
+          "line": 254,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_emergency_review'",
+          "resource_id": "request_id",
+          "scope_id": "scope.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_emergency_review.py::test_exact_emergency_priority_only_orders_the_scoped_normal_queue"
+      ],
+      "recipient_channel_policy": "The private emergency review is visible to the original requester and eligible independent Branch Admins. The general audit feed and normal payment queue omit its reason. No message is emitted."
     }
   ],
   "dynamic_call_sites": [

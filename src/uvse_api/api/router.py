@@ -28,6 +28,7 @@ from uvse_api.api.journeys.finance_contribution_programs import router as financ
 from uvse_api.api.journeys.finance_contributions import router as finance_contributions_router
 from uvse_api.api.journeys.finance_deposits import router as finance_deposits_router
 from uvse_api.api.journeys.finance_eligibility import router as finance_eligibility_router
+from uvse_api.api.journeys.finance_emergency_review import router as finance_emergency_review_router
 from uvse_api.api.journeys.finance_exit_inventory import router as finance_exit_inventory_router
 from uvse_api.api.journeys.finance_fixed_deposits import router as finance_fixed_deposits_router
 from uvse_api.api.journeys.finance_goal_continuation import (
@@ -151,6 +152,7 @@ api_router.include_router(finance_collective_goal_plans_router)
 api_router.include_router(finance_collective_goal_installments_router)
 api_router.include_router(finance_collective_goal_settlements_router)
 api_router.include_router(finance_requests_router)
+api_router.include_router(finance_emergency_review_router)
 api_router.include_router(finance_transfer_disputes_router)
 api_router.include_router(finance_transfer_dispute_settlement_router)
 api_router.include_router(finance_provider_statements_router)
