@@ -231,6 +231,10 @@ from uvse_api.domains.finance.savings.organization_wallet_funding_models import 
     OrganizationSavingsWalletMovementDecision,
 )
 from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
+from uvse_api.domains.finance.share_capital.policy_models import (
+    FinanceShareCapitalIssuerApproval,
+    FinanceShareCapitalIssuerTerms,
+)
 from uvse_api.domains.finance.subscriptions.models import (
     FinanceCboSubscription,
     FinanceCboSubscriptionNotice,
@@ -384,6 +388,8 @@ __all__ = [
     "OrganizationSavingsWalletMovement",
     "OrganizationSavingsWalletMovementDecision",
     "FinanceShareCapitalPurchase",
+    "FinanceShareCapitalIssuerApproval",
+    "FinanceShareCapitalIssuerTerms",
     "FinanceLoanProductPolicy",
     "FinanceLoanApplication",
     "FinanceLoanGuaranteeDecision",
