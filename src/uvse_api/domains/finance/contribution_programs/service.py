@@ -401,6 +401,8 @@ def post_contribution_payment(
     | None = None,
     admit_collective_goal: Callable[[WalletCollectionPayment, int], tuple[UUID | None, datetime]]
     | None = None,
+    admit_personal_goal: Callable[[WalletCollectionPayment, int], tuple[UUID, datetime]]
+    | None = None,
 ) -> ContributionPaymentAllocation:
     """Post one installment to cycle escrow from the authorized original account."""
     require_transaction(session)
@@ -409,7 +411,15 @@ def post_contribution_payment(
     recovering = recover_from_mandate is not None or savings_recovery or cbo_recovery
     if (
         (recovering and collect_from_mandate is not None)
-        or (admit_collective_goal is not None and admit_manual_merry_go_round is not None)
+        or sum(
+            admission is not None
+            for admission in (
+                admit_collective_goal,
+                admit_manual_merry_go_round,
+                admit_personal_goal,
+            )
+        )
+        > 1
         or (
             savings_recovery != (source_savings_account_id is not None)
             or savings_recovery == (source_wallet_id is not None)
@@ -428,6 +438,7 @@ def post_contribution_payment(
         amount_minor is not None
         or admit_manual_merry_go_round is not None
         or admit_collective_goal is not None
+        or admit_personal_goal is not None
     ):
         raise ValueError("contribution_payment_amount_invalid")
 
@@ -580,11 +591,14 @@ def post_contribution_payment(
     if escrow is None or source is None:
         raise PermissionError("contribution_payment_account_unavailable")
     collective = program.program_type == "organization_goal"
+    personal = program.program_type == "personal_goal"
     if collective:
         if escrow.goal_program_id != program.id or admit_collective_goal is None:
             raise ValueError("finance_collective_goal_custody_unavailable")
     elif escrow.goal_program_id is not None or admit_collective_goal is not None:
         raise ValueError("contribution_payment_account_unavailable")
+    if personal != (admit_personal_goal is not None):
+        raise ValueError("personal_goal_debit_admission_required")
 
     paid_minor = session.scalar(
         select(func.coalesce(func.sum(ContributionPaymentAllocation.amount_minor), 0)).where(
@@ -593,7 +607,7 @@ def post_contribution_payment(
         )
     )
     withdrawn_minor = 0
-    if program.program_type == "personal_goal":
+    if personal:
         withdrawn_minor = int(
             session.scalar(
                 select(func.coalesce(func.sum(ContributionGoalWithdrawal.amount_minor), 0)).where(
@@ -604,11 +618,11 @@ def post_contribution_payment(
             or 0
         )
     net_paid = max(0, int(paid_minor or 0) - withdrawn_minor)
-    governed = automated or admit_manual_merry_go_round is not None or collective
+    governed = automated or admit_manual_merry_go_round is not None or collective or personal
     limit_policy_id = None
     admitted_at = None
     if governed:
-        if not collective and program.program_type != "merry_go_round":
+        if not (collective or personal) and program.program_type != "merry_go_round":
             raise ValueError("contribution_payment_mandate_product_invalid")
         remaining = min(
             cycle_participation.assigned_minor - net_paid,
@@ -632,6 +646,14 @@ def post_contribution_payment(
                 admit_manual_merry_go_round(context, amount_minor)
             elif admit_collective_goal is not None and amount_minor is not None:
                 limit_policy_id, admitted_at = admit_collective_goal(context, amount_minor)
+            elif admit_personal_goal is not None and amount_minor is not None:
+                limit_policy_id, admitted_at = admit_personal_goal(context, amount_minor)
+                if (
+                    not isinstance(limit_policy_id, UUID)
+                    or not isinstance(admitted_at, datetime)
+                    or admitted_at.utcoffset() is None
+                ):
+                    raise ValueError("personal_goal_debit_admission_required")
         deadline_clock = session.execute(select(func.clock_timestamp())).scalar_one()
         if not recovering and cycle.due_at <= deadline_clock:
             raise ValueError("contribution_cycle_deadline_elapsed")
@@ -657,6 +679,8 @@ def post_contribution_payment(
         purpose = "merry_go_round_wallet_collection"
     elif collective:
         purpose = "collective_goal_funding"
+    elif personal:
+        purpose = "personal_goal_funding"
     audit_details: dict[str, str | int | bool | None] = {"purpose": purpose}
     if limit_policy_id is not None:
         audit_details["debit_limit_policy_id"] = str(limit_policy_id)
@@ -756,6 +780,8 @@ def post_contribution_payment(
     batch = session.get(FinanceJournalBatch, journal_id)
     if batch is None:
         raise ValueError("contribution_payment_journal_missing")
+    if personal and cycle.due_at <= session.execute(select(func.clock_timestamp())).scalar_one():
+        raise ValueError("contribution_cycle_deadline_elapsed")
     return allocation
 
 

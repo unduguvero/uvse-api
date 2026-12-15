@@ -3638,12 +3638,6 @@ def pay_contribution(
             program = session.get(ContributionProgram, cycle.program_id)
             if program is None:
                 raise JourneyError("contribution_program_unavailable", 404)
-            if (
-                program.program_type == "personal_goal"
-                and program.owner_identity_id == actor.user_id
-                and not _program_in_selected_scope(session, program, membership)
-            ):
-                raise JourneyError("contribution_program_unavailable", 404)
             participation = session.get(
                 ContributionParticipation, body.participation_id, populate_existing=True
             )
@@ -3652,17 +3646,98 @@ def pay_contribution(
             from uvse_api.domains.finance.wallets.models import FinanceWallet
 
             collective = program.program_type == "organization_goal"
+            personal = program.program_type == "personal_goal"
             wallet_query = select(FinanceWallet).where(
                 FinanceWallet.identity_id == actor.user_id,
                 FinanceWallet.organization_id.is_(None),
                 FinanceWallet.purpose == "personal",
                 FinanceWallet.currency == "KES",
             )
-            if not collective:
+            if not (collective or personal):
                 wallet_query = wallet_query.where(FinanceWallet.state == "active")
             wallet = session.scalar(wallet_query)
             if wallet is None:
                 raise JourneyError("personal_wallet_unavailable", 409)
+
+            def personal_custody(
+                candidate: ContributionProgram, *, lock: bool
+            ) -> tuple[MembershipSnapshot, UUID]:
+                current_actor, current = _business_member(workflow)
+                scope = workflow.organizations.scope(candidate.scope_organization_id, lock=lock)
+                actual = workflow.organizations.membership(
+                    current.id, actor.user_id, now=_now(workflow), lock=lock
+                )
+                if (
+                    current_actor != actor
+                    or current != membership
+                    or actual != current
+                    or candidate.id != program.id
+                    or candidate.program_type != "personal_goal"
+                    or candidate.owner_type != "member"
+                    or candidate.owner_identity_id != candidate.initiator_identity_id
+                    or candidate.beneficiary_type != "member"
+                    or candidate.beneficiary_identity_id != candidate.owner_identity_id
+                    or participation.program_id != candidate.id
+                    or participation.target_type != "member"
+                    or scope is None
+                    or scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                    or scope.foundation_id != current.scope.foundation_id
+                ):
+                    raise JourneyError("contribution_participation_unavailable", 404)
+                branch_id = scope.ancestry[-2]
+                if (
+                    not _member_belongs_to_scope(
+                        workflow,
+                        actor.user_id,
+                        scope.organization_id,
+                        program_id=candidate.id,
+                        membership_id=current.id,
+                    )
+                    and portable_goal_branch(session, candidate, current) != branch_id
+                ):
+                    raise JourneyError("contribution_participation_unavailable", 404)
+                return current, branch_id
+
+            admitted_personal: WalletCollectionPayment | None = None
+
+            def require_personal_eligibility(payment: WalletCollectionPayment) -> None:
+                current, branch_id = personal_custody(payment.program, lock=True)
+                if (
+                    payment.cycle.id != cycle_id
+                    or payment.participation.id != participation.id
+                    or payment.wallet.id != wallet.id
+                    or payment.escrow.branch_organization_id != branch_id
+                ):
+                    raise JourneyError("personal_goal_payment_custody_unavailable", 409)
+                eligibility = member_eligibility_for_membership(
+                    workflow, current, now=None, lock=True
+                )
+                if eligibility.status.restricted:
+                    raise JourneyError(
+                        "finance_member_restricted",
+                        403,
+                        blockers=list(eligibility.status.pending_requirements),
+                    )
+                if not workflow.mfa.require_recent(actor):
+                    raise JourneyError("mfa_recent_proof_required", 403)
+
+            def admit_personal(
+                payment: WalletCollectionPayment, amount: int
+            ) -> tuple[UUID, datetime]:
+                nonlocal admitted_personal
+                require_personal_eligibility(payment)
+                admitted_at = _now(workflow)
+                policy_id = authorize_wallet_debit(
+                    session,
+                    source=payment.wallet,
+                    total_debit_minor=amount,
+                    environment=workflow.settings.environment,
+                    admitted_at=admitted_at,
+                )
+                if policy_id is None:
+                    raise JourneyError("finance_debit_limit_policy_unavailable", 503)
+                admitted_personal = payment
+                return policy_id, admitted_at
 
             def current_collective_member(
                 *, lock: bool, require_mfa: bool = True
@@ -3827,6 +3902,49 @@ def pay_contribution(
                 admitted_payment = payment
 
             merry_go_round = program.program_type == "merry_go_round"
+            if personal:
+                personal_custody(program, lock=True)
+                try:
+                    receipt = contribution_payment_receipt(
+                        session,
+                        payer_identity_id=actor.user_id,
+                        source_wallet_id=wallet.id,
+                        participation_id=participation.id,
+                        cycle_id=cycle_id,
+                        amount_minor=_amount(body.amount_minor),
+                        idempotency_key=key,
+                    )
+                except ValueError as error:
+                    if str(error) == "contribution_payment_idempotency_conflict":
+                        raise JourneyError(str(error), 409) from None
+                    raise
+                if receipt is not None:
+                    if (
+                        receipt.program_id != program.id
+                        or receipt.cycle_id != cycle.id
+                        or receipt.payer_identity_id != actor.user_id
+                        or receipt.participation_id != participation.id
+                        or receipt.source_wallet_id != wallet.id
+                        or receipt.amount_minor != _amount(body.amount_minor)
+                    ):
+                        raise JourneyError("contribution_payment_idempotency_conflict", 409)
+                    return CycleCommandView(
+                        cycle_id=cycle.id,
+                        state=cycle.state,
+                        collected_minor=str(cycle.collected_minor),
+                        target_minor=str(cycle.target_minor),
+                    )
+                if body.wallet_pin is None:
+                    raise JourneyError("wallet_pin_required", 422)
+                if not workflow.mfa.require_recent(actor):
+                    raise JourneyError("mfa_recent_proof_required", 403)
+                if not workflow.pin.verify(
+                    actor, pin=body.wallet_pin.get_secret_value(), request_id=workflow.request_id
+                ):
+                    return error_response(request, JourneyError("wallet_pin_invalid", 422))
+                if not lock_wallet_debit_admission(session, wallet.id, wait=False):
+                    raise JourneyError("finance_wallet_debit_busy", 409, retry_after=1)
+                lock_debit_limit_policy_admission(session)
             if collective:
                 if cycle.escrow_account_id is not None:
                     custody = session.get(ContributionEscrowAccount, cycle.escrow_account_id)
@@ -3877,6 +3995,7 @@ def pay_contribution(
                     authority=workflow.organizations,
                     admit_manual_merry_go_round=admit_merry_go_round if merry_go_round else None,
                     admit_collective_goal=admit_collective if collective else None,
+                    admit_personal_goal=admit_personal if personal else None,
                 )
             except ValueError as error:
                 code = str(error)
@@ -3921,6 +4040,10 @@ def pay_contribution(
                     raise JourneyError("contribution_cycle_deadline_elapsed", 409)
             elif collective:
                 current_collective_member(lock=True)
+            if admitted_personal is not None:
+                require_personal_eligibility(admitted_personal)
+                if _now(workflow) >= cycle.due_at:
+                    raise JourneyError("contribution_cycle_deadline_elapsed", 409)
             return CycleCommandView(
                 cycle_id=cycle.id,
                 state=cycle.state,

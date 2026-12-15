@@ -23,6 +23,7 @@ from test_signup_http import (
     Setup,
     _create_active_personal_goal,
     _fund_synthetic_personal_wallet,
+    _publish_synthetic_goal_debit_limits,
     _seed_contribution_client_member,
     kyc_reviewer,
 )
@@ -150,6 +151,7 @@ def goal(setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Go
                 failed_attempts=0,
             )
         )
+        _publish_synthetic_goal_debit_limits(session)
     row = Goal(
         owner,
         owner_id,
@@ -165,7 +167,11 @@ def goal(setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Go
     payment = setup.client.post(
         f"{row.cycle_path}/payments",
         headers=_key(owner),
-        json={"participation_id": str(participation_id), "amount_minor": "10000"},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "10000",
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     return row

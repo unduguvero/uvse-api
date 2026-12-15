@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session
+from test_contribution_programs_schema import _accounting_goal_admission
 
 from uvse_api.api.journeys.finance_contribution_cycle_reminders import (
     dispatch_contribution_cycle_reminders,
@@ -223,6 +224,7 @@ def _fund_and_pay(session: Session, seed: CycleSeed, *, member: str) -> None:
         amount_minor=100,
         idempotency_key=uuid4(),
         request_id=uuid4(),
+        admit_personal_goal=_accounting_goal_admission(session),
     )
 
 

@@ -12597,6 +12597,88 @@ def test_finance_exit_inventory_is_self_scoped_and_does_not_create_wallet(
         )
 
 
+def _publish_synthetic_goal_debit_limits(
+    session: Session,
+    *,
+    transaction_minor: int = 100_000,
+    daily_minor: int = 200_000,
+    monthly_minor: int = 500_000,
+) -> UUID:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+
+    now = session.execute(select(func.clock_timestamp())).scalar_one()
+    version = session.scalar(select(func.max(FinanceDebitLimitPolicy.version))) or 0
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="test.finance.personal_goal.debit_policy_published",
+        resource_type="finance_debit_limit_policy",
+        request_id=uuid4(),
+        outcome="success",
+    )
+    policy = FinanceDebitLimitPolicy(
+        version=version + 1,
+        time_zone="Africa/Nairobi",
+        member_transaction_minor=transaction_minor,
+        member_daily_minor=daily_minor,
+        member_monthly_minor=monthly_minor,
+        organization_transaction_minor=transaction_minor,
+        organization_daily_minor=daily_minor,
+        organization_monthly_minor=monthly_minor,
+        created_audit_id=audit.id,
+        published_audit_id=audit.id,
+        created_at=now,
+        published_at=now,
+    )
+    session.add(policy)
+    session.flush()
+    return policy.id
+
+
+def _prepare_synthetic_goal_payment(
+    engine: Engine, headers: dict[str, str], member_id: UUID
+) -> None:
+    import hmac
+
+    from test_finance_lending_api import _add_recent_totp_proof
+
+    from uvse_api.domains.finance.policies.debit_limits import active_debit_limit_policy
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaSessionProof
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+
+    with Session(engine) as session, session.begin():
+        token_digest = hashlib.sha256(
+            headers["Authorization"].partition(" ")[2].encode()
+        ).hexdigest()
+        login = session.scalars(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == token_digest, IdentitySession.user_id == member_id
+            )
+        ).one()
+        has_proof = session.get(MfaSessionProof, login.id) is not None
+        if session.get(WalletPin, member_id) is None:
+            pin = hmac.new(
+                b"p" * 64,
+                b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456",
+                hashlib.sha256,
+            ).hexdigest()
+            session.add(
+                WalletPin(
+                    user_id=member_id,
+                    password_hash=hash_password(pin),
+                    pepper_version="v1",
+                    revision=1,
+                    failed_attempts=0,
+                )
+            )
+        if active_debit_limit_policy(session) is None:
+            _publish_synthetic_goal_debit_limits(session)
+    if not has_proof:
+        _add_recent_totp_proof(engine, headers)
+
+
 def _create_active_personal_goal(
     setup: Setup,
     *,
@@ -12794,7 +12876,11 @@ def _withdraw_three_times_from_separate_goal(
     other_payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{other_cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(other_participation_id), "amount_minor": "1000"},
+        json={
+            "participation_id": str(other_participation_id),
+            "amount_minor": "1000",
+            "wallet_pin": "123456",
+        },
     )
     assert other_payment.status_code == 201, other_payment.text
     with Session(pg_engine) as session, session.begin():
@@ -12822,6 +12908,7 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, limit_reached_at: str
 ) -> None:
     from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
+    from uvse_api.api.journeys import finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCloseoutRequest,
         ContributionCycle,
@@ -12832,6 +12919,7 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
     from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     monkeypatch.setattr(
         contribution_routes,
         "get_settings",
@@ -12873,10 +12961,15 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
             session, identity_id=member_id, amount_minor=funded_minor
         )
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": "6000"},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "6000",
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     assert payment.json()["collected_minor"] == "6000"
@@ -13083,8 +13176,9 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
 
 @pytest.mark.postgres
 def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from uvse_api.api.journeys import finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
         ContributionGoalWithdrawal,
@@ -13095,6 +13189,7 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
     from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     member_headers, member_id, _membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="target-met-closeout-member@example.com"
     )
@@ -13125,6 +13220,7 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
             session, identity_id=member_id, amount_minor=target_minor + 1_000
         )
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     retained_minor = 1_000 - _withdraw_three_times_from_separate_goal(
         setup,
         pg_engine,
@@ -13136,7 +13232,11 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": str(target_minor)},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": str(target_minor),
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     assert payment.json()["collected_minor"] == str(target_minor)
@@ -15421,8 +15521,6 @@ def test_concurrent_merry_go_round_approvals_cannot_overlap_members(
 def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_once(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import hmac
-
     from uvse_api.api.journeys import finance_contribution_programs, finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
@@ -15430,8 +15528,7 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
         ContributionGoalWithdrawalQuota,
     )
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
-    from uvse_api.domains.iam.credentials.passwords import hash_password
-    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.mfa.models import MfaSessionProof
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
@@ -15455,12 +15552,23 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=10_000)
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": "6000"},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "6000",
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
+
+    with Session(pg_engine) as session, session.begin():
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == member_id)
+        ).one()
+        proof.verified_at -= timedelta(seconds=301)
 
     withdrawal_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
     withdrawal_url = f"/api/v1/client/grow/contribution-cycles/{cycle_id}/withdrawals"
@@ -15480,50 +15588,10 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     assert wrong_audience.status_code in {401, 403}
 
     with Session(pg_engine) as session, session.begin():
-        now = session.scalar(select(func.clock_timestamp()))
-        identity_session = session.scalar(
-            select(IdentitySession).where(IdentitySession.user_id == member_id)
-        )
-        assert now is not None and identity_session is not None
-        factor = MfaFactor(
-            user_id=member_id,
-            enrollment_session_id=identity_session.id,
-            state="verified",
-            sealed_secret="test-encrypted-secret",
-            created_at=now - timedelta(hours=1),
-            expires_at=now + timedelta(hours=1),
-            verified_at=now,
-            last_counter=1,
-            revision=1,
-        )
-        session.add(factor)
-        session.flush()
-        session.add(
-            MfaSessionProof(
-                session_id=identity_session.id,
-                user_id=member_id,
-                factor_id=factor.id,
-                factor_revision=1,
-                security_version=identity_session.security_version,
-                audience="client",
-                method="totp",
-                verified_at=now,
-            )
-        )
-        pin_digest = hmac.new(
-            b"p" * 64,
-            b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456",
-            hashlib.sha256,
-        ).hexdigest()
-        session.add(
-            WalletPin(
-                user_id=member_id,
-                password_hash=hash_password(pin_digest),
-                pepper_version="v1",
-                revision=1,
-                failed_attempts=0,
-            )
-        )
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == member_id)
+        ).one()
+        proof.verified_at = session.execute(select(func.clock_timestamp())).scalar_one()
     invalid_pin = setup.client.post(
         withdrawal_url, headers=withdrawal_headers, json={**body, "wallet_pin": "654321"}
     )

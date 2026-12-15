@@ -41,7 +41,11 @@ def _complete_target(setup: Setup, pg_engine: Engine, goal: Goal) -> tuple[int, 
     paid = setup.client.post(
         f"{goal.cycle_path}/payments",
         headers=_key(goal.owner),
-        json={"participation_id": str(goal.participation_id), "amount_minor": "10000"},
+        json={
+            "participation_id": str(goal.participation_id),
+            "amount_minor": "10000",
+            "wallet_pin": "123456",
+        },
     )
     assert paid.status_code == 201, paid.text
     with Session(pg_engine) as session:
@@ -103,7 +107,11 @@ def test_owner_extends_and_rolls_completed_balance_into_revised_target(
     new_payment = setup.client.post(
         f"{goal.cycle_path}/payments",
         headers=_key(goal.owner),
-        json={"participation_id": str(goal.participation_id), "amount_minor": "5000"},
+        json={
+            "participation_id": str(goal.participation_id),
+            "amount_minor": "5000",
+            "wallet_pin": "123456",
+        },
     )
     assert new_payment.status_code == 201, new_payment.text
     assert new_payment.json()["collected_minor"] == "25000"

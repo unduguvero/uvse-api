@@ -1,5 +1,6 @@
 """FastAPI-owned persistence for approved contribution programs."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -10,6 +11,7 @@ from conftest import migration_config, migration_head
 from sqlalchemy import CheckConstraint, Engine, UniqueConstraint, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_signup_http import _publish_synthetic_goal_debit_limits
 
 from alembic import command
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -31,6 +33,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionRefund,
 )
 from uvse_api.domains.finance.contribution_programs.service import (
+    WalletCollectionPayment,
     approve_contribution_payout,
     approve_contribution_refund,
     ensure_branch_escrow,
@@ -42,6 +45,11 @@ from uvse_api.domains.finance.contribution_programs.service import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.policies.debit_limits import (
+    active_debit_limit_policy,
+    authorize_wallet_debit,
+    lock_wallet_debit_admission,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.service import create_identity
@@ -50,6 +58,27 @@ from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.database.base import Base
 from uvse_api.infrastructure.database.ownership import owned_table_names
 from uvse_api.infrastructure.outbox.models import OutboxEvent
+
+
+def _accounting_goal_admission(
+    session: Session,
+) -> Callable[[WalletCollectionPayment, int], tuple[UUID, datetime]]:
+    def admit(payment: WalletCollectionPayment, amount: int) -> tuple[UUID, datetime]:
+        lock_wallet_debit_admission(session, payment.wallet.id)
+        if active_debit_limit_policy(session) is None:
+            _publish_synthetic_goal_debit_limits(session)
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        policy = authorize_wallet_debit(
+            session,
+            source=payment.wallet,
+            total_debit_minor=amount,
+            environment="test",
+            admitted_at=clock,
+        )
+        assert policy is not None
+        return policy, clock
+
+    return admit
 
 
 def test_program_schema_is_registered_and_fastapi_owned() -> None:
@@ -240,6 +269,7 @@ def test_concurrent_contribution_payment_replay_posts_once(pg_engine: Engine) ->
                 amount_minor=100,
                 idempotency_key=idempotency_key,
                 request_id=uuid4(),
+                admit_personal_goal=_accounting_goal_admission(session),
             )
             return allocation.id
 
@@ -375,9 +405,21 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
                 amount_minor=100,
                 idempotency_key=uuid4(),
                 request_id=uuid4(),
+                admit_personal_goal=_accounting_goal_admission(session),
             )
         cycle.due_at = datetime.now(UTC) + timedelta(days=7)
         session.flush()
+        with pytest.raises(ValueError, match="personal_goal_debit_admission_required"):
+            post_contribution_payment(
+                session,
+                payer_identity_id=identity.id,
+                source_wallet_id=wallet.id,
+                participation_id=participation.id,
+                cycle_id=cycle.id,
+                amount_minor=600,
+                idempotency_key=idempotency_key,
+                request_id=uuid4(),
+            )
         payment = post_contribution_payment(
             session,
             payer_identity_id=identity.id,
@@ -387,6 +429,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             amount_minor=600,
             idempotency_key=idempotency_key,
             request_id=uuid4(),
+            admit_personal_goal=_accounting_goal_admission(session),
         )
         replay = post_contribution_payment(
             session,
@@ -397,6 +440,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             amount_minor=600,
             idempotency_key=idempotency_key,
             request_id=uuid4(),
+            admit_personal_goal=_accounting_goal_admission(session),
         )
         assert replay.id == payment.id
         assert reconcile_contribution_cycle(session, cycle_id=cycle.id) == 600
@@ -410,6 +454,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
                 amount_minor=500,
                 idempotency_key=uuid4(),
                 request_id=uuid4(),
+                admit_personal_goal=_accounting_goal_admission(session),
             )
         assert cycle.collected_minor == 600
         balance = session.get(FinanceWalletBalance, wallet.id)
@@ -470,6 +515,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
                     amount_minor=100,
                     idempotency_key=rollback_key,
                     request_id=uuid4(),
+                    admit_personal_goal=_accounting_goal_admission(session),
                 )
         assert rollback_cycle.collected_minor == 0
         assert (
@@ -755,6 +801,7 @@ def test_contribution_payment_posts_once_and_caps_member_assignment(
             amount_minor=300,
             idempotency_key=uuid4(),
             request_id=uuid4(),
+            admit_personal_goal=_accounting_goal_admission(session),
         )
         refunds = request_contribution_refunds(
             session,
@@ -906,6 +953,7 @@ def test_personal_goal_partial_withdrawal_is_journaled_and_idempotent(pg_engine:
             idempotency_key=uuid4(),
             request_id=uuid4(),
             authority=SqlOrganizationAuthority(session),
+            admit_personal_goal=_accounting_goal_admission(session),
         )
         ids = identity.id, wallet.id, cycle.id, cbo.id, escrow.id
 
@@ -1134,6 +1182,7 @@ def test_personal_goal_withdrawal_quota_is_shared_and_concurrency_safe(pg_engine
                 idempotency_key=uuid4(),
                 request_id=uuid4(),
                 authority=SqlOrganizationAuthority(session),
+                admit_personal_goal=_accounting_goal_admission(session),
             )
             cycle_ids.append(cycle.id)
         member_id = identity.id

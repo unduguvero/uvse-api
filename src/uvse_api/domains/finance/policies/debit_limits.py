@@ -226,6 +226,9 @@ def _remaining_wallet_debit_limits(
             ContributionPaymentCommand.journal_batch_id == batch.id,
             or_(
                 ContributionProgram.program_type == "merry_go_round",
+                (ContributionProgram.program_type == "personal_goal")
+                & (ContributionPaymentCommand.funding_basis == "owner_wallet")
+                & (ContributionPaymentCommand.source_wallet_id == source.id),
                 (ContributionProgram.program_type == "organization_goal")
                 & (ContributionEscrowAccount.goal_program_id == ContributionProgram.id),
             ),

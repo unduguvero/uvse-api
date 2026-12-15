@@ -15,10 +15,12 @@ from test_signup_http import (
     Setup,
     _create_active_personal_goal,
     _fund_synthetic_personal_wallet,
+    _prepare_synthetic_goal_payment,
     kyc_reviewer,
 )
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import application, finance_requests
 from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
 from uvse_api.core.config import Settings
 from uvse_api.domains.audit.records.service import append_audit
@@ -283,10 +285,15 @@ def _prepare_grow_release(
         )
 
     payment_minor = target_minor if release_type == "payout" else 6_000
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": str(payment_minor)},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": str(payment_minor),
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     with Session(pg_engine) as session:
@@ -784,6 +791,7 @@ def test_grow_release_requires_historically_distinct_admins(
         ContributionRefund,
     )
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     monkeypatch.setattr(
         contribution_routes,
         "get_settings",
