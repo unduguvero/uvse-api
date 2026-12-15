@@ -219,10 +219,11 @@ def test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_origi
         accepted = setup.client.post(f"{client}/vote", headers=officer[0], json=ballot)
         assert accepted.status_code == 200, accepted.text
         last_ballot = ballot
-    assert accepted.json()["state"] == "awaiting_member"
+    quorum = setup.client.get(client, headers=case.actor[0])
+    assert quorum.status_code == 200 and quorum.json()["state"] == "awaiting_member", quorum.text
     assert (
         setup.client.post(f"{client}/vote", headers=officers[2][0], json=last_ballot).json()
-        == accepted.json()
+        == quorum.json()
     )
     denied = setup.client.post(
         f"{client}/assent", headers=case.actor[0], json={**assent, "wallet_pin": "000000"}
@@ -305,7 +306,8 @@ def test_conflicted_cbo_office_has_no_substitute_or_member_assent(
             f"{client}/vote", headers=officer[0], json={**vote, "office": office}
         )
         assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["state"] == "pending_votes"
+    pending = setup.client.get(client, headers=case.actor[0])
+    assert pending.status_code == 200 and pending.json()["state"] == "pending_votes", pending.text
     assert (
         setup.client.post(
             f"{client}/assent",
@@ -328,13 +330,15 @@ def test_conflicted_cbo_office_has_no_substitute_or_member_assent(
             session.flush()
 
 
-@pytest.mark.parametrize("savings_condition", ["insufficient", "sufficient", "prior_application"])
+@pytest.mark.parametrize(
+    "savings_condition", ["insufficient", "sufficient", "prior_application", "unreconciled"]
+)
 def test_cbo_guarantee_covers_only_verified_uncovered_principal(
     setup: Setup,
     pg_engine: Engine,
     recovery_case: RecoveryFixture,
     group_waiver: GroupFixture,
-    savings_condition: Literal["insufficient", "sufficient", "prior_application"],
+    savings_condition: Literal["insufficient", "sufficient", "prior_application", "unreconciled"],
 ) -> None:
     case = recovery_case
     wallet_id, _ = _seed_cbo(setup, pg_engine, group_waiver)
@@ -350,13 +354,42 @@ def test_cbo_guarantee_covers_only_verified_uncovered_principal(
     )
     assert funded.status_code == 201, funded.text
     _run_wallet_recovery(setup, pg_engine, case)
-    if savings_condition == "prior_application":
-        with Session(pg_engine) as session:
-            savings_id = session.scalars(
-                select(FinanceSavingsAccount.id).where(
-                    FinanceSavingsAccount.owner_identity_id == case.actor[1]
-                )
-            ).one()
+    with Session(pg_engine) as session:
+        savings_id = session.scalars(
+            select(FinanceSavingsAccount.id).where(
+                FinanceSavingsAccount.owner_identity_id == case.actor[1]
+            )
+        ).one()
+    if savings_condition == "unreconciled":
+        with Session(pg_engine) as session, session.begin():
+            savings = session.get_one(FinanceSavingsAccount, savings_id)
+            cash = ensure_account(
+                session,
+                code="test:mgr:guarantee:cash",
+                name="Synthetic CBO wallet cash",
+                account_type="asset",
+                normal_side="debit",
+            )
+            audit = append_audit(
+                session,
+                actor_type="system",
+                action="test.mgr.guarantee.historical_adjustment",
+                resource_type="finance_savings_account",
+                resource_id=savings_id,
+                request_id=uuid4(),
+                outcome="success",
+            )
+            post_journal(
+                session,
+                source_type="test.mgr.guarantee.historical_adjustment",
+                source_id=uuid4(),
+                audit_record_id=audit.id,
+                lines=(
+                    JournalLine(cash, "debit", 1),
+                    JournalLine(savings.ledger_account_id, "credit", 1),
+                ),
+            )
+    else:
         requested = _terms(savings_id, amount=3500)
         notice = setup.client.post(
             f"{_path(case)}/notices", headers=_key(case.actor), json=requested
@@ -381,14 +414,20 @@ def test_cbo_guarantee_covers_only_verified_uncovered_principal(
             },
         )
         assert granted.status_code == 201, granted.text
-        assert run_mgr_savings_recovery(pg_engine, application.get_settings(), limit=10) == 1
-    else:
-        # The borrower has not authorized a savings debit.
-        assert run_mgr_savings_recovery(pg_engine, application.get_settings(), limit=10) == 0
+        if savings_condition == "prior_application":
+            assert run_mgr_savings_recovery(pg_engine, application.get_settings(), limit=10) == 1
+        else:
+            declined = setup.client.post(
+                f"{inbox}/mandate/revoke",
+                headers=_key(case.actor),
+                json={"terms_digest": disclosed["terms_digest"], "wallet_pin": "123456"},
+            )
+            assert declined.status_code == 200, declined.text
+            assert run_mgr_savings_recovery(pg_engine, application.get_settings(), limit=10) == 0
 
     with Session(pg_engine) as session:
         before = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
-    if savings_condition == "sufficient":
+    if savings_condition in {"sufficient", "unreconciled"}:
         blocked = setup.client.post(_route(case), headers=case.actor[0], json=_terms_body(1_000))
         assert blocked.status_code == 409, blocked.text
         assert blocked.json()["error"]["code"] == "mgr_cbo_guarantee_source_not_ready"
@@ -408,8 +447,14 @@ def test_cbo_guarantee_covers_only_verified_uncovered_principal(
             "34155" if savings_condition == "prior_application" else "37655"
         )
     with Session(pg_engine) as session:
-        assert read_personal_savings_position(
-            session, owner_identity_id=case.actor[1]
-        ).principal_minor == (1500 if savings_condition == "prior_application" else saved_minor)
+        if savings_condition == "unreconciled":
+            with pytest.raises(
+                ValueError, match="finance_personal_savings_reconciliation_required"
+            ):
+                read_personal_savings_position(session, owner_identity_id=case.actor[1])
+        else:
+            assert read_personal_savings_position(
+                session, owner_identity_id=case.actor[1]
+            ).principal_minor == (1500 if savings_condition == "prior_application" else saved_minor)
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 50_000
         assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before
