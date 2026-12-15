@@ -168,7 +168,7 @@ def test_cosaver_funds_only_own_assignment_in_selected_goal_scope(
     goal: Goal,
 ) -> None:
     cosaver, identity_id, own_membership = _seed_contribution_client_member(
-        setup, pg_engine, email="scoped-synthetic-cosaver@example.test"
+        setup, pg_engine, email="scoped-synthetic-cosaver@example.com"
     )
     _prepare_synthetic_goal_payment(pg_engine, cosaver, identity_id)
     with Session(pg_engine) as session, session.begin():
