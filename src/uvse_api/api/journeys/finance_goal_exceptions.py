@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, defer
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -22,6 +22,7 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     _now,
     _personal_goal_cycle,
 )
+from uvse_api.api.journeys.finance_goal_portability import portable_goal_branch
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
@@ -188,14 +189,96 @@ def _selected_owner(
     return current
 
 
+def _original_case_membership_matches(
+    workflow: CompletionWorkflow,
+    case: ContributionGoalException,
+    program: ContributionProgram,
+    membership: MembershipSnapshot,
+) -> bool:
+    if (
+        membership.id == case.membership_id
+        and membership.scope.ancestry[-2] == case.branch_id
+        and membership.scope.organization_id == case.member_scope_id
+        and _member_belongs_to_scope(
+            workflow,
+            case.member_identity_id,
+            program.scope_organization_id,
+            program_id=program.id,
+            membership_id=membership.id,
+        )
+    ):
+        return True
+
+    original_group = aliased(Organization)
+    original = workflow.session.scalar(
+        select(Membership.id)
+        .join(Organization, Organization.id == Membership.cbo_id)
+        .outerjoin(original_group, original_group.id == Membership.group_id)
+        .where(
+            Membership.id == case.membership_id,
+            Membership.user_id == case.member_identity_id,
+            func.coalesce(Membership.group_id, Membership.cbo_id) == case.member_scope_id,
+            Organization.kind == "cbo",
+            Organization.parent_id == case.branch_id,
+            Organization.state == "active",
+            or_(
+                Membership.group_id.is_(None),
+                and_(
+                    original_group.kind == "group",
+                    original_group.parent_id == Membership.cbo_id,
+                    original_group.state == "active",
+                ),
+            ),
+        )
+    )
+    return (
+        original is not None
+        and portable_goal_branch(workflow.session, program, membership) == case.branch_id
+    )
+
+
+def _current_case_membership_id(
+    workflow: CompletionWorkflow, case: ContributionGoalException, program: ContributionProgram
+) -> UUID:
+    now = _now(workflow)
+    candidate_ids = list(
+        workflow.session.scalars(
+            select(Membership.id)
+            .where(
+                Membership.user_id == case.member_identity_id,
+                Membership.state == "active",
+                Membership.starts_at <= now,
+                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                or_(
+                    Membership.id == case.membership_id,
+                    func.uvse_member_portable_goal_branch(
+                        program.id, Membership.id, case.member_identity_id
+                    )
+                    == case.branch_id,
+                ),
+            )
+            .order_by(Membership.id)
+        )
+    )
+    matches = []
+    for candidate_id in candidate_ids:
+        current = _membership(workflow, case.member_identity_id, candidate_id, lock=False)
+        if _original_case_membership_matches(workflow, case, program, current):
+            matches.append(candidate_id)
+    if len(matches) != 1:
+        raise JourneyError("finance_goal_exception_unavailable", 404)
+    return matches[0]
+
+
 def _case_owner_current(
-    workflow: CompletionWorkflow, case: ContributionGoalException, *, lock: bool
+    workflow: CompletionWorkflow,
+    case: ContributionGoalException,
+    *,
+    lock: bool,
+    membership_id: UUID | None = None,
 ) -> MembershipSnapshot:
-    if lock:
-        _lock_membership_scope(workflow, case.member_identity_id, case.membership_id)
     program = workflow.session.get(ContributionProgram, case.program_id, populate_existing=True)
     cycle = workflow.session.get(ContributionCycle, case.cycle_id, populate_existing=True)
-    membership = _membership(workflow, case.member_identity_id, case.membership_id, lock=False)
     if (
         program is None
         or cycle is None
@@ -206,16 +289,15 @@ def _case_owner_current(
         or program.initiator_identity_id != case.member_identity_id
         or program.owner_identity_id != case.member_identity_id
         or program.beneficiary_identity_id != case.member_identity_id
-        or membership.scope.ancestry[-2] != case.branch_id
-        or membership.scope.organization_id != case.member_scope_id
-        or not _member_belongs_to_scope(
-            workflow,
-            case.member_identity_id,
-            program.scope_organization_id,
-            program_id=program.id,
-            membership_id=case.membership_id,
-        )
     ):
+        raise JourneyError("finance_goal_exception_unavailable", 404)
+    selected_id = membership_id or _current_case_membership_id(workflow, case, program)
+    membership = (
+        _lock_membership_scope(workflow, case.member_identity_id, selected_id)
+        if lock
+        else _membership(workflow, case.member_identity_id, selected_id, lock=False)
+    )
+    if not _original_case_membership_matches(workflow, case, program, membership):
         raise JourneyError("finance_goal_exception_unavailable", 404)
     return membership
 
@@ -466,8 +548,14 @@ def read_owner_goal_exception(
             _lock_case_identities(session, actor.user_id)
             _lock_case_program(session, hint)
             case = _case(session, case_id, lock="read")
-            _selected_owner(workflow, actor, case.membership_id)
-            _case_owner_current(workflow, case, lock=False)
+            identity_session = live_session(session, actor.session_id)
+            membership_id = (
+                identity_session[0].membership_id if identity_session is not None else None
+            )
+            if membership_id is None:
+                raise JourneyError("finance_goal_exception_unavailable", 404)
+            _selected_owner(workflow, actor, membership_id)
+            _case_owner_current(workflow, case, lock=False, membership_id=membership_id)
             return _review(session, case)
 
         return command(request, session, run)
@@ -487,46 +575,81 @@ def list_branch_goal_exceptions(
         def run() -> GoalExceptionPage:
             assignment = _branch_admin(workflow, actor)
             case = ContributionGoalException
-            group = aliased(Organization)
+            owner_membership = aliased(Membership)
+            owner_cbo = aliased(Organization)
+            owner_group = aliased(Organization)
             program = ContributionProgram
             participating_group = (
                 select(ContributionParticipation.id)
                 .where(
                     ContributionParticipation.program_id == case.program_id,
                     ContributionParticipation.target_type == "organization",
-                    ContributionParticipation.organization_id == Membership.group_id,
+                    ContributionParticipation.organization_id == owner_membership.group_id,
                     ContributionParticipation.state == "accepted",
                 )
                 .exists()
             )
             now = _now(workflow)
+            direct_membership = (
+                select(owner_membership.id)
+                .join(owner_cbo, owner_cbo.id == owner_membership.cbo_id)
+                .outerjoin(owner_group, owner_group.id == owner_membership.group_id)
+                .where(
+                    owner_membership.id == case.membership_id,
+                    owner_membership.user_id == case.member_identity_id,
+                    owner_membership.state == "active",
+                    owner_membership.starts_at <= now,
+                    or_(
+                        owner_membership.expires_at.is_(None),
+                        owner_membership.expires_at > now,
+                    ),
+                    owner_cbo.parent_id == case.branch_id,
+                    owner_cbo.kind == "cbo",
+                    owner_cbo.state == "active",
+                    func.coalesce(owner_membership.group_id, owner_membership.cbo_id)
+                    == case.member_scope_id,
+                    or_(
+                        owner_membership.group_id.is_(None),
+                        and_(
+                            owner_group.kind == "group",
+                            owner_group.state == "active",
+                            owner_group.parent_id == owner_membership.cbo_id,
+                        ),
+                    ),
+                    or_(
+                        program.scope_organization_id == owner_membership.group_id,
+                        and_(
+                            program.scope_organization_id == owner_membership.cbo_id,
+                            or_(owner_membership.group_id.is_(None), participating_group),
+                        ),
+                    ),
+                )
+                .exists()
+            )
+            portable_membership = (
+                select(Membership.id)
+                .where(
+                    Membership.user_id == case.member_identity_id,
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    func.uvse_member_portable_goal_branch(
+                        program.id, Membership.id, case.member_identity_id
+                    )
+                    == case.branch_id,
+                )
+                .exists()
+            )
             rows = list(
                 session.scalars(
                     select(case)
                     .options(defer(case.reason))
-                    .join(Membership, Membership.id == case.membership_id)
-                    .join(Organization, Organization.id == Membership.cbo_id)
-                    .outerjoin(group, group.id == Membership.group_id)
                     .join(program, program.id == case.program_id)
                     .join(ContributionCycle, ContributionCycle.id == case.cycle_id)
                     .join(Identity, Identity.id == case.member_identity_id)
                     .where(
                         case.branch_id == assignment.scope.organization_id,
-                        Organization.parent_id == case.branch_id,
-                        Organization.kind == "cbo",
-                        Organization.state == "active",
-                        or_(
-                            Membership.group_id.is_(None),
-                            (group.kind == "group")
-                            & (group.state == "active")
-                            & (group.parent_id == Membership.cbo_id),
-                        ),
-                        Membership.user_id == case.member_identity_id,
-                        Membership.state == "active",
-                        func.coalesce(Membership.group_id, Membership.cbo_id)
-                        == case.member_scope_id,
-                        Membership.starts_at <= now,
-                        or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                        or_(direct_membership, portable_membership),
                         ContributionCycle.program_id == program.id,
                         program.program_type == "personal_goal",
                         program.owner_type == "member",
@@ -534,11 +657,6 @@ def list_branch_goal_exceptions(
                         program.initiator_identity_id == case.member_identity_id,
                         program.owner_identity_id == case.member_identity_id,
                         program.beneficiary_identity_id == case.member_identity_id,
-                        or_(
-                            program.scope_organization_id == Membership.group_id,
-                            (program.scope_organization_id == Membership.cbo_id)
-                            & or_(Membership.group_id.is_(None), participating_group),
-                        ),
                         Identity.status == "active",
                         case.state == "pending",
                     )
@@ -615,7 +733,7 @@ def review_goal_exception(
                 _independent(workflow, case, actor)
                 if check_owner_eligibility:
                     workflow.require_current_legal(case.member_identity_id)
-                    if _eligible(workflow, owner) != case.branch_id:
+                    if _eligible(workflow, owner) != owner.scope.ancestry[-2]:
                         raise JourneyError("finance_goal_exception_unavailable", 404)
                 _case_owner_current(workflow, case, lock=False)
                 _branch_admin(
