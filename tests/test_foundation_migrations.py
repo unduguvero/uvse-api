@@ -149,6 +149,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_investment_opportunity",
         "uvse_finance_investment_version",
         "uvse_finance_share_capital_purchase",
+        "uvse_finance_share_capital_issuance",
+        "uvse_finance_share_capital_issuance_confirmation",
         "uvse_finance_share_capital_issuer_approval",
         "uvse_finance_share_capital_issuer_terms",
         "uvse_finance_loan_product_policy",

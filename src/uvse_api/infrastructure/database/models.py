@@ -230,6 +230,10 @@ from uvse_api.domains.finance.savings.organization_wallet_funding_models import 
     OrganizationSavingsWalletMovement,
     OrganizationSavingsWalletMovementDecision,
 )
+from uvse_api.domains.finance.share_capital.holding_models import (
+    FinanceShareCapitalIssuance,
+    FinanceShareCapitalIssuanceConfirmation,
+)
 from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
 from uvse_api.domains.finance.share_capital.policy_models import (
     FinanceShareCapitalIssuerApproval,
@@ -388,6 +392,8 @@ __all__ = [
     "OrganizationSavingsWalletMovement",
     "OrganizationSavingsWalletMovementDecision",
     "FinanceShareCapitalPurchase",
+    "FinanceShareCapitalIssuance",
+    "FinanceShareCapitalIssuanceConfirmation",
     "FinanceShareCapitalIssuerApproval",
     "FinanceShareCapitalIssuerTerms",
     "FinanceLoanProductPolicy",
