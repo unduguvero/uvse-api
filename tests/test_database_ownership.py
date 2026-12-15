@@ -166,6 +166,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_mgr_cbo_guarantee_assent",
             "uvse_finance_mgr_cbo_guarantee_commitment",
             "uvse_finance_mgr_cbo_guarantee_vote",
+            "uvse_finance_mgr_cbo_guarantee_use",
+            "uvse_finance_mgr_cbo_guarantee_installment",
             "uvse_finance_mgr_recovery_mandate",
             "uvse_finance_mgr_recovery_notice",
             "uvse_finance_mgr_recovery_visibility",

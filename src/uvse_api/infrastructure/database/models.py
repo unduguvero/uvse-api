@@ -86,6 +86,10 @@ from uvse_api.domains.finance.merry_go_round.cbo_guarantee_models import (
     MerryGoRoundCboGuaranteeCommitment,
     MerryGoRoundCboGuaranteeVote,
 )
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
+    MerryGoRoundCboGuaranteeInstallment,
+    MerryGoRoundCboGuaranteeUse,
+)
 from uvse_api.domains.finance.merry_go_round.collection_models import MerryGoRoundWalletMandate
 from uvse_api.domains.finance.merry_go_round.discipline_models import (
     MerryGoRoundDisciplineCase,
@@ -472,6 +476,8 @@ __all__ = [
     "MerryGoRoundDisciplineRosterSeal",
     "MerryGoRoundDisciplineVote",
     "MerryGoRoundRecoveryAttempt",
+    "MerryGoRoundCboGuaranteeInstallment",
+    "MerryGoRoundCboGuaranteeUse",
     "MerryGoRoundSavingsRecoveryApplication",
     "MerryGoRoundRecoveryMandate",
     "MerryGoRoundRecoveryNotice",

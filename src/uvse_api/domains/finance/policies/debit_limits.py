@@ -16,6 +16,9 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
+    MerryGoRoundCboGuaranteeUse,
+)
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
 from uvse_api.domains.finance.programs.matching_budget_models import (
     GrowMatchingBudgetIntent,
@@ -239,6 +242,7 @@ def _remaining_wallet_debit_limits(
                         GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,
                         WELFARE_FUNDING_SOURCE,
+                        "finance.mgr.cbo_guarantee_repayment",
                     )
                 ),
                 (batch.source_type == "finance.contribution.payment")
@@ -247,8 +251,23 @@ def _remaining_wallet_debit_limits(
             batch.posted_at >= month,
         )
     )
+    guarantee = MerryGoRoundCboGuaranteeUse
+    guarantee_usage = select(
+        guarantee.principal_minor,
+        guarantee.posted_at.label("settled_at"),
+        false().label("reserved"),
+    ).where(
+        guarantee.source_wallet_id == source.id,
+        guarantee.state == "posted",
+        guarantee.posted_at >= month,
+    )
     usage = request_usage.union_all(
-        subscription_usage, penalty_usage, sponsor_budget_usage, savings_usage, direct_journal_usage
+        subscription_usage,
+        penalty_usage,
+        sponsor_budget_usage,
+        savings_usage,
+        direct_journal_usage,
+        guarantee_usage,
     ).subquery()
     daily_used, monthly_used = session.execute(
         select(
