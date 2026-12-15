@@ -117,6 +117,8 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_share_capital_issuance_confirmation",
             "uvse_finance_share_capital_issuer_approval",
             "uvse_finance_share_capital_issuer_terms",
+            "uvse_finance_capital_case_evidence",
+            "uvse_finance_capital_case_evidence_read",
             "uvse_finance_capital_redemption_decision",
             "uvse_finance_capital_redemption_lot",
             "uvse_finance_capital_redemption_quote",
