@@ -228,7 +228,13 @@ def group_membership_has_open_commitments(
         )
         .limit(1)
     )
-    return recipient_id is not None
+    return (
+        recipient_id is not None
+        or session.scalar(
+            select(func.uvse_member_has_collective_residual(member_user_id, group_id))
+        )
+        is not False
+    )
 
 
 def ensure_branch_escrow(

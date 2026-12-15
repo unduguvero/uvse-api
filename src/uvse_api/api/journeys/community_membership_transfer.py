@@ -531,7 +531,8 @@ def _clear_to_move(workflow: CompletionWorkflow, row: MembershipTransfer) -> Mem
         raise JourneyError("membership_transfer_source_changed", 409)
     blocked = session.scalar(
         text(
-            "SELECT uvse_membership_transfer_blocked(move) FROM uvse_membership_transfer move WHERE id = :id"
+            "SELECT uvse_membership_transfer_blocked(move) OR uvse_member_has_collective_residual(move.member_id) "
+            "FROM uvse_membership_transfer move WHERE id = :id"
         ),
         {"id": row.id},
     )
@@ -655,6 +656,8 @@ def _run_error(error: DBAPIError) -> JourneyError:
     if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
         return JourneyError("membership_transfer_busy", 409, retry_after=1)
     constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    if constraint == "collective_residual_member_move":
+        return JourneyError("membership_transfer_collective_commitments_pending", 409)
     if constraint in {
         "membership_transfer_proof",
         "uq_membership_transfer_pending",

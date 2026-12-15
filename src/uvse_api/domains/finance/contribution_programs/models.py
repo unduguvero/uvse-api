@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -516,6 +517,12 @@ class ContributionPaymentAllocation(Base):
             ["journal_batch_id"], ["uvse_finance_journal_batch.id"], ondelete="RESTRICT"
         ),
         UniqueConstraint("payment_command_id", name="uq_uvse_contribution_payment_command"),
+        Index(
+            "ix_contrib_alloc_payer_cycle",
+            "payer_identity_id",
+            "cycle_id",
+            postgresql_where=text("source_wallet_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

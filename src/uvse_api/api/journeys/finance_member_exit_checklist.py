@@ -163,7 +163,7 @@ _CHECKLIST = text("""
         SELECT 1 FROM uvse_finance_contribution_refund r
         JOIN uvse_finance_contribution_payment_allocation a ON a.id = r.payment_allocation_id
         WHERE a.payer_identity_id = :member AND r.state IN ('pending_approval','approved')
-      ) OR EXISTS (
+      ) OR uvse_member_has_collective_residual(:member) OR EXISTS (
         SELECT 1 FROM uvse_membership_transfer m WHERE m.member_id = :member AND m.state = 'pending'
       ) THEN 'collective_commitments' END,
       CASE WHEN EXISTS (
