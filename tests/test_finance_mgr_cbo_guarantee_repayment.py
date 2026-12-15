@@ -1,10 +1,12 @@
 """An original MGR debtor pays an exact written installment through the private wallet route."""
 
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture, _key
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
@@ -34,6 +36,7 @@ from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
 )
 from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
 
 pytestmark = pytest.mark.postgres
 _INSTALLMENT = 10_000
@@ -119,6 +122,25 @@ def test_owner_repays_agreed_installments_once_with_private_exact_journal(
         assert denied.json()["error"]["code"] == "mgr_cbo_guarantee_installment_changed"
     outsider = setup.client.post(f"{debt.path}/1", headers=_key(case.other), json=debt.body)
     assert outsider.status_code == 404, outsider.text
+    with Session(pg_engine) as session, session.begin():
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == case.actor[1])
+        ).one()
+        original_verified_at = proof.verified_at
+        proof.verified_at -= timedelta(seconds=301)
+    old_proof = setup.client.post(f"{debt.path}/1", headers=_key(case.actor), json=debt.body)
+    assert old_proof.status_code == 403, old_proof.text
+    assert old_proof.json()["error"]["code"] == "mfa_recent_proof_required"
+    with Session(pg_engine) as session, session.begin():
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == case.actor[1])
+        ).one()
+        proof.verified_at = original_verified_at
+    wrong_pin = setup.client.post(
+        f"{debt.path}/1", headers=_key(case.actor), json=debt.body | {"wallet_pin": "000000"}
+    )
+    assert wrong_pin.status_code == 422, wrong_pin.text
+    assert wrong_pin.json()["error"]["code"] == "wallet_pin_invalid"
 
     with Session(pg_engine) as session, session.begin():
         before = session.get_one(FinanceWalletBalance, case.wallet_id).posted_minor
@@ -167,6 +189,28 @@ def test_owner_repays_agreed_installments_once_with_private_exact_journal(
         assert (
             session.scalar(select(func.uvse_mgr_cbo_guarantee_has_repayment(debt.commitment_id)))
             is True
+        )
+
+    # A direct write under a stale snapshot cannot bypass same-use serialization.
+    with (
+        pg_engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection,
+        pytest.raises(DBAPIError, match="requires current financial evidence"),
+    ):
+        connection.execute(
+            text("""
+                INSERT INTO uvse_finance_mgr_cbo_guarantee_repayment
+                SELECT * FROM uvse_finance_mgr_cbo_guarantee_repayment WHERE id = :receipt
+            """),
+            {"receipt": UUID(first["receipt_id"])},
+        )
+    with (
+        Session(pg_engine) as session,
+        session.begin(),
+        pytest.raises(DBAPIError, match="repayment evidence is immutable"),
+    ):
+        session.execute(
+            text("DELETE FROM uvse_finance_mgr_cbo_guarantee_repayment WHERE id = :receipt"),
+            {"receipt": UUID(first["receipt_id"])},
         )
 
     plan = setup.client.get(debt.path, headers=case.actor[0]).json()
