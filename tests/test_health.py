@@ -88,10 +88,10 @@ def test_domain_catalog_distinguishes_partial_implementation_from_planned_domain
         "organizations",
         "finance",
         "notifications",
+        "support",
     }
     assert {slug for slug, status in statuses.items() if status == "planned"} == {
         "communications",
-        "support",
         "analytics",
     }
     assert "active" not in statuses.values()
