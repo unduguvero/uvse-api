@@ -194,9 +194,13 @@ def _image(image_format: str = "PNG", *, width: int = 8) -> bytes:
     return buffer.getvalue()
 
 
-def _upload_evidence(setup: Setup, path: str, headers: dict[str, str]) -> dict[str, str]:
+def _upload_evidence(
+    setup: Setup, path: str, headers: dict[str, str], *, content: bytes | None = None
+) -> dict[str, str]:
     upload = setup.client.post(
-        f"{path}/evidence", headers={**headers, "Content-Type": "image/png"}, content=_image()
+        f"{path}/evidence",
+        headers={**headers, "Content-Type": "image/png"},
+        content=content if content is not None else _image(),
     )
     assert upload.status_code == 201, upload.text
     return {

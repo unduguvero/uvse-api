@@ -14,9 +14,8 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_collective_goal_evidence_storage import (
-    EvidenceOwner,
-    EvidenceReference,
-    require_uploaded_evidence,
+    require_installment_evidence,
+    require_plan_evidence,
 )
 from uvse_api.api.journeys.finance_collective_goal_installment_service import (
     audit_installment,
@@ -206,23 +205,14 @@ def reserve_collective_goal_installment(
                     amount_minor=int(body.amount_minor),
                     requested_at=authority.now,
                 )
+                require_plan_evidence(session, plan)
+                require_installment_evidence(session, row)
                 if duplicate_evidence(session, row):
                     raise JourneyError(
                         "finance_collective_installment_evidence_already_reserved", 409
                     )
                 if budget_reserved(session, plan) + row.amount_minor > plan.budget_minor:
                     raise JourneyError("finance_collective_installment_budget_exceeded", 409)
-                require_uploaded_evidence(
-                    session,
-                    goal_id=goal_id,
-                    plan_id=plan_id,
-                    owner=EvidenceOwner(actor.user_id, seat.membership_id, seat.id),
-                    references=[
-                        EvidenceReference(
-                            reference_id=body.evidence_reference_id, sha256=body.evidence_sha256
-                        )
-                    ],
-                )
                 row.terms_digest = installment_digest(row, plan)
                 row.audit_record_id = audit_installment(
                     workflow, row, plan, actor_id=actor.user_id, decision="requested"
@@ -294,6 +284,9 @@ def decide_collective_goal_installment(
             def persist(_session: Session) -> StoredResult:
                 if session.get(CollectiveGoalInstallmentDecision, row.id) is not None:
                     raise JourneyError("finance_collective_installment_already_reviewed", 409)
+                if body.decision == "approve":
+                    require_plan_evidence(session, authority.plan)
+                    require_installment_evidence(session, row)
                 if budget_reserved(session, authority.plan) > authority.plan.budget_minor:
                     raise JourneyError("finance_collective_installment_budget_exceeded", 409)
                 decision = CollectiveGoalInstallmentDecision(

@@ -2,6 +2,7 @@
 
 from asyncio import timeout
 from collections.abc import Callable
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Request
@@ -17,6 +18,7 @@ from uvse_api.api.journeys.finance_collective_goal_evidence_storage import (
     EvidenceOwner,
     EvidenceReference,
     read_evidence,
+    require_plan_evidence,
     store_evidence,
 )
 from uvse_api.api.journeys.finance_collective_goal_installment_service import (
@@ -29,6 +31,7 @@ from uvse_api.api.journeys.finance_collective_goal_plan_service import (
     voter_may_sign,
 )
 from uvse_api.api.journeys.finance_collective_goal_plans import (
+    Governance,
     _clock,
     _context,
     _goal,
@@ -43,7 +46,7 @@ from uvse_api.api.journeys.transport import JourneyError, command, error_respons
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.collective_goal_models import CollectiveGoalPlan
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
-from uvse_api.domains.organizations.contracts import ExecutiveOffice
+from uvse_api.domains.organizations.contracts import ExecutiveAppointmentSnapshot, ExecutiveOffice
 from uvse_api.integrations.private_storage.cipher import MAX_DOCUMENT_BYTES
 from uvse_api.integrations.private_storage.images import canonical_image
 
@@ -95,17 +98,43 @@ def _unavailable() -> JourneyError:
     return JourneyError("finance_collective_evidence_unavailable", 404)
 
 
+def _upload_authority(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, goal_id: UUID, plan_id: UUID | None
+) -> tuple[ExecutiveAppointmentSnapshot, datetime]:
+    if plan_id is None:
+        context = _context(workflow, actor, goal_id, write=True)
+        seat = _self_seat(context.member, context.seats)
+        if (
+            seat is None
+            or set(context.seats) != set(ExecutiveOffice)
+            or context.goal.state not in {"approved", "active", "paused"}
+        ):
+            raise _unavailable()
+        return seat, context.now
+
+    authority = lock_installment_authority(workflow, actor, goal_id, plan_id)
+    assert authority.seat is not None
+    require_plan_evidence(workflow.session, authority.plan)
+    return authority.seat, authority.now
+
+
 async def _upload(
     request: Request,
     goal_id: UUID,
     plan_id: UUID | None,
 ) -> CollectiveGoalEvidenceView | JSONResponse:
+    def admit(
+        workflow: RequestWorkflow, actor: AuthenticatedActor
+    ) -> tuple[AuthenticatedActor, ExecutiveAppointmentSnapshot]:
+        seat, _ = _upload_authority(workflow, actor, goal_id, plan_id)
+        return actor, seat
+
     admitted = await run_in_threadpool(
         _run,
         request,
         Audience.CLIENT,
         "collective_goal_evidence_upload",
-        lambda _workflow, actor: actor,
+        admit,
     )
     if isinstance(admitted, JSONResponse):
         return admitted
@@ -129,19 +158,9 @@ async def _upload(
         return error_response(request, JourneyError("finance_collective_evidence_invalid", 422))
 
     def save(workflow: RequestWorkflow, actor: AuthenticatedActor) -> CollectiveGoalEvidenceView:
-        if plan_id is None:
-            context = _context(workflow, actor, goal_id, write=True)
-            seat = _self_seat(context.member, context.seats)
-            if seat is None or set(context.seats) != set(ExecutiveOffice):
-                raise _unavailable()
-            if context.goal.state not in {"approved", "active", "paused"}:
-                raise _unavailable()
-            now = context.now
-        else:
-            authority = lock_installment_authority(workflow, actor, goal_id, plan_id)
-            seat = authority.seat
-            assert seat is not None
-            now = authority.now
+        seat, now = _upload_authority(workflow, actor, goal_id, plan_id)
+        if seat != admitted[1]:
+            raise _unavailable()
         try:
             image = canonical_image(bytes(content), content_type=media_type)
         except ValueError:
@@ -166,7 +185,7 @@ async def _upload(
         workflow = RequestWorkflow(session, request)
         _sandbox(workflow)
         actor = workflow.actor(Audience.CLIENT, business=True)
-        if actor != admitted:
+        if actor != admitted[0]:
             raise JourneyError("authentication_required", 401)
         return command(request, session, lambda: save(workflow, actor))
 
@@ -204,6 +223,32 @@ async def upload_collective_installment_evidence(
     return await _upload(request, goal_id, plan_id)
 
 
+def _may_read_plan_as_voter(
+    session: Session, plan: CollectiveGoalPlan, context: Governance
+) -> bool:
+    if context.prior is None or context.prior.id != plan.id:
+        return False
+    if not _plan_current(session, plan, context):
+        return False
+    member = context.member
+    if any(
+        vote.voter_id == member.user_id and vote.voter_membership_id == member.id
+        for vote in context.votes
+    ):
+        return True
+    if any(vote.decision == "decline" for vote in context.votes):
+        return False
+    conflicts = conflicts_for(session, plan)
+    if any(conflicts.same_person(member.user_id, vote.voter_id) for vote in context.votes):
+        return False
+    voted_offices = {vote.office for vote in context.votes}
+    return any(
+        office not in voted_offices
+        and voter_may_sign(member, office, context.seats, context.scope, conflicts)
+        for office in ExecutiveOffice
+    )
+
+
 def _download(
     request: Request,
     audience: Audience,
@@ -228,18 +273,8 @@ def _download(
                 ):
                     raise _unavailable()
                 own = plan.proposer_id == actor.user_id and plan.proposer_membership_id == member.id
-                if not own:
-                    conflicts = conflicts_for(session, plan)
-                    if (
-                        context.prior is None
-                        or context.prior.id != plan.id
-                        or not _plan_current(session, plan, context)
-                        or not any(
-                            voter_may_sign(member, office, context.seats, context.scope, conflicts)
-                            for office in ExecutiveOffice
-                        )
-                    ):
-                        raise _unavailable()
+                if not own and not _may_read_plan_as_voter(session, plan, context):
+                    raise _unavailable()
             else:
                 _fresh_mfa(workflow, actor)
                 _, scope = _goal(workflow, goal_id, lock=True, read=True)

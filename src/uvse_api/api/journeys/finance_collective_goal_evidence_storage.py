@@ -19,6 +19,10 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.collective_goal_evidence_models import (
     CollectiveGoalEvidence,
 )
+from uvse_api.domains.finance.contribution_programs.collective_goal_models import CollectiveGoalPlan
+from uvse_api.domains.finance.contribution_programs.collective_installment_models import (
+    CollectiveGoalInstallment,
+)
 from uvse_api.integrations.private_storage.collective_evidence_cipher import (
     CollectiveEvidenceCipher,
 )
@@ -66,6 +70,8 @@ def require_uploaded_evidence(
     references: Sequence[EvidenceReference],
 ) -> None:
     expected = {item.reference_id: item.sha256 for item in references}
+    if not expected or len(expected) != len(references):
+        raise JourneyError("finance_collective_evidence_unavailable", 404)
     rows = session.scalars(
         _for_owner(goal_id, plan_id, owner).where(CollectiveGoalEvidence.id.in_(expected))
     ).all()
@@ -73,6 +79,38 @@ def require_uploaded_evidence(
         not compare_digest(row.sha256, expected[row.id]) for row in rows
     ):
         raise JourneyError("finance_collective_evidence_unavailable", 404)
+
+
+def require_plan_evidence(session: Session, plan: CollectiveGoalPlan) -> None:
+    require_uploaded_evidence(
+        session,
+        goal_id=plan.goal_id,
+        plan_id=None,
+        owner=EvidenceOwner(
+            plan.proposer_id, plan.proposer_membership_id, plan.proposer_appointment_id
+        ),
+        references=[
+            EvidenceReference.model_validate(reference) for reference in plan.evidence_refs
+        ],
+    )
+
+
+def require_installment_evidence(session: Session, installment: CollectiveGoalInstallment) -> None:
+    require_uploaded_evidence(
+        session,
+        goal_id=installment.goal_id,
+        plan_id=installment.plan_id,
+        owner=EvidenceOwner(
+            installment.requester_id,
+            installment.requester_membership_id,
+            installment.requester_appointment_id,
+        ),
+        references=[
+            EvidenceReference(
+                reference_id=installment.evidence_reference_id, sha256=installment.evidence_sha256
+            )
+        ],
+    )
 
 
 def _cipher(workflow: RequestWorkflow) -> CollectiveEvidenceCipher:

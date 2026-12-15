@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from test_finance_collective_goal_plans import (
     Case,
     _case,
+    _image,
     _key,
     _proposal,
     _upload_evidence,
@@ -320,7 +321,12 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
     first = _propose(setup, case)
     _approve_business_plan(setup, case, first)
     before = _request_path(case, first)
-    old_evidence = _uploaded_body(setup, before, case.proposer[0], first, 60_000)
+    original_image = _image()
+    old_evidence = _body(
+        first,
+        60_000,
+        _upload_evidence(setup, before, case.proposer[0], content=original_image),
+    )
     booked = setup.client.post(before, headers=_key(case.proposer[0]), json=old_evidence)
     assert booked.status_code == 201, booked.text
     receipt = booked.json()
@@ -373,9 +379,16 @@ def test_installment_budget_and_independent_actor_follow_the_exact_plan_revision
             "expected_plan_revision": revised["revision"],
         },
     )
-    assert used_ref.status_code == 409, used_ref.text
+    assert used_ref.status_code == 404, used_ref.text
+    assert used_ref.json()["error"]["code"] == "finance_collective_evidence_unavailable"
+    duplicate_image = _upload_evidence(setup, after, case.proposer[0], content=original_image)
+    assert duplicate_image["sha256"] == old_evidence["evidence_sha256"]
+    verified_duplicate = setup.client.post(
+        after, headers=_key(case.proposer[0]), json=_body(revised, 1000, duplicate_image)
+    )
+    assert verified_duplicate.status_code == 409, verified_duplicate.text
     assert (
-        used_ref.json()["error"]["code"]
+        verified_duplicate.json()["error"]["code"]
         == "finance_collective_installment_evidence_already_reserved"
     )
     exceeded = setup.client.post(

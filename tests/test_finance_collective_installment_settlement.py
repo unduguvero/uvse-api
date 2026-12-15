@@ -11,7 +11,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
-from conftest import migration_config
+from conftest import migrate, migration_config
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, func, select, text
@@ -20,13 +20,14 @@ from sqlalchemy.orm import Session
 from test_finance_collective_goal_installments import (
     _admin,
     _approve_business_plan,
+    _body,
     _decision,
     _propose,
     _request_path,
     _review_body,
     _uploaded_body,
 )
-from test_finance_collective_goal_plans import Case, _case, _key, _wait_for_workers
+from test_finance_collective_goal_plans import Case, _case, _key, _proposal, _wait_for_workers
 from test_finance_lending_api import _add_recent_totp_proof
 from test_signup_http import (
     Setup,
@@ -37,7 +38,11 @@ from test_signup_http import (
 from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.api.journeys import finance_collective_goal_settlements
+from uvse_api.api.journeys import (
+    finance_collective_goal_installments,
+    finance_collective_goal_plans,
+    finance_collective_goal_settlements,
+)
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
@@ -344,6 +349,118 @@ def _approve(
     approved = setup.client.post(decision, headers=_key(case.reviewer), json=review)
     assert approved.status_code == 200, approved.text
     return path, body
+
+
+@pytest.mark.postgres
+def test_migrated_opaque_installments_keep_receipts_without_new_approvals_or_postings(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    case = funded.case
+    _add_recent_totp_proof(pg_engine, case.reviewer)
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0161_member_exit_review")
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            finance_collective_goal_plans, "require_uploaded_evidence", lambda *args, **kwargs: None
+        )
+        for route in (
+            finance_collective_goal_plans,
+            finance_collective_goal_installments,
+            finance_collective_goal_settlements,
+        ):
+            legacy.setattr(route, "require_plan_evidence", lambda *_: None)
+        legacy.setattr(
+            finance_collective_goal_installments, "require_installment_evidence", lambda *_: None
+        )
+        legacy.setattr(
+            finance_collective_goal_settlements, "require_installment_evidence", lambda *_: None
+        )
+        proposed = setup.client.post(
+            case.path,
+            headers=_key(case.proposer[0]),
+            json=_proposal(
+                setup,
+                case,
+                evidence=[{"reference_id": str(uuid4()), "sha256": "a" * 64}],
+            ),
+        )
+        assert proposed.status_code == 201, proposed.text
+        plan = proposed.json()
+        _approve_business_plan(setup, case, plan)
+        path = _request_path(case, plan)
+        original_keys = [_key(case.proposer[0]) for _ in range(3)]
+        requests = [_body(plan, 5000) for _ in original_keys]
+        receipts = []
+        for key, body in zip(original_keys, requests, strict=True):
+            receipt = setup.client.post(path, headers=key, json=body)
+            assert receipt.status_code == 201, receipt.text
+            receipts.append(receipt.json())
+        posted, unposted, pending = receipts
+        approval_keys = [_key(case.reviewer), _key(case.reviewer)]
+        for key, receipt in zip(approval_keys, receipts[:2], strict=True):
+            decision = setup.client.post(
+                _decision(path, receipt), headers=key, json=_review_body(receipt)
+            )
+            assert decision.status_code == 200, decision.text
+
+        def settlement(receipt: dict[str, object]) -> tuple[str, dict[str, object]]:
+            return _decision(path, receipt).replace("/decision", "/settlement"), {
+                "expected_version": 2,
+                "terms_digest": receipt["terms_digest"],
+                "cycle_id": str(funded.cycle_id),
+            }
+
+        posted_path, posted_body = settlement(posted)
+        settlement_key = _key(case.reviewer)
+        completed = setup.client.post(posted_path, headers=settlement_key, json=posted_body)
+        assert completed.status_code == 200, completed.text
+
+    migrate(pg_engine)
+    historical = setup.client.get(f"{path}/{posted['installment_id']}", headers=case.proposer[0])
+    assert historical.status_code == 200
+    assert historical.json()["evidence_reference_id"] == requests[0]["evidence_reference_id"]
+    replay = setup.client.post(path, headers=original_keys[0], json=requests[0])
+    assert replay.status_code == 201 and replay.json() == posted
+    approved_replay = setup.client.post(
+        _decision(path, unposted),
+        headers=approval_keys[1],
+        json=_review_body(unposted),
+    )
+    assert approved_replay.status_code == 200
+    for key in (settlement_key, _key(case.reviewer)):
+        replayed = setup.client.post(posted_path, headers=key, json=posted_body)
+        assert replayed.status_code == 200 and replayed.json() == completed.json()
+
+    unposted_path, unposted_body = settlement(unposted)
+    for blocked in (
+        setup.client.post(path, headers=_key(case.proposer[0]), json=_body(plan, 1000)),
+        setup.client.post(
+            _decision(path, pending), headers=_key(case.reviewer), json=_review_body(pending)
+        ),
+        setup.client.post(unposted_path, headers=_key(case.reviewer), json=unposted_body),
+    ):
+        assert blocked.status_code == 404, blocked.text
+        assert blocked.json()["error"]["code"] == "finance_collective_evidence_unavailable"
+    declined = setup.client.post(
+        _decision(path, pending),
+        headers=_key(case.reviewer),
+        json=_review_body(pending, action="decline"),
+    )
+    assert declined.status_code == 200 and declined.json()["state"] == "declined"
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(CollectiveGoalInstallmentSettlement))
+            == 1
+        )
+        assert (
+            session.get_one(FinanceWalletBalance, funded.beneficiary_wallet_id).posted_minor == 5100
+        )
 
 
 @pytest.mark.postgres

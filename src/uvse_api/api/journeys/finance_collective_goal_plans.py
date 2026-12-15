@@ -17,6 +17,7 @@ from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_collective_goal_evidence_storage import (
     EvidenceOwner,
     EvidenceReference,
+    require_plan_evidence,
     require_uploaded_evidence,
 )
 from uvse_api.api.journeys.finance_collective_goal_plan_service import (
@@ -540,6 +541,8 @@ def vote_collective_goal_plan(
                     conflicts.same_person(actor.user_id, vote.voter_id) for vote in context.votes
                 ):
                     raise JourneyError("finance_collective_goal_duplicate_person", 409)
+                if body.decision == "approve":
+                    require_plan_evidence(session, plan)
                 audit_id = audit_plan(
                     session,
                     plan,

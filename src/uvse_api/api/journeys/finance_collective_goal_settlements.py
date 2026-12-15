@@ -12,6 +12,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_collective_goal_evidence_storage import (
+    require_installment_evidence,
+    require_plan_evidence,
+)
 from uvse_api.api.journeys.finance_collective_goal_installment_service import (
     budget_reserved,
     lock_installment_authority,
@@ -235,6 +239,8 @@ def settle_collective_goal_installment(
                         ),
                     )
 
+                require_plan_evidence(current, authority.plan)
+                require_installment_evidence(current, row)
                 if budget_reserved(current, authority.plan) > authority.plan.budget_minor:
                     raise JourneyError("finance_collective_installment_budget_exceeded", 409)
                 escrow = _custody(workflow, goal_id, body.cycle_id, amount_minor=row.amount_minor)
