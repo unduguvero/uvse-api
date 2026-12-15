@@ -566,7 +566,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2941,
+          "line": 2942,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -623,7 +623,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5895,
+          "line": 5898,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -661,7 +661,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 6094,
+          "line": 6097,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -755,7 +755,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_post_goal_withdrawal",
-          "line": 1139,
+          "line": 1140,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_goal_withdrawal'",
@@ -811,7 +811,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 1341,
+          "line": 1342,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else participation.identity_id",
           "resource_type": "'contribution_cycle'",
@@ -1251,7 +1251,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 729,
+          "line": 730,
           "actor_type": "'system' if automated else 'user'",
           "actor_id": "None if automated else payer_identity_id",
           "resource_type": "'contribution_cycle'",
@@ -1271,7 +1271,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_record_merry_go_round_payout_hold",
-          "line": 168,
+          "line": 169,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1292,7 +1292,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "auto_post_merry_go_round_payout",
-          "line": 2351,
+          "line": 2352,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'contribution_cycle'",
@@ -1312,7 +1312,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 2507,
+          "line": 2508,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1386,7 +1386,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2970,
+          "line": 2971,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1712,7 +1712,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1752,7 +1752,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -2457,7 +2457,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
           "function": "read",
-          "line": 219,
+          "line": 317,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'share_capital_dividend_preview'",
@@ -4078,7 +4078,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_collective_goal_residual.py",
       "function": "_audit",
-      "line": 403,
+      "line": 404,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",
@@ -4138,7 +4138,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "run",
-      "line": 5637,
+      "line": 5640,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'contribution_closeout_request'",
@@ -4630,7 +4630,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_payout",
-      "line": 2757,
+      "line": 2758,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -4642,7 +4642,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_refund",
-      "line": 3237,
+      "line": 3238,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
