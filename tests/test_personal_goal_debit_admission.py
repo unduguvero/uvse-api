@@ -22,6 +22,7 @@ from test_signup_http import setup as setup
 from uvse_api.api.journeys import finance_contribution_programs
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.contribution_programs import service as contribution_service
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -358,6 +359,71 @@ def test_cosaver_cannot_add_funds_after_owner_withdrawal(
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 2_000
         cycle = session.get_one(ContributionCycle, goal.cycle_id)
         assert cycle.collected_minor == 9_000 and cycle.version == cycle_version
+        quota = session.scalars(select(ContributionGoalWithdrawalQuota)).one()
+        assert quota.member_identity_id == goal.owner_id and quota.withdrawal_count == 1
+
+    owner_payment = setup.client.post(
+        f"{goal.cycle_path}/payments",
+        headers=_key(goal.owner),
+        json={
+            "participation_id": str(goal.participation_id),
+            "amount_minor": "500",
+            "wallet_pin": "123456",
+        },
+    )
+    assert owner_payment.status_code == 201, owner_payment.text
+    assert owner_payment.json()["collected_minor"] == "9500"
+
+
+def test_owner_cannot_top_up_legacy_mixed_goal_after_withdrawal(
+    setup: Setup, pg_engine: Engine, goal: Goal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cosaver, _, _, participant_id, wallet_id = _assigned_cosaver(setup, pg_engine, goal)
+    path = f"{goal.cycle_path}/payments"
+    funded = setup.client.post(
+        path,
+        headers=_key(cosaver),
+        json={
+            "participation_id": str(participant_id),
+            "amount_minor": "700",
+            "wallet_pin": "123456",
+        },
+    )
+    assert funded.status_code == 201, funded.text
+    # Produce the retained ledger and quota history from before mixed withdrawals were held.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            contribution_service,
+            "_require_personal_goal_owner_funding",
+            lambda _session, *, program, cycle: None,
+        )
+        withdrawal = setup.client.post(
+            f"{goal.cycle_path}/withdrawals",
+            headers=_key(goal.owner),
+            json={"amount_minor": "1000", "wallet_pin": "123456"},
+        )
+    assert withdrawal.status_code == 201, withdrawal.text
+    with Session(pg_engine) as session:
+        before = _payment_rows(session, goal)
+        cycle_version = session.get_one(ContributionCycle, goal.cycle_id).version
+
+    denied = setup.client.post(
+        path,
+        headers=_key(goal.owner),
+        json={
+            "participation_id": str(goal.participation_id),
+            "amount_minor": "500",
+            "wallet_pin": "123456",
+        },
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED
+    with Session(pg_engine) as session:
+        assert _payment_rows(session, goal) == before
+        assert session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor == 3_000
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 1_300
+        cycle = session.get_one(ContributionCycle, goal.cycle_id)
+        assert cycle.collected_minor == 9_700 and cycle.version == cycle_version
         quota = session.scalars(select(ContributionGoalWithdrawalQuota)).one()
         assert quota.member_identity_id == goal.owner_id and quota.withdrawal_count == 1
 

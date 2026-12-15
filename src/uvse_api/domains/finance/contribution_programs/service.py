@@ -693,7 +693,7 @@ def post_contribution_payment(
             is not None
         ):
             raise ValueError(PERSONAL_GOAL_FUNDING_CLAIM_UNRESOLVED)
-        if reaches_target:
+        if reaches_target or withdrawn_minor > 0:
             _require_personal_goal_owner_funding(session, program=program, cycle=cycle)
 
     funding_basis = "overdue_wallet_recovery" if recovering else "owner_wallet"
