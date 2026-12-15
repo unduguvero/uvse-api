@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -37,6 +37,10 @@ from uvse_api.domains.finance.share_capital.dividend_models import (
     CAPITAL_DIVIDEND_RESOURCE,
     FinanceShareCapitalDividendDeclaration,
     FinanceShareCapitalDividendEntitlement,
+)
+from uvse_api.domains.finance.share_capital.dividend_settlement_models import (
+    FinanceShareCapitalDividendFunding,
+    FinanceShareCapitalDividendPayment,
 )
 from uvse_api.domains.finance.share_capital.policy_models import FinanceShareCapitalIssuerTerms
 from uvse_api.domains.finance.wallets.models import FinanceWallet
@@ -97,6 +101,7 @@ class DividendEntitlementReviewItem(Contract):
     gross_minor: str
     withholding_minor: str
     net_minor: str
+    paid_at: datetime | None
 
 
 class DividendDraftView(Contract):
@@ -126,11 +131,31 @@ class DividendDraftView(Contract):
     drafted_at: datetime
 
 
+class DividendDeclarationSummary(Contract):
+    declaration_id: UUID
+    declaration_sha256: Digest
+    issuer_terms_id: UUID
+    gross_budget_minor: str
+    total_withholding_minor: str
+    entitled_members: int
+    record_at: datetime
+    payment_expires_at: datetime
+    funding_state: Literal["awaiting_funding", "funded"]
+    can_fund: bool
+    can_pay: bool
+
+
+class DividendDeclarationPage(Contract):
+    items: list[DividendDeclarationSummary]
+    next_after: UUID | None
+
+
 _REVIEW_PAGE_SIZE = 50
 
 
 def _entitlement_review_item(
     row: FinanceShareCapitalDividendEntitlement,
+    paid_at: datetime | None = None,
 ) -> DividendEntitlementReviewItem:
     return DividendEntitlementReviewItem(
         entitlement_id=row.id,
@@ -139,6 +164,7 @@ def _entitlement_review_item(
         gross_minor=str(row.gross_minor),
         withholding_minor=str(row.withholding_minor),
         net_minor=str(row.gross_minor - row.withholding_minor),
+        paid_at=paid_at,
     )
 
 
@@ -148,7 +174,7 @@ def _view(
     issuer_id: UUID,
     count: int,
     withheld: int,
-    items: Sequence[FinanceShareCapitalDividendEntitlement],
+    items: Sequence[DividendEntitlementReviewItem],
     next_after: UUID | None,
 ) -> DividendDraftView:
     return DividendDraftView(
@@ -173,7 +199,7 @@ def _view(
         withholding_sha256=row.withholding_sha256,
         distributable_surplus_minor=str(row.distributable_surplus_minor),
         issuer_reserve_floor_minor=str(row.issuer_reserve_floor_minor),
-        items=[_entitlement_review_item(item) for item in items],
+        items=list(items),
         next_after=next_after,
         drafted_at=row.drafted_at,
     )
@@ -354,7 +380,7 @@ def draft_dividend(
                     issuer_id=terms.issuer_id,
                     count=len(schedule),
                     withheld=sum(row.withholding_minor for row in schedule),
-                    items=schedule[:_REVIEW_PAGE_SIZE],
+                    items=[_entitlement_review_item(item) for item in schedule[:_REVIEW_PAGE_SIZE]],
                     next_after=(
                         schedule[_REVIEW_PAGE_SIZE - 1].id
                         if len(schedule) > _REVIEW_PAGE_SIZE
@@ -377,6 +403,122 @@ def draft_dividend(
             return DividendDraftView.model_validate(result.body)
 
         return command(request, session, draft)
+
+    return execute(request, run)
+
+
+@router.get("", response_model=DividendDeclarationPage)
+def list_dividend_declarations(
+    branch_id: UUID,
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=_REVIEW_PAGE_SIZE)] = _REVIEW_PAGE_SIZE,
+) -> DividendDeclarationPage | JSONResponse:
+    def run(session: Session) -> DividendDeclarationPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, response)
+
+        def read() -> DividendDeclarationPage:
+            _foundation_id, assignment = _selected_custody(
+                workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
+            )
+            declaration = FinanceShareCapitalDividendDeclaration
+            entitlement = FinanceShareCapitalDividendEntitlement
+            totals = (
+                select(
+                    entitlement.declaration_id.label("declaration_id"),
+                    func.count(entitlement.id).label("entitled_members"),
+                    func.coalesce(func.sum(entitlement.withholding_minor), 0).label(
+                        "total_withholding_minor"
+                    ),
+                )
+                .group_by(entitlement.declaration_id)
+                .subquery()
+            )
+            unpaid = (
+                select(
+                    entitlement.declaration_id.label("declaration_id"),
+                    func.count(entitlement.id).label("unpaid_entitlements"),
+                )
+                .where(
+                    entitlement.gross_minor > 0,
+                    ~select(FinanceShareCapitalDividendPayment.entitlement_id)
+                    .where(
+                        FinanceShareCapitalDividendPayment.entitlement_id == entitlement.id,
+                        FinanceShareCapitalDividendPayment.declaration_id
+                        == entitlement.declaration_id,
+                    )
+                    .exists(),
+                )
+                .group_by(entitlement.declaration_id)
+                .subquery()
+            )
+            filters = [
+                FinanceShareCapitalIssuerTerms.custody_branch_id == branch_id,
+                func.uvse_capital_dividend_custody_current(FinanceShareCapitalIssuerTerms.id),
+            ]
+            if after is not None:
+                filters.append(declaration.id > after)
+            rows = session.execute(
+                select(
+                    declaration,
+                    FinanceShareCapitalIssuerTerms,
+                    FinanceShareCapitalDividendFunding,
+                    totals.c.entitled_members,
+                    totals.c.total_withholding_minor,
+                    unpaid.c.unpaid_entitlements,
+                )
+                .join(
+                    FinanceShareCapitalIssuerTerms,
+                    FinanceShareCapitalIssuerTerms.id == declaration.issuer_terms_id,
+                )
+                .outerjoin(
+                    FinanceShareCapitalDividendFunding,
+                    FinanceShareCapitalDividendFunding.declaration_id == declaration.id,
+                )
+                .outerjoin(totals, totals.c.declaration_id == declaration.id)
+                .outerjoin(unpaid, unpaid.c.declaration_id == declaration.id)
+                .where(*filters)
+                .order_by(declaration.id)
+                .limit(limit + 1)
+            ).all()
+            has_more = len(rows) > limit
+            selected = rows[:limit]
+            now = _now(session)
+            can_act = assignment.role is ScopedRole.FOUNDATION_ADMIN
+            items = [
+                DividendDeclarationSummary(
+                    declaration_id=draft.id,
+                    declaration_sha256=draft.declaration_sha256,
+                    issuer_terms_id=draft.issuer_terms_id,
+                    gross_budget_minor=str(draft.gross_budget_minor),
+                    total_withholding_minor=str(int(withheld or 0)),
+                    entitled_members=int(count or 0),
+                    record_at=draft.record_at,
+                    payment_expires_at=draft.payment_expires_at,
+                    funding_state="funded" if funding is not None else "awaiting_funding",
+                    can_fund=(
+                        can_act
+                        and funding is None
+                        and now < draft.payment_expires_at
+                        and not _same_person(workflow, actor.user_id, draft.drafted_by)
+                    ),
+                    can_pay=(
+                        can_act
+                        and funding is not None
+                        and int(unpaid_count or 0) > 0
+                        and now < draft.payment_expires_at
+                    ),
+                )
+                for draft, _terms, funding, count, withheld, unpaid_count in selected
+            ]
+            return DividendDeclarationPage(
+                items=items,
+                next_after=selected[-1][0].id if has_more else None,
+            )
+
+        return command(request, session, read)
 
     return execute(request, run)
 
@@ -422,8 +564,16 @@ def read_dividend_draft(
             filters = [entitlement.declaration_id == declaration_id]
             if after is not None:
                 filters.append(entitlement.id > after)
-            rows = session.scalars(
-                select(entitlement).where(*filters).order_by(entitlement.id).limit(limit + 1)
+            rows = session.execute(
+                select(entitlement, FinanceShareCapitalDividendPayment.posted_at)
+                .outerjoin(
+                    FinanceShareCapitalDividendPayment,
+                    (FinanceShareCapitalDividendPayment.entitlement_id == entitlement.id)
+                    & (FinanceShareCapitalDividendPayment.declaration_id == declaration_id),
+                )
+                .where(*filters)
+                .order_by(entitlement.id)
+                .limit(limit + 1)
             ).all()
             has_more = len(rows) > limit
             items = rows[:limit]
@@ -432,8 +582,8 @@ def read_dividend_draft(
                 issuer_id=terms.issuer_id,
                 count=int(count),
                 withheld=int(withheld),
-                items=items,
-                next_after=items[-1].id if has_more else None,
+                items=[_entitlement_review_item(item, paid_at) for item, paid_at in items],
+                next_after=items[-1][0].id if has_more else None,
             )
 
         return command(request, session, read)

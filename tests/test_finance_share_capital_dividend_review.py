@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_mgr_recovery import RecoveryFixture
@@ -15,6 +16,8 @@ from test_share_capital_redemption_quotes import RedemptionFixture
 from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
 from test_signup_http import Setup
 from test_signup_http import setup as setup
+
+from uvse_api.domains.organizations.models import Organization
 
 pytestmark = pytest.mark.postgres
 
@@ -67,6 +70,58 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
     draft_key = _key(issue.branch)
     created = setup.client.post(declarations_path, headers=draft_key, json=declaration)
     assert created.status_code == 201, created.text
+    branch_queue = setup.client.get(f"{declarations_path}?limit=1", headers=issue.branch)
+    assert branch_queue.status_code == 200, branch_queue.text
+    assert branch_queue.headers["cache-control"] == "no-store"
+    assert branch_queue.json()["next_after"] is None
+    queued = branch_queue.json()["items"]
+    assert len(queued) == 1
+    assert queued[0] == {
+        "declaration_id": preview_request["declaration_id"],
+        "declaration_sha256": created.json()["declaration_sha256"],
+        "issuer_terms_id": str(issue.policy_id),
+        "gross_budget_minor": "101",
+        "total_withholding_minor": "13",
+        "entitled_members": 1,
+        "record_at": queued[0]["record_at"],
+        "payment_expires_at": queued[0]["payment_expires_at"],
+        "funding_state": "awaiting_funding",
+        "can_fund": False,
+        "can_pay": False,
+    }
+    assert datetime.fromisoformat(queued[0]["record_at"]) == datetime.fromisoformat(
+        declaration["record_at"]
+    )
+    assert datetime.fromisoformat(queued[0]["payment_expires_at"]) == datetime.fromisoformat(
+        declaration["payment_expires_at"]
+    )
+    foundation_queue = setup.client.get(f"{declarations_path}?limit=1", headers=issue.foundation)
+    assert foundation_queue.status_code == 200, foundation_queue.text
+    assert foundation_queue.json()["items"][0]["can_fund"] is True
+    assert foundation_queue.json()["items"][0]["can_pay"] is False
+    assert setup.client.get(
+        f"{declarations_path}?after={preview_request['declaration_id']}",
+        headers=issue.foundation,
+    ).json() == {"items": [], "next_after": None}
+    assert setup.client.get(declarations_path, headers=recovery_case.actor[0]).status_code == 401
+    with Session(pg_engine) as session, session.begin():
+        foreign_foundation = Organization(kind="foundation", name="Foreign dividend foundation")
+        session.add(foreign_foundation)
+        session.flush()
+        foreign_branch = Organization(
+            kind="branch",
+            name="Foreign dividend branch",
+            parent_id=foreign_foundation.id,
+            parent_kind="foundation",
+        )
+        session.add(foreign_branch)
+        session.flush()
+        foreign_branch_id = foreign_branch.id
+    foreign_queue = setup.client.get(
+        f"/api/v1/admin/finance/share-capital/issuers/{foreign_branch_id}/dividends/declarations",
+        headers=issue.foundation,
+    )
+    assert foreign_queue.status_code == 404, foreign_queue.text
     detail_path = f"{declarations_path}/{preview_request['declaration_id']}"
     review = setup.client.get(f"{detail_path}?limit=1", headers=issue.foundation)
     assert review.status_code == 200, review.text
@@ -111,6 +166,7 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
             "gross_minor": "101",
             "withholding_minor": "13",
             "net_minor": "88",
+            "paid_at": None,
         }
     ]
     assert reviewed["next_after"] is None
@@ -123,12 +179,28 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
         json=approval,
     )
     assert funded.status_code == 200, funded.text
+    assert (
+        setup.client.get(declarations_path, headers=issue.foundation).json()["items"][0][
+            "funding_state"
+        ]
+        == "funded"
+    )
+    assert (
+        setup.client.get(declarations_path, headers=issue.foundation).json()["items"][0]["can_pay"]
+        is True
+    )
     paid = setup.client.post(
         f"{detail_path}/entitlements/{entitlement['entitlement_id']}/pay",
         headers=_key(issue.foundation),
         json=approval,
     )
     assert paid.status_code == 200, paid.text
+    reviewed_after_payment = setup.client.get(detail_path, headers=issue.foundation)
+    assert reviewed_after_payment.status_code == 200, reviewed_after_payment.text
+    assert reviewed_after_payment.json()["items"][0]["paid_at"] == paid.json()["paid_at"]
+    paid_queue = setup.client.get(declarations_path, headers=issue.foundation)
+    assert paid_queue.status_code == 200, paid_queue.text
+    assert paid_queue.json()["items"][0]["can_pay"] is False
     receipt_path = "/api/v1/client/finance/share-capital/dividends/receipts"
     receipt_list = setup.client.get(f"{receipt_path}?limit=1", headers=recovery_case.actor[0])
     assert receipt_list.status_code == 200, receipt_list.text
