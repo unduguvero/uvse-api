@@ -184,7 +184,7 @@ def _install_funding_proof() -> None:
                   AND treasury.ledger_account_id = funded.source_ledger_id
                   AND treasury.organization_id = terms.issuer_id AND treasury.identity_id IS NULL
                   AND treasury.purpose = 'general' AND treasury.currency = 'KES'
-                  AND source.code = 'wallet:organization:' || terms.issuer_id::text || ':general'
+                  AND source.code = concat('wallet:organization:', terms.issuer_id, ':', 'general')
                   AND source.currency = 'KES' AND source.account_type = 'liability' AND source.normal_side = 'credit'
                   AND payable.code = '{_PAYABLE_PREFIX}' || draft.id::text
                   AND payable.currency = 'KES' AND payable.account_type = 'liability' AND payable.normal_side = 'credit'
@@ -249,7 +249,7 @@ def _install_payment_proof() -> None:
                   AND paid.gross_minor = due.gross_minor AND paid.withholding_minor = due.withholding_minor
                   AND wallet.ledger_account_id = paid.destination_ledger_id AND wallet.identity_id = due.member_id
                   AND wallet.organization_id IS NULL AND wallet.purpose = 'personal' AND wallet.currency = 'KES'
-                  AND destination.code = 'wallet:identity:' || due.member_id::text || ':personal'
+                  AND destination.code = concat('wallet:identity:', due.member_id, ':', 'personal')
                   AND destination.currency = 'KES' AND destination.account_type = 'liability'
                   AND destination.normal_side = 'credit'
                   AND (paid.withholding_minor = 0 OR (

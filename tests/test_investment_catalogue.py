@@ -236,7 +236,7 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
             select(Identity.id).where(Identity.email == "admin@example.com")
         ).scalar_one()
         policy_id = uuid4()
-        created, published = uuid4(), uuid4()
+        created, published_audit = uuid4(), uuid4()
         session.add_all(
             AuditRecord(
                 id=audit_id,
@@ -252,7 +252,7 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
             )
             for audit_id, action in (
                 (created, "finance.eligibility_policy.draft.created"),
-                (published, "finance.eligibility_policy.published"),
+                (published_audit, "finance.eligibility_policy.published"),
             )
         )
         session.flush()
@@ -269,7 +269,7 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
                 published_at=past - timedelta(days=1),
                 created_by=administrator,
                 created_audit_record_id=created,
-                published_audit_record_id=published,
+                published_audit_record_id=published_audit,
             )
         )
 
