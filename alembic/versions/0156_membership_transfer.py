@@ -18,6 +18,32 @@ _ORGANIZATION = "uvse_organization"
 _MEMBERSHIP = "uvse_membership"
 _IDENTITY = "uvse_identity"
 _AUDIT = "uvse_audit_record"
+_INBOX = "uvse_notification_inbox"
+_INBOX_CHECK = "ck_uvse_notification_inbox_notice_kind"
+_NOTICE_KINDS = (
+    "community.membership_transfer.requested",
+    "community.membership_transfer.approved",
+    "community.membership_transfer.rejected",
+    "community.membership_transfer.cancelled",
+)
+
+
+def _notice_expression() -> str:
+    expression = op.get_bind().scalar(
+        sa.text(
+            "SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint "
+            "WHERE conrelid = 'uvse_notification_inbox'::regclass AND conname = :name"
+        ),
+        {"name": _INBOX_CHECK},
+    )
+    if not isinstance(expression, str):
+        raise RuntimeError("Notification notice-kind constraint is missing")
+    return expression
+
+
+def _replace_notice_constraint(expression: str) -> None:
+    op.drop_constraint(op.f(_INBOX_CHECK), _INBOX, type_="check")
+    op.create_check_constraint(op.f(_INBOX_CHECK), _INBOX, expression)
 
 
 def _ref(
@@ -34,6 +60,8 @@ def _ref(
 
 
 def upgrade() -> None:
+    kinds = ", ".join(f"'{kind}'" for kind in _NOTICE_KINDS)
+    _replace_notice_constraint(f"({_notice_expression()}) OR notice_kind IN ({kinds})")
     op.create_table(
         _CASE,
         sa.Column("id", sa.Uuid(), primary_key=True),
@@ -167,11 +195,20 @@ def _proofs() -> None:
                 JOIN uvse_finance_contribution_program program ON program.id = recipient.program_id
                 WHERE recipient.membership_id = move.source_membership_id
                   AND program.state IN ('approved','active','paused')
+                  AND recipient.rotation_number = (
+                      SELECT max(current_recipient.rotation_number)
+                      FROM uvse_finance_merry_go_round_recipient current_recipient
+                      WHERE current_recipient.program_id = program.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_merry_go_round_exit departure
+                      WHERE departure.recipient_id = recipient.id AND departure.program_id = recipient.program_id
+                  )
             ) OR EXISTS (
                 SELECT 1 FROM uvse_finance_mgr_enrollment entrant
                 JOIN uvse_finance_contribution_program program ON program.id = entrant.program_id
                 WHERE entrant.membership_id = move.source_membership_id
-                  AND entrant.state IN ('requested','accepted','approved')
+                  AND entrant.state IN ('requested','approved')
                   AND program.state IN ('proposed','approved','active','paused')
             ) OR EXISTS (
                 SELECT 1 FROM uvse_finance_contribution_program program
@@ -315,6 +352,16 @@ def _proofs() -> None:
 
 
 def downgrade() -> None:
+    op.execute(f"LOCK TABLE {_INBOX} IN ACCESS EXCLUSIVE MODE")
+    kinds = ", ".join(f"'{kind}'" for kind in _NOTICE_KINDS)
+    if op.get_bind().scalar(
+        sa.text(f"SELECT EXISTS (SELECT 1 FROM {_INBOX} WHERE notice_kind IN ({kinds}))")
+    ):
+        raise RuntimeError("Retain membership transfer notifications before downgrade")
+    previous, operator, terminal = _notice_expression()[1:-1].rpartition(" OR ")
+    if not operator or not all(f"'{kind}'" in terminal for kind in _NOTICE_KINDS):
+        raise RuntimeError("Membership transfer notice constraint has changed")
+    _replace_notice_constraint(previous)
     op.execute(f"""
         LOCK TABLE {_CASE}, {_VOTE} IN ACCESS EXCLUSIVE MODE;
         DO $$ BEGIN
