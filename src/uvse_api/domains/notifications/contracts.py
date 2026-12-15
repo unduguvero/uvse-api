@@ -64,7 +64,7 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
     "community.membership_transfer.approved": NotificationCopy(
         "organization",
         "Membership move approved",
-        "Your membership has moved. Switch to the new community to continue.",
+        "Your membership has moved. Sign in and choose the new community to continue.",
     ),
     "community.membership_transfer.rejected": NotificationCopy(
         "organization",

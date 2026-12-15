@@ -218,6 +218,26 @@ def _proofs() -> None:
                   AND program.state IN ('approved','active','paused')
                   AND member.identity_id = move.member_id AND member.state IN ('requested','approved')
             ) OR EXISTS (
+                SELECT 1 FROM uvse_finance_collective_goal_plan plan
+                JOIN uvse_finance_contribution_program program ON program.id = plan.goal_id
+                WHERE plan.beneficiary_membership_id = move.source_membership_id
+                  AND program.state IN ('proposed','pending_admin_approval','approved','active','paused')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM uvse_finance_collective_goal_plan later
+                      WHERE later.goal_id = plan.goal_id AND later.revision > plan.revision
+                  )
+            ) OR EXISTS (
+                SELECT 1 FROM uvse_finance_grow_matching_claim claim
+                LEFT JOIN uvse_finance_grow_matching_verification proof ON proof.claim_id = claim.id
+                LEFT JOIN uvse_finance_grow_matching_grant_settlement paid ON paid.claim_id = claim.id
+                WHERE claim.membership_id = move.source_membership_id AND paid.claim_id IS NULL
+                  AND proof.decision IS DISTINCT FROM 'declined'
+            ) OR EXISTS (
+                SELECT 1 FROM uvse_finance_capital_redemption_quote quote
+                JOIN uvse_finance_capital_redemption_funding intent ON intent.quote_id = quote.id
+                JOIN uvse_finance_hold hold ON hold.id = intent.hold_id
+                WHERE quote.membership_id = move.source_membership_id AND hold.state = 'active'
+            ) OR EXISTS (
                 SELECT 1 FROM uvse_finance_mgr_cbo_guarantee_commitment agreement
                 JOIN uvse_finance_mgr_cbo_guarantee_installment installment ON installment.commitment_id = agreement.id
                 LEFT JOIN uvse_finance_mgr_cbo_guarantee_repayment payment
@@ -321,6 +341,10 @@ def _proofs() -> None:
             IF NEW.state = 'approved' AND (
                 NOT uvse_membership_transfer_scope_current(NEW)
                 OR uvse_membership_transfer_blocked(NEW)
+                OR NOT EXISTS (
+                    SELECT 1 FROM {_IDENTITY} member WHERE member.id = NEW.member_id
+                      AND member.status = 'active' AND member.activated_at <= clock_at
+                )
                 OR (SELECT count(*) FROM {_VOTE} vote WHERE vote.transfer_id = NEW.id AND vote.decision = 'approved'
                     AND uvse_membership_transfer_staff(NEW, vote, clock_at)) <> 2
                 OR NOT EXISTS (

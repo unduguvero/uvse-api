@@ -3,7 +3,7 @@
   "status": "source_inventory_complete_policy_review_in_progress",
   "literal_action_count": 188,
   "literal_call_site_count": 204,
-  "dynamic_call_site_count": 68,
+  "dynamic_call_site_count": 69,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -3537,7 +3537,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_open_move",
-          "line": 279,
+          "line": 280,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "_RESOURCE",
@@ -3555,7 +3555,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_notify_reviewers",
-          "line": 212,
+          "line": 213,
           "actor_type": "'user'",
           "actor_id": "row.member_id",
           "resource_type": "_RESOURCE",
@@ -3573,7 +3573,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_decide",
-          "line": 456,
+          "line": 467,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "_RESOURCE",
@@ -3858,7 +3858,7 @@
     {
       "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
       "function": "_event",
-      "line": 372,
+      "line": 373,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",
@@ -4290,7 +4290,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_declarations.py",
       "function": "persist",
-      "line": 242,
+      "line": 302,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
@@ -4302,7 +4302,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_fund",
-      "line": 308,
+      "line": 317,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
@@ -4314,7 +4314,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_pay",
-      "line": 465,
+      "line": 474,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_PAYMENT_RESOURCE",
@@ -4370,6 +4370,18 @@
       "scope_id": "quote.branch_id",
       "outcome": "'success'",
       "action_expression": "'finance.share_capital.redemption_funding_approved' if body.decision == 'approved' else 'finance.share_capital.redemption_funding_rejected'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_succession.py",
+      "function": "_audit",
+      "line": 198,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "SUCCESSION_RESOURCE",
+      "resource_id": "claim.id",
+      "scope_id": "claim.branch_id",
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/api/journeys/identity_links.py",

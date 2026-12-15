@@ -16,6 +16,7 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
+from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
 from uvse_api.domains.organizations.contracts import (
@@ -399,6 +400,14 @@ def _event(
 
 def _clear_to_move(workflow: CompletionWorkflow, row: MembershipTransfer) -> Membership:
     session = workflow.session
+    member = session.get(Identity, row.member_id, populate_existing=True)
+    if (
+        member is None
+        or member.status != "active"
+        or member.activated_at is None
+        or member.activated_at > _clock(session)
+    ):
+        raise JourneyError("membership_transfer_member_inactive", 409)
     source = _source(workflow, row.source_membership_id, row.member_id)
     _scopes(workflow, row.source_cbo_id, row.destination_cbo_id)
     if source.version != row.source_version or not _scope_current(session, row):
@@ -452,6 +461,8 @@ def _decide(
     ):
         raise JourneyError("membership_transfer_independent_review_required", 403)
     source = _clear_to_move(workflow, row) if body.decision == "approved" else None
+    if not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
     clock = _clock(session)
     audit = append_audit(
         session,
@@ -494,6 +505,7 @@ def _decide(
         expected_role, expected_scope = _authority(
             row, "source" if side == "destination" else "destination"
         )
+        clock = _clock(session)
         if (
             grant is None
             or grant.state != "active"
@@ -503,6 +515,8 @@ def _decide(
             or (grant.expires_at is not None and grant.expires_at <= clock)
         ):
             raise JourneyError("membership_transfer_prior_authority_changed", 409)
+        if not workflow.mfa.require_recent(actor):
+            raise JourneyError("mfa_recent_proof_required", 403)
         replacement = Membership(
             id=uuid4(),
             user_id=row.member_id,
