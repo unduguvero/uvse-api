@@ -909,7 +909,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_repayment.py",
           "function": "_pay_installment",
-          "line": 344,
+          "line": 351,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CBO_GUARANTEE_REPAYMENT_RESOURCE",

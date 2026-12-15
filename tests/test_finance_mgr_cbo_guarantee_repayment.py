@@ -92,7 +92,12 @@ def posted_debt(
     return PostedDebt(
         commitment_id,
         f"{path}/repayments",
-        {"amount_minor": _INSTALLMENT, "wallet_pin": "123456", "confirm_repayment": True, **terms},
+        {
+            "amount_minor": str(_INSTALLMENT),
+            "wallet_pin": "123456",
+            "confirm_repayment": True,
+            **terms,
+        },
         creditor_wallet,
     )
 
@@ -112,9 +117,14 @@ def test_owner_repays_agreed_installments_once_with_private_exact_journal(
         json=debt.body | {"confirm_repayment": False},
     )
     assert declined.status_code == 422, declined.text
+    for malformed in (_INSTALLMENT, "9223372036854775808"):
+        denied = setup.client.post(
+            f"{debt.path}/1", headers=_key(case.actor), json=debt.body | {"amount_minor": malformed}
+        )
+        assert denied.status_code == 422, denied.text
     for ordinal, payload in (
         (2, debt.body),
-        (1, debt.body | {"amount_minor": _INSTALLMENT - 1}),
+        (1, debt.body | {"amount_minor": str(_INSTALLMENT - 1)}),
         (1, debt.body | {"terms_sha256": "0" * 64}),
     ):
         denied = setup.client.post(f"{debt.path}/{ordinal}", headers=_key(case.actor), json=payload)

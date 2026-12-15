@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Path, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, SecretStr, StrictBool, StrictInt
+from pydantic import Field, SecretStr, StrictBool, StrictStr, field_validator
 from sqlalchemy import Select, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -70,9 +70,16 @@ type RepaymentState = Literal["repayable", "repaid", "refund_pending", "voided"]
 
 class RepaymentRequest(Contract):
     terms_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    amount_minor: Annotated[StrictInt, Field(gt=0, le=MAX_MINOR_UNITS)]
+    amount_minor: Annotated[StrictStr, Field(pattern=r"^[1-9][0-9]{0,18}$")]
     confirm_repayment: StrictBool
     wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
+
+    @field_validator("amount_minor")
+    @classmethod
+    def check_minor_unit_range(cls, value: str) -> str:
+        if int(value) > MAX_MINOR_UNITS:
+            raise ValueError("money_amount_overflow")
+        return value
 
 
 class RepaymentReceipt(Contract):
@@ -306,7 +313,7 @@ def _pay_installment(
     if (
         next_due is None
         or next_due[0].ordinal != ordinal
-        or next_due[0].amount_minor != body.amount_minor
+        or next_due[0].amount_minor != int(body.amount_minor)
         or terms.terms_sha256 != body.terms_sha256
     ):
         raise JourneyError("mgr_cbo_guarantee_installment_changed", 409)
