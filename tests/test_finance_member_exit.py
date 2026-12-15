@@ -158,7 +158,11 @@ def test_exit_checklist_keeps_unsettled_co_saver_funds_visible(
     assert assignment.status_code == 200, assignment.text
     opened = setup.client.post(_CLIENT, headers=_key(cosaver), json=_request_body())
     assert opened.status_code == 201, opened.text
-    assert opened.json()["current_blockers"] == []
+    case_id = opened.json()["case_id"]
+    case_url = f"{_CLIENT}/{case_id}"
+    before = setup.client.get(case_url, headers=cosaver)
+    assert before.status_code == 200, before.text
+    assert before.json()["current_blockers"] == []
 
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=1_000)
@@ -172,8 +176,7 @@ def test_exit_checklist_keeps_unsettled_co_saver_funds_visible(
         },
     )
     assert payment.status_code == 201, payment.text
-    case_id = opened.json()["case_id"]
-    case = setup.client.get(f"{_CLIENT}/{case_id}", headers=cosaver)
+    case = setup.client.get(case_url, headers=cosaver)
     assert case.status_code == 200, case.text
     assert case.json()["current_blockers"] == ["personal_goal_settlement"]
 
