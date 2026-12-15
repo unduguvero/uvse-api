@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from uvse_api.api.journeys.audit import router as audit_router
 from uvse_api.api.journeys.authentication import router as authentication_router
 from uvse_api.api.journeys.community import router as community_router
+from uvse_api.api.journeys.community_membership_transfer import router as membership_transfer_router
 from uvse_api.api.journeys.completion import router as completion_router
 from uvse_api.api.journeys.factor_recovery import router as factor_recovery_router
 from uvse_api.api.journeys.finance import router as finance_router
@@ -232,6 +233,7 @@ api_router.include_router(sessions_router)
 api_router.include_router(workspace_router)
 api_router.include_router(workspace_switch_router)
 api_router.include_router(community_router)
+api_router.include_router(membership_transfer_router)
 api_router.include_router(audit_router)
 api_router.include_router(notifications_router)
 api_router.include_router(payment_callbacks_router)

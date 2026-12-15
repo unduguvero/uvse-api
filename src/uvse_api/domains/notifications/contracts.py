@@ -55,6 +55,29 @@ MGR_DISCIPLINE_NOTICE_KIND = "finance.contribution.mgr.discipline_notice"
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
+    "community.membership_transfer.requested": NotificationCopy(
+        "organization",
+        "Membership move requested",
+        "A member requested a move between communities. Open the case to review your approval.",
+        "action_required",
+    ),
+    "community.membership_transfer.approved": NotificationCopy(
+        "organization",
+        "Membership move approved",
+        "Your membership has moved. Switch to the new community to continue.",
+    ),
+    "community.membership_transfer.rejected": NotificationCopy(
+        "organization",
+        "Membership move declined",
+        "Your membership move was declined. Open your request to see its status.",
+        "action_required",
+    ),
+    "community.membership_transfer.cancelled": NotificationCopy(
+        "organization",
+        "Membership move cancelled",
+        "Your membership move was cancelled.",
+        "info",
+    ),
     "community.assignment.role_changed": NotificationCopy(
         "organization",
         "Workspace access updated",

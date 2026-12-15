@@ -1,0 +1,146 @@
+"""Prove exact dual review, preserved custody and protected cross-scope history."""
+
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
+from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_share_capital_issuer_terms import _key
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+    kyc_reviewer,
+)
+from test_signup_http import setup as setup
+
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership, Organization
+from uvse_api.domains.organizations.transfer_models import (
+    MembershipTransfer,
+    MembershipTransferVote,
+)
+
+_CLIENT = "/api/v1/client/community/membership-transfers"
+_ADMIN = "/api/v1/admin/community/membership-transfers"
+pytestmark = pytest.mark.postgres
+
+
+@pytest.mark.parametrize("cross_branch", [False, True])
+def test_membership_transfer_requires_two_exact_admins_and_preserves_assets(
+    setup: Setup, pg_engine: Engine, cross_branch: bool
+) -> None:
+    member, member_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="transferring-member@example.test", group_id=setup.group_id
+    )
+    outsider, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="out-of-case-member@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        destination_branch = setup.branch_id
+        if cross_branch:
+            branch = Organization(
+                id=uuid4(),
+                kind="branch",
+                parent_id=setup.foundation_id,
+                parent_kind="foundation",
+                name="Synthetic destination Branch",
+            )
+            session.add(branch)
+            session.flush()
+            destination_branch = branch.id
+        destination = Organization(
+            id=uuid4(),
+            kind="cbo",
+            parent_id=destination_branch,
+            parent_kind="branch",
+            name="Synthetic destination CBO",
+        )
+        session.add(destination)
+        session.flush()
+        destination_id = destination.id
+        wallet_id = _fund_synthetic_personal_wallet(
+            session, identity_id=member_id, amount_minor=12_345
+        )
+        journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+        office = ExecutiveAppointment(
+            membership_id=membership_id,
+            member_user_id=member_id,
+            organization_id=setup.group_id,
+            organization_kind="group",
+            office="treasurer",
+            appointed_by=member_id,
+        )
+        session.add(office)
+        session.flush()
+        office_id = office.id
+
+    role, kind = ("branch_admin", "branch") if cross_branch else ("cbo_admin", "cbo")
+    source_org = setup.branch_id if cross_branch else setup.cbo_id
+    destination_org = destination_branch if cross_branch else destination_id
+    source, _ = kyc_reviewer(pg_engine, role=role, organization_id=source_org, kind=kind)
+    target, _ = kyc_reviewer(pg_engine, role=role, organization_id=destination_org, kind=kind)
+    foundation, _ = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=setup.foundation_id, kind="foundation"
+    )
+    for headers in (member, source, target, foundation):
+        _add_recent_totp_proof(pg_engine, headers)
+    body = {
+        "destination_cbo_id": str(destination_id),
+        "expected_source_version": 1,
+        "confirm_existing_ownership": True,
+    }
+    key = _key(member)
+    opened = setup.client.post(_CLIENT, headers=key, json=body)
+    assert opened.status_code == 201, opened.text
+    receipt = opened.json()
+    transfer_id = UUID(receipt["transfer_id"])
+    endpoint = f"{_ADMIN}/{transfer_id}"
+    terms = {"terms_sha256": receipt["terms_sha256"], "decision": "approved"}
+    assert setup.client.get(_CLIENT, headers=outsider).json()["items"] == []
+    assert setup.client.get(endpoint, headers=foundation).status_code == 404
+    assert setup.client.get(endpoint, headers=target).json() == receipt
+    assert setup.client.get(_ADMIN, headers=source).json()["items"] == [receipt]
+    assert setup.client.get(_ADMIN, headers=target).json()["items"] == [receipt]
+    pending = setup.client.post(f"{endpoint}/review", headers=source, json=terms)
+    assert pending.status_code == 409, pending.text
+    assert pending.json()["error"]["code"] == "membership_transfer_collective_commitments_pending"
+    with Session(pg_engine) as session, session.begin():
+        office_row = session.get_one(ExecutiveAppointment, office_id)
+        office_row.state = "revoked"
+        office_row.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        assert session.scalar(select(func.count()).select_from(MembershipTransferVote)) == 0
+    first = setup.client.post(f"{endpoint}/review", headers=source, json=terms)
+    assert first.status_code == 200, first.text
+    assert first.json()["state"] == "pending" and first.json()["approved_sides"] == ["source"]
+    assert (
+        setup.client.post(f"{endpoint}/review", headers=source, json=terms).json() == first.json()
+    )
+    with Session(pg_engine) as session:
+        assert session.get_one(Membership, membership_id).state == "active"
+
+    moved = setup.client.post(f"{endpoint}/review", headers=target, json=terms)
+    assert moved.status_code == 200, moved.text
+    completed = moved.json()
+    assert completed["state"] == "approved" and completed["approved_sides"] == [
+        "source",
+        "destination",
+    ]
+    assert setup.client.post(f"{endpoint}/review", headers=target, json=terms).json() == completed
+    assert setup.client.get(_CLIENT, headers=member).json()["items"] == [completed]
+    with Session(pg_engine) as session:
+        old = session.get_one(Membership, membership_id)
+        new = session.get_one(Membership, UUID(completed["destination_membership_id"]))
+        assert (old.state, old.group_id, old.cbo_id) == ("revoked", setup.group_id, setup.cbo_id)
+        assert (new.state, new.user_id, new.cbo_id, new.group_id) == (
+            "active",
+            member_id,
+            destination_id,
+            None,
+        )
+        assert old.revoked_at == new.starts_at
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 12_345
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journals
+        assert session.get_one(MembershipTransfer, transfer_id).destination_membership_id == new.id

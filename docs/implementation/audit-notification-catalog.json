@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 185,
-  "literal_call_site_count": 201,
-  "dynamic_call_site_count": 67,
+  "literal_action_count": 188,
+  "literal_call_site_count": 204,
+  "dynamic_call_site_count": 68,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -3532,6 +3532,60 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "membership_transfer.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_open_move",
+          "line": 279,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "move_id",
+          "scope_id": "old_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "membership_transfer.review_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_notify_reviewers",
+          "line": 212,
+          "actor_type": "'user'",
+          "actor_id": "row.member_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "scope",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "membership_transfer.reviewed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_decide",
+          "line": 456,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "assignment.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "onboarding.completed",
       "call_sites": [
         {
@@ -3801,6 +3855,18 @@
     }
   ],
   "dynamic_call_sites": [
+    {
+      "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+      "function": "_event",
+      "line": 372,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.source_cbo_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
     {
       "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
       "function": "decide_subscription_funding",
