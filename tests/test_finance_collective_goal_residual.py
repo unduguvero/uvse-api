@@ -444,6 +444,35 @@ def test_client_residual_discovery_scopes_actionable_cases_and_rejects_stale_mem
         )
 
     admin_discovery_path = "/api/v1/admin/grow/collective-goal-residual-refunds"
+    from uvse_api.api.journeys import finance_collective_goal_residual as residual_workflow
+    from uvse_api.api.journeys.finance_collective_goal_residual import (
+        AdminResidualDiscoveryItem,
+    )
+    from uvse_api.api.journeys.finance_requests import RequestWorkflow
+    from uvse_api.domains.iam.contracts import AuthenticatedActor
+
+    discover_item = residual_workflow._admin_discovery_item
+    released_goal_locks: list[UUID] = []
+
+    def verify_case_lock_released(
+        workflow: RequestWorkflow,
+        actor: AuthenticatedActor,
+        goal_id: UUID,
+        candidate_closeout_id: UUID,
+    ) -> AdminResidualDiscoveryItem | None:
+        item = discover_item(workflow, actor, goal_id, candidate_closeout_id)
+        if item is not None and not released_goal_locks:
+            with Session(pg_engine) as verifier, verifier.begin():
+                locked_goal_id = verifier.scalar(
+                    select(ContributionProgram.id)
+                    .where(ContributionProgram.id == goal_id)
+                    .with_for_update(nowait=True)
+                )
+                assert locked_goal_id == goal_id
+            released_goal_locks.append(goal_id)
+        return item
+
+    monkeypatch.setattr(residual_workflow, "_admin_discovery_item", verify_case_lock_released)
     admin_page = setup.client.get(
         admin_discovery_path,
         params={"limit": 1},
@@ -467,6 +496,7 @@ def test_client_residual_discovery_scopes_actionable_cases_and_rejects_stale_mem
     assert str(case.proposer[1]) not in admin_page.text
     assert str(case.beneficiary[1]) not in admin_page.text
     assert str(funded.payer_wallet_id) not in admin_page.text
+    assert released_goal_locks == [case.goal_id]
     _add_recent_totp_proof(pg_engine, case.wrong_reviewer)
     valid_cursor = setup.client.get(
         admin_discovery_path,

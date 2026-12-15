@@ -438,20 +438,33 @@ def _discoverable_view(
     return view if view.can_propose or view.available_offices else None
 
 
-def _admin_discoverable_view(
+def _admin_discovery_item(
     workflow: RequestWorkflow,
     actor: AuthenticatedActor,
     goal_id: UUID,
     closeout_id: UUID,
-) -> ResidualView | None:
+) -> AdminResidualDiscoveryItem | None:
     try:
-        context = _case_scope(workflow, actor, goal_id, closeout_id)
+        with workflow.session.begin_nested() as case_transaction:
+            context = _case_scope(workflow, actor, goal_id, closeout_id)
+            view = _view(workflow, actor, context)
+            item = (
+                None
+                if view.state == "posted"
+                else AdminResidualDiscoveryItem(
+                    goal_id=view.goal_id,
+                    closeout_id=view.closeout_id,
+                    amount_minor=view.amount_minor,
+                    state=view.state,
+                    can_settle=view.can_settle,
+                )
+            )
+            case_transaction.rollback()
     except JourneyError as error:
         if error.status == 404:
             return None
         raise
-    view = _view(workflow, actor, context)
-    return view if view.state != "posted" else None
+    return item
 
 
 def _residual_candidates(
@@ -905,7 +918,7 @@ def list_admin_collective_residuals(
                 ).one_or_none()
                 if (
                     cursor is None
-                    or _admin_discoverable_view(workflow, actor, cursor[0], cursor[1]) is None
+                    or _admin_discovery_item(workflow, actor, cursor[0], cursor[1]) is None
                 ):
                     raise JourneyError("finance_collective_residual_cursor_invalid", 422)
 
@@ -922,21 +935,13 @@ def list_admin_collective_residuals(
                     break
                 for goal_id, closeout_id in batch:
                     scan_after = closeout_id
-                    view = _admin_discoverable_view(workflow, actor, goal_id, closeout_id)
-                    if view is None or view.state == "posted":
+                    item = _admin_discovery_item(workflow, actor, goal_id, closeout_id)
+                    if item is None:
                         continue
                     if len(visible) == limit:
                         has_more = True
                         break
-                    visible.append(
-                        AdminResidualDiscoveryItem(
-                            goal_id=view.goal_id,
-                            closeout_id=view.closeout_id,
-                            amount_minor=view.amount_minor,
-                            state=view.state,
-                            can_settle=view.can_settle,
-                        )
-                    )
+                    visible.append(item)
                 if has_more:
                     break
 
