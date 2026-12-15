@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys import finance_transfer_dispute_review
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
@@ -205,3 +206,6 @@ def read_own_member_transfer_dispute(
         return command(request, session, read)
 
     return execute(request, run)
+
+
+router.include_router(finance_transfer_dispute_review.router)

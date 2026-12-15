@@ -2156,7 +2156,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
           "function": "create",
-          "line": 147,
+          "line": 148,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_transfer_dispute'",
@@ -3399,6 +3399,66 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.dispute_recipient_decided",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "decide",
+          "line": 549,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.transfer.dispute_recipient_revoked",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "revoke",
+          "line": 607,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.transfer.dispute_reviewed",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "decide",
+          "line": 426,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": "facts.scope_id",
+          "outcome": "'success'"
+        }
+      ]
     }
   ],
   "dynamic_call_sites": [
