@@ -532,7 +532,8 @@ def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
                 decided_at=session.execute(select(func.clock_timestamp())).scalar_one(),
             )
         )
-    assert "capital_redemption_funding_proof" == dropped.value.orig.diag.constraint_name
+    diagnostic = getattr(dropped.value.orig, "diag", None)
+    assert getattr(diagnostic, "constraint_name", None) == "capital_redemption_funding_proof"
     with Session(pg_engine) as session:
         funding = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
         assert session.get_one(FinanceHold, funding.hold_id).state == "active"

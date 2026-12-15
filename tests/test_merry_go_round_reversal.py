@@ -497,7 +497,7 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
             pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
             session.begin_nested(),
         ):
-            session.execute(text("TRUNCATE uvse_finance_contribution_refund"))
+            session.execute(text("TRUNCATE uvse_finance_contribution_refund CASCADE"))
         with (
             pytest.raises(IntegrityError, match="Posted MGR reversal payment history"),
             session.begin_nested(),
@@ -510,7 +510,7 @@ def test_mgr_governed_reversal_is_exact_or_remains_pending(
                     "uvse_finance_mgr_discipline_notice, uvse_finance_mgr_discipline_response, "
                     "uvse_finance_mgr_discipline_vote, uvse_finance_mgr_discipline_decision, "
                     "uvse_finance_mgr_savings_recovery_notice, uvse_finance_mgr_savings_recovery_mandate, "
-                    "uvse_finance_mgr_savings_recovery_application"
+                    "uvse_finance_mgr_savings_recovery_application CASCADE"
                 )
             )
 
