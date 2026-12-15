@@ -37,7 +37,7 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
         pg_engine, role="foundation_admin", organization_id=foundation, kind="foundation"
     )
     member = recovery_case.actor[0]
-    for headers in (maker, reviewer, member):
+    for headers in (maker, reviewer):
         _add_recent_totp_proof(pg_engine, headers)
     bought = setup.client.post(
         "/api/v1/client/finance/share-capital/purchases",
