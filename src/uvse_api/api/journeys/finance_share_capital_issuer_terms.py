@@ -133,6 +133,21 @@ def _selected_custody(
     lock_for_change: bool,
 ) -> tuple[UUID, AssignmentSnapshot]:
     session = workflow.session
+    prospective = workflow.organizations.scope(branch_id)
+    selected = workflow.session_view(actor)
+    if (
+        prospective is None
+        or prospective.kind is not OrganizationKind.BRANCH
+        or (role is not None and selected.role != role.value)
+        or (selected.role, selected.organization_id)
+        not in {
+            (ScopedRole.BRANCH_ADMIN.value, branch_id),
+            (ScopedRole.FOUNDATION_ADMIN.value, prospective.foundation_id),
+        }
+    ):
+        raise JourneyError("capital_issuer_terms_unavailable", 404)
+    if lock_for_change and not workflow.mfa.require_recent(actor):
+        raise JourneyError("mfa_recent_proof_required", 403)
     branch = session.get(
         Organization,
         branch_id,
@@ -140,7 +155,6 @@ def _selected_custody(
         populate_existing=True,
     )
     scope = workflow.organizations.scope(branch_id, lock=True)
-    selected = workflow.session_view(actor)
     assignment = (
         workflow.organizations.assignment(
             selected.assignment_id, actor.user_id, now=_now(session), lock=True
@@ -172,6 +186,8 @@ def _selected_custody(
         )
     ):
         raise JourneyError("capital_issuer_terms_unavailable", 404)
+    if workflow.actor(Audience.ADMIN, business=True) != actor:
+        raise JourneyError("authentication_required", 401)
     if lock_for_change and not workflow.mfa.require_recent(actor):
         raise JourneyError("mfa_recent_proof_required", 403)
     return scope.foundation_id, assignment
@@ -405,10 +421,7 @@ def approve_capital_issuer_terms(
             if terms.terms_sha256 != body.terms_sha256:
                 raise JourneyError("capital_issuer_terms_changed", 409)
             workflow.person_links.lock_identities((terms.recorded_by, actor.user_id))
-            if (
-                terms.recorded_by == actor.user_id
-                or workflow.person_links.shared_person(terms.recorded_by, actor.user_id) is not None
-            ):
+            if workflow.person_links.ever_shared_person(terms.recorded_by, actor.user_id):
                 raise JourneyError("capital_issuer_independent_approval_required", 403)
             previous = session.get(FinanceShareCapitalIssuerApproval, terms_id)
             if previous is not None:

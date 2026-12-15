@@ -162,6 +162,10 @@ def _install_checks() -> None:
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'Share capital issuer evidence is immutable' USING ERRCODE = '23514';
             END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+                RAISE EXCEPTION 'Share capital issuer terms require a current database snapshot'
+                    USING ERRCODE = '23514', CONSTRAINT = 'share_capital_issuer_terms_proof';
+            END IF;
             SELECT branch.parent_id INTO foundation_ref FROM uvse_organization branch
             JOIN uvse_organization foundation ON foundation.id = branch.parent_id
             WHERE branch.id = NEW.custody_branch_id AND branch.kind = 'branch' AND branch.state = 'active'
@@ -210,6 +214,10 @@ def _install_checks() -> None:
         BEGIN
             IF TG_OP <> 'INSERT' THEN
                 RAISE EXCEPTION 'Share capital issuer approval is immutable' USING ERRCODE = '23514';
+            END IF;
+            IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+                RAISE EXCEPTION 'Share capital issuer approval requires a current database snapshot'
+                    USING ERRCODE = '23514', CONSTRAINT = 'share_capital_issuer_approval_proof';
             END IF;
             SELECT draft.* INTO terms FROM {_TERMS} draft WHERE draft.id = NEW.terms_id;
             SELECT branch.parent_id INTO foundation_ref FROM uvse_organization branch
