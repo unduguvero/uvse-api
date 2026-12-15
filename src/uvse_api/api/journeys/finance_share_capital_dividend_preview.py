@@ -3,10 +3,11 @@
 import hashlib
 import json
 from collections import Counter
-from datetime import UTC
+from datetime import UTC, datetime
+from typing import Annotated
 from uuid import UUID, uuid5
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
 from sqlalchemy import func, select
@@ -34,6 +35,8 @@ from uvse_api.domains.finance.share_capital.policy_models import (
     FinanceShareCapitalIssuerApproval,
     FinanceShareCapitalIssuerTerms,
 )
+from uvse_api.domains.finance.wallets.models import FinanceWallet
+from uvse_api.domains.organizations.contracts import ScopedRole
 
 router = APIRouter(
     tags=["Sandbox share capital dividends"],
@@ -62,6 +65,101 @@ class DividendPreview(Contract):
     gross_budget_minor: str
     snapshot_sha256: Digest
     items: list[GrossDividendEntitlement]
+
+
+class DividendDeclarationOption(Contract):
+    issuer_terms_id: UUID
+    issuer_id: UUID
+    class_code: str
+    effective_at: datetime
+    source_wallet_id: UUID
+
+
+class DividendDeclarationOptionsPage(Contract):
+    items: list[DividendDeclarationOption]
+    next_after: UUID | None
+
+
+@router.get(
+    "/admin/finance/share-capital/issuers/{branch_id}/dividends/options",
+    response_model=DividendDeclarationOptionsPage,
+)
+def list_dividend_declaration_options(
+    branch_id: UUID,
+    request: Request,
+    response: Response,
+    record_at: AwareDatetime,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> DividendDeclarationOptionsPage | JSONResponse:
+    def run(session: Session) -> DividendDeclarationOptionsPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, response)
+
+        def read() -> DividendDeclarationOptionsPage:
+            _selected_custody(
+                workflow,
+                actor,
+                branch_id=branch_id,
+                role=ScopedRole.BRANCH_ADMIN,
+                lock_for_change=False,
+            )
+            if record_at > _now(session):
+                raise JourneyError("capital_dividend_record_date_in_future", 409)
+            terms = FinanceShareCapitalIssuerTerms
+            approval = FinanceShareCapitalIssuerApproval
+            newer = aliased(terms)
+            newer_approval = aliased(approval)
+            query = (
+                select(terms, FinanceWallet.id)
+                .join(approval, approval.terms_id == terms.id)
+                .join(FinanceWallet, FinanceWallet.organization_id == terms.issuer_id)
+                .where(
+                    terms.custody_branch_id == branch_id,
+                    terms.dividends_eligible,
+                    terms.issuer_classification != "unverified",
+                    terms.effective_at <= record_at,
+                    approval.approved_at <= record_at,
+                    func.uvse_capital_dividend_custody_current(terms.id),
+                    func.uvse_capital_dividend_single_custody(terms.id, record_at),
+                    FinanceWallet.identity_id.is_(None),
+                    FinanceWallet.purpose == "general",
+                    FinanceWallet.currency == "KES",
+                    FinanceWallet.state == "active",
+                    ~select(newer.id)
+                    .join(newer_approval, newer_approval.terms_id == newer.id)
+                    .where(
+                        newer.custody_branch_id == branch_id,
+                        newer.class_code == terms.class_code,
+                        newer.version > terms.version,
+                        newer.effective_at <= record_at,
+                        newer_approval.approved_at <= record_at,
+                    )
+                    .exists(),
+                )
+            )
+            if after is not None:
+                if session.execute(query.where(terms.id == after)).first() is None:
+                    raise JourneyError("capital_dividend_options_cursor_unavailable", 422)
+                query = query.where(terms.id > after)
+            rows = session.execute(query.order_by(terms.id).limit(limit + 1)).all()
+            return DividendDeclarationOptionsPage(
+                items=[
+                    DividendDeclarationOption(
+                        issuer_terms_id=row.id,
+                        issuer_id=row.issuer_id,
+                        class_code=row.class_code,
+                        effective_at=row.effective_at,
+                        source_wallet_id=wallet_id,
+                    )
+                    for row, wallet_id in rows[:limit]
+                ],
+                next_after=rows[limit - 1][0].id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 def _terms_at_record_date(

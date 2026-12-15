@@ -37,6 +37,27 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
     with pg_engine.connect() as connection:
         record_at = connection.execute(select(func.clock_timestamp())).scalar_one()
     assert isinstance(record_at, datetime)
+    options_path = f"{issuer_path}/dividends/options"
+    record_query = {"record_at": record_at.isoformat(), "limit": 1}
+    options = setup.client.get(options_path, headers=issue.branch, params=record_query)
+    assert options.status_code == 200, options.text
+    assert options.headers["cache-control"] == "no-store"
+    assert options.json()["next_after"] is None
+    assert [
+        (item["issuer_terms_id"], item["source_wallet_id"]) for item in options.json()["items"]
+    ] == [(str(issue.policy_id), str(treasury.treasury_id))]
+    assert (
+        setup.client.get(
+            options_path,
+            headers=issue.branch,
+            params={**record_query, "after": str(uuid4())},
+        ).status_code
+        == 422
+    )
+    assert (
+        setup.client.get(options_path, headers=issue.foundation, params=record_query).status_code
+        == 404
+    )
     preview_request = {
         "declaration_id": str(uuid4()),
         "issuer_terms_id": str(issue.policy_id),
