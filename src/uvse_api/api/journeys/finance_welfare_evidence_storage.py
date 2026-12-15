@@ -197,8 +197,7 @@ def record_evidence_delivery(
     now: datetime,
 ) -> None:
     side, assignment_id = authority
-    if _delivery(workflow.session, case, actor, side, assignment_id) is not None:
-        return
+    existing_delivery = _delivery(workflow.session, case, actor, side, assignment_id)
     audit = append_audit(
         workflow.session,
         actor_type="user",
@@ -215,6 +214,8 @@ def record_evidence_delivery(
             "purpose": side,
         },
     )
+    if existing_delivery is not None:
+        return
     workflow.session.add(
         WelfareUseEvidenceRead(
             id=uuid4(),

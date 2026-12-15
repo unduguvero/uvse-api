@@ -21,6 +21,7 @@ from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.welfare.custody import close_expired_welfare_funds
 from uvse_api.domains.finance.welfare.evidence_models import (
@@ -180,6 +181,14 @@ def test_welfare_evidence_binds_request_scope_and_same_session_review(
         assert uploaded.ciphertext != content
         assert len(uploaded.ciphertext) == len(content) + 28
         assert session.scalar(select(func.count()).select_from(WelfareUseEvidenceRead)) == 1
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.action == "finance.welfare.use.evidence_delivered")
+            )
+            == 2
+        )
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         assigned = session.get_one(AdminAssignment, assignment_id)
         new_business = IdentitySession(
@@ -228,6 +237,36 @@ def test_welfare_evidence_binds_request_scope_and_same_session_review(
             ),
             {"id": UUID(body["evidence_id"])},
         )
+
+
+@pytest.mark.postgres
+def test_welfare_missing_evidence_requests_still_consume_the_scope_budget(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    cbo, _ = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+    path, _, _, _ = _open(setup, pg_engine, leader, target=1000)
+    missing = f"{path}/use-cases/{uuid4()}/evidence"
+    for _ in range(25):
+        assert setup.client.get(missing, headers=cbo).status_code == 404
+    limited = setup.client.get(missing, headers=cbo)
+    assert limited.status_code == 429
+    assert limited.headers["Cache-Control"] == "no-store"
+    wrong_upload = f"{path.replace(str(setup.group_id), str(uuid4()), 1)}/use-cases/evidence"
+    for _ in range(15):
+        assert (
+            setup.client.post(
+                wrong_upload, headers=leader, params={"kind": "payout", "amount_minor": "1"}
+            ).status_code
+            == 404
+        )
+    limited_upload = setup.client.post(
+        wrong_upload, headers=leader, params={"kind": "payout", "amount_minor": "1"}
+    )
+    assert limited_upload.status_code == 429
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(WelfareUseEvidenceRead)) == 0
+        assert session.scalar(select(func.count()).select_from(WelfareUseEvidence)) == 0
 
 
 @pytest.mark.postgres

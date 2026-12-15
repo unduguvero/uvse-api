@@ -1,5 +1,6 @@
 """Welfare settlements apply dual approval once and preserve disclosed custody."""
 
+from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -9,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from conftest import migration_config
+from pydantic import SecretStr
 from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -19,6 +21,7 @@ from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewe
 from test_signup_http import setup as setup
 
 from alembic import command
+from uvse_api.api.journeys import application
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
@@ -124,7 +127,7 @@ def _restrict_debits(engine: Engine, branch_id: UUID, assignment_id: UUID) -> No
 
 
 def test_posted_welfare_amount_counts_once_and_target_stays_met(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
     cbo, _ = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
@@ -161,6 +164,17 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
     denied = setup.client.post(f"{first}/settlement", json=first_data, headers=_key(other_branch))
     assert denied.status_code == 403
     key = _key(branch)
+    wrong_evidence_key = application.get_settings().model_copy(
+        update={"private_asset_encryption_key": SecretStr(urlsafe_b64encode(b"r" * 32).decode())}
+    )
+    with monkeypatch.context() as scope:
+        scope.setattr(application, "get_settings", lambda: wrong_evidence_key)
+        unreadable = setup.client.post(f"{first}/settlement", json=first_data, headers=key)
+    assert unreadable.status_code == 503
+    assert unreadable.json()["error"]["code"] == "finance_welfare_evidence_unavailable"
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(WelfareSettlement)) == 0
+        assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 100
     with ThreadPoolExecutor(max_workers=2) as threads:
         calls = [
             threads.submit(setup.client.post, f"{first}/settlement", json=first_data, headers=key)
@@ -169,6 +183,12 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
         responses = [call.result(timeout=10) for call in calls]
     assert all(item.status_code == 200 for item in responses), [item.text for item in responses]
     assert responses[0].json() == responses[1].json()
+    with monkeypatch.context() as scope:
+        scope.setattr(application, "get_settings", lambda: wrong_evidence_key)
+        assert (
+            setup.client.post(f"{first}/settlement", json=first_data, headers=key).json()
+            == responses[0].json()
+        )
     assert (
         setup.client.post(f"{first}/settlement", json=first_data, headers=_key(branch)).json()
         == responses[0].json()

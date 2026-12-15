@@ -79,9 +79,9 @@ async def upload_welfare_use_evidence(
 
     def admit(session: Session) -> tuple[AuthenticatedActor, UUID] | JSONResponse:
         workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_evidence_upload", limit=15)
 
         def authorize() -> tuple[AuthenticatedActor, UUID]:
-            actor = _operator(workflow, operation="finance_welfare_evidence_upload", limit=15)
             proposal, _ = _proposal_and_fund(workflow, group_id, proposal_id, lock=False)
             return actor, _leader(workflow, actor, proposal)
 
@@ -149,9 +149,9 @@ def download_welfare_use_evidence(
 ) -> Response:
     def run(session: Session) -> Response:
         workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_evidence_read", limit=25)
 
         def read() -> Response:
-            actor = _operator(workflow, operation="finance_welfare_evidence_read", limit=25)
             proposal, _ = _proposal_and_fund(workflow, group_id, proposal_id, lock=True)
             case = session.get(WelfareUseCase, case_id)
             if case is None or case.fund_id != proposal.id:

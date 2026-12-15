@@ -12,7 +12,10 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
-from uvse_api.api.journeys.finance_welfare_evidence_storage import require_posting_evidence
+from uvse_api.api.journeys.finance_welfare_evidence_storage import (
+    read_evidence,
+    require_posting_evidence,
+)
 from uvse_api.api.journeys.finance_welfare_funds import (
     EvidenceDigest,
     IdempotencyKey,
@@ -199,6 +202,7 @@ def settle_welfare_use(
 
                 require_live_authority(new_payment=True)
                 require_posting_evidence(current, proposal, record, cbo, branch)
+                read_evidence(workflow, proposal, record)
                 _check_funds(
                     current,
                     proposal,
