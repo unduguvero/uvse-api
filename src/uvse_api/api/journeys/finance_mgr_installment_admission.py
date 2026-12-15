@@ -6,8 +6,7 @@ from sqlalchemy import String, and_, case, func, literal_column, or_
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.compliance.contracts import get_kyc_snapshot
-from uvse_api.domains.compliance.kyc.contracts import KycStatus
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot, kyc_verification_applies
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycleParticipation,
     ContributionParticipation,
@@ -33,8 +32,12 @@ def require_mgr_installment_admission(
         session,
         membership=membership,
         branch_organization_id=membership.scope.ancestry[2],
-        kyc_verified_for_scope=(
-            kyc.status is KycStatus.VERIFIED and kyc.organization_id == membership.group_id
+        kyc_verified_for_scope=kyc_verification_applies(
+            session,
+            kyc,
+            user_id=membership.user_id,
+            membership_id=membership.id,
+            organization_id=membership.scope.organization_id,
         ),
         now=database_clock(session),
     )

@@ -14,8 +14,7 @@ from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.transport import JourneyError, command, execute
-from uvse_api.domains.compliance.kyc.contracts import KycStatus
-from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot, kyc_verification_applies
 from uvse_api.domains.finance.policies.debit_limits import lock_member_wallet_for_movement
 from uvse_api.domains.finance.policies.eligibility import (
     MemberEligibilityStatus,
@@ -88,7 +87,7 @@ def member_eligibility_for_membership(
     ):
         raise JourneyError("finance_eligibility_scope_unavailable", 503)
     try:
-        kyc = read_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
+        kyc = get_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
         if now is None:
             now = workflow.session.execute(select(func.clock_timestamp())).scalar_one()
             if now is None:
@@ -97,9 +96,12 @@ def member_eligibility_for_membership(
             workflow.session,
             membership=membership,
             branch_organization_id=branch_id,
-            kyc_verified_for_scope=(
-                kyc.status is KycStatus.VERIFIED
-                and kyc.organization_id == (membership.group_id or membership.cbo_id)
+            kyc_verified_for_scope=kyc_verification_applies(
+                workflow.session,
+                kyc,
+                user_id=membership.user_id,
+                membership_id=membership.id,
+                organization_id=membership.scope.organization_id,
             ),
             now=now,
         )

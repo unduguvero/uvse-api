@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
-from uvse_api.domains.compliance.contracts import get_kyc_snapshot
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot, kyc_verification_applies
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.policies.eligibility import evaluate_member_eligibility
 from uvse_api.domains.finance.savings.fixed_deposit_models import (
@@ -207,8 +207,12 @@ def evaluate_rollover(
             session,
             membership=membership,
             branch_organization_id=branch.organization_id,
-            kyc_verified_for_scope=(
-                kyc.status == "verified" and kyc.organization_id == scope.organization_id
+            kyc_verified_for_scope=kyc_verification_applies(
+                session,
+                kyc,
+                user_id=membership.user_id,
+                membership_id=membership.id,
+                organization_id=scope.organization_id,
             ),
             now=now,
         )

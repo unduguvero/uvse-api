@@ -15,8 +15,7 @@ from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.core.config import Settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.compliance.kyc.contracts import KycStatus
-from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
+from uvse_api.domains.compliance.contracts import get_kyc_snapshot, kyc_verification_applies
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
     ContributionCycleParticipation,
@@ -301,7 +300,7 @@ def member_enrollment_eligibility(
     branch = authority.scope(member.scope.ancestry[2], lock=True)
     if branch is None or branch.kind is not OrganizationKind.BRANCH:
         return None
-    kyc = read_kyc_snapshot(session, identity_id, lock=True)
+    kyc = get_kyc_snapshot(session, identity_id, lock=True)
     clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     now = max(clock, now)
     member = authority.membership(membership_id, identity_id, now=now, lock=True)
@@ -311,8 +310,12 @@ def member_enrollment_eligibility(
         session,
         membership=member,
         branch_organization_id=branch.organization_id,
-        kyc_verified_for_scope=(
-            kyc.status is KycStatus.VERIFIED and kyc.organization_id == group_id
+        kyc_verified_for_scope=kyc_verification_applies(
+            session,
+            kyc,
+            user_id=member.user_id,
+            membership_id=member.id,
+            organization_id=group_id,
         ),
         now=now,
     )

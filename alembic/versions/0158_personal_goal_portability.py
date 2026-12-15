@@ -1,5 +1,7 @@
 """Keep a member's own personal goal in its original custody after a governed move."""
 
+import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0158_personal_goal_portability"
@@ -32,11 +34,18 @@ _DIRECT_CUSTODY = """
                        )
                    )
 """
+_DIRECT_KYC = "AND kyc.state = 'verified' AND kyc.organization_id = notice.group_id"
+_PORTABLE_KYC = (
+    "AND kyc.state = 'verified' AND (kyc.organization_id = notice.group_id "
+    "OR uvse_member_portable_kyc(notice.membership_id, notice.member_id))"
+)
 
 
 def upgrade() -> None:
     op.execute("""
-        CREATE FUNCTION uvse_member_portable_goal_branch(goal_ref uuid, membership_ref uuid, owner_ref uuid)
+        CREATE FUNCTION uvse_member_original_scope_branch(
+            scope_ref uuid, original_at timestamptz, membership_ref uuid, owner_ref uuid
+        )
         RETURNS uuid LANGUAGE sql STABLE AS $$
             WITH RECURSIVE transfer_lineage AS (
                 SELECT move.* FROM uvse_membership_transfer move
@@ -60,17 +69,13 @@ def upgrade() -> None:
             ),
             candidates AS (
                 SELECT DISTINCT move.source_branch_id FROM transfer_lineage move
-                JOIN uvse_finance_contribution_program goal ON goal.id = goal_ref
                 JOIN uvse_membership historical ON historical.id = move.source_membership_id
-                JOIN uvse_organization original_scope ON original_scope.id = goal.scope_organization_id
+                JOIN uvse_organization original_scope ON original_scope.id = scope_ref
                 JOIN uvse_organization original_cbo ON original_cbo.id = move.source_cbo_id
                 JOIN uvse_organization original_branch ON original_branch.id = move.source_branch_id
-                WHERE goal.program_type = 'personal_goal' AND goal.owner_type = 'member'
-                  AND goal.beneficiary_type = 'member' AND goal.beneficiary_identity_id = owner_ref
-                  AND goal.owner_identity_id = owner_ref AND goal.initiator_identity_id = owner_ref
-                  AND historical.user_id = owner_ref AND historical.state = 'revoked'
+                WHERE historical.user_id = owner_ref AND historical.state = 'revoked'
                   AND historical.revoked_at = move.decided_at
-                  AND goal.created_at BETWEEN historical.starts_at AND move.decided_at
+                  AND (original_at IS NULL OR original_at BETWEEN historical.starts_at AND move.decided_at)
                   AND original_scope.state = 'active' AND original_cbo.state = 'active'
                   AND original_branch.kind = 'branch' AND original_branch.state = 'active'
                   AND original_cbo.kind = 'cbo' AND original_cbo.parent_id = original_branch.id
@@ -81,8 +86,45 @@ def upgrade() -> None:
             )
             SELECT source_branch_id FROM candidates WHERE (SELECT count(*) FROM candidates) = 1
         $$;
+
+        CREATE FUNCTION uvse_member_portable_goal_branch(goal_ref uuid, membership_ref uuid, owner_ref uuid)
+        RETURNS uuid LANGUAGE sql STABLE AS $$
+            SELECT uvse_member_original_scope_branch(goal.scope_organization_id, goal.created_at, membership_ref, owner_ref)
+            FROM uvse_finance_contribution_program goal
+            WHERE goal.id = goal_ref AND goal.program_type = 'personal_goal' AND goal.owner_type = 'member'
+              AND goal.beneficiary_type = 'member' AND goal.beneficiary_identity_id = owner_ref
+              AND goal.owner_identity_id = owner_ref AND goal.initiator_identity_id = owner_ref
+        $$;
+
+        CREATE FUNCTION uvse_member_portable_kyc(membership_ref uuid, owner_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_kyc_case current_case
+                JOIN LATERAL (
+                    SELECT new_state FROM uvse_kyc_review review WHERE review.user_id = current_case.user_id
+                      AND review.revision <= current_case.revision
+                    ORDER BY revision DESC LIMIT 1
+                ) last_review ON last_review.new_state = 'verified'
+                WHERE current_case.user_id = owner_ref AND current_case.state = 'verified'
+                  AND uvse_member_original_scope_branch(current_case.organization_id, NULL, membership_ref, owner_ref)
+                      IS NOT NULL
+            )
+        $$;
     """)
     _continuation_guard(portable=True)
+    _replace_recovery_kyc_rule(_DIRECT_KYC, _PORTABLE_KYC)
+
+
+def _replace_recovery_kyc_rule(original: str, replacement: str) -> None:
+    # Keep the existing allocation and historical-obligation proof identical.
+    definition = op.get_bind().scalar(
+        sa.text(
+            "SELECT pg_get_functiondef('uvse_mgr_wallet_recovery_priority(uuid,timestamptz,boolean)'::regprocedure)"
+        )
+    )
+    if not isinstance(definition, str) or definition.count(original) != 1:
+        raise RuntimeError("MGR wallet recovery KYC proof has changed")
+    op.get_bind().exec_driver_sql(definition.replace(original, replacement))
 
 
 def _continuation_guard(*, portable: bool) -> None:
@@ -153,5 +195,8 @@ def _continuation_guard(*, portable: bool) -> None:
 
 
 def downgrade() -> None:
+    _replace_recovery_kyc_rule(_PORTABLE_KYC, _DIRECT_KYC)
     _continuation_guard(portable=False)
+    op.execute("DROP FUNCTION uvse_member_portable_kyc(uuid, uuid)")
     op.execute("DROP FUNCTION uvse_member_portable_goal_branch(uuid, uuid, uuid)")
+    op.execute("DROP FUNCTION uvse_member_original_scope_branch(uuid, timestamptz, uuid, uuid)")
