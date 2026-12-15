@@ -201,21 +201,24 @@ def _exception_goal_cycle(
     except JourneyError as error:
         if error.code != "finance_goal_withdrawal_unavailable":
             raise
-        cycle = workflow.session.get(ContributionCycle, cycle_id, populate_existing=True)
-        program = (
-            workflow.session.get(ContributionProgram, cycle.program_id, populate_existing=True)
-            if cycle is not None
+        fallback_cycle = workflow.session.get(ContributionCycle, cycle_id, populate_existing=True)
+        fallback_program = (
+            workflow.session.get(
+                ContributionProgram, fallback_cycle.program_id, populate_existing=True
+            )
+            if fallback_cycle is not None
             else None
         )
         custody_branch_id = (
-            portable_goal_branch(workflow.session, program, membership)
-            if program is not None
+            portable_goal_branch(workflow.session, fallback_program, membership)
+            if fallback_program is not None
             else None
         )
-        if cycle is None or program is None or custody_branch_id is None:
+        if fallback_cycle is None or fallback_program is None or custody_branch_id is None:
             raise JourneyError("finance_goal_exception_unavailable", 404) from None
-        return cycle, program, custody_branch_id
-    return cycle, program, membership.scope.ancestry[-2]
+        return fallback_cycle, fallback_program, custody_branch_id
+    custody_branch_id = portable_goal_branch(workflow.session, program, membership)
+    return cycle, program, custody_branch_id or membership.scope.ancestry[-2]
 
 
 def _original_case_membership_matches(

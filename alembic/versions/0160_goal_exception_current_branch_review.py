@@ -2,6 +2,8 @@
 
 from collections.abc import Sequence
 
+import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0160_goal_exc_branch_review"
@@ -333,6 +335,21 @@ def downgrade() -> None:
         "LOCK TABLE uvse_finance_goal_exception, uvse_finance_goal_withdrawal "
         "IN SHARE ROW EXCLUSIVE MODE"
     )
+    if op.get_bind().scalar(
+        sa.text(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM uvse_finance_goal_exception proposal
+                JOIN uvse_finance_contribution_escrow escrow ON escrow.id = proposal.escrow_id
+                WHERE escrow.branch_organization_id <> proposal.branch_id
+            )
+            """
+        )
+    ):
+        raise RuntimeError(
+            "Goal exception cases with separate reviewer and custody Branches require 0160"
+        )
     op.execute(
         "DROP TRIGGER uvse_goal_withdrawal_exception_receipt ON uvse_finance_goal_withdrawal"
     )

@@ -6,6 +6,7 @@ from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import downgrade_migration_step
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 from test_finance_goal_exceptions import Goal, _ordinary, _propose, _propose_body
@@ -276,6 +277,10 @@ def test_new_moved_goal_exception_uses_current_branch_and_original_escrow_after_
         assert record.member_scope_id == reviewer_cbo_id
         assert record.membership_id == UUID(str(first_move["destination_membership_id"]))
         assert escrow.branch_organization_id == setup.branch_id
+
+    with pg_engine.connect() as connection, connection.begin():
+        with pytest.raises(RuntimeError, match="separate reviewer and custody Branches"):
+            downgrade_migration_step(connection, "0160_goal_exc_branch_review")
 
     later_branch_id, later_cbo_id = _destination_scope(setup, pg_engine, label="Later move")
     later_admin, _ = kyc_reviewer(
