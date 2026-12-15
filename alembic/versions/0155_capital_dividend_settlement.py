@@ -180,7 +180,7 @@ def _install_funding_proof() -> None:
                   AND audit.details->>'terms_sha256' = 'sha256:' || draft.declaration_sha256
                   AND audit.details->>'debit_limit_policy_id' IS NOT DISTINCT FROM funded.debit_policy_id::text
                   AND audit.details->>'approval_policy_id' = policy.id::text
-                  AND audit.details->>'approval_policy_version' = policy.version::text
+                  AND audit.details->>'version' = policy.version::text
                   AND treasury.ledger_account_id = funded.source_ledger_id
                   AND treasury.organization_id = terms.issuer_id AND treasury.identity_id IS NULL
                   AND treasury.purpose = 'general' AND treasury.currency = 'KES'

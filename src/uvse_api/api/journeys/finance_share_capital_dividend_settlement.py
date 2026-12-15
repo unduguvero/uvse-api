@@ -301,7 +301,7 @@ def _fund(
         "terms_sha256": f"sha256:{row.declaration_sha256}",
         "amount_minor": row.gross_budget_minor,
         "approval_policy_id": str(approval_policy.id),
-        "approval_policy_version": approval_policy.version,
+        "version": approval_policy.version,
     }
     if policy_id is not None:
         evidence["debit_limit_policy_id"] = str(policy_id)
