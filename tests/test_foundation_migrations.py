@@ -278,6 +278,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_goal_withdrawal_quota",
         "uvse_finance_collective_goal_plan",
         "uvse_finance_collective_goal_plan_vote",
+        "uvse_finance_collective_goal_evidence",
         "uvse_finance_collective_installment",
         "uvse_finance_collective_installment_decision",
         "uvse_finance_collective_installment_settlement",
