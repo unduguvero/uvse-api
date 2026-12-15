@@ -7,12 +7,13 @@ from functools import partial
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictInt
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Select
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
@@ -53,6 +54,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
     ContributionPaymentAllocation,
+    ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import reconcile_contribution_cycle
 from uvse_api.domains.finance.contributions.group_governance import GroupDecisionConflicts
@@ -83,6 +85,7 @@ _ROUTE = "/grow/collective-goals/{goal_id}/residual-refunds/{closeout_id}"
 _CLIENT = "/client" + _ROUTE
 _ADMIN = "/admin" + _ROUTE
 _RESOURCE = "finance_collective_residual"
+_DISCOVERY_BATCH_SIZE = 100
 
 
 class ResidualProposal(Contract):
@@ -112,6 +115,21 @@ class ResidualView(Contract):
     can_settle: bool
     state: Literal["awaiting_proposal", "pending_office_approval", "ready_for_settlement", "posted"]
     posted_at: datetime | None
+
+
+class ResidualDiscoveryItem(Contract):
+    goal_id: UUID
+    closeout_id: UUID
+    amount_minor: str
+    state: Literal["awaiting_proposal", "pending_office_approval", "ready_for_settlement", "posted"]
+    terms_digest: Digest | None
+    can_propose: bool
+    available_offices: list[ExecutiveOffice]
+
+
+class ResidualDiscoveryPage(Contract):
+    items: list[ResidualDiscoveryItem]
+    next_after: UUID | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +407,57 @@ def _view(
         state=state,
         posted_at=settlement.posted_at if settlement else None,
     )
+
+
+def _discoverable_view(
+    workflow: RequestWorkflow,
+    actor: AuthenticatedActor,
+    goal_id: UUID,
+    closeout_id: UUID,
+) -> ResidualView | None:
+    try:
+        context = _case_scope(workflow, actor, goal_id, closeout_id)
+        view = _view(workflow, actor, context)
+    except JourneyError as error:
+        if error.status == 404:
+            return None
+        raise
+    return view if view.can_propose or view.available_offices else None
+
+
+def _residual_candidates(
+    scope_organization_ids: tuple[UUID, ...],
+    *,
+    after: UUID | None = None,
+    cursor: UUID | None = None,
+) -> Select[UUID, UUID]:
+    goal = ContributionProgram
+    cycle = ContributionCycle
+    closeout = ContributionCloseoutRequest
+    settlement = CollectiveGoalResidualSettlement
+    statement = (
+        select(goal.id, closeout.id)
+        .join(cycle, cycle.program_id == goal.id)
+        .join(closeout, closeout.cycle_id == cycle.id)
+        .outerjoin(settlement, settlement.closeout_id == closeout.id)
+        .where(
+            goal.program_type == "organization_goal",
+            goal.owner_type == "organization",
+            goal.owner_organization_id.in_(scope_organization_ids),
+            goal.scope_organization_id.in_(scope_organization_ids),
+            goal.state == "cancelled",
+            cycle.state == "refund_pending",
+            closeout.request_type == "end",
+            closeout.state == "approved",
+            closeout.decision_audit_id.is_not(None),
+            settlement.closeout_id.is_(None),
+        )
+    )
+    if after is not None:
+        statement = statement.where(closeout.id > after)
+    if cursor is not None:
+        statement = statement.where(closeout.id == cursor)
+    return statement.order_by(closeout.id)
 
 
 def _audit(
@@ -671,6 +740,101 @@ def _run[T: Contract](
         return command(request, session, guarded)
 
     return execute(request, run)
+
+
+@router.get(
+    "/client/grow/collective-goal-residual-refunds",
+    response_model=ResidualDiscoveryPage,
+)
+def list_client_collective_residuals(
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> ResidualDiscoveryPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> ResidualDiscoveryPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.CLIENT, business=True)
+        workflow.budget("collective_residual_discovery", str(actor.user_id), limit=25)
+        _sandbox(workflow)
+
+        def read() -> ResidualDiscoveryPage:
+            now = _clock(session)
+            membership = _selected_member_scope(workflow, actor, now)
+            if membership.scope.kind not in {OrganizationKind.GROUP, OrganizationKind.CBO}:
+                raise JourneyError(UNAVAILABLE, 404)
+            if not workflow.mfa.require_recent(actor):
+                raise JourneyError("mfa_recent_proof_required", 403)
+            organization_ids = [membership.cbo_id]
+            if membership.group_id is not None:
+                organization_ids.append(membership.group_id)
+            scope_organization_ids = tuple(organization_ids)
+
+            if after is not None:
+                cursor = session.execute(
+                    _residual_candidates(scope_organization_ids, cursor=after)
+                ).one_or_none()
+                if (
+                    cursor is None
+                    or _discoverable_view(workflow, actor, cursor[0], cursor[1]) is None
+                ):
+                    raise JourneyError("finance_collective_residual_cursor_invalid", 422)
+
+            visible: list[ResidualDiscoveryItem] = []
+            scan_after = after
+            has_more = False
+            while True:
+                batch = session.execute(
+                    _residual_candidates(scope_organization_ids, after=scan_after).limit(
+                        _DISCOVERY_BATCH_SIZE
+                    )
+                ).all()
+                if not batch:
+                    break
+                for goal_id, closeout_id in batch:
+                    scan_after = closeout_id
+                    view = _discoverable_view(workflow, actor, goal_id, closeout_id)
+                    if view is None:
+                        continue
+                    if len(visible) == limit:
+                        has_more = True
+                        break
+                    visible.append(
+                        ResidualDiscoveryItem(
+                            goal_id=view.goal_id,
+                            closeout_id=view.closeout_id,
+                            amount_minor=view.amount_minor,
+                            state=view.state,
+                            terms_digest=view.terms_digest,
+                            can_propose=view.can_propose,
+                            available_offices=view.available_offices,
+                        )
+                    )
+                if has_more:
+                    break
+
+            current = _selected_member_scope(workflow, actor, _clock(session))
+            if (
+                workflow.actor(Audience.CLIENT, business=True) != actor
+                or current != membership
+                or not workflow.mfa.require_recent(actor)
+            ):
+                raise JourneyError("finance_collective_residual_authority_changed", 403)
+            return ResidualDiscoveryPage(
+                items=visible,
+                next_after=visible[-1].closeout_id if has_more and visible else None,
+            )
+
+        return command(request, session, read)
+
+    result = execute(request, run)
+    if isinstance(result, JSONResponse):
+        result.headers["Cache-Control"] = "no-store"
+        result.headers["Pragma"] = "no-cache"
+    return result
 
 
 @router.get(_CLIENT, response_model=ResidualView)

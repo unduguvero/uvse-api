@@ -40,6 +40,7 @@ from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+from uvse_api.domains.organizations.models import Membership
 
 
 def test_residual_rounding_conserves_cents_and_breaks_ties_by_wallet_uuid() -> None:
@@ -344,3 +345,135 @@ def test_empty_collective_residual_migration_restores_the_original_custody_guard
             connection.scalar(text("SELECT to_regclass('uvse_finance_collective_residual_case')"))
             is not None
         )
+
+
+@pytest.mark.postgres
+def test_client_residual_discovery_scopes_actionable_cases_and_rejects_stale_membership(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    funded = _funded_goal(setup, pg_engine, monkeypatch, kind="group")
+    case = funded.case
+    _add_recent_totp_proof(pg_engine, case.reviewer)
+    plan = _propose(setup, case)
+    _approve_business_plan(setup, case, plan)
+    settlement_path, settlement_terms, review_path, review = _installment(
+        setup, funded, plan, 30_000
+    )
+    reviewed = setup.client.post(review_path, headers=_key(case.reviewer), json=review)
+    assert reviewed.status_code == 200, reviewed.text
+    installment = setup.client.post(
+        settlement_path, headers=_key(case.reviewer), json=settlement_terms
+    )
+    assert installment.status_code == 200, installment.text
+    with Session(pg_engine) as session:
+        cycle_version = session.get_one(ContributionCycle, funded.cycle_id).version
+
+    closeout_path = f"/api/v1/client/grow/contribution-cycles/{funded.cycle_id}/closeout"
+    requested = setup.client.post(
+        closeout_path,
+        headers=_key(case.proposer[0]),
+        json={
+            "request_type": "end",
+            "expected_cycle_version": cycle_version,
+            "reason": "Approved synthetic cancellation with residual funds",
+        },
+    )
+    assert requested.status_code == 201, requested.text
+    closeout_id = requested.json()["closeout_id"]
+    approved = setup.client.post(
+        f"/api/v1/admin/grow/contribution-closeouts/{closeout_id}/decision",
+        headers=_key(case.reviewer),
+        json={
+            "decision": "approve",
+            "expected_cycle_version": requested.json()["cycle_version"],
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["resolution_type"] == "residual_review"
+
+    discovery_path = "/api/v1/client/grow/collective-goal-residual-refunds"
+    before = setup.client.get(f"{discovery_path}?limit=1", headers=case.proposer[0])
+    assert before.status_code == 200, before.text
+    assert before.headers["cache-control"] == "no-store"
+    assert before.headers["pragma"] == "no-cache"
+    assert before.json()["next_after"] is None
+    assert before.json()["items"] == [
+        {
+            "goal_id": str(case.goal_id),
+            "closeout_id": closeout_id,
+            "amount_minor": "20000",
+            "state": "awaiting_proposal",
+            "terms_digest": None,
+            "can_propose": True,
+            "available_offices": [],
+        }
+    ]
+    assert str(case.proposer[1]) not in before.text
+    assert str(funded.payer_wallet_id) not in before.text
+    alternate_before = setup.client.get(discovery_path, headers=case.alternate[0])
+    assert alternate_before.status_code == 200, alternate_before.text
+    assert alternate_before.json() == {"items": [], "next_after": None}
+
+    detail_path = (
+        f"/api/v1/client/grow/collective-goals/{case.goal_id}/residual-refunds/{closeout_id}"
+    )
+    detail = setup.client.get(detail_path, headers=case.proposer[0])
+    assert detail.status_code == 200, detail.text
+    proposed = setup.client.post(
+        detail_path,
+        headers=_key(case.proposer[0]),
+        json={"expected_cycle_version": detail.json()["cycle_version"]},
+    )
+    assert proposed.status_code == 200, proposed.text
+    assert setup.client.get(discovery_path, headers=case.proposer[0]).json() == {
+        "items": [],
+        "next_after": None,
+    }
+
+    alternate = setup.client.get(discovery_path, headers=case.alternate[0])
+    assert alternate.status_code == 200, alternate.text
+    assert alternate.json()["items"] == [
+        {
+            "goal_id": str(case.goal_id),
+            "closeout_id": closeout_id,
+            "amount_minor": "20000",
+            "state": "pending_office_approval",
+            "terms_digest": proposed.json()["terms_digest"],
+            "can_propose": False,
+            "available_offices": ["chairperson", "treasurer"],
+        }
+    ]
+    assert setup.client.get(discovery_path, headers=case.linked[0]).json() == {
+        "items": [],
+        "next_after": None,
+    }
+    foreign_cursor = setup.client.get(
+        f"{discovery_path}?after={closeout_id}", headers=case.outsider[0]
+    )
+    assert foreign_cursor.status_code == 422, foreign_cursor.text
+    assert foreign_cursor.json()["error"]["code"] == "finance_collective_residual_cursor_invalid"
+
+    vote = setup.client.post(
+        f"{detail_path}/votes",
+        headers=_key(case.alternate[0]),
+        json={"terms_digest": proposed.json()["terms_digest"], "office": "chairperson"},
+    )
+    assert vote.status_code == 200, vote.text
+    assert setup.client.get(discovery_path, headers=case.alternate[0]).json() == {
+        "items": [],
+        "next_after": None,
+    }
+    stale_cursor = setup.client.get(
+        f"{discovery_path}?after={closeout_id}", headers=case.alternate[0]
+    )
+    assert stale_cursor.status_code == 422, stale_cursor.text
+    assert stale_cursor.json()["error"]["code"] == "finance_collective_residual_cursor_invalid"
+
+    with Session(pg_engine) as session, session.begin():
+        membership = session.get_one(Membership, case.alternate[2])
+        revoked_at = session.scalar(select(func.clock_timestamp()))
+        membership.state = "revoked"
+        membership.revoked_at = revoked_at
+        membership.version += 1
+    revoked = setup.client.get(discovery_path, headers=case.alternate[0])
+    assert revoked.status_code == 403, revoked.text
