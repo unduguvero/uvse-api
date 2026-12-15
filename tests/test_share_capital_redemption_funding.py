@@ -140,7 +140,7 @@ def _funding_case(
             FinanceApprovalPolicy(
                 policy_key="finance.organization.source_approval",
                 version=(version or 0) + 1,
-                approval_ttl_seconds=5 if short_ttl else 259_200,
+                approval_ttl_seconds=8 if short_ttl else 259_200,
                 state="published",
                 created_at=now,
                 published_at=now,
@@ -367,14 +367,55 @@ def test_expiry_releases_only_its_exact_issuer_funding_hold(
     case = _funding_case(setup, pg_engine, recovery_case, issued_redemption_lot, short_ttl=True)
     prepared = setup.client.post(case.path, headers=_key(case.funder), json=case.request)
     assert prepared.status_code == 201, prepared.text
+    digest = prepared.json()["request_sha256"]
+    approval = {
+        "request_sha256": digest,
+        "decision": "approved",
+        "confirm_reserves_and_obligations": True,
+    }
+    for side, reviewer in (
+        ("branch", issued_redemption_lot.branch),
+        ("foundation", issued_redemption_lot.foundation),
+    ):
+        voted = setup.client.post(
+            f"{case.path}/review/{side}", headers=_key(reviewer), json=approval
+        )
+        assert voted.status_code == 200, voted.text
     with pg_engine.begin() as connection:
+        initial_journals = connection.scalar(select(func.count()).select_from(FinanceJournalBatch))
         connection.execute(
             text("""
-            SELECT pg_sleep(greatest(0, extract(epoch FROM (expires_at - clock_timestamp()))))
-            FROM uvse_finance_capital_redemption_funding WHERE quote_id = :quote
-        """),
-            {"quote": case.quote_id},
+                CREATE FUNCTION test_pause_capital_redemption_settlement() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep(least(12, greatest(0, extract(
+                        epoch FROM (funding.expires_at - clock_timestamp())
+                    ))) + 0.02)
+                    FROM uvse_finance_capital_redemption_funding funding
+                    WHERE funding.quote_id = NEW.source_id;
+                    RETURN NEW;
+                END;
+                $$;
+                CREATE TRIGGER pause_redemption_settlement BEFORE INSERT ON uvse_finance_journal_batch
+                    FOR EACH ROW WHEN (NEW.source_type = 'finance.share_capital.redemption_settled')
+                    EXECUTE FUNCTION test_pause_capital_redemption_settlement();
+            """)
         )
+    late = setup.client.post(
+        f"{case.path}/settle",
+        headers=_key(issued_redemption_lot.foundation),
+        json={"request_sha256": digest},
+    )
+    assert late.status_code == 409, late.text
+    assert late.json()["error"]["code"] == "capital_redemption_funding_evidence_changed", late.text
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == initial_journals
+        )
+        funding = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
+        assert session.get_one(FinanceHold, funding.hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 110_000
     assert expire_share_capital_redemption_funding(pg_engine, environment="test") == 1
     assert expire_share_capital_redemption_funding(pg_engine, environment="test") == 0
     view = setup.client.get(f"{_CLIENT}/{case.quote_id}", headers=recovery_case.actor[0])

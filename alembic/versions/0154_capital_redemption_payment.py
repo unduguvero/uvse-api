@@ -418,7 +418,7 @@ def _install_posting_proof() -> None:
         CREATE FUNCTION uvse_guard_capital_redemption_posting() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE posting {_P}%ROWTYPE; intent {_I}%ROWTYPE; quote {_Q}%ROWTYPE;
             source_ledger uuid; member_ledger uuid; capital_ledger uuid; foundation_ref uuid;
-            decision {_V}%ROWTYPE; snapshot_at timestamptz;
+            decision {_V}%ROWTYPE; snapshot_at timestamptz; completed_at timestamptz;
         BEGIN
             posting := NEW;
             SELECT * INTO intent FROM {_I} WHERE quote_id = posting.quote_id;
@@ -516,6 +516,19 @@ def _install_posting_proof() -> None:
                 )
             THEN
                 RAISE EXCEPTION 'Unproved issuer-funded capital retirement and exact wallet restoration'
+                    USING ERRCODE = '23514', CONSTRAINT = 'capital_redemption_posting_proof';
+            END IF;
+            completed_at := clock_timestamp();
+            IF NOT uvse_mgr_cbo_guarantee_step_up(
+                    posting.funding_session_id, posting.funding_actor_id, 'admin',
+                    posting.funding_assignment_id, completed_at)
+                OR NOT uvse_capital_redemption_authorized(quote.id, completed_at)
+                OR NOT uvse_capital_redemption_holder_current(
+                    quote.holder_id, quote.membership_id, quote.branch_id, completed_at)
+                OR NOT uvse_capital_redemption_funding_policy(intent, completed_at)
+                OR NOT uvse_capital_redemption_policy_live(quote.issuer_terms_id, completed_at)
+            THEN
+                RAISE EXCEPTION 'Redemption authority expired before completion'
                     USING ERRCODE = '23514', CONSTRAINT = 'capital_redemption_posting_proof';
             END IF;
             RETURN NEW;
