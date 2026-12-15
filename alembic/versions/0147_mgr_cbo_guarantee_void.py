@@ -20,6 +20,72 @@ _ENTRY = "uvse_finance_journal_entry"
 _PAYOUT = "uvse_finance_contribution_payout"
 _REFUND_SOURCE = "finance.contribution.mgr.cbo_guarantee_refund"
 
+# Extend the exact bodies installed by the prior migrations while preserving their
+# wallet and savings behavior, including on databases already stamped at 0146.
+_WALLET_OR_SAVINGS_HOLD = """AND uvse_mgr_savings_payment_proven(savings.allocation_id)
+            )"""
+_SAVINGS_REVERSAL_DIGEST = """WHERE cycle.id = cycle_ref AND EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
+                WHERE payment.cycle_id = cycle.id AND payment.source_savings_account_id IS NOT NULL
+            )"""
+_WALLET_REVERSAL_PROOF_END = """                      )
+                  ) ELSE (
+                      restored.posted_at = reversal.posted_at"""
+_SPLIT_REQUIRED = (
+    "AND EXISTS (SELECT 1 FROM uvse_finance_mgr_allocation_reversal r WHERE r.case_id = c.id)"
+)
+
+
+def _activate_cbo_reversal_dispatch(*, enabled: bool) -> None:
+    changes = (
+        (
+            "uvse_mgr_recovery_payout_hold()",
+            _WALLET_OR_SAVINGS_HOLD,
+            _WALLET_OR_SAVINGS_HOLD
+            + "\n            OR uvse_mgr_cbo_payout_recovery_proven(attempt.obligation_id)",
+        ),
+        (
+            "uvse_mgr_reversal_savings_digest(uuid)",
+            _SAVINGS_REVERSAL_DIGEST,
+            """WHERE cycle.id = cycle_ref AND (
+                uvse_mgr_cycle_has_cbo_guarantee(cycle.id) OR EXISTS (
+                    SELECT 1 FROM uvse_finance_contribution_payment_allocation payment
+                    WHERE payment.cycle_id = cycle.id AND payment.source_savings_account_id IS NOT NULL
+                )
+            )""",
+        ),
+        (
+            "uvse_mgr_exact_reversal_refund(uuid,uuid)",
+            _WALLET_REVERSAL_PROOF_END,
+            _WALLET_REVERSAL_PROOF_END.replace(
+                ")\n", ") OR uvse_mgr_cbo_guarantee_void_proven(refund.id)\n", 1
+            ),
+        ),
+        (
+            "uvse_mgr_reversal_settlement_guard()",
+            _SPLIT_REQUIRED,
+            "AND (EXISTS (SELECT 1 FROM uvse_finance_mgr_allocation_reversal r WHERE r.case_id = c.id)"
+            " OR uvse_mgr_cycle_has_cbo_guarantee(cy.id))",
+        ),
+    )
+    for signature, legacy, guarantee in changes:
+        before, after = (legacy, guarantee) if enabled else (guarantee, legacy)
+        op.execute(f"""
+            DO $migration$
+            DECLARE installed text; replacement text;
+            BEGIN
+                SELECT pg_get_functiondef('{signature}'::regprocedure) INTO STRICT installed;
+                replacement := replace(installed, $before${before}$before$, $after${after}$after$);
+                IF length(installed) - length(replace(installed, $before${before}$before$, ''))
+                    <> length($before${before}$before$)
+                THEN
+                    RAISE EXCEPTION 'Unexpected prior MGR function definition for {signature}';
+                END IF;
+                EXECUTE replacement;
+            END
+            $migration$;
+        """)
+
 
 def upgrade() -> None:
     op.create_table(
@@ -54,16 +120,26 @@ def upgrade() -> None:
     _install_void_proof()
     _install_refund_guards()
     _install_payout_guard()
+    _activate_cbo_reversal_dispatch(enabled=True)
 
 
 def _install_void_proof() -> None:
     op.execute(f"""
+        CREATE FUNCTION uvse_mgr_cycle_has_cbo_guarantee(cycle_ref uuid)
+        RETURNS boolean LANGUAGE sql STABLE AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM uvse_finance_contribution_payment_command command
+                WHERE command.cycle_id = cycle_ref AND command.state = 'posted'
+                  AND command.funding_basis = 'overdue_cbo_guarantee'
+            )
+        $$;
+
         CREATE OR REPLACE FUNCTION uvse_mgr_cbo_guarantee_voided(commitment_ref uuid)
         RETURNS boolean LANGUAGE sql STABLE AS $$
             SELECT EXISTS (SELECT 1 FROM {_VOID} WHERE commitment_id = commitment_ref)
         $$;
 
-        CREATE OR REPLACE FUNCTION uvse_mgr_cbo_guarantee_void_proven(refund_ref uuid)
+        CREATE FUNCTION uvse_mgr_cbo_guarantee_void_proven(refund_ref uuid)
         RETURNS boolean LANGUAGE sql STABLE AS $$
             SELECT EXISTS (
                 SELECT 1 FROM {_VOID} cancelled
@@ -246,7 +322,7 @@ def _install_refund_guards() -> None:
 
 def _install_payout_guard() -> None:
     op.execute(f"""
-        CREATE OR REPLACE FUNCTION uvse_mgr_cbo_payout_recovery_proven(obligation_ref uuid)
+        CREATE FUNCTION uvse_mgr_cbo_payout_recovery_proven(obligation_ref uuid)
         RETURNS boolean LANGUAGE sql STABLE AS $$
             SELECT EXISTS (
                 SELECT 1 FROM {_USE} original WHERE original.obligation_id = obligation_ref
@@ -283,6 +359,9 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'Cannot downgrade retained MGR guarantee cancellations';
             END IF;
         END $$;
+    """)
+    _activate_cbo_reversal_dispatch(enabled=False)
+    op.execute(f"""
         DROP TRIGGER mgr_cbo_guarantee_payout_guard ON {_PAYOUT};
         DROP FUNCTION uvse_guard_mgr_cbo_guarantee_payout();
         DROP TRIGGER mgr_cbo_guarantee_refund_entry_proof ON {_ENTRY};
@@ -301,9 +380,8 @@ def downgrade() -> None:
         DROP FUNCTION uvse_guard_mgr_cbo_guarantee_void_retention();
         CREATE OR REPLACE FUNCTION uvse_mgr_cbo_guarantee_voided(commitment_ref uuid)
             RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
-        CREATE OR REPLACE FUNCTION uvse_mgr_cbo_guarantee_void_proven(refund_ref uuid)
-            RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
-        CREATE OR REPLACE FUNCTION uvse_mgr_cbo_payout_recovery_proven(obligation_ref uuid)
-            RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+        DROP FUNCTION uvse_mgr_cbo_guarantee_void_proven(uuid);
+        DROP FUNCTION uvse_mgr_cbo_payout_recovery_proven(uuid);
+        DROP FUNCTION uvse_mgr_cycle_has_cbo_guarantee(uuid);
     """)
     op.drop_table(_VOID)
