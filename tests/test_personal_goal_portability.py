@@ -23,7 +23,7 @@ from uvse_api.domains.organizations.models import Organization
 
 
 @pytest.mark.postgres
-def test_personal_goal_owner_keeps_read_withdraw_and_continuation_after_branch_move(
+def test_personal_goal_owner_keeps_funding_withdrawal_and_continuation_after_branch_move(
     setup: Setup, pg_engine: Engine, goal: Goal
 ) -> None:
     revision, deadline = _complete_target(setup, pg_engine, goal)
@@ -131,14 +131,25 @@ def test_personal_goal_owner_keeps_read_withdraw_and_continuation_after_branch_m
     )
     assert withdrawn.status_code == 201, withdrawn.text
     assert withdrawn.json()["balance_minor"] == "19000"
+    paid = setup.client.post(
+        f"{goal.cycle_path}/payments",
+        headers=_key(current),
+        json={
+            "participation_id": str(goal.participation_id),
+            "amount_minor": "500",
+            "wallet_pin": "123456",
+        },
+    )
+    assert paid.status_code == 201, paid.text
+    assert paid.json()["collected_minor"] == "19500"
     with Session(pg_engine) as session:
         assert session.get_one(ContributionCycle, goal.cycle_id).escrow_account_id == escrow_id
         assert (
             session.get_one(FinanceWalletBalance, goal.wallet_id).posted_minor
-            == owner_balance + 1_000
+            == owner_balance + 500
         )
         assert journal_count is not None
         assert (
             session.scalar(select(func.count()).select_from(FinanceJournalBatch))
-            == journal_count + 1
+            == journal_count + 2
         )
