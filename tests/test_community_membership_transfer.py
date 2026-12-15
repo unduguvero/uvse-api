@@ -15,6 +15,11 @@ from test_signup_http import (
 )
 from test_signup_http import setup as setup
 
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contributions.models import (
+    ContributionObligation,
+    ContributionSubscription,
+)
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.organizations.models import ExecutiveAppointment, Membership, Organization
@@ -109,8 +114,8 @@ def test_membership_transfer_requires_two_exact_admins_and_preserves_assets(
     assert pending.json()["error"]["code"] == "membership_transfer_collective_commitments_pending"
     with Session(pg_engine) as session, session.begin():
         office_row = session.get_one(ExecutiveAppointment, office_id)
-        office_row.state = "revoked"
         office_row.revoked_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        office_row.state = "revoked"
         assert session.scalar(select(func.count()).select_from(MembershipTransferVote)) == 0
     first = setup.client.post(f"{endpoint}/review", headers=source, json=terms)
     assert first.status_code == 200, first.text
@@ -118,8 +123,62 @@ def test_membership_transfer_requires_two_exact_admins_and_preserves_assets(
     assert (
         setup.client.post(f"{endpoint}/review", headers=source, json=terms).json() == first.json()
     )
-    with Session(pg_engine) as session:
+    with Session(pg_engine) as session, session.begin():
         assert session.get_one(Membership, membership_id).state == "active"
+        obligation_id, subscription_id = uuid4(), uuid4()
+        obligation_audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.membership_transfer.obligation_created",
+            resource_type="finance_contribution_obligation",
+            resource_id=obligation_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        subscription_audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.membership_transfer.subscription_approved",
+            resource_type="finance_contribution_subscription",
+            resource_id=subscription_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            ContributionObligation(
+                id=obligation_id,
+                organization_id=setup.group_id,
+                organization_kind="group",
+                created_by=member_id,
+                created_audit_id=obligation_audit.id,
+                title="Synthetic collective commitment",
+                target_minor=3_000,
+                enrollment_required=True,
+            )
+        )
+        session.flush()
+        session.add(
+            ContributionSubscription(
+                id=subscription_id,
+                obligation_id=obligation_id,
+                member_id=member_id,
+                state="active",
+                assigned_amount_minor=3_000,
+                decision_audit_id=subscription_audit.id,
+            )
+        )
+    blocked_final = setup.client.post(f"{endpoint}/review", headers=target, json=terms)
+    assert blocked_final.status_code == 409, blocked_final.text
+    assert (
+        blocked_final.json()["error"]["code"]
+        == "membership_transfer_collective_commitments_pending"
+    )
+    with Session(pg_engine) as session, session.begin():
+        assert session.get_one(Membership, membership_id).state == "active"
+        assert session.scalar(select(func.count()).select_from(MembershipTransferVote)) == 1
+        session.get_one(ContributionSubscription, subscription_id).state = "cancelled"
 
     moved = setup.client.post(f"{endpoint}/review", headers=target, json=terms)
     assert moved.status_code == 200, moved.text
