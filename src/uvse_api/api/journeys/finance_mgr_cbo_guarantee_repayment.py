@@ -164,10 +164,12 @@ def _proven_use(
     )
     if cycle_state is None:
         raise JourneyError("mgr_cbo_guarantee_debt_not_found", 404)
-    voided = session.scalar(select(func.uvse_mgr_cbo_guarantee_voided(commitment_id))) is not False
-    if for_posting and (voided or cycle_state in {"refund_pending", "cancelled"}):
+    voided = session.scalar(select(func.uvse_mgr_cbo_guarantee_voided(commitment_id)))
+    if voided is None or (
+        for_posting and (voided or cycle_state in {"refund_pending", "cancelled"})
+    ):
         raise JourneyError("mgr_cbo_guarantee_repayment_unavailable", 409)
-    return use, cycle_state, voided
+    return use, cycle_state, voided is True
 
 
 def _receipt(row: MerryGoRoundCboGuaranteeRepayment) -> RepaymentReceipt:
@@ -414,9 +416,9 @@ def read_cbo_guarantee_repayment_plan(
             unpaid = [due for due, paid in rows if paid is None]
             state: RepaymentState = (
                 "voided"
-                if voided or cycle_state == "cancelled"
+                if voided
                 else "refund_pending"
-                if cycle_state == "refund_pending"
+                if cycle_state in {"refund_pending", "cancelled"}
                 else "repayable"
                 if unpaid
                 else "repaid"

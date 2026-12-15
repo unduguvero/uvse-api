@@ -221,6 +221,8 @@ def test_repayment_defers_guarded_cancellation_and_retains_the_original_plan(
         )
         session.get_one(ContributionCycle, case.cycle_id).state = "cancelled"
     retained = setup.client.get(debt.path, headers=case.actor[0])
-    assert retained.status_code == 200 and retained.json()["state"] == "voided", retained.text
+    assert retained.status_code == 200 and retained.json()["state"] == "refund_pending", (
+        retained.text
+    )
     assert retained.json()["installments"] == held.json()["installments"]
     assert retained.json()["next_ordinal"] is None
