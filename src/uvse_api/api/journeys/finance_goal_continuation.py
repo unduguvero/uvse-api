@@ -18,6 +18,7 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     _now,
 )
 from uvse_api.api.journeys.finance_goal_exceptions import _lock_membership_scope
+from uvse_api.api.journeys.finance_goal_portability import portable_goal_branch
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
@@ -111,12 +112,15 @@ def _require_goal_owner(
         or program.owner_identity_id != membership.user_id
         or program.initiator_identity_id != membership.user_id
         or program.beneficiary_identity_id != membership.user_id
-        or not _member_belongs_to_scope(
-            workflow,
-            membership.user_id,
-            program.scope_organization_id,
-            program_id=program.id,
-            membership_id=membership.id,
+        or not (
+            _member_belongs_to_scope(
+                workflow,
+                membership.user_id,
+                program.scope_organization_id,
+                program_id=program.id,
+                membership_id=membership.id,
+            )
+            or portable_goal_branch(workflow.session, program, membership) is not None
         )
     ):
         raise JourneyError("finance_goal_continuation_unavailable", 404)
@@ -286,7 +290,8 @@ def _update_terms(
         or (body.action == "rollover" and new_target <= cycle.target_minor)
     ):
         raise JourneyError("finance_goal_continuation_terms_invalid", 422)
-    branch_id = _require_eligible(workflow, membership)
+    active_branch_id = _require_eligible(workflow, membership)
+    custody_branch_id = portable_goal_branch(session, program, membership) or active_branch_id
     participant, snapshot = _editable_assignment(session, cycle, membership.user_id)
     escrow = (
         session.get(
@@ -298,7 +303,7 @@ def _update_terms(
         if cycle.escrow_account_id is not None
         else None
     )
-    if escrow is None or escrow.branch_organization_id != branch_id:
+    if escrow is None or escrow.branch_organization_id != custody_branch_id:
         raise JourneyError("finance_goal_continuation_unavailable", 404)
     try:
         reconciled = reconcile_contribution_cycle(session, cycle_id=cycle.id)

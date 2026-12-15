@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_goal_portability import portable_goal_branch
 from uvse_api.api.journeys.finance_mgr_installment_admission import (
     require_mgr_installment_admission,
 )
@@ -2804,7 +2805,16 @@ def list_client_programs(
                 session.scalars(
                     select(ContributionProgram)
                     .where(
-                        ContributionProgram.scope_organization_id.in_(visible_scopes),
+                        or_(
+                            ContributionProgram.scope_organization_id.in_(visible_scopes),
+                            and_(
+                                ContributionProgram.program_type == "personal_goal",
+                                ContributionProgram.owner_identity_id == actor.user_id,
+                                func.uvse_member_portable_goal_branch(
+                                    ContributionProgram.id, membership.id, actor.user_id
+                                ).is_not(None),
+                            ),
+                        ),
                         (ContributionProgram.state == "active")
                         | (
                             (ContributionProgram.program_type == "merry_go_round")
@@ -2818,12 +2828,15 @@ def list_client_programs(
             )
             items: list[ProgramView] = []
             for row in rows:
-                if not _member_belongs_to_scope(
-                    workflow,
-                    actor.user_id,
-                    row.scope_organization_id,
-                    program_id=row.id,
-                    membership_id=membership.id,
+                if not (
+                    _member_belongs_to_scope(
+                        workflow,
+                        actor.user_id,
+                        row.scope_organization_id,
+                        program_id=row.id,
+                        membership_id=membership.id,
+                    )
+                    or portable_goal_branch(session, row, membership) is not None
                 ):
                     continue
                 participation = session.scalar(
@@ -3413,17 +3426,31 @@ def _personal_goal_cycle(
         or program is None
         or program.program_type != "personal_goal"
         or program.initiator_identity_id != actor.user_id
-        or program.scope_organization_id not in {membership.cbo_id, membership.group_id}
-        or not _member_belongs_to_scope(
-            workflow,
-            actor.user_id,
-            program.scope_organization_id,
-            program_id=program.id,
-            membership_id=membership.id,
+        or not (
+            (
+                program.scope_organization_id in {membership.cbo_id, membership.group_id}
+                and _member_belongs_to_scope(
+                    workflow,
+                    actor.user_id,
+                    program.scope_organization_id,
+                    program_id=program.id,
+                    membership_id=membership.id,
+                )
+            )
+            or portable_goal_branch(workflow.session, program, membership) is not None
         )
     ):
         raise JourneyError("finance_goal_withdrawal_unavailable", 404)
     return cycle, program
+
+
+def _program_in_selected_scope(
+    session: Session, program: ContributionProgram, membership: MembershipSnapshot
+) -> bool:
+    return (
+        program.scope_organization_id in {membership.cbo_id, membership.group_id}
+        or portable_goal_branch(session, program, membership) is not None
+    )
 
 
 def _goal_withdrawal_timezone() -> str:
@@ -3497,7 +3524,9 @@ def withdraw_personal_goal(
             cycle: ContributionCycle, program: ContributionProgram, membership: MembershipSnapshot
         ) -> GoalWithdrawalView:
             clock = _now(workflow)
-            eligibility = member_eligibility_for_membership(workflow, membership, now=clock)
+            eligibility = member_eligibility_for_membership(
+                workflow, membership, now=clock, lock=True
+            )
             if eligibility.status.restricted:
                 raise JourneyError(
                     "finance_member_restricted",
@@ -3608,6 +3637,12 @@ def pay_contribution(
                 raise JourneyError("contribution_cycle_unavailable", 404)
             program = session.get(ContributionProgram, cycle.program_id)
             if program is None:
+                raise JourneyError("contribution_program_unavailable", 404)
+            if (
+                program.program_type == "personal_goal"
+                and program.owner_identity_id == actor.user_id
+                and not _program_in_selected_scope(session, program, membership)
+            ):
                 raise JourneyError("contribution_program_unavailable", 404)
             participation = session.get(
                 ContributionParticipation, body.participation_id, populate_existing=True
@@ -4784,10 +4819,7 @@ def request_client_contribution_extension(
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             scope = workflow.organizations.scope(program.scope_organization_id)
-            if scope is None or program.scope_organization_id not in {
-                membership.cbo_id,
-                membership.group_id,
-            }:
+            if scope is None or not _program_in_selected_scope(session, program, membership):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             if program.owner_type == "organization":
                 appointment = workflow.organizations.executive_appointment(
@@ -4895,10 +4927,9 @@ def request_client_contribution_extension(
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             scope_ref = workflow.organizations.scope(program_ref.scope_organization_id)
-            if scope_ref is None or program_ref.scope_organization_id not in {
-                membership.cbo_id,
-                membership.group_id,
-            }:
+            if scope_ref is None or not _program_in_selected_scope(
+                session, program_ref, membership
+            ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             if (
                 program_ref.owner_type == "organization"
@@ -5108,7 +5139,7 @@ def request_client_contribution_closeout(
                 program_ref is None
                 or scope is None
                 or program_ref.initiator_identity_id != actor.user_id
-                or program_ref.scope_organization_id not in {membership.cbo_id, membership.group_id}
+                or not _program_in_selected_scope(session, program_ref, membership)
             ):
                 raise JourneyError("contribution_cycle_unavailable", 404)
             if program_ref.program_type == "merry_go_round":
