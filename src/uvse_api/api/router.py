@@ -189,6 +189,7 @@ from uvse_api.api.journeys.resend_webhook import router as resend_webhook_router
 from uvse_api.api.journeys.router import router as journeys_router
 from uvse_api.api.journeys.security import router as security_router
 from uvse_api.api.journeys.sessions import router as sessions_router
+from uvse_api.api.journeys.support import router as support_router
 from uvse_api.api.journeys.workspace_switch import router as workspace_switch_router
 from uvse_api.api.journeys.workspaces import router as workspace_router
 from uvse_api.api.platform import router as platform_router
@@ -280,6 +281,7 @@ api_router.include_router(finance_mgr_discipline_router)
 api_router.include_router(identity_links_router)
 api_router.include_router(authentication_router)
 api_router.include_router(sessions_router)
+api_router.include_router(support_router)
 api_router.include_router(workspace_router)
 api_router.include_router(workspace_switch_router)
 api_router.include_router(community_router)

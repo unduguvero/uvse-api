@@ -349,6 +349,7 @@ from uvse_api.domains.organizations.transfer_models import (
     MembershipTransfer,
     MembershipTransferVote,
 )
+from uvse_api.domains.support.models import SupportCase, SupportCaseMessage
 from uvse_api.infrastructure.idempotency.models import IdempotencyRecord
 from uvse_api.infrastructure.jobs.models import DurableJob, DurableSchedule
 from uvse_api.infrastructure.outbox.models import OutboxEvent
@@ -596,4 +597,6 @@ __all__ = [
     "MerryGoRoundTermsVote",
     "MerryGoRoundVoluntaryExit",
     "MerryGoRoundWalletMandate",
+    "SupportCase",
+    "SupportCaseMessage",
 ]

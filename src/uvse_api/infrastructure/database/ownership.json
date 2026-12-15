@@ -156,6 +156,8 @@
     "uvse_finance_approval_tier",
     "uvse_finance_quote",
     "uvse_finance_quote_allocation",
+    "uvse_support_case",
+    "uvse_support_case_message",
     "uvse_finance_request",
     "uvse_finance_emergency_review_scope",
     "uvse_finance_emergency_review",

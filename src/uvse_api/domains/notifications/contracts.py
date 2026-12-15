@@ -55,6 +55,12 @@ MGR_DISCIPLINE_NOTICE_KIND = "finance.contribution.mgr.discipline_notice"
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
+    "support.case.updated": NotificationCopy(
+        "system",
+        "Support case updated",
+        "An update is available in your support case. Sign in to review it.",
+        "action_required",
+    ),
     "community.membership_transfer.requested": NotificationCopy(
         "organization",
         "Membership move requested",

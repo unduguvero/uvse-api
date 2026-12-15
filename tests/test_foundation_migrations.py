@@ -102,6 +102,8 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_kyc_review",
         "uvse_kyc_tax_pin_review",
         "uvse_notification_inbox",
+        "uvse_support_case",
+        "uvse_support_case_message",
         "uvse_finance_account",
         "uvse_finance_journal_batch",
         "uvse_finance_journal_entry",

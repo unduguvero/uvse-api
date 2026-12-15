@@ -239,6 +239,9 @@ PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.value
         "platform.grants.manage",
         "finance.policy.manage",
         "finance.provider_statement.manage",
+        "support.case.read",
+        "support.case.reply",
+        "support.case.status",
     }
 )
 

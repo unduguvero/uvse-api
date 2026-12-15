@@ -21,7 +21,7 @@ DOMAINS: tuple[DomainModule, ...] = (
     DomainModule("finance", "Finance and ledger", status="partial"),
     DomainModule("notifications", "Notifications and delivery", status="partial"),
     DomainModule("communications", "Announcements, meetings and messages"),
-    DomainModule("support", "Support and case management"),
+    DomainModule("support", "Support and case management", status="partial"),
     DomainModule("analytics", "Analytics and reporting"),
 )
 

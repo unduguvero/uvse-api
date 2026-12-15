@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 198,
-  "literal_call_site_count": 214,
+  "literal_action_count": 201,
+  "literal_call_site_count": 218,
   "dynamic_call_site_count": 72,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1754,7 +1754,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1794,7 +1794,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -4056,6 +4056,77 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "support.case.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 472,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: owner-only Client case; encrypted subject and body; metadata-only immutable audit; no external delivery"
+    },
+    {
+      "action": "support.case.message_added",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 644,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 837,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: encrypted message; metadata-only immutable audit; support replies produce a static owner-only in-app notice, never email"
+    },
+    {
+      "action": "support.case.status_changed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 929,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: metadata-only immutable audit; status updates produce a static owner-only in-app notice, never email"
     }
   ],
   "dynamic_call_sites": [
