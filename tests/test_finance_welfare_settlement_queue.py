@@ -9,7 +9,7 @@ from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
-from test_finance_welfare_uses import _admin, _body, _open
+from test_finance_welfare_uses import _admin, _custodied_body, _open, _read_evidence
 from test_signup_http import Setup, _fund_synthetic_personal_wallet
 from test_signup_http import setup as setup
 
@@ -40,13 +40,16 @@ def _case(
     leader: dict[str, str],
     amount: int,
 ) -> tuple[str, dict[str, str]]:
-    response = setup.client.post(f"{path}/use-cases", headers=_key(leader), json=_body(amount))
+    response = setup.client.post(
+        f"{path}/use-cases", headers=_key(leader), json=_custodied_body(setup, path, leader, amount)
+    )
     assert response.status_code == 201, response.text
     body = {"case_sha256": response.json()["case_sha256"]}
     return f"{path}/use-cases/{response.json()['case_id']}", body
 
 
 def _approve(setup: Setup, case: str, body: dict[str, str], actor: dict[str, str]) -> None:
+    _read_evidence(setup, case, actor)
     result = setup.client.put(
         f"{case}/decision", json={**body, "decision": "approved"}, headers=actor
     )

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_welfare_evidence_storage import require_posting_evidence
 from uvse_api.api.journeys.finance_welfare_funds import (
     EvidenceDigest,
     _beneficiary,
@@ -176,6 +177,7 @@ def list_welfare_settlement_queue(
                     return False
 
                 try:
+                    require_posting_evidence(session, proposal, record, cbo, branch)
                     _beneficiary(
                         workflow,
                         proposal.group_id,
