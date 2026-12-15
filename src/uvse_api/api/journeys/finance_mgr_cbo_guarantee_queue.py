@@ -143,6 +143,7 @@ def _queue(
 
             def visible(row: Commitment) -> CboGuaranteeQueueItem | None:
                 view = _view(session, row)
+                state: Literal["pending_votes", "ready_for_admin"]
                 if assignment is not None:
                     if view.state != "ready_for_admin":
                         return None
