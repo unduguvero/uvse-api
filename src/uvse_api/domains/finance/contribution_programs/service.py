@@ -964,6 +964,8 @@ def request_personal_goal_withdrawal(
     now: datetime,
     timezone_name: str,
     authority: OrganizationAuthority | None = None,
+    admit: Callable[[ContributionProgram, ContributionCycle, ContributionEscrowAccount], datetime]
+    | None = None,
 ) -> ContributionGoalWithdrawal:
     """Immediately post one quota-limited personal-goal withdrawal to its owner's wallet."""
     require_transaction(session)
@@ -1023,6 +1025,13 @@ def request_personal_goal_withdrawal(
     escrow, wallet = _goal_withdrawal_accounts(
         session, cycle=cycle, member_identity_id=member_identity_id
     )
+    posted_at = admit(program, cycle, escrow) if admit is not None else None
+    if (
+        posted_at is not None
+        and personal_goal_withdrawal_year(session, now=posted_at, timezone_name=timezone_name)
+        != calendar_year
+    ):
+        raise ValueError("finance_goal_withdrawal_calendar_changed")
     withdrawal = _post_goal_withdrawal(
         session,
         cycle=cycle,
@@ -1037,6 +1046,7 @@ def request_personal_goal_withdrawal(
         request_id=request_id,
         idempotency_key=idempotency_key,
         authority=authority,
+        posted_at=posted_at,
     )
     quota.withdrawal_count += 1
     session.flush()
@@ -1089,6 +1099,7 @@ def _post_goal_withdrawal(
     idempotency_key: UUID,
     authority: OrganizationAuthority | None,
     exception_id: UUID | None = None,
+    posted_at: datetime | None = None,
 ) -> ContributionGoalWithdrawal:
     """Post an admitted withdrawal using the shared ledger and cycle evidence."""
     available_minor = reconcile_contribution_cycle(session, cycle_id=cycle.id, authority=authority)
@@ -1120,6 +1131,7 @@ def _post_goal_withdrawal(
         source_type="finance.contribution.goal_withdrawal",
         source_id=withdrawal_id,
         audit_record_id=audit.id,
+        posted_at=posted_at,
         lines=(
             JournalLine(escrow.ledger_account_id, "debit", amount_minor),
             JournalLine(wallet.ledger_account_id, "credit", amount_minor),
@@ -1139,6 +1151,8 @@ def _post_goal_withdrawal(
         audit_record_id=audit.id,
         exception_id=exception_id,
     )
+    if posted_at is not None:
+        withdrawal.created_at = posted_at
     session.add(withdrawal)
     cycle.collected_minor -= amount_minor
     cycle.version += 1

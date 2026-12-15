@@ -3535,6 +3535,61 @@ def withdraw_personal_goal(
                     blockers=list(eligibility.status.pending_requirements),
                 )
             timezone_name = _goal_withdrawal_timezone()
+            admitted: (
+                tuple[ContributionProgram, ContributionCycle, ContributionEscrowAccount] | None
+            ) = None
+
+            def admit(
+                locked_program: ContributionProgram,
+                locked_cycle: ContributionCycle,
+                escrow: ContributionEscrowAccount,
+            ) -> datetime:
+                nonlocal admitted
+                current_actor, selected = _business_member(workflow)
+                scope = workflow.organizations.scope(
+                    locked_program.scope_organization_id, lock=True
+                )
+                current = workflow.organizations.membership(
+                    membership.id, actor.user_id, now=_now(workflow), lock=True
+                )
+                if (
+                    current_actor != actor
+                    or selected != membership
+                    or current != membership
+                    or locked_program.id != program.id
+                    or locked_cycle.id != cycle_id
+                    or locked_cycle.escrow_account_id != escrow.id
+                    or scope is None
+                    or scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
+                    or scope.foundation_id != selected.scope.foundation_id
+                    or scope.ancestry[-2] != escrow.branch_organization_id
+                    or (
+                        not _member_belongs_to_scope(
+                            workflow,
+                            actor.user_id,
+                            scope.organization_id,
+                            program_id=locked_program.id,
+                            membership_id=selected.id,
+                        )
+                        and portable_goal_branch(session, locked_program, selected)
+                        != escrow.branch_organization_id
+                    )
+                ):
+                    raise JourneyError("finance_goal_withdrawal_scope_changed", 409)
+                current_eligibility = member_eligibility_for_membership(
+                    workflow, selected, now=None, lock=True
+                )
+                if current_eligibility.status.restricted:
+                    raise JourneyError(
+                        "finance_member_restricted",
+                        403,
+                        blockers=list(current_eligibility.status.pending_requirements),
+                    )
+                if not workflow.mfa.require_recent(actor):
+                    raise JourneyError("mfa_recent_proof_required", 403)
+                admitted = (locked_program, locked_cycle, escrow)
+                return _now(workflow)
+
             try:
                 withdrawal = request_personal_goal_withdrawal(
                     session,
@@ -3546,6 +3601,7 @@ def withdraw_personal_goal(
                     now=clock,
                     timezone_name=timezone_name,
                     authority=workflow.organizations,
+                    admit=admit,
                 )
             except ValueError as error:
                 code = str(error)
@@ -3559,16 +3615,25 @@ def withdraw_personal_goal(
             current_cycle = session.get(ContributionCycle, cycle_id, populate_existing=True)
             if current_cycle is None:
                 raise JourneyError("finance_goal_withdrawal_state_invalid", 503)
-            _notify(
-                workflow,
-                recipient_id=actor.user_id,
-                audience=Audience.CLIENT,
-                notice_kind="finance.contribution.goal_withdrawal_posted",
-                resource_type="contribution_goal_withdrawal",
-                resource_id=withdrawal.id,
-                scope_id=program.scope_organization_id,
-                audit_id=withdrawal.audit_record_id,
-            )
+            if admitted is not None:
+                _notify(
+                    workflow,
+                    recipient_id=actor.user_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.contribution.goal_withdrawal_posted",
+                    resource_type="contribution_goal_withdrawal",
+                    resource_id=withdrawal.id,
+                    scope_id=program.scope_organization_id,
+                    audit_id=withdrawal.audit_record_id,
+                )
+                finished_at = admit(*admitted)
+                if (
+                    personal_goal_withdrawal_year(
+                        session, now=finished_at, timezone_name=timezone_name
+                    )
+                    != withdrawal.calendar_year
+                ):
+                    raise JourneyError("finance_goal_withdrawal_calendar_changed", 409)
             return GoalWithdrawalView(
                 withdrawal_id=withdrawal.id,
                 cycle_id=cycle.id,
