@@ -251,6 +251,10 @@ from uvse_api.domains.finance.share_capital.dividend_settlement_models import (
     FinanceShareCapitalDividendFunding,
     FinanceShareCapitalDividendPayment,
 )
+from uvse_api.domains.finance.share_capital.evidence_models import (
+    CapitalCaseEvidence,
+    CapitalCaseEvidenceRead,
+)
 from uvse_api.domains.finance.share_capital.holding_models import (
     FinanceShareCapitalIssuance,
     FinanceShareCapitalIssuanceConfirmation,
@@ -443,6 +447,8 @@ __all__ = [
     "OrganizationSavingsWalletMovementDecision",
     "FinanceShareCapitalPurchase",
     "FinanceShareCapitalDividendDeclaration",
+    "CapitalCaseEvidence",
+    "CapitalCaseEvidenceRead",
     "FinanceShareCapitalDividendEntitlement",
     "FinanceShareCapitalDividendFunding",
     "FinanceShareCapitalDividendPayment",

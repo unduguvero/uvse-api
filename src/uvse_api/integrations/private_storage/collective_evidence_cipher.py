@@ -45,3 +45,8 @@ class MatchingClaimEvidenceCipher(_FinancialEvidenceCipher):
 class WelfareEvidenceCipher(_FinancialEvidenceCipher):
     _purpose = b"uvse:welfare-use-evidence:v1\x00"
     _label = "welfare"
+
+
+class CapitalCaseEvidenceCipher(_FinancialEvidenceCipher):
+    _purpose = b"uvse:issuer-capital-case-evidence:v1\x00"
+    _label = "capital_case"

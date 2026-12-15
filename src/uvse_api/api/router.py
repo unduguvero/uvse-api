@@ -139,6 +139,9 @@ from uvse_api.api.journeys.finance_share_capital_dividend_preview import (
 from uvse_api.api.journeys.finance_share_capital_dividend_settlement import (
     router as finance_share_capital_dividend_settlement_router,
 )
+from uvse_api.api.journeys.finance_share_capital_evidence import (
+    router as finance_share_capital_evidence_router,
+)
 from uvse_api.api.journeys.finance_share_capital_issuance import (
     router as finance_share_capital_issuance_router,
 )
@@ -240,6 +243,7 @@ api_router.include_router(finance_group_penalty_waivers_router)
 api_router.include_router(finance_restrictions_router)
 api_router.include_router(finance_reversals_router)
 api_router.include_router(finance_share_capital_router)
+api_router.include_router(finance_share_capital_evidence_router)
 api_router.include_router(finance_share_capital_dividend_declarations_router)
 api_router.include_router(finance_share_capital_dividend_settlement_router)
 api_router.include_router(finance_share_capital_dividend_preview_router)

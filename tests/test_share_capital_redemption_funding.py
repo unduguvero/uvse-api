@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from capital_case_evidence_helpers import inspect_source, upload_source
+from conftest import migrate, migration_config
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +24,8 @@ from test_share_capital_redemption_quotes import issued_redemption_lot as issued
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
+from alembic import command
+from uvse_api.api.journeys import finance_share_capital_redemption_funding
 from uvse_api.api.journeys.finance_share_capital_redemption_expiry import (
     expire_share_capital_redemption_funding,
 )
@@ -65,6 +69,12 @@ class FundingCase:
     funder: dict[str, str]
     request: dict[str, object]
     other_hold_id: UUID
+    evidence_url: str
+
+    def inspect_evidence(self, setup: Setup, reviewer: dict[str, str]) -> None:
+        inspect_source(
+            setup, self.evidence_url, reviewer, str(self.request["funding_evidence_sha256"])
+        )
 
 
 def _funding_case(
@@ -188,6 +198,9 @@ def _funding_case(
             f"{target}/review/{side}", headers=_key(actor), json=_approve(digest)
         )
         assert decision.status_code == 200, decision.text
+    evidence_url, document = upload_source(
+        setup, funder, redemption.custody_id, redemption.policy_id, quote_id, "redemption_funding"
+    )
     return FundingCase(
         quote_id,
         digest,
@@ -196,11 +209,12 @@ def _funding_case(
         funder,
         {
             "quote_sha256": digest,
-            "funding_evidence_id": str(uuid4()),
-            "funding_evidence_sha256": "d" * 64,
+            "funding_evidence_id": document["evidence_id"],
+            "funding_evidence_sha256": document["evidence_sha256"],
             "reserve_floor_minor": "80000",
         },
         other_hold,
+        evidence_url,
     )
 
 
@@ -217,6 +231,13 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
         member_before = session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
     forbidden = setup.client.post(case.path, headers=_key(fixture.branch), json=case.request)
     assert forbidden.status_code == 404, forbidden.text
+    unsupported = setup.client.post(
+        case.path,
+        headers=_key(case.funder),
+        json=case.request | {"funding_evidence_id": str(uuid4())},
+    )
+    assert unsupported.status_code == 409, unsupported.text
+    assert unsupported.json()["error"]["code"] == "capital_case_evidence_unavailable"
     excess = setup.client.post(
         case.path,
         headers=_key(case.funder),
@@ -231,6 +252,8 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
     assert prepared.status_code == 201, prepared.text
     reserve = prepared.json()
     assert reserve["state"] == "awaiting_branch"
+    assert reserve["funding_evidence_id"] == case.request["funding_evidence_id"]
+    assert reserve["funding_evidence_sha256"] == case.request["funding_evidence_sha256"]
     with Session(pg_engine) as session, session.begin():
         position = session.get_one(FinanceWalletBalance, case.treasury_id)
         assert (position.posted_minor, position.held_minor) == (200_000, 110_000)
@@ -239,14 +262,22 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
             authorize_wallet_debit(session, source=issuer, total_debit_minor=1, environment="test")
     exact = {"request_sha256": reserve["request_sha256"]}
     confirmation = exact | {"decision": "approved", "confirm_reserves_and_obligations": True}
+    branch_key = _key(fixture.branch)
+    premature = setup.client.post(
+        f"{case.path}/review/branch", headers=branch_key, json=confirmation
+    )
+    assert premature.status_code == 409, premature.text
+    assert premature.json()["error"]["code"] == "capital_case_evidence_review_required"
+    case.inspect_evidence(setup, fixture.branch)
     branch_vote = setup.client.post(
-        f"{case.path}/review/branch", headers=_key(fixture.branch), json=confirmation
+        f"{case.path}/review/branch", headers=branch_key, json=confirmation
     )
     assert branch_vote.status_code == 200, branch_vote.text
     self_vote = setup.client.post(
         f"{case.path}/review/foundation", headers=_key(case.funder), json=confirmation
     )
     assert self_vote.status_code == 403, self_vote.text
+    case.inspect_evidence(setup, fixture.foundation)
     voted = setup.client.post(
         f"{case.path}/review/foundation", headers=_key(fixture.foundation), json=confirmation
     )
@@ -377,6 +408,7 @@ def test_expiry_releases_only_its_exact_issuer_funding_hold(
         ("branch", issued_redemption_lot.branch),
         ("foundation", issued_redemption_lot.foundation),
     ):
+        case.inspect_evidence(setup, reviewer)
         voted = setup.client.post(
             f"{case.path}/review/{side}", headers=_key(reviewer), json=approval
         )
@@ -465,6 +497,7 @@ def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
     }
     branch_review = f"{case.path}/review/branch"
     branch_key = _key(fixture.branch)
+    case.inspect_evidence(setup, fixture.branch)
     voted = setup.client.post(branch_review, headers=branch_key, json=approval)
     assert voted.status_code == 200, voted.text
     with Session(pg_engine) as session, session.begin():
@@ -481,6 +514,8 @@ def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
     )
     assert new_assignment_id is not None
     _add_recent_totp_proof(pg_engine, new_reviewer)
+    assert setup.client.get(case.evidence_url, headers=new_reviewer).status_code == 404
+    assert setup.client.get(case.evidence_url, headers=fixture.branch).status_code == 404
     for actor in (new_reviewer, fixture.branch):
         history = setup.client.get(fixture.admin, headers=actor)
         assert history.status_code == 200 and history.json()["items"] == [], history.text
@@ -539,3 +574,72 @@ def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
         assert session.get_one(FinanceHold, funding.hold_id).state == "active"
         assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 110_000
         assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None
+
+
+@pytest.mark.parametrize("historically_posted", [False, True])
+def test_previous_redemption_receipts_survive_custody_upgrade_and_open_cases_hold(
+    setup: Setup,
+    pg_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+    historically_posted: bool,
+) -> None:
+    # Rehearse the old reference-only contract on its own schema before upgrading.
+    with pg_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0168_collective_residual_gates")
+    issue = issued_redemption_lot
+    old_receipt = None
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            finance_share_capital_redemption_funding, "require_bound_material", lambda *_args: None
+        )
+        legacy.setattr(
+            finance_share_capital_redemption_funding, "require_review_delivery", lambda *_args: None
+        )
+        legacy.setattr(
+            __name__ + ".upload_source",
+            lambda *_args: (
+                "",
+                {
+                    "evidence_id": str(uuid4()),
+                    "evidence_sha256": "d" * 64,
+                    "page_count": None,
+                    "byte_size": 1,
+                },
+            ),
+        )
+        case = _funding_case(setup, pg_engine, recovery_case, issue, short_ttl=False)
+        requested = setup.client.post(case.path, headers=_key(case.funder), json=case.request)
+        assert requested.status_code == 201, requested.text
+        exact = {"request_sha256": requested.json()["request_sha256"]}
+        approval = exact | {"decision": "approved", "confirm_reserves_and_obligations": True}
+        for side, reviewer in (("branch", issue.branch), ("foundation", issue.foundation)):
+            reviewed = setup.client.post(
+                f"{case.path}/review/{side}", headers=_key(reviewer), json=approval
+            )
+            assert reviewed.status_code == 200, reviewed.text
+        settle_path = f"{case.path}/settle"
+        settlement_key = _key(issue.foundation)
+        if historically_posted:
+            old_receipt = setup.client.post(settle_path, headers=settlement_key, json=exact)
+            assert old_receipt.status_code == 200, old_receipt.text
+
+    migrate(pg_engine)
+    with Session(pg_engine) as session:
+        before = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+    actual = setup.client.post(settle_path, headers=settlement_key, json=exact)
+    if historically_posted:
+        assert old_receipt is not None
+        assert actual.json() == old_receipt.json()
+    else:
+        assert actual.status_code == 409, actual.text
+        assert actual.json()["error"]["code"] == "capital_case_evidence_unavailable"
+        with Session(pg_engine) as session:
+            intent = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
+            assert session.get_one(FinanceHold, intent.hold_id).state == "active"
+            assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == before

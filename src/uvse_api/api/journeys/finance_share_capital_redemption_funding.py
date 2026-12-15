@@ -15,6 +15,12 @@ from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_grow_matching_budgets import _admission_clock, _approval_policy
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_share_capital_evidence_storage import (
+    CaseDocumentRef,
+    CaseEvidenceScope,
+    require_bound_material,
+    require_review_delivery,
+)
 from uvse_api.api.journeys.finance_share_capital_issuer_terms import Digest, _selected_custody
 from uvse_api.api.journeys.finance_share_capital_redemption import (
     _ADMIN,
@@ -90,6 +96,8 @@ class FundingSettlementRequest(Contract):
 class FundingView(Contract):
     quote_id: UUID
     request_sha256: Digest
+    funding_evidence_id: UUID
+    funding_evidence_sha256: Digest
     currency: Literal["KES"] = "KES"
     amount_minor: str
     reserve_floor_minor: str
@@ -138,6 +146,8 @@ def _view(session: Session, intent: FinanceCapitalRedemptionFunding) -> FundingV
     return FundingView(
         quote_id=intent.quote_id,
         request_sha256=intent.request_sha256,
+        funding_evidence_id=intent.evidence_id,
+        funding_evidence_sha256=intent.evidence_sha256,
         amount_minor=str(intent.amount_minor),
         reserve_floor_minor=str(intent.reserve_floor_minor),
         expires_at=intent.expires_at,
@@ -252,6 +262,7 @@ def _error(error: DBAPIError) -> None:
         "capital_redemption_posting_proof",
         "capital_redemption_reserve_proof",
         "capital_redemption_funding_hold_proof",
+        "capital_case_evidence_proof",
     }:
         raise JourneyError("capital_redemption_funding_evidence_changed", 409) from None
     _known_conflicts(error)
@@ -277,6 +288,17 @@ def _funding_record(
         raise JourneyError("capital_redemption_funding_unavailable", 409)
     if session.scalar(select(func.uvse_succession_redemption_clear(quote.id))) is not True:
         raise JourneyError("capital_redemption_asset_unavailable", 409)
+    require_bound_material(
+        workflow,
+        CaseEvidenceScope.for_terms(quote.id, terms, quote.custody_foundation_id),
+        (
+            CaseDocumentRef(
+                "redemption_funding", body.funding_evidence_id, body.funding_evidence_sha256
+            ),
+        ),
+        actor.user_id,
+        authority.id,
+    )
     floor = int(body.reserve_floor_minor)
     if floor > MAX_MINOR_UNITS:
         raise JourneyError("capital_redemption_funding_floor_invalid", 422)
@@ -475,7 +497,7 @@ def review_redemption_funding(
             _require_admin_scope(workflow, actor, branch_id, expected)
             quote = _quote(session, quote_id, branch_id=branch_id)
             try:
-                _, intent = _lock_case(workflow, quote, actor)
+                terms, intent = _lock_case(workflow, quote, actor)
                 if intent is None:
                     raise JourneyError("capital_redemption_funding_unavailable", 404)
                 foundation_id, authority = _selected_custody(
@@ -506,6 +528,22 @@ def review_redemption_funding(
                     state = "awaiting_branch" if side == "branch" else "awaiting_foundation"
                     if _state(current, intent, votes) != state:
                         raise JourneyError("capital_redemption_funding_review_unavailable", 409)
+                    if body.decision == "approved":
+                        refs = (
+                            CaseDocumentRef(
+                                "redemption_funding", intent.evidence_id, intent.evidence_sha256
+                            ),
+                        )
+                        require_bound_material(
+                            workflow,
+                            CaseEvidenceScope.for_terms(quote.id, terms, foundation_id),
+                            refs,
+                            intent.requester_id,
+                            intent.requester_assignment_id,
+                        )
+                        require_review_delivery(
+                            current, refs, actor.user_id, authority.id, actor.session_id
+                        )
                     audit = append_audit(
                         current,
                         actor_type="user",
@@ -625,6 +663,18 @@ def _post(
         raise JourneyError("capital_redemption_settlement_unavailable", 409)
     if session.scalar(select(func.uvse_succession_redemption_clear(quote.id))) is not True:
         raise JourneyError("capital_redemption_asset_unavailable", 409)
+    refs = (CaseDocumentRef("redemption_funding", intent.evidence_id, intent.evidence_sha256),)
+    require_bound_material(
+        workflow,
+        CaseEvidenceScope.for_terms(quote.id, terms, quote.custody_foundation_id),
+        refs,
+        intent.requester_id,
+        intent.requester_assignment_id,
+    )
+    for vote in funding_votes.values():
+        require_review_delivery(
+            session, refs, vote.reviewer_id, vote.assignment_id, vote.session_id
+        )
     _require_existing_eligible_redemption(workflow, quote, now)
     issuer = _require_wallet(session, terms.issuer_id)
     holder = session.get(FinanceWallet, quote.wallet_id, populate_existing=True)

@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 196,
-  "literal_call_site_count": 212,
+  "literal_action_count": 198,
+  "literal_call_site_count": 214,
   "dynamic_call_site_count": 72,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -356,6 +356,48 @@
         "tests/test_finance_activation_refunds.py::test_revoked_membership_refunds_original_installments_once"
       ],
       "recipient_channel_policy": "internal_outbox_only_no_recipient_resolution"
+    },
+    {
+      "action": "finance.capital.evidence_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_evidence_storage.py",
+          "function": "record_delivery",
+          "line": 236,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.custody_branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_share_capital_dividend_review.py::test_scoped_dividend_review_and_owner_receipt_discovery",
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "Only the current exact issuer maker and authorized independent case reviewers can use the scoped private evidence routes. Audit stores opaque references, purpose, digest and assignment. File bytes, file names and external notifications are excluded."
+    },
+    {
+      "action": "finance.capital.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_evidence_storage.py",
+          "function": "store_case_document",
+          "line": 158,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "RESOURCE",
+          "resource_id": "evidence_id",
+          "scope_id": "scope.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_share_capital_dividend_review.py::test_scoped_dividend_review_and_owner_receipt_discovery",
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "Only the current exact issuer maker and authorized independent case reviewers can use the scoped private evidence routes. Audit stores opaque references, purpose, digest and assignment. File bytes, file names and external notifications are excluded."
     },
     {
       "action": "finance.cbo_subscription.obligation_created",
@@ -2497,7 +2539,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_funding_record",
-          "line": 341,
+          "line": 363,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2539,7 +2581,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 705,
+          "line": 755,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2559,7 +2601,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 730,
+          "line": 780,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -4488,7 +4530,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_declarations.py",
       "function": "persist",
-      "line": 328,
+      "line": 344,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
@@ -4500,7 +4542,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_fund",
-      "line": 319,
+      "line": 335,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
@@ -4512,7 +4554,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
       "function": "_pay",
-      "line": 478,
+      "line": 505,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_DIVIDEND_PAYMENT_RESOURCE",
@@ -4560,7 +4602,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
       "function": "save",
-      "line": 509,
+      "line": 547,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",

@@ -22,6 +22,10 @@ _MATCHING_CLAIM_EVIDENCE_UPLOAD = re.compile(
 _WELFARE_EVIDENCE_UPLOAD = re.compile(
     r"/api/v1/admin/finance/groups/[^/]+/welfare-fund-proposals/[^/]+/fund/use-cases/evidence"
 )
+_CAPITAL_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/admin/finance/share-capital/issuers/[^/]+/evidence/"
+    r"(?:redemption_funding|dividend_accounts|dividend_resolution|dividend_withholding)/[^/]+"
+)
 _MAX_BUFFERED_PRIVATE_UPLOADS = 4
 
 
@@ -38,6 +42,7 @@ class RequestBodyLimitMiddleware:
             _COLLECTIVE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
             or _MATCHING_CLAIM_EVIDENCE_UPLOAD.fullmatch(scope["path"])
             or _WELFARE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _CAPITAL_EVIDENCE_UPLOAD.fullmatch(scope["path"])
         )
         is_private_upload = streams_evidence or bool(
             _KYC_UPLOAD.fullmatch(scope["path"]) or _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"])

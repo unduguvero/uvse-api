@@ -22,6 +22,12 @@ Refunds are weighted by verified amounts originally posted from each paying wall
 
 An original payer with a positive residual share has an unresolved collective obligation from approved cancellation until settlement, even before a refund proposal exists. The obligation blocks a CBO or Branch transfer, blocks a transfer out of the Group that owns the goal, and appears on the voluntary-exit checklist. The existing review paths resume after settlement. A credit received after settlement is still subject to the ordinary wallet balance checks for exit.
 
+### Private evidence for sandbox capital cases
+
+Upload funding support for an existing redemption quote or accounts, resolution and withholding documents for a specific dividend declaration ID. The exact issuer custodian uses the existing approved maker role. The catalogue contains opaque references, checksums, type, size and PDF page count. Validated PDF files are limited to ten pages, and PDFs, JPEGs and PNGs share a 4 MiB limit. Files stay encrypted under their original issuer, Branch, Foundation, case and purpose.
+
+Use the selected original-custody assignment and recent authenticator proof to open each document. Each independent redemption funding approver must open its supporting document in the approval session. The Foundation dividend funding approver must open all three documents. Posting verifies the original bindings and recorded deliveries. Unproved open cases remain held after upgrade. Previously posted receipts retain their existing read and replay paths.
+
 ## Identity and wallet identifiers
 
 The 20 November production-goal update makes wallet account numbers and scoped recipient resolution prerequisites to completing onboarding and Send workflows. Each wallet account number must be server-generated, globally unique, immutable and backfilled without changing wallet IDs, balances, holds, or journal history. Completed profiles receive one server-generated globally unique username formed by transliterating first and last names, removing separators, and keeping only lowercase ASCII letters and digits; collision suffixes contain 2–5 random lowercase alphanumeric characters. The username remains stable after a name edit. See the [UVSE identifier and recipient lookup acceptance](https://github.com/unduguvero/uvse/blob/main/docs/readiness/identity-wallet-identifiers-recipient-lookup-2026-11-20.md).

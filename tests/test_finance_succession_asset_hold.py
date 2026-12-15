@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from capital_case_evidence_helpers import inspect_dividend_sources, upload_dividend_sources
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
@@ -75,6 +76,7 @@ def test_verified_claim_blocks_existing_redemption_and_keeps_asset_held_on_legal
     digest = {"request_sha256": prepared.json()["request_sha256"]}
     approval = digest | {"decision": "approved", "confirm_reserves_and_obligations": True}
     for side, admin in (("branch", issue.branch), ("foundation", issue.foundation)):
+        funded.inspect_evidence(setup, admin)
         reviewed = setup.client.post(
             f"{funded.path}/review/{side}", headers=_key(admin), json=approval
         )
@@ -173,28 +175,36 @@ def test_held_share_dividend_stays_payable_and_private(
     preview = previewed.json()
     due = preview["items"][0]
     assert due["member_id"] == str(recovery_case.actor[1]) and due["paid_up_units"] == 4
-    declaration = request | {
-        "snapshot_sha256": preview["snapshot_sha256"],
-        "source_wallet_id": str(treasury.treasury_id),
-        "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
-        "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
-        "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
-        "accounts_evidence_id": str(uuid4()),
-        "accounts_sha256": "1" * 64,
-        "resolution_evidence_id": str(uuid4()),
-        "resolution_sha256": "2" * 64,
-        "withholding_evidence_id": str(uuid4()),
-        "withholding_sha256": "3" * 64,
-        "distributable_surplus_minor": "200",
-        "issuer_reserve_floor_minor": "10",
-        "withholding_by_entitlement": {due["entitlement_id"]: "13"},
-    }
+    declaration = (
+        request
+        | upload_dividend_sources(
+            setup, issue.branch, issue.custody_id, issue.policy_id, request["declaration_id"]
+        )
+        | {
+            "snapshot_sha256": preview["snapshot_sha256"],
+            "source_wallet_id": str(treasury.treasury_id),
+            "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
+            "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
+            "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
+            "distributable_surplus_minor": "200",
+            "issuer_reserve_floor_minor": "10",
+            "withholding_by_entitlement": {due["entitlement_id"]: "13"},
+        }
+    )
     drafted = setup.client.post(
         f"{base}/declarations", headers=_key(issue.branch), json=declaration
     )
     assert drafted.status_code == 201, drafted.text
     detail = f"{base}/declarations/{request['declaration_id']}"
     approval = {"declaration_sha256": drafted.json()["declaration_sha256"]}
+    inspect_dividend_sources(
+        setup,
+        issue.foundation,
+        issue.custody_id,
+        issue.policy_id,
+        request["declaration_id"],
+        declaration,
+    )
     funded = setup.client.post(
         f"{detail}/approve-funding", headers=_key(issue.foundation), json=approval
     )

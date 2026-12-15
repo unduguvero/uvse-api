@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from capital_case_evidence_helpers import inspect_dividend_sources, upload_dividend_sources
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
@@ -207,22 +208,22 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
         wrong_wallet_id = ensure_organization_wallet(session, scope=custody_scope).id
     record_date = datetime.now(UTC).date()
     draft_path = f"{path}/dividends/declarations"
-    declaration = preview_body | {
-        "snapshot_sha256": preview.json()["snapshot_sha256"],
-        "source_wallet_id": str(issuer_wallet_id),
-        "period_starts_on": (record_date - timedelta(days=365)).isoformat(),
-        "period_ends_on": (record_date - timedelta(days=1)).isoformat(),
-        "payment_expires_at": (datetime.now(UTC) + timedelta(days=10)).isoformat(),
-        "accounts_evidence_id": str(uuid4()),
-        "accounts_sha256": "1" * 64,
-        "resolution_evidence_id": str(uuid4()),
-        "resolution_sha256": "2" * 64,
-        "withholding_evidence_id": str(uuid4()),
-        "withholding_sha256": "3" * 64,
-        "distributable_surplus_minor": "200",
-        "issuer_reserve_floor_minor": "10",
-        "withholding_by_entitlement": {items[0]["entitlement_id"]: "13"},
-    }
+    declaration = (
+        preview_body
+        | upload_dividend_sources(
+            setup, maker, branch, preview_body["issuer_terms_id"], preview_body["declaration_id"]
+        )
+        | {
+            "snapshot_sha256": preview.json()["snapshot_sha256"],
+            "source_wallet_id": str(issuer_wallet_id),
+            "period_starts_on": (record_date - timedelta(days=365)).isoformat(),
+            "period_ends_on": (record_date - timedelta(days=1)).isoformat(),
+            "payment_expires_at": (datetime.now(UTC) + timedelta(days=10)).isoformat(),
+            "distributable_surplus_minor": "200",
+            "issuer_reserve_floor_minor": "10",
+            "withholding_by_entitlement": {items[0]["entitlement_id"]: "13"},
+        }
+    )
     rejected = setup.client.post(
         draft_path,
         headers=_key(maker),
@@ -292,6 +293,14 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
             json={"declaration_sha256": "9" * 64},
         ).status_code
         == 409
+    )
+    inspect_dividend_sources(
+        setup,
+        reviewer,
+        branch,
+        preview_body["issuer_terms_id"],
+        preview_body["declaration_id"],
+        declaration,
     )
     blocked = setup.client.post(authorize_path, headers=reviewer, json=approval_body)
     assert blocked.status_code == 409, blocked.text

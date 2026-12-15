@@ -4,6 +4,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from capital_case_evidence_helpers import (
+    evidence_path,
+    inspect_dividend_sources,
+    upload_dividend_sources,
+)
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import GroupFixture
@@ -18,6 +23,7 @@ from test_signup_http import Setup
 from test_signup_http import setup as setup
 
 from uvse_api.domains.organizations.models import Organization
+from uvse_api.integrations.private_storage.cipher import MAX_DOCUMENT_BYTES
 
 pytestmark = pytest.mark.postgres
 
@@ -70,25 +76,58 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
     assert len(preview["items"]) == 1
     entitlement = preview["items"][0]
     assert entitlement["member_id"] == str(recovery_case.actor[1])
+    accounts_path = evidence_path(
+        issue.custody_id, preview_request["declaration_id"], "dividend_accounts"
+    )
+    upload_headers = issue.branch | {"Content-Type": "application/pdf"}
+    upload_params = {"issuer_terms_id": str(issue.policy_id)}
+    oversized = setup.client.post(
+        accounts_path,
+        headers=upload_headers,
+        params=upload_params,
+        content=b"x" * (MAX_DOCUMENT_BYTES + 1),
+    )
+    assert oversized.status_code == 413, oversized.text
+    assert oversized.json()["error"]["code"] == "capital_case_evidence_too_large"
+    malformed = setup.client.post(
+        accounts_path, headers=upload_headers, params=upload_params, content=b"not a PDF"
+    )
+    assert malformed.status_code == 422, malformed.text
+    assert malformed.json()["error"]["code"] == "capital_case_evidence_invalid"
 
     record_day = record_at.astimezone(UTC).date()
-    declaration = preview_request | {
-        "snapshot_sha256": preview["snapshot_sha256"],
-        "source_wallet_id": str(treasury.treasury_id),
-        "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
-        "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
-        "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
-        "accounts_evidence_id": str(uuid4()),
-        "accounts_sha256": "1" * 64,
-        "resolution_evidence_id": str(uuid4()),
-        "resolution_sha256": "2" * 64,
-        "withholding_evidence_id": str(uuid4()),
-        "withholding_sha256": "3" * 64,
-        "distributable_surplus_minor": "200",
-        "issuer_reserve_floor_minor": "10",
-        "withholding_by_entitlement": {entitlement["entitlement_id"]: "13"},
-    }
+    declaration = (
+        preview_request
+        | upload_dividend_sources(
+            setup,
+            issue.branch,
+            issue.custody_id,
+            issue.policy_id,
+            preview_request["declaration_id"],
+        )
+        | {
+            "snapshot_sha256": preview["snapshot_sha256"],
+            "source_wallet_id": str(treasury.treasury_id),
+            "period_starts_on": (record_day - timedelta(days=365)).isoformat(),
+            "period_ends_on": (record_day - timedelta(days=1)).isoformat(),
+            "payment_expires_at": (record_at + timedelta(days=2)).isoformat(),
+            "distributable_surplus_minor": "200",
+            "issuer_reserve_floor_minor": "10",
+            "withholding_by_entitlement": {entitlement["entitlement_id"]: "13"},
+        }
+    )
     draft_key = _key(issue.branch)
+    wrong_purpose = setup.client.post(
+        declarations_path,
+        headers=draft_key,
+        json=declaration
+        | {
+            "accounts_evidence_id": declaration["resolution_evidence_id"],
+            "accounts_sha256": declaration["resolution_sha256"],
+        },
+    )
+    assert wrong_purpose.status_code == 409, wrong_purpose.text
+    assert wrong_purpose.json()["error"]["code"] == "capital_case_evidence_unavailable"
     created = setup.client.post(declarations_path, headers=draft_key, json=declaration)
     assert created.status_code == 201, created.text
     branch_queue = setup.client.get(f"{declarations_path}?limit=1", headers=issue.branch)
@@ -194,6 +233,42 @@ def test_scoped_dividend_review_and_owner_receipt_discovery(
     assert setup.client.get(detail_path, headers=recovery_case.actor[0]).status_code == 401
 
     approval = {"declaration_sha256": created.json()["declaration_sha256"]}
+    premature = setup.client.post(
+        f"{detail_path}/approve-funding",
+        headers=_key(issue.foundation),
+        json=approval,
+    )
+    assert premature.status_code == 409, premature.text
+    assert premature.json()["error"]["code"] == "capital_case_evidence_review_required"
+    evidence = evidence_path(
+        issue.custody_id, preview_request["declaration_id"], "dividend_accounts"
+    )
+    catalogue = setup.client.get(
+        evidence, headers=issue.foundation, params={"issuer_terms_id": str(issue.policy_id)}
+    )
+    assert catalogue.status_code == 200, catalogue.text
+    assert catalogue.json()["next_after"] is None
+    document = catalogue.json()["items"][0]
+    assert set(document) == {
+        "evidence_id",
+        "evidence_sha256",
+        "issuer_terms_id",
+        "purpose",
+        "media_type",
+        "byte_size",
+        "page_count",
+        "uploaded_at",
+    }
+    assert document["page_count"] == 2 and document["media_type"] == "application/pdf"
+    assert document["evidence_id"] == declaration["accounts_evidence_id"]
+    inspect_dividend_sources(
+        setup,
+        issue.foundation,
+        issue.custody_id,
+        issue.policy_id,
+        preview_request["declaration_id"],
+        declaration,
+    )
     funded = setup.client.post(
         f"{detail_path}/approve-funding",
         headers=_key(issue.foundation),

@@ -19,6 +19,12 @@ from uvse_api.api.journeys.finance_share_capital_dividend_preview import (
     DividendPreviewRequest,
     build_gross_preview,
 )
+from uvse_api.api.journeys.finance_share_capital_evidence_storage import (
+    CaseEvidenceScope,
+    require_bound_material,
+    require_review_delivery,
+    stored_dividend_refs,
+)
 from uvse_api.api.journeys.finance_share_capital_issuer_terms import (
     Digest,
     _actor,
@@ -67,6 +73,7 @@ _CONSTRAINTS = {
     "capital_dividend_payment_proof",
     "capital_dividend_batch_proof",
     "capital_dividend_entry_proof",
+    "capital_case_evidence_proof",
 }
 
 
@@ -233,6 +240,15 @@ def _fund(
         or maker.scope.organization_id != terms.custody_branch_id
     ):
         raise JourneyError("capital_dividend_maker_authority_changed", 409)
+    refs = stored_dividend_refs(row)
+    require_bound_material(
+        workflow,
+        CaseEvidenceScope.for_terms(row.id, terms, assignment.scope.organization_id),
+        refs,
+        row.drafted_by,
+        row.draft_assignment_id,
+    )
+    require_review_delivery(session, refs, actor.user_id, assignment.id, actor.session_id)
     if not lock_debit_limit_policy_admission(
         session, wait=False
     ) or not lock_wallet_debit_admission(session, row.source_wallet_id, wait=False):
@@ -424,6 +440,17 @@ def _pay(
         raise JourneyError("capital_dividend_entitlement_not_payable", 409)
     if session.scalar(select(func.uvse_succession_dividend_clear(due.id))) is not True:
         raise JourneyError("capital_dividend_payment_held", 409)
+    refs = stored_dividend_refs(draft)
+    require_bound_material(
+        workflow,
+        CaseEvidenceScope.for_terms(draft.id, terms, assignment.scope.organization_id),
+        refs,
+        draft.drafted_by,
+        draft.draft_assignment_id,
+    )
+    require_review_delivery(
+        session, refs, funding.approved_by, funding.assignment_id, funding.session_id
+    )
     workflow.person_links.lock_identities((actor.user_id, due.member_id))
     if _same_person(workflow, actor.user_id, due.member_id):
         raise JourneyError("capital_dividend_independent_approval_required", 403)

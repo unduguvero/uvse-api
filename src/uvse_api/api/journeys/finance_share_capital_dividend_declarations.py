@@ -20,6 +20,11 @@ from uvse_api.api.journeys.finance_share_capital_dividend_preview import (
     _terms_at_record_date,
     build_gross_preview,
 )
+from uvse_api.api.journeys.finance_share_capital_evidence_storage import (
+    CaseEvidenceScope,
+    dividend_refs,
+    require_bound_material,
+)
 from uvse_api.api.journeys.finance_share_capital_issuer_terms import (
     Digest,
     IdempotencyKey,
@@ -295,7 +300,7 @@ def draft_dividend(
         actor = _actor(workflow, response)
 
         def draft() -> DividendDraftView:
-            _, assignment = _selected_custody(
+            foundation_id, assignment = _selected_custody(
                 workflow,
                 actor,
                 branch_id=branch_id,
@@ -310,6 +315,17 @@ def draft_dividend(
                     is not None
                 ):
                     raise JourneyError("capital_dividend_declaration_exists", 409)
+                require_bound_material(
+                    workflow,
+                    CaseEvidenceScope.for_terms(body.declaration_id, terms, foundation_id),
+                    dividend_refs(
+                        (body.accounts_evidence_id, body.accounts_sha256),
+                        (body.resolution_evidence_id, body.resolution_sha256),
+                        (body.withholding_evidence_id, body.withholding_sha256),
+                    ),
+                    actor.user_id,
+                    assignment.id,
+                )
                 wallet = session.get(FinanceWallet, body.source_wallet_id)
                 if (
                     wallet is None
