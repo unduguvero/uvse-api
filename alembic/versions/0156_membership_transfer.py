@@ -225,7 +225,7 @@ def _proofs() -> None:
                           AND audit.action = 'membership_transfer.reviewed' AND audit.outcome = 'success'
                           AND audit.resource_type = 'membership_transfer' AND audit.resource_id = move.id
                           AND audit.details->>'terms_sha256' = 'sha256:' || move.terms_sha256
-                          AND audit.details->>'side' = NEW.side AND audit.details->>'decision' = NEW.decision
+                          AND audit.details->>'reason_code' = NEW.side AND audit.details->>'state' = NEW.decision
                     )
                 THEN
                     RAISE EXCEPTION 'Membership transfer vote is unavailable' USING ERRCODE = '23514',

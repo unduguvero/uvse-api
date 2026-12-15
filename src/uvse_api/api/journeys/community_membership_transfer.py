@@ -219,7 +219,7 @@ def _notify_reviewers(workflow: CompletionWorkflow, row: MembershipTransfer) -> 
             scope_id=scope,
             request_id=workflow.request_id,
             outcome="success",
-            details={"terms_sha256": f"sha256:{row.terms_sha256}", "side": side},
+            details={"terms_sha256": f"sha256:{row.terms_sha256}", "reason_code": side},
         )
         for assignment in reviewers:
             if assignment.user_id != row.member_id:
@@ -465,8 +465,8 @@ def _decide(
         outcome="success",
         details={
             "terms_sha256": f"sha256:{row.terms_sha256}",
-            "side": side,
-            "decision": body.decision,
+            "reason_code": side,
+            "state": body.decision,
         },
     )
     session.add(
