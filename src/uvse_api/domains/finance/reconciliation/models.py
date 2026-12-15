@@ -386,10 +386,16 @@ class FinanceProviderCorrection(Base):
         CheckConstraint(
             "(kind = 'payout_reversal' AND reversal_event_id IS NOT NULL "
             "AND reversal_intent_id IS NOT NULL AND status_event_id IS NULL "
-            "AND status_query_id IS NULL) OR "
+            "AND status_query_id IS NULL AND duplicate_original_journal_id IS NULL "
+            "AND duplicate_success_event_id IS NULL) OR "
             "(kind = 'terminal_failure_hold_release' AND reversal_event_id IS NULL "
             "AND reversal_intent_id IS NULL AND status_event_id IS NOT NULL "
-            "AND status_query_id IS NOT NULL)",
+            "AND status_query_id IS NOT NULL AND duplicate_original_journal_id IS NULL "
+            "AND duplicate_success_event_id IS NULL) OR "
+            "(kind = 'duplicate_internal_posting' AND reversal_event_id IS NULL "
+            "AND reversal_intent_id IS NULL AND status_event_id IS NULL "
+            "AND status_query_id IS NULL AND duplicate_original_journal_id IS NOT NULL "
+            "AND duplicate_success_event_id IS NOT NULL)",
             name="evidence",
         ),
         CheckConstraint(
@@ -400,12 +406,15 @@ class FinanceProviderCorrection(Base):
             "(state IN ('applied','rejected') AND version = 3 "
             "AND proposal_audit_id IS NOT NULL AND proposal_grant_id IS NOT NULL AND decision_audit_id IS NOT NULL "
             "AND ((journal_batch_id IS NOT NULL) = "
-            "(state = 'applied' AND kind = 'payout_reversal')))",
+            "(state = 'applied' AND kind IN ('payout_reversal','duplicate_internal_posting'))))",
             name="state",
         ),
         CheckConstraint("terms_sha256 ~ '^[a-f0-9]{64}$'", name="terms_digest"),
         UniqueConstraint("reversal_event_id", name="uq_finance_provider_correction_reversal_event"),
         UniqueConstraint("status_event_id", name="uq_finance_provider_correction_status_event"),
+        UniqueConstraint(
+            "duplicate_original_journal_id", name="uq_finance_provider_correction_duplicate_journal"
+        ),
         Index(
             "uq_finance_provider_correction_applied",
             "kind",
@@ -431,6 +440,20 @@ class FinanceProviderCorrection(Base):
     )
     status_event_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_provider_event.id", ondelete="RESTRICT")
+    )
+    duplicate_original_journal_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_journal_batch.id",
+            name="fk_finance_correction_duplicate_journal",
+            ondelete="RESTRICT",
+        )
+    )
+    duplicate_success_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_provider_event.id",
+            name="fk_finance_correction_duplicate_event",
+            ondelete="RESTRICT",
+        )
     )
     evidence_audit_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")

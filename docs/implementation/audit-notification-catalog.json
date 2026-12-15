@@ -2175,7 +2175,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_correction_evidence.py",
           "function": "record_evidence",
-          "line": 304,
+          "line": 614,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "RESOURCE",
@@ -2185,7 +2185,8 @@
         }
       ],
       "test_references": [
-        "tests/test_finance_provider_corrections.py::test_verified_reversal_requires_exact_terms_and_independent_active_review"
+        "tests/test_finance_provider_corrections.py::test_verified_reversal_requires_exact_terms_and_independent_active_review",
+        "tests/test_finance_duplicate_withdrawal_corrections.py::test_duplicate_withdrawal_requires_independent_approval_and_restores_one_copy"
       ],
       "recipient_channel_policy": "Operator-only evidence and audit for a validated sandbox callback awaiting independent review."
     },
@@ -3231,7 +3232,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "dispatch_next_reversal",
-          "line": 504,
+          "line": 545,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3251,7 +3252,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 658,
+          "line": 699,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3262,7 +3263,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 752,
+          "line": 793,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3282,7 +3283,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "_record_dispatch_acceptance",
-          "line": 411,
+          "line": 444,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3302,7 +3303,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "create",
-          "line": 289,
+          "line": 322,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_payout_reversal'",
@@ -3322,7 +3323,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
           "function": "_apply",
-          "line": 298,
+          "line": 410,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3333,7 +3334,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 797,
+          "line": 838,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -4559,7 +4560,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
       "function": "_change",
-      "line": 417,
+      "line": 540,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "RESOURCE",
@@ -4631,7 +4632,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "_record_dispatch_failure",
-      "line": 361,
+      "line": 394,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -4643,7 +4644,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "record_reversal_callback",
-      "line": 864,
+      "line": 905,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",

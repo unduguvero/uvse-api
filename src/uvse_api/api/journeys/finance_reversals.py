@@ -17,12 +17,18 @@ from sqlalchemy.orm import Session, sessionmaker
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_provider_correction_evidence import (
+    doubled_withdrawal_lines,
     record_evidence,
     reversal_terms,
 )
+from uvse_api.api.journeys.finance_provider_correction_evidence import (
+    enabled as corrections_enabled,
+)
 from uvse_api.api.journeys.transport import JourneyError, execute
+from uvse_api.core.config import Settings
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection
 from uvse_api.domains.finance.requests.models import (
     FinancePayoutIntent,
     FinancePayoutReversalEvent,
@@ -183,7 +189,12 @@ def _owned_withdrawal(
 
 
 def _eligible(
-    withdrawal: FinanceRequest, payout: FinancePayoutIntent, wallet: FinanceWallet
+    session: Session,
+    withdrawal: FinanceRequest,
+    payout: FinancePayoutIntent,
+    wallet: FinanceWallet,
+    *,
+    settings: Settings | None,
 ) -> bool:
     return (
         withdrawal.operation == "withdrawal"
@@ -201,6 +212,22 @@ def _eligible(
         and wallet.identity_id == withdrawal.requester_id
         and wallet.organization_id is None
         and wallet.purpose == "personal"
+        # Both creation paths hold the payout lock until commit.
+        and session.scalar(
+            select(FinanceProviderCorrection.id)
+            .where(
+                FinanceProviderCorrection.payout_intent_id == payout.id,
+                FinanceProviderCorrection.kind == "duplicate_internal_posting",
+            )
+            .limit(1)
+        )
+        is None
+        # Inside the sandbox, prove the immutable doubled posting even before a case exists.
+        and (
+            settings is None
+            or not corrections_enabled(settings)
+            or doubled_withdrawal_lines(session, withdrawal, wallet) is None
+        )
     )
 
 
@@ -233,7 +260,10 @@ def read_reversal_eligibility(
             return ReversalEligibilityView(
                 eligible=False, reason="already_requested", reversal=_view(reversal)
             )
-        eligible = _eligible(withdrawal, payout, wallet) and wallet.state == "active"
+        eligible = (
+            _eligible(session, withdrawal, payout, wallet, settings=workflow.settings)
+            and wallet.state == "active"
+        )
         return ReversalEligibilityView(
             eligible=eligible,
             reason="ready" if eligible else "not_eligible",
@@ -273,7 +303,10 @@ def create_reversal(
             )
             if existing is not None:
                 raise JourneyError("finance_withdrawal_reversal_already_requested", 409)
-            if not _eligible(withdrawal, payout, wallet) or wallet.state != "active":
+            if (
+                not _eligible(current, withdrawal, payout, wallet, settings=workflow.settings)
+                or wallet.state != "active"
+            ):
                 raise JourneyError("finance_withdrawal_reversal_not_eligible", 409)
             try:
                 provider = configured_daraja_sandbox_provider(workflow.settings)
@@ -439,7 +472,11 @@ def _record_dispatch_acceptance(
 
 
 def dispatch_next_reversal(
-    sessions: sessionmaker[Session], provider: ReversalProvider, protector: ProofProtector
+    sessions: sessionmaker[Session],
+    provider: ReversalProvider,
+    protector: ProofProtector,
+    *,
+    settings: Settings | None = None,
 ) -> UUID | None:
     """Dispatch one reversal exactly once; ambiguous external outcomes are never retried."""
     with sessions() as session, session.begin():
@@ -488,7 +525,11 @@ def dispatch_next_reversal(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if wallet is None or not _eligible(withdrawal, payout, wallet) or wallet.state != "active":
+        if (
+            wallet is None
+            or not _eligible(session, withdrawal, payout, wallet, settings=settings)
+            or wallet.state != "active"
+        ):
             raise RuntimeError("finance_reversal_snapshot_invalid")
         callback_context = f"{_REVERSAL_CALLBACK_CONTEXT}:{intent.id}"
         callback_token = protector.open(intent.callback_token_ciphertext, callback_context)

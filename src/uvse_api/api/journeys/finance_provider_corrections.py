@@ -29,6 +29,7 @@ from uvse_api.api.journeys.finance_provider_statements import (
 from uvse_api.api.journeys.finance_reversals import post_verified_reversal
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
+from uvse_api.domains.finance.ledger.service import post_journal
 from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection as Correction
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
@@ -58,6 +59,7 @@ router = APIRouter(
 )
 
 type CorrectionState = Literal["ready", "proposed", "applied", "rejected"]
+type CorrectionSource = FinancePayoutReversalIntent | FinanceStatusQuery | None
 
 
 class ProviderCorrectionCommand(Contract):
@@ -135,8 +137,10 @@ def _view(session: Session, correction: Correction) -> ProviderCorrectionView:
     )
 
 
-def _authorize(workflow: CompletionWorkflow, actor: AuthenticatedActor) -> None:
-    _require_operator(workflow, actor)
+def _authorize(
+    workflow: CompletionWorkflow, actor: AuthenticatedActor, *, write: bool = False
+) -> None:
+    _require_operator(workflow, actor, write=write)
     if not evidence.enabled(workflow.settings):
         raise JourneyError("finance_provider_correction_sandbox_unavailable", 503)
 
@@ -175,10 +179,24 @@ def read_provider_corrections(
             ).all()
             items = [_view(session, correction) for correction in candidates[:limit]]
             _retain_operator_authority(workflow, actor)
-            return ProviderCorrectionPage(
+            page = ProviderCorrectionPage(
                 items=items,
                 next_before=items[-1].correction_id if len(candidates) > limit else None,
             )
+            known_duplicate = session.scalar(
+                select(
+                    select(Correction.id)
+                    .where(Correction.kind == "duplicate_internal_posting")
+                    .exists()
+                )
+            )
+            if known_duplicate:
+                page.evidence_unavailable = tuple(
+                    entry
+                    for entry in page.evidence_unavailable
+                    if entry.kind != "duplicate_internal_posting"
+                )
+            return page
 
         return command(request, session, read)
 
@@ -187,6 +205,88 @@ def read_provider_corrections(
 
 def _unavailable() -> JourneyError:
     return JourneyError("finance_provider_correction_evidence_changed", 409)
+
+
+@router.post("/duplicate-withdrawals/{payment_id}/evidence", response_model=ProviderCorrectionView)
+def derive_duplicate_withdrawal_evidence(
+    payment_id: UUID,
+    request: Request,
+    response: Response,
+    idempotency_key: IdempotencyKey,
+) -> ProviderCorrectionView | JSONResponse:
+    """Derive one candidate from persisted evidence without accepting operator-supplied terms."""
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> ProviderCorrectionView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("finance_provider_correction_evidence", str(actor.user_id))
+
+        def derive() -> ProviderCorrectionView:
+            _authorize(workflow, actor, write=True)
+            _retain_operator_authority(workflow, actor, write=True)
+
+            def mutate(current: Session) -> StoredResult:
+                payout = current.scalar(
+                    select(FinancePayoutIntent)
+                    .where(FinancePayoutIntent.request_id == payment_id)
+                    .with_for_update(nowait=True)
+                    .execution_options(populate_existing=True)
+                )
+                payment = current.get(
+                    FinanceRequest,
+                    payment_id,
+                    with_for_update={"nowait": True},
+                    populate_existing=True,
+                )
+                if payout is None or payment is None or payment.journal_batch_id is None:
+                    raise _unavailable()
+                known = current.scalar(
+                    select(Correction).where(
+                        Correction.duplicate_original_journal_id == payment.journal_batch_id,
+                        Correction.payout_intent_id == payout.id,
+                    )
+                )
+                if known is None:
+                    wallet = current.get(
+                        FinanceWallet,
+                        payment.source_wallet_id,
+                        with_for_update={"nowait": True},
+                        populate_existing=True,
+                    )
+                    if wallet is None:
+                        raise _unavailable()
+                    terms = evidence.duplicate_withdrawal_terms(current, payout, payment, wallet)
+                    if terms is None:
+                        raise _unavailable()
+                    _retain_operator_authority(workflow, actor, write=True)
+                    known = evidence.record_evidence(
+                        current, payout, terms, source_id=None, request_id=workflow.request_id
+                    )
+                    current.flush()
+                return StoredResult(200, _view(current, known).model_dump(mode="json"))
+
+            try:
+                stored = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.provider_correction.duplicate_evidence:{payment_id}",
+                    key=idempotency_key,
+                    payload={"request_id": str(payment_id)},
+                    command=mutate,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            except OperationalError as error:
+                if getattr(error.orig, "sqlstate", None) == "55P03":
+                    raise JourneyError("finance_provider_correction_busy", 409) from None
+                raise
+            _retain_operator_authority(workflow, actor, write=True)
+            return ProviderCorrectionView.model_validate(stored.body)
+
+        return command(request, session, derive)
+
+    return execute(request, run)
 
 
 def _lock_authority_identities(workflow: CompletionWorkflow, *identities: UUID) -> None:
@@ -205,7 +305,7 @@ def _require_independent(
     reviewer_id: UUID,
     correction: Correction,
     payment: FinanceRequest,
-    source: FinancePayoutReversalIntent | FinanceStatusQuery,
+    source: CorrectionSource,
 ) -> None:
     session = workflow.session
     proposer = _audit_actor(session, correction.proposal_audit_id)
@@ -216,10 +316,11 @@ def _require_independent(
             FinanceApprovalDecision.request_id == payment.id
         )
     )
-    original_operator = (
-        source.member_id if isinstance(source, FinancePayoutReversalIntent) else source.initiated_by
-    )
-    excluded = {proposer, payment.requester_id, original_operator, *original_approvers}
+    excluded = {proposer, payment.requester_id, *original_approvers}
+    if isinstance(source, FinancePayoutReversalIntent):
+        excluded.add(source.member_id)
+    elif isinstance(source, FinanceStatusQuery):
+        excluded.add(source.initiated_by)
     _lock_authority_identities(workflow, *excluded, reviewer_id)
     if any(
         session.scalar(select(func.uvse_finance_group_same_person(reviewer_id, actor_id)))
@@ -260,9 +361,20 @@ def _apply(
     terms: CorrectionTerms,
     payout: FinancePayoutIntent,
     payment: FinanceRequest,
-    source: FinancePayoutReversalIntent | FinanceStatusQuery,
+    source: CorrectionSource,
+    decision_audit_id: UUID,
 ) -> UUID | None:
     session = workflow.session
+    if source is None:
+        if terms.original_journal_id is None:
+            raise _unavailable()
+        return post_journal(
+            session,
+            source_type=evidence.DUPLICATE_POSTING_SOURCE,
+            source_id=terms.original_journal_id,
+            audit_record_id=decision_audit_id,
+            lines=tuple(line.posting_line() for line in terms.journal_lines),
+        )
     now: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
     if isinstance(source, FinanceStatusQuery):
         _failure_transition(
@@ -325,13 +437,24 @@ def _rederive(
     correction: Correction,
     payout: FinancePayoutIntent,
     payment: FinanceRequest,
-    source: FinancePayoutReversalIntent | FinanceStatusQuery,
+    source: CorrectionSource,
 ) -> CorrectionTerms | None:
     wallet = session.get(
         FinanceWallet, payment.source_wallet_id, with_for_update=True, populate_existing=True
     )
     if wallet is None:
         return None
+    if source is None:
+        terms = evidence.duplicate_withdrawal_terms(
+            session, payout, payment, wallet, correction_id=correction.id
+        )
+        if (
+            terms is None
+            or terms.original_journal_id != correction.duplicate_original_journal_id
+            or terms.evidence_id != correction.duplicate_success_event_id
+        ):
+            return None
+        return terms
     if isinstance(source, FinancePayoutReversalIntent):
         event = session.get(FinancePayoutReversalEvent, correction.reversal_event_id)
         return (
@@ -368,7 +491,7 @@ def _change(
     if correction.state != expected_state:
         raise JourneyError("finance_provider_correction_transition_invalid", 409)
 
-    source: FinancePayoutReversalIntent | FinanceStatusQuery | None
+    source: CorrectionSource = None
     if correction.reversal_intent_id is not None:
         source = session.get(
             FinancePayoutReversalIntent,
@@ -376,7 +499,7 @@ def _change(
             with_for_update={"nowait": True},
             populate_existing=True,
         )
-    else:
+    elif correction.status_query_id is not None:
         source = session.get(
             FinanceStatusQuery,
             correction.status_query_id,
@@ -389,7 +512,7 @@ def _change(
         with_for_update={"nowait": True},
         populate_existing=True,
     )
-    if payout is None or source is None:
+    if payout is None or ((source is None) != (correction.kind == "duplicate_internal_posting")):
         raise _unavailable()
     payment = session.get(
         FinanceRequest, payout.request_id, with_for_update={"nowait": True}, populate_existing=True
@@ -439,7 +562,9 @@ def _change(
     else:
         if body.action == "approve":
             _require_live_proposer(session, correction)
-            journal_id = _apply(workflow, actor, correction, terms, payout, payment, source)
+            journal_id = _apply(
+                workflow, actor, correction, terms, payout, payment, source, audit.id
+            )
             _require_live_proposer(session, correction)
             correction.journal_batch_id = journal_id
         correction.decision_audit_id = audit.id
