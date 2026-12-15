@@ -28,7 +28,7 @@ from uvse_api.domains.finance.programs.models import FinanceGrowProgramVersion
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.organizations.models import AdminAssignment, Membership
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
@@ -282,6 +282,145 @@ def test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no
     with pytest.raises(DBAPIError, match="Grow matching evidence is immutable"):
         with Session(pg_engine) as session, session.begin():
             session.execute(text("DELETE FROM uvse_finance_grow_matching_claim"))
+
+
+@pytest.mark.postgres
+def test_matching_claim_pages_are_private_to_owner_and_current_independent_cbo_reviewer(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    fixture = _matching_request(setup, pg_engine)
+    submission_path = fixture.submission
+    first = setup.client.post(submission_path, headers=_key(fixture.member), json=fixture.request)
+    assert first.status_code == 201, first.text
+    second_request = {
+        **fixture.request,
+        "evidence_id": str(uuid4()),
+        "evidence_sha256": "b" * 64,
+    }
+    second = setup.client.post(submission_path, headers=_key(fixture.member), json=second_request)
+    assert second.status_code == 201, second.text
+
+    client_path = f"/api/v1/client/grow/programs/{fixture.program_id}/matching-claims"
+    first_page = setup.client.get(client_path, headers=fixture.member, params={"limit": 1})
+    assert first_page.status_code == 200, first_page.text
+    assert first_page.headers["cache-control"] == "no-store"
+    assert len(first_page.json()["items"]) == 1
+    assert first_page.json()["next_after"] == first_page.json()["items"][0]["claim_id"]
+    second_page = setup.client.get(
+        client_path,
+        headers=fixture.member,
+        params={"limit": 1, "after": first_page.json()["next_after"]},
+    )
+    assert second_page.status_code == 200, second_page.text
+    assert second_page.json()["next_after"] is None
+    assert len(second_page.json()["items"]) == 1
+    assert {
+        item["claim_id"] for item in first_page.json()["items"] + second_page.json()["items"]
+    } == {first.json()["claim_id"], second.json()["claim_id"]}
+    assert (
+        setup.client.get(
+            client_path, headers=fixture.member, params={"after": str(uuid4())}
+        ).json()["error"]["code"]
+        == "grow_matching_claim_cursor_invalid"
+    )
+    assert (
+        setup.client.get(client_path, headers=fixture.member, params={"limit": 51}).status_code
+        == 422
+    )
+
+    other_member, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="matching-private-list-other@example.test", group_id=setup.group_id
+    )
+    other_page = setup.client.get(client_path, headers=other_member)
+    assert other_page.status_code == 200, other_page.text
+    assert other_page.json() == {"items": [], "next_after": None}
+    assert (
+        setup.client.get(
+            client_path,
+            headers=other_member,
+            params={"after": first.json()["claim_id"]},
+        ).json()["error"]["code"]
+        == "grow_matching_claim_cursor_invalid"
+    )
+
+    admin_path = f"/api/v1/admin/grow/programs/{fixture.program_id}/matching-claims"
+    admin_page = setup.client.get(admin_path, headers=fixture.reviewer, params={"limit": 1})
+    assert admin_page.status_code == 200, admin_page.text
+    assert admin_page.headers["cache-control"] == "no-store"
+    assert admin_page.json()["items"][0]["member_id"] == str(fixture.member_id)
+    assert (
+        admin_page.json()["items"][0]["claim"]["claim_id"]
+        == first_page.json()["items"][0]["claim_id"]
+    )
+    assert admin_page.json()["next_after"] == admin_page.json()["items"][0]["claim"]["claim_id"]
+    next_admin_page = setup.client.get(
+        admin_path,
+        headers=fixture.reviewer,
+        params={"limit": 1, "after": admin_page.json()["next_after"]},
+    )
+    assert next_admin_page.status_code == 200, next_admin_page.text
+    assert len(next_admin_page.json()["items"]) == 1
+
+    branch, _ = kyc_reviewer(
+        pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+    )
+    _add_recent_totp_proof(pg_engine, branch)
+    assert setup.client.get(admin_path, headers=branch).status_code == 403
+
+    with Session(pg_engine) as session, session.begin():
+        branch_organization = session.get_one(Organization, setup.branch_id)
+        unrelated_cbo = Organization(
+            kind="cbo",
+            name="Unrelated matching review scope",
+            parent_id=branch_organization.id,
+            parent_kind="branch",
+        )
+        session.add(unrelated_cbo)
+        session.flush()
+        unrelated_cbo_id = unrelated_cbo.id
+    unrelated_reviewer, _ = kyc_reviewer(
+        pg_engine, role="cbo_admin", organization_id=unrelated_cbo_id, kind="cbo"
+    )
+    _add_recent_totp_proof(pg_engine, unrelated_reviewer)
+    unrelated_page = setup.client.get(admin_path, headers=unrelated_reviewer)
+    assert unrelated_page.status_code == 200, unrelated_page.text
+    assert unrelated_page.json() == {"items": [], "next_after": None}
+    assert (
+        setup.client.get(
+            admin_path,
+            headers=unrelated_reviewer,
+            params={"after": first.json()["claim_id"]},
+        ).json()["error"]["code"]
+        == "grow_matching_claim_cursor_invalid"
+    )
+
+    reviewer_digest = sha256(
+        fixture.reviewer["Authorization"].removeprefix("Bearer ").encode()
+    ).hexdigest()
+    with Session(pg_engine) as session, session.begin():
+        reviewer_id = session.scalar(
+            select(IdentitySession.user_id).where(IdentitySession.token_digest == reviewer_digest)
+        )
+        assert reviewer_id is not None
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        session.add_all(
+            [
+                IdentityPersonBinding(identity_id=fixture.member_id, person_id=person.id),
+                IdentityPersonBinding(identity_id=reviewer_id, person_id=person.id),
+            ]
+        )
+    conflicted_page = setup.client.get(admin_path, headers=fixture.reviewer)
+    assert conflicted_page.status_code == 200, conflicted_page.text
+    assert conflicted_page.json() == {"items": [], "next_after": None}
+    assert (
+        setup.client.get(
+            f"/api/v1/admin/grow/programs/{fixture.program_id}/matching-claims/{first.json()['claim_id']}",
+            headers=fixture.reviewer,
+        ).status_code
+        == 403
+    )
 
 
 @pytest.mark.postgres
