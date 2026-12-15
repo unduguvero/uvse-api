@@ -76,6 +76,7 @@ from uvse_api.domains.finance.merry_go_round.rotation_terms import (
     terms_for_rotation_cycle,
 )
 from uvse_api.domains.finance.merry_go_round.service import (
+    current_merry_go_round_cycle,
     is_unfunded_missed_turn,
     merry_go_round_cycle_applies_to_member,
     merry_go_round_cycle_roster,
@@ -2886,9 +2887,13 @@ def list_client_programs(
                         ContributionParticipation.identity_id == actor.user_id,
                     )
                 )
-                cycle = _latest_cycle(session, row.id)
+                current_cycle = current_merry_go_round_cycle(
+                    session, program=row, membership_id=membership.id, identity_id=actor.user_id
+                )
+                cycle = current_cycle or _latest_cycle(session, row.id)
                 hide_cycle = (
                     row.program_type == "merry_go_round"
+                    and current_cycle is None
                     and cycle is not None
                     and not merry_go_round_cycle_applies_to_member(
                         session,

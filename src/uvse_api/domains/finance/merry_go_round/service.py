@@ -5,10 +5,12 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import Select, and_, func, or_, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
+    ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionPaymentCommand,
     ContributionPayout,
@@ -125,7 +127,9 @@ def lock_payout_round(
     return round_row
 
 
-def merry_go_round_cycle_roster(cycle_id: UUID) -> Select[MerryGoRoundRecipient]:
+def merry_go_round_cycle_roster(
+    cycle_id: UUID | InstrumentedAttribute[UUID],
+) -> Select[MerryGoRoundRecipient]:
     """Return the immutable roster belonging to a cycle's assigned turn."""
     recipient = MerryGoRoundRecipient
     assigned = aliased(MerryGoRoundRecipient)
@@ -147,10 +151,9 @@ def merry_go_round_cycle_roster(cycle_id: UUID) -> Select[MerryGoRoundRecipient]
     )
 
 
-def merry_go_round_cycle_applies_to_member(
-    session: Session, *, cycle_id: UUID, membership_id: UUID, identity_id: UUID
-) -> bool:
-    """Authorize live cycle details for the exact roster member with no recorded exit."""
+def _merry_go_round_member_roster(
+    cycle_id: UUID | InstrumentedAttribute[UUID], *, membership_id: UUID, identity_id: UUID
+) -> Select[MerryGoRoundRecipient]:
     member = MerryGoRoundRecipient
     exit_exists = (
         select(MerryGoRoundVoluntaryExit.id)
@@ -158,15 +161,67 @@ def merry_go_round_cycle_applies_to_member(
         .correlate(member)
         .exists()
     )
-    return (
-        session.scalar(
-            merry_go_round_cycle_roster(cycle_id).where(
-                member.membership_id == membership_id,
-                member.identity_id == identity_id,
-                ~exit_exists,
-            )
+    return merry_go_round_cycle_roster(cycle_id).where(
+        member.membership_id == membership_id,
+        member.identity_id == identity_id,
+        ~exit_exists,
+    )
+
+
+def merry_go_round_cycle_applies_to_member(
+    session: Session, *, cycle_id: UUID, membership_id: UUID, identity_id: UUID
+) -> bool:
+    """Authorize live cycle details for the exact roster member with no recorded exit."""
+    member_roster = _merry_go_round_member_roster(
+        cycle_id, membership_id=membership_id, identity_id=identity_id
+    )
+    return session.scalar(member_roster) is not None
+
+
+def current_merry_go_round_cycle(
+    session: Session, *, program: ContributionProgram, membership_id: UUID, identity_id: UUID
+) -> ContributionCycle | None:
+    """Find the member's current collecting cycle independently of future enrollment."""
+    if program.program_type != "merry_go_round" or program.state != "active":
+        return None
+
+    now = func.statement_timestamp()
+    collecting_roster = (
+        _merry_go_round_member_roster(
+            ContributionCycle.id, membership_id=membership_id, identity_id=identity_id
         )
-        is not None
+        .where(MerryGoRoundRound.program_id == program.id, MerryGoRoundRound.state == "collecting")
+        .order_by(None)
+        .correlate(ContributionCycle)
+        .exists()
+    )
+    return session.scalar(
+        select(ContributionCycle)
+        .join(
+            ContributionCycleParticipation,
+            ContributionCycleParticipation.cycle_id == ContributionCycle.id,
+        )
+        .join(
+            ContributionParticipation,
+            ContributionParticipation.id == ContributionCycleParticipation.participation_id,
+        )
+        .where(
+            ContributionCycle.program_id == program.id,
+            ContributionCycle.program_version == program.version,
+            ContributionCycle.state == "active",
+            ContributionCycle.escrow_account_id.is_not(None),
+            or_(ContributionCycle.starts_at.is_(None), ContributionCycle.starts_at <= now),
+            ContributionCycle.due_at > now,
+            ContributionCycleParticipation.state == "enrolled",
+            ContributionParticipation.program_id == program.id,
+            ContributionParticipation.target_type == "member",
+            ContributionParticipation.identity_id == identity_id,
+            ContributionParticipation.state == "approved",
+            ContributionParticipation.assigned_minor.is_not(None),
+            collecting_roster,
+        )
+        .order_by(ContributionCycle.cycle_number.desc())
+        .limit(1)
     )
 
 

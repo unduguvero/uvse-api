@@ -18,6 +18,7 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     _admin_scope,
     _amount,
     _business_member,
+    _latest_cycle,
     _notify,
     _now,
 )
@@ -55,6 +56,7 @@ from uvse_api.domains.finance.merry_go_round.order import (
 )
 from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
 from uvse_api.domains.finance.merry_go_round.service import (
+    current_merry_go_round_cycle,
     has_unsettled_turns,
     is_unfunded_missed_turn,
     latest_rotation_is_complete,
@@ -583,14 +585,19 @@ def get_client_merry_go_round(
                     ContributionParticipation.identity_id == actor.user_id,
                 )
             )
-            cycle = session.scalar(
-                select(ContributionCycle)
-                .where(ContributionCycle.program_id == program.id)
-                .order_by(ContributionCycle.cycle_number.desc())
-                .limit(1)
+            current_cycle = current_merry_go_round_cycle(
+                session, program=program, membership_id=membership.id, identity_id=actor.user_id
             )
-            if cycle is not None and not merry_go_round_cycle_applies_to_member(
-                session, cycle_id=cycle.id, membership_id=membership.id, identity_id=actor.user_id
+            cycle = current_cycle or _latest_cycle(session, program.id)
+            if (
+                current_cycle is None
+                and cycle is not None
+                and not merry_go_round_cycle_applies_to_member(
+                    session,
+                    cycle_id=cycle.id,
+                    membership_id=membership.id,
+                    identity_id=actor.user_id,
+                )
             ):
                 cycle = None
                 participation = None
