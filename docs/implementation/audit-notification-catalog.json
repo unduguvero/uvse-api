@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 188,
-  "literal_call_site_count": 204,
+  "literal_action_count": 190,
+  "literal_call_site_count": 206,
   "dynamic_call_site_count": 70,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -499,6 +499,46 @@
         "tests/test_signup_http.py::test_foundation_admin_versions_cbo_subscription_policy"
       ],
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
+    },
+    {
+      "action": "finance.collective_goal.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_collective_goal_evidence.py",
+          "function": "read",
+          "line": 310,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'collective_goal_evidence'",
+          "resource_id": "reference_id",
+          "scope_id": "scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_collective_goal_evidence.py::test_collective_plan_custody_verifies_bytes_owner_and_current_oversight"
+      ],
+      "recipient_channel_policy": "A current authorized reviewer can privately retrieve the exact pledged evidence with recent MFA. The successful access records immutable audit evidence and sends no notification."
+    },
+    {
+      "action": "finance.collective_goal.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_collective_goal_evidence_storage.py",
+          "function": "store_evidence",
+          "line": 124,
+          "actor_type": "'user'",
+          "actor_id": "owner.user_id",
+          "resource_type": "'collective_goal_evidence'",
+          "resource_id": "reference_id",
+          "scope_id": "scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_collective_goal_evidence.py::test_collective_plan_custody_verifies_bytes_owner_and_current_oversight"
+      ],
+      "recipient_channel_policy": "A current eligible executive privately uploads a validated image. The uploader receives a reference and the action is audited without image bytes or digest in audit details. No notification is sent."
     },
     {
       "action": "finance.collective_installment.posted",
@@ -1632,7 +1672,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1672,7 +1712,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -2517,7 +2557,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
           "function": "decide",
-          "line": 549,
+          "line": 763,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_transfer_dispute'",
@@ -2537,7 +2577,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
           "function": "revoke",
-          "line": 607,
+          "line": 821,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_transfer_dispute'",
@@ -2557,7 +2597,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
           "function": "decide",
-          "line": 426,
+          "line": 640,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_transfer_dispute'",
@@ -2785,7 +2825,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "operate",
-          "line": 426,
+          "line": 615,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund'",
@@ -2805,7 +2845,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 265,
+          "line": 454,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",
@@ -2825,7 +2865,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "operate",
-          "line": 504,
+          "line": 797,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2846,7 +2886,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "persist",
-          "line": 323,
+          "line": 616,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -3537,7 +3577,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_open_move",
-          "line": 280,
+          "line": 397,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "_RESOURCE",
@@ -3555,7 +3595,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_notify_reviewers",
-          "line": 213,
+          "line": 330,
           "actor_type": "'user'",
           "actor_id": "row.member_id",
           "resource_type": "_RESOURCE",
@@ -3573,7 +3613,7 @@
         {
           "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
           "function": "_decide",
-          "line": 467,
+          "line": 584,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "_RESOURCE",
@@ -3858,7 +3898,7 @@
     {
       "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
       "function": "_event",
-      "line": 373,
+      "line": 490,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "_RESOURCE",
