@@ -167,6 +167,7 @@ def settle_fixed_deposit_maturity(
     now: datetime,
     environment: str,
     request_id: UUID,
+    allow_renewal: bool = True,
 ) -> FinanceFixedDeposit | None:
     """Empty, premature and replayed jobs leave the term and ledger untouched."""
     require_transaction(session)
@@ -254,7 +255,9 @@ def settle_fixed_deposit_maturity(
     renewal_quote: FixedDepositQuote | None = None
     fallback_reason: RolloverReason | None = None
     if pending_rollover is not None:
-        if not active_member:
+        if not allow_renewal:
+            fallback_reason = "terms_changed"
+        elif not active_member:
             fallback_reason = "scope_changed"
         else:
             renewal_quote, fallback_reason = evaluate_rollover(

@@ -168,6 +168,11 @@ def _sandbox(workflow: RequestWorkflow) -> None:
         raise JourneyError("finance_fixed_deposit_sandbox_unavailable", 503)
 
 
+def _require_new_interest_term(workflow: RequestWorkflow) -> None:
+    if not workflow.settings.finance_sandbox_fixed_deposit_interest_enabled:
+        raise JourneyError("finance_fixed_deposit_interest_unavailable", 503)
+
+
 def _raise_fixed_deposit_error(error: ValueError) -> NoReturn:
     status_by_code = {
         "finance_fixed_deposit_principal_invalid": 422,
@@ -197,6 +202,7 @@ def quote_member_fixed_deposit(
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.CLIENT, business=True)
         _sandbox(workflow)
+        _require_new_interest_term(workflow)
         workflow.budget("finance_fixed_deposit_quote", str(actor.user_id), limit=20)
         try:
             return _terms(quote_sandbox_fixed_deposit(body.principal_minor))
@@ -266,6 +272,7 @@ def fund_member_fixed_deposit(
             membership = _selected_member_scope(workflow, actor, now)
 
             def persist(current: Session) -> StoredResult:
+                _require_new_interest_term(workflow)
                 wallet, eligibility = admit_member_wallet_movement(workflow, actor, membership)
                 deposit = fund_fixed_deposit(
                     current,
@@ -414,7 +421,8 @@ def read_member_fixed_deposit_rollover(
                 rollover,
                 now=now,
                 allow_offer=(
-                    deposit.membership_id == membership.id
+                    workflow.settings.finance_sandbox_fixed_deposit_interest_enabled
+                    and deposit.membership_id == membership.id
                     and fixed_deposit_funding_scope(session, deposit)
                     == membership.scope.organization_id
                 ),
@@ -468,6 +476,7 @@ def _change_member_rollover(
                     allow_historical=not authorizing,
                 )
                 if authorizing:
+                    _require_new_interest_term(workflow)
                     wallet, eligibility = admit_member_wallet_movement(workflow, actor, membership)
                     if wallet.id != deposit.source_wallet_id:
                         raise JourneyError("finance_wallet_unavailable", 409)

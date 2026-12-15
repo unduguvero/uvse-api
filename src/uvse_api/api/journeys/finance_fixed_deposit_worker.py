@@ -33,6 +33,7 @@ def _settle_job(
     *,
     now: datetime | None,
     environment: str,
+    allow_renewal: bool,
 ) -> tuple[str, UUID]:
     if lease.subject_type != "finance_fixed_deposit" or lease.payload_schema_version != 1:
         raise ValueError("finance_fixed_deposit_job_invalid")
@@ -45,6 +46,7 @@ def _settle_job(
         now=clock,
         environment=environment,
         request_id=lease.correlation_id,
+        allow_renewal=allow_renewal,
     )
     if deposit is None:
         deposit = session.get(FinanceFixedDeposit, lease.subject_id)
@@ -78,6 +80,7 @@ def dispatch_fixed_deposit_maturities(
     worker_id: str = "finance.fixed-deposits",
     limit: int = 25,
     now: datetime | None = None,
+    allow_renewal: bool = True,
 ) -> int:
     """Settle or retry one bounded set; completion and the credit share a transaction."""
     if environment not in {"staging", "test"}:
@@ -104,6 +107,7 @@ def dispatch_fixed_deposit_maturities(
                         job,
                         now=clock,
                         environment=environment,
+                        allow_renewal=allow_renewal,
                     ),
                     now=now,
                 )
@@ -137,6 +141,7 @@ def main() -> None:
             get_engine(),
             environment=settings.environment,
             limit=args.limit,
+            allow_renewal=settings.finance_sandbox_fixed_deposit_interest_enabled,
         )
     except (SQLAlchemyError, ValueError, RuntimeError):
         parser.error("finance_fixed_deposit_maturity_batch_failed")

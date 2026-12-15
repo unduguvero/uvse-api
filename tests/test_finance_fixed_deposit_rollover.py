@@ -227,6 +227,52 @@ def test_member_can_revoke_original_rollover_after_a_governed_move(
 
 
 @pytest.mark.postgres
+def test_disabling_new_fixed_deposit_interest_preserves_existing_maturity(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    deposit = _opened_deposit(setup, pg_engine)
+    consent = setup.client.post(
+        f"{deposit.path}/authorize", headers=_key(deposit), json=_offer(setup, deposit)
+    )
+    assert consent.status_code == 200, consent.text
+    disabled = application.get_settings().model_copy(
+        update={"finance_sandbox_fixed_deposit_interest_enabled": False}
+    )
+    monkeypatch.setattr(finance_requests, "get_settings", lambda: disabled)
+    quote = setup.client.post(
+        f"{_PATH}/quotes", headers=deposit.token, json={"principal_minor": 100_000}
+    )
+    assert quote.status_code == 503, quote.text
+    assert quote.json()["error"]["code"] == "finance_fixed_deposit_interest_unavailable"
+    funded = setup.client.post(
+        f"{_PATH}/funding",
+        headers=_key(deposit),
+        json={
+            "principal_minor": 100_000,
+            "terms_digest": quote_sandbox_fixed_deposit(100_000).terms_digest,
+            "wallet_pin": "123456",
+        },
+    )
+    assert funded.status_code == 503, funded.text
+    assert setup.client.get(deposit.path, headers=deposit.token).json() == consent.json()
+    with Session(pg_engine) as session:
+        due = session.get_one(FinanceFixedDeposit, deposit.deposit_id).matures_at
+    assert (
+        dispatch_fixed_deposit_maturities(
+            pg_engine, environment="test", now=due, allow_renewal=False
+        )
+        == 1
+    )
+    with Session(pg_engine) as session:
+        original = session.get_one(FinanceFixedDeposit, deposit.deposit_id)
+        rollover = session.get_one(FinanceFixedDepositRollover, deposit.deposit_id)
+        assert original.maturity_journal_id is not None
+        assert rollover.outcome == "wallet" and rollover.renewed_deposit_id is None
+        assert session.get_one(FinanceWalletBalance, deposit.wallet_id).posted_minor == 150_493
+
+
+@pytest.mark.postgres
 def test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
