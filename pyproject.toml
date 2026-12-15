@@ -26,6 +26,7 @@ dependencies = [
 uvse-prune-rate-limits = "uvse_api.infrastructure.security.prune:main"
 uvse-dispatch-email = "uvse_api.domains.notifications.delivery.dispatch:main"
 uvse-expire-grow-matching-funding = "uvse_api.api.journeys.finance_grow_matching_budget_expiry:main"
+uvse-expire-capital-redemption-funding = "uvse_api.api.journeys.finance_share_capital_redemption_expiry:main"
 uvse-expire-finance-requests = "uvse_api.api.journeys.finance_request_expiry_cli:main"
 uvse-expire-org-savings-wallet-funding = "uvse_api.api.journeys.finance_org_savings_funding_expiry:main"
 uvse-dispatch-finance-payouts = "uvse_api.api.journeys.finance_withdrawal_dispatch_cli:main"

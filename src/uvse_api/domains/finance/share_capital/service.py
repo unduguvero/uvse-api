@@ -75,6 +75,13 @@ def _unreversed_mgr_allocation() -> ColumnElement[bool]:
     )
 
 
+def _unretired_direct_capital() -> ColumnElement[int]:
+    return FinanceShareCapitalPurchase.amount_minor - (
+        func.uvse_capital_redeemed_units(FinanceShareCapitalPurchase.id, func.statement_timestamp())
+        * SHARE_UNIT_PRICE_MINOR
+    )
+
+
 def read_share_capital_aggregate(
     session: Session,
     *,
@@ -92,7 +99,7 @@ def read_share_capital_aggregate(
 
     direct_statement = select(
         FinanceShareCapitalPurchase.member_identity_id,
-        func.sum(FinanceShareCapitalPurchase.amount_minor),
+        func.sum(_unretired_direct_capital()),
     ).group_by(FinanceShareCapitalPurchase.member_identity_id)
     if organization_kind is OrganizationKind.BRANCH:
         direct_statement = direct_statement.where(
@@ -246,7 +253,7 @@ def read_member_share_capital_history(
     direct_statement = (
         select(
             FinanceShareCapitalPurchase.branch_organization_id,
-            func.sum(FinanceShareCapitalPurchase.amount_minor),
+            func.sum(_unretired_direct_capital()),
         )
         .where(FinanceShareCapitalPurchase.member_identity_id == member_identity_id)
         .group_by(FinanceShareCapitalPurchase.branch_organization_id)

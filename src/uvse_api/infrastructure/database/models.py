@@ -243,6 +243,11 @@ from uvse_api.domains.finance.share_capital.policy_models import (
     FinanceShareCapitalIssuerApproval,
     FinanceShareCapitalIssuerTerms,
 )
+from uvse_api.domains.finance.share_capital.redemption_funding_models import (
+    FinanceCapitalRedemptionFunding,
+    FinanceCapitalRedemptionFundingVote,
+    FinanceCapitalRedemptionPosting,
+)
 from uvse_api.domains.finance.share_capital.redemption_models import (
     FinanceShareCapitalRedemptionDecision,
     FinanceShareCapitalRedemptionLot,
@@ -410,6 +415,9 @@ __all__ = [
     "FinanceShareCapitalRedemptionDecision",
     "FinanceShareCapitalRedemptionLot",
     "FinanceShareCapitalRedemptionQuote",
+    "FinanceCapitalRedemptionFunding",
+    "FinanceCapitalRedemptionFundingVote",
+    "FinanceCapitalRedemptionPosting",
     "FinanceLoanProductPolicy",
     "FinanceLoanApplication",
     "FinanceLoanGuaranteeDecision",

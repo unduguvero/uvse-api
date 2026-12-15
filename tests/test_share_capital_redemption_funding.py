@@ -1,0 +1,382 @@
+"""Settle the exact issued par amount from dedicated issuer-funded custody."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select, text
+from sqlalchemy.orm import Session
+from test_finance_group_penalty_waivers import group_waiver as group_waiver
+from test_finance_lending_api import _add_recent_totp_proof
+from test_finance_mgr_recovery import RecoveryFixture
+from test_finance_mgr_recovery import recovery_case as recovery_case
+from test_finance_share_capital_issuer_terms import _key
+from test_share_capital_redemption_quotes import RedemptionFixture, _approve, _confirm, _quote_body
+from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
+from test_signup_http import Setup, kyc_reviewer
+from test_signup_http import setup as setup
+
+from uvse_api.api.journeys.finance_share_capital_redemption_expiry import (
+    expire_share_capital_redemption_funding,
+)
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.holds.service import create_hold
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy, FinanceDebitLimitPolicy
+from uvse_api.domains.finance.share_capital.redemption_funding_models import (
+    FinanceCapitalRedemptionFunding,
+    FinanceCapitalRedemptionPosting,
+)
+from uvse_api.domains.finance.share_capital.service import (
+    read_member_share_capital_history,
+    read_share_capital_aggregate,
+)
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.organizations.contracts import OrganizationKind
+from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+_CLIENT = "/api/v1/client/finance/share-capital/redemptions"
+pytestmark = pytest.mark.postgres
+
+
+@dataclass(frozen=True, slots=True)
+class FundingCase:
+    quote_id: UUID
+    quote_sha: str
+    path: str
+    treasury_id: UUID
+    funder: dict[str, str]
+    request: dict[str, object]
+    other_hold_id: UUID
+
+
+def _funding_case(
+    setup: Setup,
+    engine: Engine,
+    recovery: RecoveryFixture,
+    redemption: RedemptionFixture,
+    *,
+    short_ttl: bool,
+) -> FundingCase:
+    holder = recovery.actor[0]
+    funder, _ = kyc_reviewer(
+        engine, role="foundation_admin", organization_id=redemption.funder_id, kind="foundation"
+    )
+    _add_recent_totp_proof(engine, funder)
+    with Session(engine) as session, session.begin():
+        issuer_scope = SqlOrganizationAuthority(session).scope(redemption.funder_id)
+        assert issuer_scope is not None
+        issuer = ensure_organization_wallet(session, scope=issuer_scope)
+        issuer_id = issuer.id
+        cash = ensure_account(
+            session,
+            code="test:capital:redemption:issuer:funds",
+            name="Synthetic issuer treasury cash",
+            account_type="asset",
+            normal_side="debit",
+        )
+        audit = append_audit(
+            session,
+            actor_type="system",
+            action="test.capital.redemption.issuer_seeded",
+            resource_type="finance_wallet",
+            resource_id=issuer.id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.capital.redemption.issuer_seeded",
+            source_id=uuid4(),
+            audit_record_id=audit.id,
+            lines=(
+                JournalLine(cash, "debit", 200_000),
+                JournalLine(issuer.ledger_account_id, "credit", 200_000),
+            ),
+        )
+        other_hold = create_hold(
+            session,
+            wallet_id=issuer_id,
+            source_type="test.capital.redemption.unrelated",
+            source_id=uuid4(),
+            amount_minor=10_000,
+        ).id
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        version = session.scalar(
+            select(func.max(FinanceApprovalPolicy.version)).where(
+                FinanceApprovalPolicy.policy_key == "finance.organization.source_approval"
+            )
+        )
+        policy = append_audit(
+            session,
+            actor_type="system",
+            action="test.capital.redemption.finance_policy_published",
+            resource_type="finance_approval_policy",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceApprovalPolicy(
+                policy_key="finance.organization.source_approval",
+                version=(version or 0) + 1,
+                approval_ttl_seconds=5 if short_ttl else 259_200,
+                state="published",
+                created_at=now,
+                published_at=now,
+                effective_at=now,
+                created_audit_record_id=policy.id,
+                published_audit_record_id=policy.id,
+            )
+        )
+        cap = append_audit(
+            session,
+            actor_type="system",
+            action="test.capital.redemption.debit_limits_published",
+            resource_type="finance_debit_limit_policy",
+            request_id=uuid4(),
+            outcome="success",
+        )
+        session.add(
+            FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=100_000,
+                member_daily_minor=100_000,
+                member_monthly_minor=100_000,
+                organization_transaction_minor=100_000,
+                organization_daily_minor=100_000,
+                organization_monthly_minor=100_000,
+                created_audit_id=cap.id,
+                published_audit_id=cap.id,
+                created_at=now,
+                published_at=now,
+            )
+        )
+    booked = setup.client.post(
+        _CLIENT, headers=_key(holder), json=_quote_body(redemption.custody_id, 2)
+    )
+    assert booked.status_code == 201, booked.text
+    quote_id, digest = UUID(booked.json()["quote_id"]), booked.json()["quote_sha256"]
+    target = f"{redemption.admin}/{quote_id}"
+    accepted = setup.client.post(
+        f"{_CLIENT}/{quote_id}/accept", headers=_key(holder), json=_confirm(digest)
+    )
+    assert accepted.status_code == 200, accepted.text
+    for side, actor in (("branch", redemption.branch), ("foundation", redemption.foundation)):
+        decision = setup.client.post(
+            f"{target}/review/{side}", headers=_key(actor), json=_approve(digest)
+        )
+        assert decision.status_code == 200, decision.text
+    return FundingCase(
+        quote_id,
+        digest,
+        f"{target}/funding",
+        issuer_id,
+        funder,
+        {
+            "quote_sha256": digest,
+            "funding_evidence_id": str(uuid4()),
+            "funding_evidence_sha256": "d" * 64,
+            "reserve_floor_minor": "80000",
+        },
+        other_hold,
+    )
+
+
+def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+) -> None:
+    fixture = issued_redemption_lot
+    case = _funding_case(setup, pg_engine, recovery_case, fixture, short_ttl=False)
+    with Session(pg_engine) as session:
+        initial_journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+        member_before = session.get_one(FinanceWalletBalance, recovery_case.wallet_id).posted_minor
+    forbidden = setup.client.post(case.path, headers=_key(fixture.branch), json=case.request)
+    assert forbidden.status_code == 404, forbidden.text
+    excess = setup.client.post(
+        case.path,
+        headers=_key(case.funder),
+        json=case.request | {"reserve_floor_minor": "100000"},
+    )
+    assert (
+        excess.status_code == 409
+        and excess.json()["error"]["code"]
+        == "capital_redemption_issuer_unencumbered_funds_required"
+    )
+    prepared = setup.client.post(case.path, headers=_key(case.funder), json=case.request)
+    assert prepared.status_code == 201, prepared.text
+    reserve = prepared.json()
+    assert reserve["state"] == "awaiting_branch"
+    with Session(pg_engine) as session, session.begin():
+        position = session.get_one(FinanceWalletBalance, case.treasury_id)
+        assert (position.posted_minor, position.held_minor) == (200_000, 110_000)
+        issuer = session.get_one(FinanceWallet, case.treasury_id)
+        with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
+            authorize_wallet_debit(session, source=issuer, total_debit_minor=1, environment="test")
+    exact = {"request_sha256": reserve["request_sha256"]}
+    confirmation = exact | {"decision": "approved", "confirm_reserves_and_obligations": True}
+    branch_vote = setup.client.post(
+        f"{case.path}/review/branch", headers=_key(fixture.branch), json=confirmation
+    )
+    assert branch_vote.status_code == 200, branch_vote.text
+    self_vote = setup.client.post(
+        f"{case.path}/review/foundation", headers=_key(case.funder), json=confirmation
+    )
+    assert self_vote.status_code == 403, self_vote.text
+    voted = setup.client.post(
+        f"{case.path}/review/foundation", headers=_key(fixture.foundation), json=confirmation
+    )
+    assert voted.status_code == 200 and voted.json()["state"] == "approved", voted.text
+    with Session(pg_engine) as session, session.begin():
+        session.get_one(FinanceWallet, recovery_case.wallet_id).state = "frozen"
+    settle_key = _key(fixture.foundation)
+    failed = setup.client.post(f"{case.path}/settle", headers=settle_key, json=exact)
+    assert failed.status_code == 409, failed.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == initial_journals
+        )
+        assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 110_000
+        session.get_one(FinanceWallet, recovery_case.wallet_id).state = "active"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            setup.client.post, f"{case.path}/settle", headers=settle_key, json=exact
+        )
+        second = pool.submit(
+            setup.client.post, f"{case.path}/settle", headers=settle_key, json=exact
+        )
+        completed = first.result()
+        replayed = second.result()
+    assert completed.status_code == 200 and completed.json()["state"] == "settled", completed.text
+    assert replayed.status_code == 200 and replayed.json() == completed.json(), replayed.text
+    assert (
+        setup.client.post(f"{case.path}/settle", headers=settle_key, json=exact).json()
+        == completed.json()
+    )
+    member_view = setup.client.get(
+        f"{_CLIENT}/{case.quote_id}", headers=recovery_case.actor[0]
+    ).json()
+    assert member_view["state"] == "settled" and member_view["net_minor"] == "100000"
+    with Session(pg_engine) as session, session.begin():
+        assert initial_journals is not None
+        assert (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+            == initial_journals + 2
+        )
+        payment = session.get_one(FinanceCapitalRedemptionPosting, case.quote_id)
+        funding = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
+        issuer = session.get_one(FinanceWallet, case.treasury_id)
+        member = session.get_one(FinanceWallet, recovery_case.wallet_id)
+        account_id = session.scalar(
+            text("SELECT id FROM uvse_finance_account WHERE code = :code"),
+            {
+                "code": f"finance:mgr:share:{fixture.custody_id}:{recovery_case.actor[1]}",
+            },
+        )
+        assert account_id is not None
+
+        def entries(batch: UUID) -> set[object]:
+            return set(
+                session.execute(
+                    select(
+                        FinanceJournalEntry.account_id,
+                        FinanceJournalEntry.direction,
+                        FinanceJournalEntry.amount_minor,
+                    ).where(FinanceJournalEntry.journal_batch_id == batch)
+                )
+            )
+
+        assert entries(payment.fund_journal_id) == {
+            (issuer.ledger_account_id, "debit", 100_000),
+            (funding.reserve_ledger_id, "credit", 100_000),
+        }
+        assert entries(payment.settlement_journal_id) == {
+            (account_id, "debit", 100_000),
+            (issuer.ledger_account_id, "credit", 100_000),
+            (funding.reserve_ledger_id, "debit", 100_000),
+            (member.ledger_account_id, "credit", 100_000),
+        }
+        assert session.get_one(FinanceHold, funding.hold_id).state == "consumed"
+        assert session.get_one(FinanceHold, case.other_hold_id).state == "active"
+        position = session.get_one(FinanceWalletBalance, issuer.id)
+        assert (position.posted_minor, position.held_minor) == (200_000, 10_000)
+        assert (
+            session.get_one(FinanceWalletBalance, member.id).posted_minor == member_before + 100_000
+        )
+        assert (
+            session.scalar(
+                select(
+                    func.uvse_capital_redeemed_units(
+                        fixture.purchase_id, payment.posted_at - timedelta(microseconds=1)
+                    )
+                )
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.uvse_capital_redeemed_units(fixture.purchase_id, payment.posted_at))
+            )
+            == 2
+        )
+        history = read_member_share_capital_history(
+            session, member_identity_id=recovery_case.actor[1]
+        )
+        assert len(history) == 1 and history[0].position.total_capital_minor == 100_000
+        branch = read_share_capital_aggregate(
+            session,
+            organization_id=fixture.custody_id,
+            organization_kind=OrganizationKind.BRANCH,
+        )
+        assert branch.total_capital_minor == 100_000 and branch.owned_share_units == 2
+        with pytest.raises(ValueError, match="finance_debit_daily_limit_exceeded"):
+            authorize_wallet_debit(session, source=issuer, total_debit_minor=1, environment="test")
+
+
+def test_expiry_releases_only_its_exact_issuer_funding_hold(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+) -> None:
+    case = _funding_case(setup, pg_engine, recovery_case, issued_redemption_lot, short_ttl=True)
+    prepared = setup.client.post(case.path, headers=_key(case.funder), json=case.request)
+    assert prepared.status_code == 201, prepared.text
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text("""
+            SELECT pg_sleep(greatest(0, extract(epoch FROM (expires_at - clock_timestamp()))))
+            FROM uvse_finance_capital_redemption_funding WHERE quote_id = :quote
+        """),
+            {"quote": case.quote_id},
+        )
+    assert expire_share_capital_redemption_funding(pg_engine, environment="test") == 1
+    assert expire_share_capital_redemption_funding(pg_engine, environment="test") == 0
+    view = setup.client.get(f"{_CLIENT}/{case.quote_id}", headers=recovery_case.actor[0])
+    assert view.status_code == 200 and view.json()["state"] == "expired", view.text
+    with Session(pg_engine) as session:
+        funding = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
+        assert session.get_one(FinanceHold, funding.hold_id).state == "expired"
+        assert session.get_one(FinanceHold, case.other_hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 10_000
+        assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None
+        assert (
+            session.scalar(
+                select(
+                    func.uvse_capital_redemption_lot_available(
+                        issued_redemption_lot.purchase_id, None, datetime.now(UTC)
+                    )
+                )
+            )
+            == 4
+        )

@@ -20,7 +20,13 @@ from uvse_api.domains.finance.share_capital.redemption_models import (
 )
 
 type RedemptionState = Literal[
-    "quoted", "branch_review", "foundation_review", "funding_pending", "rejected", "expired"
+    "quoted",
+    "branch_review",
+    "foundation_review",
+    "funding_pending",
+    "rejected",
+    "expired",
+    "settled",
 ]
 
 

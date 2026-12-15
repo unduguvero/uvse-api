@@ -122,6 +122,9 @@ from uvse_api.api.journeys.finance_share_capital_issuer_terms import (
 from uvse_api.api.journeys.finance_share_capital_redemption import (
     router as finance_share_capital_redemption_router,
 )
+from uvse_api.api.journeys.finance_share_capital_redemption_funding import (
+    router as finance_share_capital_redemption_funding_router,
+)
 from uvse_api.api.journeys.finance_transfer_dispute_settlement import (
     router as finance_transfer_dispute_settlement_router,
 )
@@ -196,6 +199,7 @@ api_router.include_router(finance_share_capital_dividend_preview_router)
 api_router.include_router(finance_share_capital_issuance_router)
 api_router.include_router(finance_share_capital_issuer_terms_router)
 api_router.include_router(finance_share_capital_redemption_router)
+api_router.include_router(finance_share_capital_redemption_funding_router)
 api_router.include_router(finance_deposits_router)
 api_router.include_router(finance_eligibility_router)
 api_router.include_router(finance_grow_program_catalogue_router)

@@ -35,6 +35,11 @@ from uvse_api.domains.finance.share_capital.redemption import (
     redemption_state,
     select_redemption_lots,
 )
+from uvse_api.domains.finance.share_capital.redemption_funding_models import (
+    FinanceCapitalRedemptionFunding,
+    FinanceCapitalRedemptionFundingVote,
+    FinanceCapitalRedemptionPosting,
+)
 from uvse_api.domains.finance.share_capital.redemption_models import (
     CAPITAL_REDEMPTION_RESOURCE,
     FinanceShareCapitalRedemptionDecision,
@@ -100,6 +105,7 @@ class RedemptionQuoteView(Contract):
     currency: Literal["KES"] = "KES"
     opened_at: datetime
     expires_at: datetime
+    settled_at: datetime | None = None
     quote_sha256: Digest
     state: RedemptionState
     lots: list[RedemptionLotView]
@@ -227,6 +233,27 @@ def _view(session: Session, quote: FinanceShareCapitalRedemptionQuote) -> Redemp
         .where(FinanceShareCapitalRedemptionLot.quote_id == quote.id)
         .order_by(FinanceShareCapitalRedemptionLot.purchase_id)
     )
+    now = _clock(session)
+    state = redemption_state(quote, redemption_decisions(session, quote.id), now)
+    payment = session.get(FinanceCapitalRedemptionPosting, quote.id)
+    if payment is not None:
+        state = "settled"
+    elif (
+        session.scalar(
+            select(FinanceCapitalRedemptionFundingVote.quote_id)
+            .where(
+                FinanceCapitalRedemptionFundingVote.quote_id == quote.id,
+                FinanceCapitalRedemptionFundingVote.decision == "rejected",
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        state = "rejected"
+    else:
+        funding = session.get(FinanceCapitalRedemptionFunding, quote.id)
+        if funding is not None and funding.expires_at <= now:
+            state = "expired"
     return RedemptionQuoteView(
         quote_id=quote.id,
         issuer_id=policy.issuer_id,
@@ -239,8 +266,9 @@ def _view(session: Session, quote: FinanceShareCapitalRedemptionQuote) -> Redemp
         net_minor=str(quote.net_minor),
         opened_at=quote.opened_at,
         expires_at=quote.expires_at,
+        settled_at=payment.posted_at if payment else None,
         quote_sha256=quote.quote_sha256,
-        state=redemption_state(quote, redemption_decisions(session, quote.id), _clock(session)),
+        state=state,
         lots=[RedemptionLotView(purchase_id=lot.purchase_id, units=lot.units) for lot in lots],
     )
 

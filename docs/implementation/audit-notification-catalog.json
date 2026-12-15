@@ -1173,7 +1173,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1273,
+          "line": 1255,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -2155,7 +2155,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1888,
+          "line": 1870,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -2337,7 +2337,7 @@
         {
           "source": "src/uvse_api/domains/finance/share_capital/service.py",
           "function": "purchase_share_capital",
-          "line": 358,
+          "line": 365,
           "actor_type": "'user'",
           "actor_id": "actor_identity_id",
           "resource_type": "'finance_share_capital_purchase'",
@@ -2357,7 +2357,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
           "function": "read",
-          "line": 210,
+          "line": 203,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'share_capital_dividend_preview'",
@@ -2510,7 +2510,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 862,
+          "line": 844,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -2530,7 +2530,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1933,
+          "line": 1915,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2613,7 +2613,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1493,
+          "line": 1475,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -2624,7 +2624,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1844,
+          "line": 1826,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -3198,7 +3198,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 1085,
+          "line": 943,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3349,7 +3349,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1888,
+          "line": 1746,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -3369,7 +3369,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1800,
+          "line": 1658,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3380,7 +3380,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1929,
+          "line": 1787,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -3476,7 +3476,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2163,
+          "line": 2021,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3712,6 +3712,78 @@
           "resource_type": "'session'",
           "resource_id": "record.id",
           "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_funding_expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_expiry.py",
+          "function": "expire_share_capital_redemption_funding",
+          "line": 57,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "intent.quote_id",
+          "scope_id": "branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_funding_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_funding_record",
+          "line": 338,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_reserve_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_post",
+          "line": 693,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_post",
+          "line": 718,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
           "outcome": "'success'"
         }
       ],

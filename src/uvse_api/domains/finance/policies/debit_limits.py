@@ -36,6 +36,10 @@ from uvse_api.domains.finance.savings.organization_wallet_funding_models import 
     OrganizationSavingsWalletMovement,
 )
 from uvse_api.domains.finance.share_capital.models import SHARE_CAPITAL_PURCHASE_SOURCE
+from uvse_api.domains.finance.share_capital.redemption_funding_models import (
+    CAPITAL_REDEMPTION_FUNDING_HOLD,
+    CAPITAL_REDEMPTION_RESERVE_SOURCE,
+)
 from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionPayment
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.finance.welfare.funding_models import WELFARE_FUNDING_SOURCE
@@ -241,6 +245,7 @@ def _remaining_wallet_debit_limits(
                         FIXED_DEPOSIT_FUNDING_SOURCE,
                         GROW_SAVINGS_FUNDING_SOURCE,
                         SHARE_CAPITAL_PURCHASE_SOURCE,
+                        CAPITAL_REDEMPTION_RESERVE_SOURCE,
                         WELFARE_FUNDING_SOURCE,
                         "finance.mgr.cbo_guarantee_repayment",
                     )
@@ -261,6 +266,15 @@ def _remaining_wallet_debit_limits(
         guarantee.state == "posted",
         guarantee.posted_at >= month,
     )
+    redemption_reservations = select(
+        FinanceHold.amount_minor,
+        FinanceHold.created_at.label("settled_at"),
+        (FinanceHold.state == "active").label("reserved"),
+    ).where(
+        FinanceHold.wallet_id == source.id,
+        FinanceHold.source_type == CAPITAL_REDEMPTION_FUNDING_HOLD,
+        FinanceHold.state == "active",
+    )
     usage = request_usage.union_all(
         subscription_usage,
         penalty_usage,
@@ -268,6 +282,7 @@ def _remaining_wallet_debit_limits(
         savings_usage,
         direct_journal_usage,
         guarantee_usage,
+        redemption_reservations,
     ).subquery()
     daily_used, monthly_used = session.execute(
         select(
