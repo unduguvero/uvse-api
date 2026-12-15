@@ -230,8 +230,6 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
         _reviewed_disclosure(session, expired, 2, effective_at=past, expires_at=now)
         _reviewed_disclosure(session, out_of_branch, 1, effective_at=past, expires_at=future)
         _reviewed_disclosure(session, out_of_foundation, 1, effective_at=past, expires_at=future)
-        foundation_opportunity_id = foundation.id
-        branch_opportunity_id = branch.id
         sibling_id = sibling.id
 
         administrator = session.execute(
@@ -279,34 +277,30 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
     assert hidden.status_code == 200 and hidden.json()["items"] == [], hidden.text
 
     published: list[dict[str, object]] = []
-    for scope_id, kind, opportunity_id in (
-        (setup.foundation_id, "foundation", foundation_opportunity_id),
-        (setup.branch_id, "branch", branch_opportunity_id),
-        (sibling_id, "branch", UUID(int=4)),
+    for scope_id, kind in (
+        (setup.foundation_id, "foundation"),
+        (setup.branch_id, "branch"),
+        (sibling_id, "branch"),
     ):
         approved = _publish_governed(
             setup,
             sponsor_id=scope_id,
             maker=_admin(pg_engine, scope_id, kind),
             reviewer=_admin(pg_engine, scope_id, kind),
-            body=_payload()
-            | {
-                "opportunity_id": str(opportunity_id),
-                "expected_version": 1 if scope_id == sibling_id else 2,
-                "provider_name": "Synthetic issuer",
-            },
+            body=_payload() | {"provider_name": "Synthetic issuer"},
         )
         published.append(approved)
 
     with Session(pg_engine) as session, session.begin():
         _reviewed_disclosure(
             session,
-            session.get_one(FinanceInvestmentOpportunity, branch_opportunity_id),
-            4,
+            session.get_one(FinanceInvestmentOpportunity, UUID(str(published[1]["opportunity_id"]))),
+            2,
             effective_at=past,
             expires_at=now,
         )
-    expected_versions = tuple(item["draft_id"] for item in published[:2])
+    expected_items = sorted(published[:2], key=lambda item: str(item["opportunity_id"]))
+    expected_versions = tuple(item["draft_id"] for item in expected_items)
     local_sandbox = application.get_settings().model_copy(
         update={
             "environment": "staging",
@@ -329,7 +323,7 @@ def test_catalogue_scopes_disclosures_preserves_version_expiry_and_reports_membe
     assert second_data["member_financial_blockers"] == ["kyc"]
     assert second_data["investment_actions_enabled"] is False
     items = first_data["items"] + second_data["items"]
-    assert [item["scope_kind"] for item in items] == ["foundation", "branch"]
+    assert {item["scope_kind"] for item in items} == {"foundation", "branch"}
     assert tuple(item["version_id"] for item in items) == expected_versions
     for item in items:
         assert item["provider_name"] == "Synthetic issuer"
