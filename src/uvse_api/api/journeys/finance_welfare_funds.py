@@ -122,6 +122,7 @@ class WelfareFundDiscoveryPage(Contract):
 
 class WelfareClientFundDiscoveryItem(Contract):
     fund_id: UUID
+    purpose: WelfarePurpose
     currency: Literal["KES"] = "KES"
     target_minor: str
     recognized_funding_minor: str
@@ -729,6 +730,7 @@ def list_client_welfare_funds(
                 items.append(
                     WelfareClientFundDiscoveryItem(
                         fund_id=fund.proposal_id,
+                        purpose=cast(WelfarePurpose, proposal.purpose),
                         target_minor=str(proposal.target_minor),
                         recognized_funding_minor=str(amounts.funded_minor),
                         target_met=amounts.funded_minor >= proposal.target_minor,

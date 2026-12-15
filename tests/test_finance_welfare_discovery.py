@@ -114,7 +114,10 @@ def test_client_fund_discovery_uses_only_current_membership_and_matches_scoped_d
     assert "evidence_id" not in item
     detail = setup.client.get(f"/api/v1/client/finance/welfare-funds/{fund_id}", headers=payer)
     assert detail.status_code == 200, detail.text
+    assert item["purpose"] == detail.json()["purpose"] == "disaster"
     assert item["disclosure_sha256"] == detail.json()["disclosure_sha256"]
+    assert "beneficiary_id" not in detail.json()
+    assert "evidence_id" not in detail.json()
     hidden = setup.client.get(path, headers=outside)
     assert hidden.status_code == 200, hidden.text
     assert hidden.json()["items"] == []

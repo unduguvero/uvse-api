@@ -2805,7 +2805,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_contributions.py",
           "function": "persist",
-          "line": 333,
+          "line": 340,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_contribution'",
@@ -2825,7 +2825,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "operate",
-          "line": 615,
+          "line": 616,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund'",
@@ -2845,7 +2845,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 454,
+          "line": 455,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",

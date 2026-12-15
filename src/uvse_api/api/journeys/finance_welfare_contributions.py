@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request, Response
@@ -21,7 +21,12 @@ from uvse_api.api.journeys.finance_restrictions import (
     revalidate_member_movement_scope,
 )
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
-from uvse_api.api.journeys.finance_welfare_funds import EvidenceDigest, IdempotencyKey, _now
+from uvse_api.api.journeys.finance_welfare_funds import (
+    EvidenceDigest,
+    IdempotencyKey,
+    WelfarePurpose,
+    _now,
+)
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.models import FinanceAccount
@@ -56,6 +61,7 @@ router = APIRouter(
 
 class WelfareContributionDisclosure(Contract):
     fund_id: UUID
+    purpose: WelfarePurpose
     currency: Literal["KES"] = "KES"
     target_minor: str
     recognized_funding_minor: str
@@ -249,6 +255,7 @@ def read_welfare_contribution_disclosure(
                 raise JourneyError("finance_welfare_fund_not_found", 404)
             return WelfareContributionDisclosure(
                 fund_id=fund_id,
+                purpose=cast(WelfarePurpose, proposal.purpose),
                 target_minor=str(proposal.target_minor),
                 recognized_funding_minor=str(amounts.funded_minor),
                 target_met=amounts.funded_minor >= proposal.target_minor,
