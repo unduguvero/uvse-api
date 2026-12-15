@@ -300,10 +300,14 @@ def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
     with Session(pg_engine) as session, session.begin():
         now = session.scalar(select(func.clock_timestamp()))
         assert now is not None
-        expiry = now + timedelta(seconds=5)
         opportunity = _opportunity(session, 1, setup.branch_id, "branch")
+        opportunity_id = opportunity.id
         _reviewed_disclosure(
-            session, opportunity, 1, effective_at=now - timedelta(days=1), expires_at=expiry
+            session,
+            opportunity,
+            1,
+            effective_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
         )
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -312,7 +316,7 @@ def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
             blocker_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
             pending = executor.submit(setup.client.get, _CATALOGUE, headers=headers)
             with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
-                deadline = monotonic() + 8
+                deadline = monotonic() + 30
                 while not observer.scalar(
                     text(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
@@ -323,12 +327,23 @@ def test_catalogue_checks_expiry_after_waiting_for_member_scope_lock(
                 ):
                     assert not pending.done() and monotonic() < deadline, "scope wait not observed"
                     sleep(0.02)
-                before_expiry = select(func.clock_timestamp() < expiry)
-                assert observer.scalar(before_expiry)
-                while observer.scalar(before_expiry):
+                # A replacement starts after the request has actually reached the lock.
+                # A pre-lock timestamp would still expose the first version.
+                effective_at = observer.scalar(select(func.clock_timestamp()))
+                assert isinstance(effective_at, datetime)
+                expiry = effective_at + timedelta(milliseconds=250)
+                with Session(pg_engine) as publisher, publisher.begin():
+                    _reviewed_disclosure(
+                        publisher,
+                        publisher.get_one(FinanceInvestmentOpportunity, opportunity_id),
+                        2,
+                        effective_at=effective_at,
+                        expires_at=expiry,
+                    )
+                while observer.scalar(select(func.clock_timestamp() < expiry)):
                     assert monotonic() < deadline
                     sleep(0.02)
-        response = pending.result(timeout=10)
+        response = pending.result(timeout=30)
     assert response.status_code == 200, response.text
     assert response.json()["items"] == []
 
