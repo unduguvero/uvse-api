@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 190,
-  "literal_call_site_count": 206,
+  "literal_action_count": 191,
+  "literal_call_site_count": 207,
   "dynamic_call_site_count": 70,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -904,12 +904,32 @@
       "recipient_channel_policy": "The authenticated member receives the exact idempotent receipt; the same transaction stores the scoped audit event and internal outbox."
     },
     {
+      "action": "finance.contribution.mgr.cbo_guarantee_agreement_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "deliver",
+          "line": 764,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "The original member receives the exact written agreement in the private Client response after recent MFA. The action records one delivery audit per commitment and session. No message leaves the Client response."
+    },
+    {
       "action": "finance.contribution.mgr.cbo_guarantee_assent",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
           "function": "assent",
-          "line": 705,
+          "line": 841,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'mgr_cbo_guarantee_commitment'",
@@ -929,7 +949,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
           "function": "_propose",
-          "line": 418,
+          "line": 477,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'mgr_cbo_guarantee_commitment'",
@@ -969,7 +989,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
           "function": "vote",
-          "line": 634,
+          "line": 694,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'mgr_cbo_guarantee_commitment'",
