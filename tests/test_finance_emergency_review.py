@@ -247,11 +247,13 @@ def test_exact_emergency_priority_only_orders_the_scoped_normal_queue(
     assert normal.status_code == 200, normal.text
     assert normal.json()["items"][0]["request_id"] == str(latest)
     assert not normal.json()["items"][0]["emergency_priority"]
-    assert normal.json()["next_cursor"] == str(latest)
-    ordinary_page = setup.client.get(
-        _QUEUE, headers=fixture.ordinary_reviewer, params={**params, "cursor": str(latest)}
-    )
-    assert [item["request_id"] for item in ordinary_page.json()["items"]] == [str(oldest)]
+    assert normal.json()["next_cursor"]
+    for marker in (normal.json()["next_cursor"], str(latest)):
+        ordinary_page = setup.client.get(
+            _QUEUE, headers=fixture.ordinary_reviewer, params={**params, "cursor": marker}
+        )
+        assert ordinary_page.status_code == 200, ordinary_page.text
+        assert [item["request_id"] for item in ordinary_page.json()["items"]] == [str(oldest)]
 
     result = _decision(setup, oldest, reviewer)
     assert result.status_code == 200, result.text

@@ -171,7 +171,10 @@ class FinanceAdminRequestView(FinanceRequestView):
 class FinanceAdminRequestPage(Contract):
     items: list[FinanceAdminRequestView]
     next_cursor: Annotated[
-        str | None, Field(description="Pass this unchanged to continue the current review queue.")
+        str | None,
+        Field(
+            description="Pass this unchanged. Restart from the first page on finance_request_cursor_stale."
+        ),
     ]
 
 
@@ -2521,27 +2524,29 @@ def list_admin_finance_requests(
                 if sandbox
                 else literal(False)
             )
-            approved_priority_history = (
-                select(FinanceEmergencyReview.request_id)
-                .where(
-                    FinanceEmergencyReview.request_id == FinanceRequest.id,
-                    FinanceEmergencyReview.decision == "approved",
-                )
-                .exists()
-                if sandbox
-                else literal(False)
-            )
             pending = (
                 FinanceRequest.state == "pending_approval",
                 FinanceRequest.expires_at > queue_now,
             )
-            query = select(FinanceRequest, priority, approved_priority_history).where(
+            query = select(FinanceRequest, priority).where(
                 FinanceRequest.source_organization_id == organization_id, *pending
             )
             if marker_id is not None:
+                # Older UUIDs did not carry rank. Only an unambiguous ordinary marker can
+                # continue in the sandbox queue using that format.
+                ambiguous_legacy_rank = (
+                    select(FinanceEmergencyReview.request_id)
+                    .where(
+                        FinanceEmergencyReview.request_id == FinanceRequest.id,
+                        FinanceEmergencyReview.decision == "approved",
+                    )
+                    .exists()
+                    if sandbox and marker_priority is None
+                    else literal(False)
+                )
                 marker = session.execute(
                     select(
-                        FinanceRequest.created_at, priority, approved_priority_history, *pending
+                        FinanceRequest.created_at, priority, ambiguous_legacy_rank, *pending
                     ).where(
                         FinanceRequest.id == marker_id,
                         FinanceRequest.source_organization_id == organization_id,
@@ -2549,12 +2554,11 @@ def list_admin_finance_requests(
                 ).one_or_none()
                 if marker is None:
                     raise JourneyError("finance_request_unavailable", 404)
-                created_at, is_prioritized, has_approved_history, is_pending, is_unexpired = marker
-                # A legacy UUID can only safely represent an ordinary, unambiguously ranked row.
+                created_at, is_prioritized, ambiguous_rank, is_pending, is_unexpired = marker
                 if (
                     not is_pending
                     or not is_unexpired
-                    or bool(has_approved_history) != (marker_priority is not None)
+                    or bool(ambiguous_rank)
                     or bool(is_prioritized) != bool(marker_priority)
                 ):
                     # Preserve any ordinary expirations already processed in this transaction.
@@ -2573,11 +2577,10 @@ def list_admin_finance_requests(
             ).all()
             next_cursor = None
             if len(rows) > limit:
-                boundary, boundary_priority, has_approved_history = rows[limit - 1]
+                boundary, boundary_priority = rows[limit - 1]
+                # All sandbox markers have the same format regardless of private case history.
                 next_cursor = (
-                    f"{int(bool(boundary_priority))}.{boundary.id}"
-                    if has_approved_history
-                    else str(boundary.id)
+                    f"{int(bool(boundary_priority))}.{boundary.id}" if sandbox else str(boundary.id)
                 )
             return FinanceAdminRequestPage(
                 items=[
@@ -2585,7 +2588,7 @@ def list_admin_finance_requests(
                         **_view(session, row).model_dump(),
                         emergency_priority=bool(emergency_priority),
                     )
-                    for row, emergency_priority, _ in rows[:limit]
+                    for row, emergency_priority in rows[:limit]
                 ],
                 next_cursor=next_cursor,
             )
