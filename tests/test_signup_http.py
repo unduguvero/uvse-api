@@ -12536,6 +12536,66 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
     assert other_member_history.status_code == 200, other_member_history.text
     assert other_member_history.json() == {"items": []}
 
+    inventory = setup.client.get("/api/v1/client/finance/exit-inventory", headers=member_headers)
+    assert inventory.status_code == 200, inventory.text
+    inventory_body = inventory.json()
+    assert sorted(
+        item["branch_organization_id"] for item in inventory_body["share_capital_history"]
+    ) == sorted([str(old_branch_id), str(moved_branch_id)])
+    assert inventory_body["coverage"]["inventory_only"] is True
+    assert any(
+        "successor claims" in item for item in inventory_body["coverage"]["not_assessed_sources"]
+    )
+
+
+@pytest.mark.postgres
+def test_finance_exit_inventory_is_self_scoped_and_does_not_create_wallet(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.wallets.models import FinanceWallet
+
+    member_headers, member_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="revoked-exit-inventory-member@example.test"
+    )
+    _other_headers, other_member_id, _other_membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="exit-inventory-other-member@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=other_member_id, amount_minor=77_777)
+        revoked_at = session.scalar(select(func.clock_timestamp()))
+        assert revoked_at is not None
+        membership = session.get(Membership, membership_id)
+        assert membership is not None
+        membership.state = "revoked"
+        membership.revoked_at = revoked_at
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceWallet)
+                .where(FinanceWallet.identity_id == member_id)
+            )
+            == 0
+        )
+
+    inventory = setup.client.get("/api/v1/client/finance/exit-inventory", headers=member_headers)
+    assert inventory.status_code == 200, inventory.text
+    body = inventory.json()
+    assert body["personal_wallet"] is None
+    assert body["personal_savings"] == {"state": "not_opened", "principal_minor": "0"}
+    assert body["share_capital_history"] == []
+    assert "77777" not in inventory.text
+    assert str(other_member_id) not in inventory.text
+
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceWallet)
+                .where(FinanceWallet.identity_id == member_id)
+            )
+            == 0
+        )
+
 
 def _create_active_personal_goal(
     setup: Setup,
