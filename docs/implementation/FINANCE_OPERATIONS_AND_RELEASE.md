@@ -10,7 +10,15 @@ This runbook describes safe response using current UVSE-owned APIs and data. Nev
 
 The selected Group Leader or CBO Admin who approved an installment can settle it with a fresh authenticator proof, the exact installment terms digest and the current funded cycle. The settlement checks the approved three-office business plan, the independent financial approval and the selected member beneficiary's current wallet. The receipt identifies one balanced journal. The scoped installment list shows the settled amount across the goal, and reconciliation reports the remaining cycle balance separately from gross collections.
 
-If a payer refund was requested first, keep the installment unposted and use the existing refund workflow. If an installment has already posted, the ordinary full payer refund command returns `finance_collective_goal_residual_settlement_required`. Keep the remaining balance in its dedicated liability for case-specific review. Automatic distribution of that residual requires separate approved rules.
+If a payer refund was requested first, keep the installment unposted and use the existing refund workflow. After an installment posts, use the case-specific residual refund workflow. The ordinary full payer refund command returns `finance_collective_goal_residual_settlement_required` in this state.
+
+### Collective goal residual refunds in the local sandbox
+
+An approved end request for a Group or CBO goal with a posted installment closes the goal to new activity. The undistributed balance stays in its dedicated account in `refund_pending`. Outstanding installments, pending funding and any prior refund activity block this closeout until the existing obligations are resolved.
+
+The program row exposes `residual_closeout_id` for the scoped workflow. The Client and Admin routes use `/api/v1/{audience}/grow/collective-goals/{goal_id}/residual-refunds/{closeout_id}`. A current executive proposes the exact allocation. The three offices approve the same digest through the Client vote route. An eligible active member of the same organization may fill a conflicted office. An independent Group Leader or CBO Admin in the exact owning scope approves and posts through the Admin settlement route. Review and mutation require recent authenticator proof, and mutations require an idempotency key.
+
+Refunds are weighted by verified amounts originally posted from each paying wallet. Whole cents are assigned by largest remainder, with original wallet UUID as the tie-breaker. Posting verifies the current custody, every original wallet and the live quorum, then commits all journals, audit records, inbox notices and the settlement together. The original installments and payment history remain intact. A failed check leaves the residual held for retry. Payers see only their own credit and private in-app notice. The workflow remains limited to the local sandbox.
 
 ## Identity and wallet identifiers
 

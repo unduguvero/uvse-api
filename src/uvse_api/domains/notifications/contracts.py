@@ -267,6 +267,11 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Your contribution closeout request was declined. Review the program in Grow.",
         "action_required",
     ),
+    "finance.collective_residual.posted": NotificationCopy(
+        "finance",
+        "Collective goal refund posted",
+        "Your share of the cancelled goal's remaining funds returned to your original wallet. Review the credit in Finance.",
+    ),
     "finance.cbo_subscription.obligation_due": NotificationCopy(
         "finance",
         "CBO subscription obligation due",

@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import case, func, select, text
@@ -16,6 +16,11 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
     COLLECTIVE_INSTALLMENT_JOURNAL,
     CollectiveGoalInstallmentSettlement,
+)
+from uvse_api.domains.finance.contribution_programs.collective_residual_models import (
+    COLLECTIVE_RESIDUAL_JOURNAL,
+    CollectiveGoalResidualCase,
+    CollectiveGoalResidualSettlement,
 )
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
@@ -1832,6 +1837,43 @@ def reconcile_contribution_cycle(
                 ),
             ),
         )
+    residual_minor = 0
+    residual_batches: list[UUID] = []
+    if dedicated and installments and cycle.state == "cancelled":
+        residual = session.execute(
+            select(CollectiveGoalResidualCase, CollectiveGoalResidualSettlement)
+            .join(CollectiveGoalResidualSettlement)
+            .where(CollectiveGoalResidualCase.cycle_id == cycle.id)
+        ).one_or_none()
+        if residual is not None:
+            proposal, settlement = residual
+            shares = [share for share in proposal.shares if int(share["refund_minor"]) > 0]
+            if (
+                not installments
+                or cycle.state != "cancelled"
+                or len(shares) != len(settlement.journal_batch_ids)
+            ):
+                raise ValueError("contribution_cycle_journal_mismatch")
+            for share, batch_ref in zip(shares, settlement.journal_batch_ids, strict=True):
+                batch_id = UUID(batch_ref)
+                amount = int(share["refund_minor"])
+                require_exact_journal(
+                    session,
+                    batch_id=batch_id,
+                    source_type=COLLECTIVE_RESIDUAL_JOURNAL,
+                    source_id=uuid5(proposal.closeout_id, share["wallet_id"]),
+                    audit_id=settlement.audit_id,
+                    lines=(
+                        JournalLine(escrow.ledger_account_id, "debit", amount),
+                        JournalLine(UUID(share["ledger_id"]), "credit", amount),
+                    ),
+                )
+                residual_batches.append(batch_id)
+                residual_minor += amount
+            if residual_minor != proposal.amount_minor or len(set(residual_batches)) != len(
+                residual_batches
+            ):
+                raise ValueError("contribution_cycle_journal_mismatch")
     payments = list(
         session.scalars(
             select(ContributionPaymentAllocation)
@@ -1916,6 +1958,7 @@ def reconcile_contribution_cycle(
     )
     batches.update(row.journal_batch_id for row in goal_withdrawals)
     batches.update(row.journal_batch_id for row in installments)
+    batches.update(residual_batches)
     batches.update(row.journal_batch_id for row in obligation_allocations)
     batches.update(inverse_journals)
     if (
@@ -1948,7 +1991,9 @@ def reconcile_contribution_cycle(
             FinanceJournalEntry.journal_batch_id.in_(batches),
         )
     )
-    expected_minor = cycle.collected_minor - sum(row.amount_minor for row in installments)
+    expected_minor = (
+        cycle.collected_minor - sum(row.amount_minor for row in installments) - residual_minor
+    )
     if program.program_type != "personal_goal":
         expected_minor -= sum(row.amount_minor for row in refunds if row.state == "posted")
     if program.program_type == "merry_go_round":

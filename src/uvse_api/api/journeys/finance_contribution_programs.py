@@ -25,6 +25,13 @@ from uvse_api.api.journeys.transport import JourneyError, command, error_respons
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
+from uvse_api.domains.finance.contribution_programs.collective_residual import (
+    has_collective_installments,
+    require_unencumbered_residual,
+)
+from uvse_api.domains.finance.contribution_programs.collective_residual_models import (
+    CollectiveGoalResidualSettlement,
+)
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCloseoutRequest,
     ContributionCycle,
@@ -179,6 +186,7 @@ class ProgramView(Contract):
     closeout_request_type: Literal["completion", "end"] | None = None
     closeout_state: Literal["pending", "approved", "declined"] | None = None
     closeout_reason: str | None = None
+    residual_closeout_id: UUID | None = None
     can_request_completion: bool = False
     can_request_end: bool = False
 
@@ -390,7 +398,7 @@ class CloseoutView(Contract):
     cycle_state: str
     cycle_version: int
     reason: str
-    resolution_type: Literal["payout", "refund", "cancelled"] | None = None
+    resolution_type: Literal["payout", "refund", "cancelled", "residual_review"] | None = None
     resolution_id: UUID | None = None
     reviewed_at: datetime | None = None
 
@@ -668,6 +676,7 @@ def _view(
         closeout_request_type=closeout_request_type,
         closeout_state=closeout_state,
         closeout_reason=closeout.reason if closeout else None,
+        residual_closeout_id=_residual_closeout_id(session, program, cycle),
         can_request_completion=can_request_completion,
         can_request_end=can_request_end,
     )
@@ -714,11 +723,41 @@ def _pending_closeout(
     )
 
 
+def _residual_closeout_id(
+    session: Session | None, program: ContributionProgram, cycle: ContributionCycle | None
+) -> UUID | None:
+    if (
+        session is None
+        or cycle is None
+        or program.program_type != "organization_goal"
+        or program.state != "cancelled"
+        or cycle.state not in {"refund_pending", "cancelled"}
+    ):
+        return None
+    statement = (
+        select(ContributionCloseoutRequest.id)
+        .outerjoin(
+            CollectiveGoalResidualSettlement,
+            CollectiveGoalResidualSettlement.closeout_id == ContributionCloseoutRequest.id,
+        )
+        .where(
+            ContributionCloseoutRequest.cycle_id == cycle.id,
+            ContributionCloseoutRequest.request_type == "end",
+            ContributionCloseoutRequest.state == "approved",
+        )
+        .order_by(ContributionCloseoutRequest.created_at.desc())
+        .limit(1)
+    )
+    if cycle.state == "cancelled":
+        statement = statement.where(CollectiveGoalResidualSettlement.closeout_id.is_not(None))
+    return session.scalar(statement)
+
+
 def _closeout_view(
     closeout: ContributionCloseoutRequest,
     cycle: ContributionCycle,
     *,
-    resolution_type: Literal["payout", "refund", "cancelled"] | None = None,
+    resolution_type: Literal["payout", "refund", "cancelled", "residual_review"] | None = None,
     resolution_id: UUID | None = None,
 ) -> CloseoutView:
     return CloseoutView(
@@ -5387,7 +5426,18 @@ def request_client_contribution_closeout(
                 )
             ):
                 raise JourneyError("contribution_closeout_not_requestable", 409)
-            if cycle.collected_minor >= cycle.target_minor:
+            residual = (
+                body.request_type == "end"
+                and program.program_type == "organization_goal"
+                and has_collective_installments(session, cycle.id)
+            )
+            if (
+                residual
+                and workflow.settings.environment != "test"
+                and not is_local_sandbox(workflow.settings)
+            ):
+                raise JourneyError("finance_collective_goal_sandbox_unavailable", 503)
+            if cycle.collected_minor >= cycle.target_minor and not residual:
                 _require_generic_payout_product(program)
             if program.program_type == "personal_goal" and body.request_type == "end":
                 withdrawal_id = session.scalar(
@@ -5550,7 +5600,31 @@ def decide_admin_contribution_closeout(
                 raise JourneyError("contribution_cycle_version_conflict", 409)
             if closeout.request_type == "completion" and cycle.collected_minor < cycle.target_minor:
                 raise JourneyError("contribution_cycle_target_not_met", 409)
-            if body.decision == "approve" and cycle.collected_minor >= cycle.target_minor:
+            residual = (
+                closeout.request_type == "end"
+                and program.program_type == "organization_goal"
+                and has_collective_installments(session, cycle.id)
+            )
+            remaining = 0
+            if body.decision == "approve" and residual:
+                settings = workflow.settings
+                if settings.environment != "test" and not is_local_sandbox(settings):
+                    raise JourneyError("finance_collective_goal_sandbox_unavailable", 503)
+                latest = _latest_cycle(session, program.id)
+                if latest is None or latest.id != cycle.id:
+                    raise JourneyError("finance_collective_residual_unavailable", 409)
+                try:
+                    require_unencumbered_residual(session, cycle)
+                    remaining = reconcile_contribution_cycle(session, cycle_id=cycle.id)
+                except ValueError as error:
+                    raise JourneyError(
+                        "finance_collective_residual_custody_encumbered", 409
+                    ) from error
+            if (
+                body.decision == "approve"
+                and cycle.collected_minor >= cycle.target_minor
+                and not residual
+            ):
                 _require_generic_payout_product(program)
 
             now = _now(workflow)
@@ -5589,11 +5663,20 @@ def decide_admin_contribution_closeout(
                 resource_type="contribution_closeout_request",
                 resource_id=closeout.id,
             )
-            resolution_type: Literal["payout", "refund", "cancelled"] | None = None
+            resolution_type: Literal["payout", "refund", "cancelled", "residual_review"] | None = (
+                None
+            )
             resolution_id: UUID | None = None
             if body.decision == "approve":
                 cycle.state = "active" if cycle.due_at > now else "expired"
-                if cycle.collected_minor >= cycle.target_minor:
+                if residual:
+                    program.state = "cancelled"
+                    program.version += 1
+                    cycle.state = "refund_pending" if remaining > 0 else "cancelled"
+                    cycle.ended_at = now
+                    resolution_type = "residual_review" if remaining > 0 else "cancelled"
+                    resolution_id = closeout.id if remaining > 0 else None
+                elif cycle.collected_minor >= cycle.target_minor:
                     try:
                         payout = request_contribution_payout(
                             session,

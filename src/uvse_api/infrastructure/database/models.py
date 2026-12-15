@@ -22,6 +22,11 @@ from uvse_api.domains.finance.contribution_programs.collective_installment_model
 from uvse_api.domains.finance.contribution_programs.collective_installment_settlement_models import (
     CollectiveGoalInstallmentSettlement,
 )
+from uvse_api.domains.finance.contribution_programs.collective_residual_models import (
+    CollectiveGoalResidualCase,
+    CollectiveGoalResidualSettlement,
+    CollectiveGoalResidualVote,
+)
 from uvse_api.domains.finance.contribution_programs.goal_continuation_models import (
     ContributionGoalContinuation,
 )
@@ -535,6 +540,9 @@ __all__ = [
     "CollectiveGoalInstallment",
     "CollectiveGoalInstallmentDecision",
     "CollectiveGoalInstallmentSettlement",
+    "CollectiveGoalResidualCase",
+    "CollectiveGoalResidualSettlement",
+    "CollectiveGoalResidualVote",
     "ContributionGoalContinuation",
     "ContributionGoalException",
     "ContributionGoalTranche",
