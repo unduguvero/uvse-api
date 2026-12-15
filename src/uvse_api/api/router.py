@@ -152,6 +152,9 @@ from uvse_api.api.journeys.finance_welfare_funds import (
     client_router as finance_welfare_client_funds_router,
 )
 from uvse_api.api.journeys.finance_welfare_funds import router as finance_welfare_funds_router
+from uvse_api.api.journeys.finance_welfare_settlement_queue import (
+    router as finance_welfare_settlement_queue_router,
+)
 from uvse_api.api.journeys.finance_welfare_settlements import (
     router as finance_welfare_settlements_router,
 )
@@ -203,6 +206,7 @@ api_router.include_router(finance_welfare_uses_router)
 api_router.include_router(finance_welfare_evidence_router)
 api_router.include_router(finance_welfare_review_queue_router)
 api_router.include_router(finance_welfare_settlements_router)
+api_router.include_router(finance_welfare_settlement_queue_router)
 api_router.include_router(finance_organization_savings_router)
 api_router.include_router(finance_organization_savings_funding_router)
 api_router.include_router(finance_organization_savings_wallet_funding_router)
