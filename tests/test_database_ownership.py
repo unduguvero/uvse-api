@@ -102,6 +102,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_grow_program_proposal",
             "uvse_finance_grow_program_terms_acceptance",
             "uvse_finance_grow_program_version",
+            "uvse_finance_investment_draft",
             "uvse_finance_investment_opportunity",
             "uvse_finance_investment_version",
             "uvse_finance_share_capital_purchase",

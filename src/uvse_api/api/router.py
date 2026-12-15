@@ -60,6 +60,9 @@ from uvse_api.api.journeys.finance_grow_program_catalogue import (
 from uvse_api.api.journeys.finance_investment_catalogue import (
     router as finance_investment_catalogue_router,
 )
+from uvse_api.api.journeys.finance_investment_governance import (
+    router as finance_investment_governance_router,
+)
 from uvse_api.api.journeys.finance_loan_products import router as finance_loan_products_router
 from uvse_api.api.journeys.finance_merry_go_round import router as merry_go_round_router
 from uvse_api.api.journeys.finance_merry_go_round_collection import (
@@ -179,6 +182,7 @@ api_router.include_router(finance_grow_matching_grants_router)
 api_router.include_router(finance_grow_matching_budgets_router)
 api_router.include_router(finance_grow_contribution_mandates_router)
 api_router.include_router(finance_investment_catalogue_router)
+api_router.include_router(finance_investment_governance_router)
 api_router.include_router(finance_loan_products_router)
 api_router.include_router(finance_contributions_router)
 api_router.include_router(finance_programs_router)

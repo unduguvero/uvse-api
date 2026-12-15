@@ -65,6 +65,7 @@ from uvse_api.domains.finance.contributions.models import (
 )
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.investments.models import (
+    FinanceInvestmentDraft,
     FinanceInvestmentOpportunity,
     FinanceInvestmentVersion,
 )
@@ -362,6 +363,7 @@ __all__ = [
     "FinanceWalletBalance",
     "FinanceWithdrawalDestination",
     "FinanceHold",
+    "FinanceInvestmentDraft",
     "FinanceInvestmentOpportunity",
     "FinanceInvestmentVersion",
     "FinanceReconciliationFinding",

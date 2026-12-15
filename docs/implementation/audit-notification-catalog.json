@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 175,
-  "literal_call_site_count": 191,
+  "literal_action_count": 178,
+  "literal_call_site_count": 194,
   "dynamic_call_site_count": 59,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1793,6 +1793,69 @@
         "tests/test_grow_program_catalogue_http.py::test_grow_terms_acceptance_binds_member_to_exact_immutable_version"
       ],
       "recipient_channel_policy": "Consent is recorded for the member; no separate notification recipient or delivery channel is defined."
+    },
+    {
+      "action": "finance.investment.disclosure.approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_publication",
+          "line": 119,
+          "actor_type": "'user'",
+          "actor_id": "reviewer_id",
+          "resource_type": "'finance_investment_opportunity_version'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
+    },
+    {
+      "action": "finance.investment.disclosure.drafted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_draft",
+          "line": 68,
+          "actor_type": "'user'",
+          "actor_id": "draft.drafter_id",
+          "resource_type": "'finance_investment_opportunity_draft'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
+    },
+    {
+      "action": "finance.investment.provider_authorization.recorded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_publication",
+          "line": 101,
+          "actor_type": "'user'",
+          "actor_id": "reviewer_id",
+          "resource_type": "'finance_investment_opportunity_version'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
     },
     {
       "action": "finance.loan.application.draft.created",
