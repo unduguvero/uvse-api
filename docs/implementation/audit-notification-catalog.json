@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 192,
-  "literal_call_site_count": 208,
+  "literal_action_count": 195,
+  "literal_call_site_count": 211,
   "dynamic_call_site_count": 71,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -2905,7 +2905,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "operate",
-          "line": 852,
+          "line": 861,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2921,12 +2921,72 @@
       "recipient_channel_policy": "The selected CBO or Branch Admin receives their private decision receipt. The immutable audit binds the exact terms, approval side and assignment. Both independent approvals are required. No disbursement or email is triggered."
     },
     {
+      "action": "finance.welfare.use.evidence_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence_storage.py",
+          "function": "record_evidence_delivery",
+          "line": 202,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "case.id",
+          "scope_id": "proposal.cbo_id if side == 'cbo' else proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence.py",
+          "function": "read",
+          "line": 170,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "case.id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence_storage.py",
+          "function": "store_evidence",
+          "line": 98,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_evidence'",
+          "resource_id": "evidence_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
       "action": "finance.welfare.use.requested",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
           "function": "persist",
-          "line": 678,
+          "line": 682,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",
@@ -2947,7 +3007,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_settlements.py",
           "function": "persist",
-          "line": 230,
+          "line": 232,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_use_case'",

@@ -30,6 +30,7 @@ from uvse_api.domains.finance.welfare.evidence_models import (
 from uvse_api.domains.finance.welfare.funding_models import WELFARE_FUNDING_SOURCE
 from uvse_api.domains.finance.welfare.models import WelfareFund
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.models import AdminAssignment, Organization
@@ -181,20 +182,34 @@ def test_welfare_evidence_binds_request_scope_and_same_session_review(
         assert session.scalar(select(func.count()).select_from(WelfareUseEvidenceRead)) == 1
         now = session.execute(select(func.clock_timestamp())).scalar_one()
         assigned = session.get_one(AdminAssignment, assignment_id)
+        new_business = IdentitySession(
+            user_id=assigned.user_id,
+            token_digest=sha256(new_token.encode()).hexdigest(),
+            audience="admin",
+            purpose="business",
+            security_version=1,
+            assignment_id=assignment_id,
+            created_at=now,
+            expires_at=now + timedelta(minutes=5),
+        )
+        session.add(new_business)
+        session.flush()
+        factor = session.scalars(
+            select(MfaFactor).where(MfaFactor.user_id == assigned.user_id)
+        ).one()
         session.add(
-            IdentitySession(
+            MfaSessionProof(
+                session_id=new_business.id,
                 user_id=assigned.user_id,
-                token_digest=sha256(new_token.encode()).hexdigest(),
-                audience="admin",
-                purpose="business",
-                security_version=1,
-                assignment_id=assignment_id,
-                created_at=now,
-                expires_at=now + timedelta(minutes=5),
+                factor_id=factor.id,
+                factor_revision=factor.revision,
+                security_version=new_business.security_version,
+                audience=new_business.audience,
+                method="totp",
+                verified_at=now,
             )
         )
     new_session = {"Authorization": f"Bearer {new_token}"}
-    _add_recent_totp_proof(pg_engine, new_session)
     vote = {"case_sha256": detail["case_sha256"], "decision": "approved"}
     unproved = setup.client.put(f"{case_path}/decision", json=vote, headers=new_session)
     assert unproved.status_code == 409, unproved.text

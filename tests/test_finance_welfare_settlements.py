@@ -8,7 +8,6 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from alembic.script import ScriptDirectory
 from conftest import migration_config
 from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -246,18 +245,12 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
                 == 1
             )
     with (
-        pytest.raises(RuntimeError, match="Welfare settlement history must be retained"),
+        pytest.raises(DBAPIError, match="Private welfare evidence requires retention"),
         pg_engine.begin() as connection,
     ):
         config = migration_config()
         config.attributes["connection"] = connection
-        settlement_revision = ScriptDirectory.from_config(config).get_revision(
-            "0133_welfare_settlement"
-        )
-        assert settlement_revision is not None and isinstance(
-            settlement_revision.down_revision, str
-        )
-        command.downgrade(config, settlement_revision.down_revision)
+        command.downgrade(config, "0164_grow_matching_claim_files")
 
 
 def _wait_past(engine: Engine, deadline: datetime) -> None:
@@ -269,6 +262,141 @@ def _wait_past(engine: Engine, deadline: datetime) -> None:
                 return
             assert monotonic() < stop
             sleep(0.05)
+
+
+def test_legacy_approved_welfare_case_is_held_after_private_evidence_upgrade(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    leader, leader_assignment = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    cbo, cbo_assignment = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+    branch, branch_assignment = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    fund_path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=1000)
+    _wallet(pg_engine, beneficiary)
+    record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
+    config = migration_config()
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0164_grow_matching_claim_files")
+
+    case_id, evidence_id = uuid4(), uuid4()
+    evidence_sha256 = "e" * 64
+    with Session(pg_engine) as session, session.begin():
+        proposal = session.get_one(WelfareFundProposal, fund_id)
+        requester = session.get_one(AdminAssignment, leader_assignment).user_id
+        case_sha256 = sha256(
+            "\0".join(
+                (
+                    "uvse.welfare.use.v1",
+                    str(fund_id),
+                    proposal.terms_sha256,
+                    "",
+                    str(requester),
+                    str(leader_assignment),
+                    "payout",
+                    "500",
+                    str(evidence_id),
+                    evidence_sha256,
+                )
+            ).encode("utf8")
+        ).hexdigest()
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=requester,
+            action="finance.welfare.use.requested",
+            resource_type="finance_welfare_use_case",
+            resource_id=case_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "terms_sha256": f"sha256:{case_sha256}",
+                "assignment_id": str(leader_assignment),
+            },
+        )
+        session.execute(
+            text("""
+                INSERT INTO uvse_finance_welfare_use_case
+                    (id, fund_id, requester_id, requester_assignment_id, kind, amount_minor,
+                     evidence_id, evidence_sha256, case_sha256, requested_at, audit_id)
+                VALUES (:id, :fund, :requester, :assignment, 'payout', 500, :evidence, :evidence_sha256,
+                        :case_sha256, clock_timestamp(), :audit)
+            """),
+            {
+                "id": case_id,
+                "fund": fund_id,
+                "requester": requester,
+                "assignment": leader_assignment,
+                "evidence": evidence_id,
+                "evidence_sha256": evidence_sha256,
+                "case_sha256": case_sha256,
+                "audit": audit.id,
+            },
+        )
+        for side, assignment, scope in (
+            ("cbo", cbo_assignment, setup.cbo_id),
+            ("branch", branch_assignment, setup.branch_id),
+        ):
+            reviewer = session.get_one(AdminAssignment, assignment).user_id
+            vote = append_audit(
+                session,
+                actor_type="user",
+                actor_id=reviewer,
+                action="finance.welfare.use.decided",
+                resource_type="finance_welfare_use_case",
+                resource_id=case_id,
+                scope_id=scope,
+                request_id=uuid4(),
+                outcome="success",
+                details={
+                    "terms_sha256": f"sha256:{case_sha256}",
+                    "assignment_id": str(assignment),
+                    "state": "approved",
+                    "purpose": side,
+                },
+            )
+            session.execute(
+                text("""
+                    INSERT INTO uvse_finance_welfare_use_decision
+                        (id, case_id, reviewer_id, reviewer_assignment_id, side, decision,
+                         case_sha256, decided_at, audit_id)
+                    VALUES (:id, :case, :reviewer, :assignment, :side, 'approved',
+                            :case_sha256, clock_timestamp(), :audit)
+                """),
+                {
+                    "id": uuid4(),
+                    "case": case_id,
+                    "reviewer": reviewer,
+                    "assignment": assignment,
+                    "side": side,
+                    "case_sha256": case_sha256,
+                    "audit": vote.id,
+                },
+            )
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    case_path = f"{fund_path}/use-cases/{case_id}"
+    assert setup.client.get(f"{case_path}/evidence", headers=cbo).status_code == 404
+    earlier = setup.client.put(
+        f"{case_path}/decision",
+        json={"case_sha256": case_sha256, "decision": "approved"},
+        headers=cbo,
+    )
+    assert earlier.status_code == 200, earlier.text
+    blocked = setup.client.post(
+        f"{case_path}/settlement", json={"case_sha256": case_sha256}, headers=_key(branch)
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "finance_welfare_evidence_review_required"
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(WelfareSettlement)) == 0
+    with (
+        pytest.raises(DBAPIError, match="Private welfare evidence requires retention"),
+        pg_engine.begin() as connection,
+    ):
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0164_grow_matching_claim_files")
 
 
 def test_lapsed_ordinary_case_cannot_spend_disclosed_closed_residual(
