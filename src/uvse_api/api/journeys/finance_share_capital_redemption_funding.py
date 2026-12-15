@@ -25,6 +25,7 @@ from uvse_api.api.journeys.finance_share_capital_redemption import (
     _once,
     _quote,
     _require_admin_scope,
+    _require_bound_custody,
 )
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
@@ -381,10 +382,11 @@ def read_redemption_funding(
         actor = _actor(workflow, Audience.ADMIN)
 
         def read() -> FundingView:
-            _selected_custody(
+            foundation_id, _ = _selected_custody(
                 workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
             )
             quote = _quote(session, quote_id, branch_id=branch_id)
+            _require_bound_custody(quote, foundation_id)
             return _view(session, _intent(session, quote.id))
 
         return command(request, session, read)
@@ -415,9 +417,10 @@ def request_redemption_funding(
             _require_admin_scope(workflow, actor, branch_id, expected)
             try:
                 _lock_case(workflow, quote, actor)
-                _, authority = _selected_custody(
+                foundation_id, authority = _selected_custody(
                     workflow, actor, branch_id=branch_id, role=expected, lock_for_change=True
                 )
+                _require_bound_custody(quote, foundation_id)
                 _distinct(session, actor, quote.holder_id)
                 if (
                     authority.scope.organization_id != terms.issuer_id
@@ -469,13 +472,14 @@ def review_redemption_funding(
                 _, intent = _lock_case(workflow, quote, actor)
                 if intent is None:
                     raise JourneyError("capital_redemption_funding_unavailable", 404)
-                _, authority = _selected_custody(
+                foundation_id, authority = _selected_custody(
                     workflow,
                     actor,
                     branch_id=branch_id,
                     role=expected,
                     lock_for_change=True,
                 )
+                _require_bound_custody(quote, foundation_id)
                 votes = _votes(session, quote.id)
                 earlier = votes.get("branch")
                 _distinct(
@@ -792,13 +796,14 @@ def settle_capital_redemption(
                 terms, intent = _lock_case(workflow, quote, actor)
                 if intent is None:
                     raise JourneyError("capital_redemption_funding_unavailable", 404)
-                _, grant = _selected_custody(
+                foundation_id, grant = _selected_custody(
                     workflow,
                     actor,
                     branch_id=branch_id,
                     role=ScopedRole.FOUNDATION_ADMIN,
                     lock_for_change=True,
                 )
+                _require_bound_custody(quote, foundation_id)
                 if body.request_sha256 != intent.request_sha256:
                     raise JourneyError(
                         "capital_redemption_funding_exact_confirmation_required", 409

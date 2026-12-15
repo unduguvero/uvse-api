@@ -40,6 +40,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Uuid(), primary_key=True),
         _ref("issuer_terms_id", f"{_TERMS_APPROVAL}.terms_id"),
         _ref("branch_id", "uvse_organization.id"),
+        _ref("custody_foundation_id", "uvse_organization.id"),
         _ref("holder_id", "uvse_identity.id"),
         _ref("membership_id", "uvse_membership.id"),
         _ref("wallet_id", "uvse_finance_wallet.id"),
@@ -172,6 +173,12 @@ def _install_entitlement_functions() -> None:
             JOIN {_TERMS} issued_terms ON issued_terms.issuer_id = terms.issuer_id
               AND issued_terms.custody_branch_id = terms.custody_branch_id
               AND issued_terms.class_code = terms.class_code
+            JOIN {_TERMS_APPROVAL} issued_approval ON issued_approval.terms_id = issued_terms.id
+            JOIN uvse_admin_assignment issued_approver ON issued_approver.id = issued_approval.assignment_id
+              AND issued_approver.user_id = issued_approval.approved_by
+              AND issued_approver.role = 'foundation_admin'
+            JOIN uvse_organization branch ON branch.id = terms.custody_branch_id
+              AND branch.parent_id = issued_approver.organization_id
             JOIN {_ISSUANCE} issuance ON issuance.issuer_terms_id = issued_terms.id
             JOIN {_CONFIRMATION} confirmed ON confirmed.purchase_id = issuance.purchase_id
               AND confirmed.proposal_revision = issuance.proposal_revision
@@ -198,12 +205,12 @@ def _install_proof_functions() -> None:
     op.execute(f"""
         CREATE FUNCTION uvse_capital_redemption_quote_digest(
             quote_ref uuid, policy_ref uuid, branch_ref uuid, holder_ref uuid,
-            member_ref uuid, wallet_ref uuid, units_ref bigint, price_ref bigint,
+            foundation_ref uuid, member_ref uuid, wallet_ref uuid, units_ref bigint, price_ref bigint,
             gross_ref bigint, net_ref bigint, opened_ref timestamptz, expires_ref timestamptz, lot_refs jsonb
         ) RETURNS text LANGUAGE sql STABLE AS $$
             SELECT encode(sha256(convert_to(jsonb_build_array(
                 'uvse.share_capital.redemption.quote.v1', quote_ref, terms.id, terms.terms_sha256,
-                branch_ref, holder_ref, member_ref, wallet_ref, units_ref, price_ref, gross_ref, net_ref,
+                branch_ref, foundation_ref, holder_ref, member_ref, wallet_ref, units_ref, price_ref, gross_ref, net_ref,
                 extract(epoch FROM opened_ref), extract(epoch FROM expires_ref), lot_refs
             )::text, 'UTF8')), 'hex') FROM {_TERMS} terms WHERE terms.id = policy_ref
         $$;
@@ -215,6 +222,9 @@ def _install_proof_functions() -> None:
                 JOIN {_TERMS_APPROVAL} approval ON approval.terms_id = terms.id
                 JOIN uvse_organization branch ON branch.id = terms.custody_branch_id
                 JOIN uvse_organization foundation ON foundation.id = branch.parent_id
+                JOIN uvse_admin_assignment approver ON approver.id = approval.assignment_id
+                  AND approver.user_id = approval.approved_by AND approver.role = 'foundation_admin'
+                  AND approver.organization_id = foundation.id
                 WHERE terms.id = policy_ref AND terms.terms_sha256 = approval.terms_sha256
                   AND terms.issuer_classification = 'documented_redeemable'
                   AND terms.redemption_price_minor = terms.unit_price_minor
@@ -264,6 +274,9 @@ def _install_proof_functions() -> None:
                 WHERE quote.id = quote_ref AND quote.expires_at > checked_at
                   AND uvse_capital_redemption_policy_live(terms.id, checked_at)
                   AND terms.custody_branch_id = quote.branch_id
+                  AND quote.custody_foundation_id = (
+                      SELECT parent_id FROM uvse_organization WHERE id = quote.branch_id
+                  )
                   AND quote.price_minor = terms.redemption_price_minor
                   AND quote.units + uvse_capital_redemption_unavailable_in_year(
                       terms.id, quote.holder_id, quote.id, checked_at) <= terms.annual_redemption_units
@@ -299,7 +312,8 @@ def _install_proof_functions() -> None:
                           terms.id, quote.holder_id, quote.wallet_id, checked_at) proved
                   ) >= quote.units + terms.minimum_retained_units
                   AND quote.quote_sha256 = uvse_capital_redemption_quote_digest(
-                      quote.id, terms.id, quote.branch_id, quote.holder_id, quote.membership_id, quote.wallet_id,
+                      quote.id, terms.id, quote.branch_id, quote.holder_id, quote.custody_foundation_id,
+                      quote.membership_id, quote.wallet_id,
                       quote.units, quote.price_minor, quote.gross_minor, quote.net_minor, quote.opened_at, quote.expires_at,
                       (SELECT jsonb_agg(jsonb_build_array(lot.purchase_id, lot.units) ORDER BY lot.purchase_id)
                        FROM {_LOT} lot WHERE lot.quote_id = quote.id)
@@ -319,7 +333,7 @@ def _install_guards() -> None:
         $$;
 
         CREATE FUNCTION uvse_guard_capital_redemption_quote() RETURNS trigger LANGUAGE plpgsql AS $$
-        DECLARE quote {_QUOTE}%ROWTYPE; checked_at timestamptz;
+        DECLARE quote {_QUOTE}%ROWTYPE; checked_at timestamptz; foundation_ref uuid;
         BEGIN
             IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
                 RAISE EXCEPTION 'Share redemption requires a current database snapshot' USING ERRCODE = '23514',
@@ -328,8 +342,11 @@ def _install_guards() -> None:
             IF TG_TABLE_NAME = '{_QUOTE}' THEN quote := NEW;
             ELSE SELECT * INTO quote FROM {_QUOTE} WHERE id = NEW.quote_id; END IF;
             PERFORM uvse_capital_redemption_lock(quote.issuer_terms_id);
+            SELECT parent_id INTO foundation_ref FROM uvse_organization
+            WHERE id = quote.branch_id FOR SHARE;
             checked_at := clock_timestamp();
-            IF quote.opened_at < transaction_timestamp() OR quote.opened_at > checked_at
+            IF foundation_ref IS NULL OR quote.custody_foundation_id IS DISTINCT FROM foundation_ref
+                OR quote.opened_at < transaction_timestamp() OR quote.opened_at > checked_at
                 OR quote.expires_at <> uvse_capital_redemption_expiry(quote.opened_at)
                 OR NOT uvse_capital_redemption_holder_current(
                     quote.holder_id, quote.membership_id, quote.branch_id, checked_at)
@@ -361,7 +378,8 @@ def _install_guards() -> None:
             PERFORM id FROM uvse_identity WHERE id IN (quote.holder_id, NEW.actor_id, branch_vote.actor_id)
             ORDER BY id FOR UPDATE;
             SELECT * INTO quote FROM {_QUOTE} WHERE id = NEW.quote_id FOR UPDATE;
-            SELECT parent_id INTO foundation_ref FROM uvse_organization WHERE id = quote.branch_id;
+            SELECT parent_id INTO foundation_ref FROM uvse_organization
+            WHERE id = quote.branch_id FOR SHARE;
             SELECT * INTO prior FROM {_DECISION} WHERE quote_id = quote.id AND lane = 'holder';
             checked_at := clock_timestamp();
             expected_action := CASE WHEN NEW.lane = 'holder' THEN 'finance.share_capital.redemption_accepted'
@@ -369,6 +387,7 @@ def _install_guards() -> None:
                 ELSE 'finance.share_capital.redemption_approved' END;
             IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted')
                 OR foundation_ref IS NULL
+                OR quote.custody_foundation_id IS DISTINCT FROM foundation_ref
                 OR NEW.quote_sha256 IS DISTINCT FROM quote.quote_sha256
                 OR NEW.decided_at < greatest(quote.opened_at, transaction_timestamp())
                 OR NEW.decided_at > checked_at
@@ -453,7 +472,7 @@ def downgrade() -> None:
         "uvse_capital_redemption_lots_valid(uuid,timestamptz)",
         "uvse_capital_redemption_holder_current(uuid,uuid,uuid,timestamptz)",
         "uvse_capital_redemption_policy_live(uuid,timestamptz)",
-        "uvse_capital_redemption_quote_digest(uuid,uuid,uuid,uuid,uuid,uuid,bigint,bigint,bigint,bigint,timestamptz,timestamptz,jsonb)",
+        "uvse_capital_redemption_quote_digest(uuid,uuid,uuid,uuid,uuid,uuid,uuid,bigint,bigint,bigint,bigint,timestamptz,timestamptz,jsonb)",
         "uvse_capital_redemption_proved_lots(uuid,uuid,uuid,timestamptz)",
         "uvse_capital_redemption_unavailable_in_year(uuid,uuid,uuid,timestamptz)",
         "uvse_capital_redemption_lot_available(uuid,uuid,timestamptz)",

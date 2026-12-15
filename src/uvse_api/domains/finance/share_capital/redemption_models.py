@@ -34,6 +34,9 @@ class FinanceShareCapitalRedemptionQuote(Base):
         ForeignKey("uvse_finance_share_capital_issuer_approval.terms_id", ondelete="RESTRICT")
     )
     branch_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_organization.id", ondelete="RESTRICT"))
+    custody_foundation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
     holder_id: Mapped[UUID] = mapped_column(ForeignKey("uvse_identity.id", ondelete="RESTRICT"))
     membership_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_membership.id", ondelete="RESTRICT")

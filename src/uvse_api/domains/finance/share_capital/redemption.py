@@ -106,6 +106,7 @@ def redemption_quote_digest(
                 quote.issuer_terms_id,
                 quote.branch_id,
                 quote.holder_id,
+                quote.custody_foundation_id,
                 quote.membership_id,
                 quote.wallet_id,
                 quote.units,

@@ -48,7 +48,8 @@ def expire_share_capital_redemption_funding(
                 FinanceCapitalRedemptionFunding.expires_at,
                 FinanceCapitalRedemptionFunding.quote_id,
             )
-            .with_for_update(of=FinanceCapitalRedemptionFunding, skip_locked=True)
+            # Claim expiry work while permitting the receipt's foreign-key check.
+            .with_for_update(of=FinanceCapitalRedemptionFunding, key_share=True, skip_locked=True)
             .limit(limit)
         )
         for intent, branch_id in work:

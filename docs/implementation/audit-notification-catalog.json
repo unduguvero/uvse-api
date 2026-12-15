@@ -1632,7 +1632,7 @@
       "test_references": [
         "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
       ],
-      "recipient_channel_policy": "A current independent Admin of the claimant\u2019s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
     },
     {
       "action": "finance.grow.matching.grant_approved",
@@ -1672,7 +1672,7 @@
       "test_references": [
         "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
       ],
-      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member\u2019s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
     },
     {
       "action": "finance.grow.matching.milestone_approved",
@@ -2375,7 +2375,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_expiry.py",
           "function": "expire_share_capital_redemption_funding",
-          "line": 57,
+          "line": 58,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2384,8 +2384,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_expiry_releases_only_its_exact_issuer_funding_hold"
+      ],
+      "recipient_channel_policy": "The dedicated sandbox worker records the scoped hold expiry. The holder can see that their quote expired. No external notification is issued."
     },
     {
       "action": "finance.share_capital.redemption_funding_requested",
@@ -2393,7 +2395,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_funding_record",
-          "line": 338,
+          "line": 339,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2402,8 +2404,11 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once",
+        "tests/test_share_capital_redemption_funding.py::test_branch_reparent_keeps_pending_redemption_private_and_hold_intact"
+      ],
+      "recipient_channel_policy": "Private audit for the exact custody organization and legal issuer. This request reserves the issuer's funds and creates no external notification."
     },
     {
       "action": "finance.share_capital.redemption_quoted",
@@ -2411,7 +2416,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
           "function": "save",
-          "line": 447,
+          "line": 453,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -2432,7 +2437,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 693,
+          "line": 697,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2441,8 +2446,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "The exact issuer custody staff can inspect the scoped, sandbox-only reserve funding. No external payment or notification is issued."
     },
     {
       "action": "finance.share_capital.redemption_settled",
@@ -2450,7 +2457,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 718,
+          "line": 722,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -2459,8 +2466,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "The holder can read their private redemption receipt. Exact issuer custody staff can inspect the sandbox settlement. No external payment or notification is issued."
     },
     {
       "action": "finance.transfer.dispute_compensated",
@@ -4275,7 +4284,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
       "function": "_record_decision",
-      "line": 345,
+      "line": 350,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -4287,7 +4296,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
       "function": "save",
-      "line": 499,
+      "line": 503,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",

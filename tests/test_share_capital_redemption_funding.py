@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_finance_group_penalty_waivers import group_waiver as group_waiver
 from test_finance_lending_api import _add_recent_totp_proof
@@ -14,6 +15,9 @@ from test_finance_mgr_recovery import RecoveryFixture
 from test_finance_mgr_recovery import recovery_case as recovery_case
 from test_finance_share_capital_issuer_terms import _key
 from test_share_capital_redemption_quotes import RedemptionFixture, _approve, _confirm, _quote_body
+from test_share_capital_redemption_quotes import (
+    branch_issued_redemption_lot as branch_issued_redemption_lot,
+)
 from test_share_capital_redemption_quotes import issued_redemption_lot as issued_redemption_lot
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
@@ -22,6 +26,7 @@ from uvse_api.api.journeys.finance_share_capital_redemption_expiry import (
     expire_share_capital_redemption_funding,
 )
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
@@ -30,7 +35,11 @@ from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debi
 from uvse_api.domains.finance.policies.models import FinanceApprovalPolicy, FinanceDebitLimitPolicy
 from uvse_api.domains.finance.share_capital.redemption_funding_models import (
     FinanceCapitalRedemptionFunding,
+    FinanceCapitalRedemptionFundingVote,
     FinanceCapitalRedemptionPosting,
+)
+from uvse_api.domains.finance.share_capital.redemption_models import (
+    FinanceShareCapitalRedemptionQuote,
 )
 from uvse_api.domains.finance.share_capital.service import (
     read_member_share_capital_history,
@@ -38,7 +47,9 @@ from uvse_api.domains.finance.share_capital.service import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.contracts import OrganizationKind
+from uvse_api.domains.organizations.models import AdminAssignment, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 _CLIENT = "/api/v1/client/finance/share-capital/redemptions"
@@ -65,8 +76,12 @@ def _funding_case(
     short_ttl: bool,
 ) -> FundingCase:
     holder = recovery.actor[0]
+    branch_issuer = redemption.funder_id == redemption.custody_id
     funder, _ = kyc_reviewer(
-        engine, role="foundation_admin", organization_id=redemption.funder_id, kind="foundation"
+        engine,
+        role="branch_admin" if branch_issuer else "foundation_admin",
+        organization_id=redemption.funder_id,
+        kind="branch" if branch_issuer else "foundation",
     )
     _add_recent_totp_proof(engine, funder)
     with Session(engine) as session, session.begin():
@@ -370,6 +385,15 @@ def test_expiry_releases_only_its_exact_issuer_funding_hold(
         assert session.get_one(FinanceHold, case.other_hold_id).state == "active"
         assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 10_000
         assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None
+        audit = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.share_capital.redemption_funding_expired",
+                AuditRecord.resource_id == case.quote_id,
+            )
+        ).one()
+        assert audit.scope_id == issued_redemption_lot.custody_id
+        assert audit.actor_type == "system" and audit.actor_id is None
+        assert audit.details == {"terms_sha256": f"sha256:{funding.request_sha256}"}
         assert (
             session.scalar(
                 select(
@@ -380,3 +404,96 @@ def test_expiry_releases_only_its_exact_issuer_funding_hold(
             )
             == 4
         )
+
+
+def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    branch_issued_redemption_lot: RedemptionFixture,
+) -> None:
+    fixture = branch_issued_redemption_lot
+    case = _funding_case(setup, pg_engine, recovery_case, fixture, short_ttl=False)
+    prepared = setup.client.post(case.path, headers=_key(case.funder), json=case.request)
+    assert prepared.status_code == 201, prepared.text
+    digest = prepared.json()["request_sha256"]
+    approval = {
+        "request_sha256": digest,
+        "decision": "approved",
+        "confirm_reserves_and_obligations": True,
+    }
+    branch_review = f"{case.path}/review/branch"
+    branch_key = _key(fixture.branch)
+    voted = setup.client.post(branch_review, headers=branch_key, json=approval)
+    assert voted.status_code == 200, voted.text
+    with Session(pg_engine) as session, session.begin():
+        branch = session.get_one(Organization, fixture.custody_id)
+        quote = session.get_one(FinanceShareCapitalRedemptionQuote, case.quote_id)
+        assert branch.parent_id == quote.custody_foundation_id
+        replacement = Organization(kind="foundation", name="Synthetic replacement Foundation")
+        session.add(replacement)
+        session.flush()
+        new_parent_id = replacement.id
+        branch.parent_id = new_parent_id
+    new_reviewer, new_assignment_id = kyc_reviewer(
+        pg_engine, role="foundation_admin", organization_id=new_parent_id, kind="foundation"
+    )
+    assert new_assignment_id is not None
+    _add_recent_totp_proof(pg_engine, new_reviewer)
+    for actor in (new_reviewer, fixture.branch):
+        history = setup.client.get(fixture.admin, headers=actor)
+        assert history.status_code == 200 and history.json()["items"] == [], history.text
+        detail = setup.client.get(case.path, headers=actor)
+        assert detail.status_code == 404, detail.text
+    replay = setup.client.post(branch_review, headers=branch_key, json=approval)
+    assert replay.status_code == 404, replay.text
+    rejection = approval | {"decision": "rejected", "confirm_reserves_and_obligations": False}
+    rejected = setup.client.post(
+        f"{case.path}/review/foundation", headers=_key(new_reviewer), json=rejection
+    )
+    assert rejected.status_code == 404, rejected.text
+    original_review = setup.client.get(fixture.admin, headers=fixture.foundation)
+    assert original_review.status_code == 404, original_review.text
+    member = setup.client.get(f"{_CLIENT}/{case.quote_id}", headers=recovery_case.actor[0])
+    assert member.status_code == 200 and member.json()["quote_sha256"] == case.quote_sha
+
+    with (
+        pytest.raises(IntegrityError) as dropped,
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        assignment = session.get_one(AdminAssignment, new_assignment_id)
+        actor = session.scalars(
+            select(IdentitySession).where(IdentitySession.assignment_id == assignment.id)
+        ).one()
+        audit = append_audit(
+            session,
+            actor_id=assignment.user_id,
+            actor_type="user",
+            action="finance.share_capital.redemption_funding_rejected",
+            resource_type="share_capital_redemption_funding",
+            resource_id=case.quote_id,
+            scope_id=fixture.custody_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"terms_sha256": f"sha256:{digest}", "assignment_id": str(assignment.id)},
+        )
+        session.add(
+            FinanceCapitalRedemptionFundingVote(
+                quote_id=case.quote_id,
+                side="foundation",
+                decision="rejected",
+                request_sha256=digest,
+                reviewer_id=assignment.user_id,
+                assignment_id=assignment.id,
+                session_id=actor.id,
+                audit_id=audit.id,
+                decided_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+            )
+        )
+    assert "capital_redemption_funding_proof" == dropped.value.orig.diag.constraint_name
+    with Session(pg_engine) as session:
+        funding = session.get_one(FinanceCapitalRedemptionFunding, case.quote_id)
+        assert session.get_one(FinanceHold, funding.hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, case.treasury_id).held_minor == 110_000
+        assert session.get(FinanceCapitalRedemptionPosting, case.quote_id) is None

@@ -49,6 +49,24 @@ class RedemptionFixture:
 def issued_redemption_lot(
     setup: Setup, pg_engine: Engine, recovery_case: RecoveryFixture, monkeypatch: pytest.MonkeyPatch
 ) -> RedemptionFixture:
+    return _issued_redemption_lot(setup, pg_engine, recovery_case, monkeypatch, branch_issuer=False)
+
+
+@pytest.fixture
+def branch_issued_redemption_lot(
+    setup: Setup, pg_engine: Engine, recovery_case: RecoveryFixture, monkeypatch: pytest.MonkeyPatch
+) -> RedemptionFixture:
+    return _issued_redemption_lot(setup, pg_engine, recovery_case, monkeypatch, branch_issuer=True)
+
+
+def _issued_redemption_lot(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    branch_issuer: bool,
+) -> RedemptionFixture:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     branch = setup.branch_id
     holder = recovery_case.actor
@@ -56,6 +74,7 @@ def issued_redemption_lot(
         foundation = session.get_one(Organization, branch).parent_id
         _fund_synthetic_personal_wallet(session, identity_id=holder[1], amount_minor=200_000)
     assert foundation is not None
+    legal_issuer_id = branch if branch_issuer else foundation
     registrar, _ = kyc_reviewer(
         pg_engine, role="branch_admin", organization_id=branch, kind="branch"
     )
@@ -77,7 +96,7 @@ def issued_redemption_lot(
         f"{issuer}/terms",
         headers=_key(registrar),
         json={
-            "issuer_id": str(foundation),
+            "issuer_id": str(legal_issuer_id),
             "class_code": _CLASS,
             "expected_version": 0,
             "issuer_classification": "documented_redeemable",
@@ -127,7 +146,7 @@ def issued_redemption_lot(
         json={"terms_sha256": proposed.json()["terms_sha256"]},
     )
     assert confirmed.status_code == 200 and confirmed.json()["issued_units"] == 4, confirmed.text
-    return RedemptionFixture(registrar, reviewer, foundation, branch, purchase, policy)
+    return RedemptionFixture(registrar, reviewer, legal_issuer_id, branch, purchase, policy)
 
 
 def _quote_body(branch_id: UUID, units: int) -> dict[str, object]:

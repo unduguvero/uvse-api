@@ -247,6 +247,7 @@ def _install_custody_and_quorum() -> None:
                 JOIN uvse_finance_account source_account ON source_account.id = source.ledger_account_id
                 JOIN uvse_finance_account reserve ON reserve.id = funding.reserve_ledger_id
                 WHERE quote.id = funding.quote_id AND quote.net_minor = funding.amount_minor
+                  AND branch.parent_id = quote.custody_foundation_id
                   AND source.identity_id IS NULL AND source.organization_id = issuer.id
                   AND source.organization_kind = issuer.kind AND source.purpose = 'general'
                   AND issuer.id IN (branch.id, branch.parent_id) AND issuer.state = 'active'
@@ -273,6 +274,7 @@ def _install_custody_and_quorum() -> None:
                 JOIN {_V} branch_vote ON branch_vote.quote_id = quote.id AND branch_vote.side = 'branch'
                 JOIN {_V} foundation_vote ON foundation_vote.quote_id = quote.id AND foundation_vote.side = 'foundation'
                 WHERE quote.id = quote_ref AND quote.expires_at > checked_at AND funding.expires_at > checked_at
+                  AND branch.parent_id = quote.custody_foundation_id
                   AND branch_review.disposition = 'approved' AND foundation_review.disposition = 'approved'
                   AND branch_vote.decision = 'approved' AND foundation_vote.decision = 'approved'
                   AND funding.requested_at >= foundation_review.decided_at
@@ -307,14 +309,17 @@ def _install_intent_guards() -> None:
     op.execute(f"""
         CREATE FUNCTION uvse_guard_capital_redemption_funding() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE quote {_Q}%ROWTYPE; terms {_T}%ROWTYPE; intent {_I}%ROWTYPE; earlier {_V}%ROWTYPE;
-            side_scope uuid; side_role text; actor_ref uuid; checked_at timestamptz;
+            side_scope uuid; side_role text; actor_ref uuid; checked_at timestamptz; foundation_ref uuid;
         BEGIN
             SELECT * INTO quote FROM {_Q} WHERE id = NEW.quote_id;
             SELECT * INTO terms FROM {_T} WHERE id = quote.issuer_terms_id;
             PERFORM uvse_capital_redemption_lock(terms.id);
             SELECT * INTO quote FROM {_Q} WHERE id = NEW.quote_id FOR UPDATE;
+            SELECT parent_id INTO foundation_ref FROM uvse_organization
+            WHERE id = quote.branch_id FOR SHARE;
             checked_at := clock_timestamp();
             IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') OR
+                foundation_ref IS NULL OR quote.custody_foundation_id IS DISTINCT FROM foundation_ref OR
                 NOT uvse_capital_redemption_open(quote.id, checked_at)
             THEN RAISE EXCEPTION 'Inactive or stale share redemption funding case' USING ERRCODE = '23514',
                 CONSTRAINT = 'capital_redemption_funding_proof';
@@ -363,8 +368,7 @@ def _install_intent_guards() -> None:
                 SELECT * INTO intent FROM {_I} WHERE quote_id = quote.id;
                 SELECT * INTO earlier FROM {_V} WHERE quote_id = quote.id AND side = 'branch';
                 IF NEW.side = 'branch' THEN side_scope := quote.branch_id; side_role := 'branch_admin';
-                ELSE SELECT parent_id INTO side_scope FROM uvse_organization WHERE id = quote.branch_id;
-                     side_role := 'foundation_admin'; END IF;
+                ELSE side_scope := quote.custody_foundation_id; side_role := 'foundation_admin'; END IF;
                 actor_ref := NEW.reviewer_id;
                 IF intent.quote_id IS NULL OR intent.expires_at <= checked_at
                     OR NEW.decided_at < greatest(transaction_timestamp(), intent.requested_at)
@@ -421,11 +425,18 @@ def _install_posting_proof() -> None:
             SELECT * INTO quote FROM {_Q} WHERE id = posting.quote_id;
             PERFORM uvse_capital_redemption_lock(quote.issuer_terms_id);
             SELECT * INTO decision FROM {_V} WHERE quote_id = quote.id AND side = 'foundation';
-            SELECT parent_id INTO foundation_ref FROM uvse_organization WHERE id = quote.branch_id;
+            SELECT parent_id INTO foundation_ref FROM uvse_organization
+            WHERE id = quote.branch_id FOR SHARE;
             SELECT ledger_account_id INTO source_ledger FROM uvse_finance_wallet WHERE id = intent.source_wallet_id;
-            SELECT ledger_account_id INTO member_ledger FROM uvse_finance_wallet
-            WHERE id = quote.wallet_id AND identity_id = quote.holder_id AND organization_id IS NULL
-              AND state = 'active' AND purpose = 'personal' AND currency = 'KES';
+            SELECT wallet.ledger_account_id INTO member_ledger
+            FROM uvse_finance_wallet wallet
+            JOIN uvse_finance_account account ON account.id = wallet.ledger_account_id
+            WHERE wallet.id = quote.wallet_id AND wallet.identity_id = quote.holder_id
+              AND wallet.organization_id IS NULL AND wallet.state = 'active'
+              AND wallet.purpose = 'personal' AND wallet.currency = 'KES'
+              AND account.code = 'wallet:identity:' || quote.holder_id::text || chr(58) || 'personal'
+              AND account.state = 'active' AND account.currency = 'KES'
+              AND account.account_type = 'liability' AND account.normal_side = 'credit';
             SELECT id INTO capital_ledger FROM uvse_finance_account
             WHERE code = 'finance:mgr:share:' || quote.branch_id::text || ':' || quote.holder_id::text
               AND state = 'active' AND currency = 'KES' AND account_type = 'liability' AND normal_side = 'credit';
@@ -433,6 +444,7 @@ def _install_posting_proof() -> None:
             IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted')
                 OR posting.posted_at < transaction_timestamp() OR posting.posted_at > clock_timestamp()
                 OR quote.id IS NULL OR intent.quote_id IS NULL OR foundation_ref IS NULL
+                OR quote.custody_foundation_id IS DISTINCT FROM foundation_ref
                 OR source_ledger IS NULL OR member_ledger IS NULL OR capital_ledger IS NULL
                 OR posting.amount_minor <> quote.net_minor OR intent.amount_minor <> posting.amount_minor
                 OR intent.reserve_ledger_id IN (source_ledger, member_ledger, capital_ledger)

@@ -25,6 +25,7 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
 
     monkeypatch.setattr(finance_sandbox_worker.subprocess, "run", run)
     assert not finance_sandbox_worker.run_batch(Event())
+    assert calls.count("uvse-expire-capital-redemption-funding") == 1
     assert (
         calls.index("uvse-schedule-contribution-cycles")
         < calls.index("uvse-schedule-grow-contribution-obligations")

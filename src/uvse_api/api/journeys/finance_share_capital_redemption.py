@@ -226,6 +226,11 @@ def _quote(
     return quote
 
 
+def _require_bound_custody(quote: FinanceShareCapitalRedemptionQuote, foundation_id: UUID) -> None:
+    if quote.custody_foundation_id != foundation_id:
+        raise JourneyError("capital_redemption_unavailable", 404)
+
+
 def _view(session: Session, quote: FinanceShareCapitalRedemptionQuote) -> RedemptionQuoteView:
     policy = session.get_one(FinanceShareCapitalIssuerTerms, quote.issuer_terms_id)
     lots = session.scalars(
@@ -433,6 +438,7 @@ def quote_capital_redemption(
                     id=uuid4(),
                     issuer_terms_id=terms.id,
                     branch_id=body.custody_branch_id,
+                    custody_foundation_id=holder.membership.scope.foundation_id,
                     holder_id=actor.user_id,
                     membership_id=holder.membership.id,
                     wallet_id=wallet.id,
@@ -600,12 +606,15 @@ def list_admin_capital_redemptions(
         actor = _actor(workflow, Audience.ADMIN)
 
         def read() -> RedemptionHistory:
-            _selected_custody(
+            foundation_id, _ = _selected_custody(
                 workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
             )
             statement = (
                 select(FinanceShareCapitalRedemptionQuote)
-                .where(FinanceShareCapitalRedemptionQuote.branch_id == branch_id)
+                .where(
+                    FinanceShareCapitalRedemptionQuote.branch_id == branch_id,
+                    FinanceShareCapitalRedemptionQuote.custody_foundation_id == foundation_id,
+                )
                 .order_by(FinanceShareCapitalRedemptionQuote.id)
                 .limit(limit + 1)
             )
@@ -643,9 +652,10 @@ def review_capital_redemption(
             quote = _quote(session, quote_id, branch_id=branch_id)
             try:
                 decisions = _lock_governance(workflow, quote, actor.user_id)
-                _, authority = _selected_custody(
+                foundation_id, authority = _selected_custody(
                     workflow, actor, branch_id=branch_id, role=expected_role, lock_for_change=True
                 )
+                _require_bound_custody(quote, foundation_id)
                 branch_vote = decisions.get("branch")
                 conflicts = (
                     (quote.holder_id, branch_vote.actor_id)
