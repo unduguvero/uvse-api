@@ -3699,6 +3699,24 @@
         "tests/test_share_capital_redemption_quotes.py::test_competing_quotes_and_rejection_release_only_their_lot_reservations"
       ],
       "recipient_channel_policy": "An exact scoped audit and private receipt record the lot reservation. No external notification or payment is issued."
+    },
+    {
+      "action": "finance.share_capital.dividend_preview_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
+          "function": "read",
+          "line": 189,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'share_capital_dividend_preview'",
+          "resource_id": "body.declaration_id",
+          "scope_id": "branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
     }
   ],
   "dynamic_call_sites": [

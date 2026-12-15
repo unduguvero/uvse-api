@@ -130,6 +130,23 @@ def test_confirmed_share_issuance_is_exact_private_and_replaces_only_unconfirmed
         "next_after": None,
     }
     assert setup.client.get(owner_history, headers=recovery_case.other[0]).json()["items"] == []
+    preview_path = f"{path}/dividends/preview"
+    preview_body = {
+        "declaration_id": str(uuid4()),
+        "issuer_terms_id": terms["terms_id"],
+        "record_at": datetime.now(UTC).isoformat(),
+        "gross_budget_minor": "101",
+    }
+    preview = setup.client.post(preview_path, headers=maker, json=preview_body)
+    assert preview.status_code == 200, preview.text
+    items = preview.json()["items"]
+    assert len(items) == 1 and items[0]["gross_minor"] == "101"
+    assert items[0]["paid_up_units"] == 2 and items[0]["member_id"] == str(recovery_case.actor[1])
+    assert (
+        setup.client.post(preview_path, headers=reviewer, json=preview_body).json()
+        == preview.json()
+    )
+    assert setup.client.post(preview_path, headers=member, json=preview_body).status_code == 401
     with Session(pg_engine) as session:
         assert (
             session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
