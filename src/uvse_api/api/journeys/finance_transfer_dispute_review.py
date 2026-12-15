@@ -1,15 +1,15 @@
 """Private original-scope review and voluntary recipient assent for posted transfers."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field, SecretStr, field_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import Row, Select, and_, func, or_, select, text, tuple_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,8 @@ from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDisputeReview,
     FinanceTransferDisputeRevocation,
 )
+from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
+from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -34,8 +36,10 @@ router = APIRouter(
     tags=["Member transfer disputes"],
     responses={status: {"model": ErrorResponse} for status in (401, 403, 404, 409, 422, 429, 503)},
 )
-_CLIENT_PATH = "/client/finance/transfer-disputes/{dispute_id}"
-_ADMIN_PATH = "/admin/finance/transfer-disputes/{dispute_id}"
+_CLIENT_COLLECTION = "/client/finance/transfer-disputes"
+_ADMIN_COLLECTION = "/admin/finance/transfer-disputes"
+_CLIENT_PATH = f"{_CLIENT_COLLECTION}/{{dispute_id}}"
+_ADMIN_PATH = f"{_ADMIN_COLLECTION}/{{dispute_id}}"
 
 type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type Amount = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
@@ -73,6 +77,28 @@ class TransferDisputeReviewView(Contract):
     review_scope_kind: ScopeKind | None = None
     terms_sha256: Digest | None = None
     expires_at: AwareDatetime | None = None
+
+
+class TransferDisputeSummary(Contract):
+    dispute_id: UUID
+    transfer_id: UUID
+    opened_at: AwareDatetime
+    amount_minor: str
+    currency: Literal["KES"]
+
+
+class ParticipantTransferDisputeSummary(TransferDisputeSummary):
+    participant_role: Literal["sender", "recipient"]
+
+
+class TransferDisputePage(Contract):
+    items: list[TransferDisputeSummary]
+    next_cursor: UUID | None
+
+
+class ParticipantTransferDisputePage(Contract):
+    items: list[ParticipantTransferDisputeSummary]
+    next_cursor: UUID | None
 
 
 class TransferDisputeReviewDecision(Contract):
@@ -115,11 +141,16 @@ class DisputeCase:
     source_wallet_id: UUID
 
 
-def _actor(workflow: RequestWorkflow, audience: Audience) -> AuthenticatedActor:
+def _actor(
+    workflow: RequestWorkflow,
+    audience: Audience,
+    *,
+    operation: str = "finance_transfer_dispute_review",
+) -> AuthenticatedActor:
     actor = workflow.actor(audience, business=True)
     if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
         raise JourneyError("finance_transfer_disputes_sandbox_unavailable", 503)
-    workflow.budget("finance_transfer_dispute_review", str(actor.user_id), limit=40)
+    workflow.budget(operation, str(actor.user_id), limit=40)
     return actor
 
 
@@ -320,15 +351,15 @@ def _view(session: Session, case: DisputeCase) -> TransferDisputeReviewView:
     )
 
 
-def _run(
+def _run[T: Contract](
     request: Request,
     response: Response,
-    action: Callable[[RequestWorkflow], TransferDisputeReviewView | JSONResponse],
-) -> TransferDisputeReviewView | JSONResponse:
+    action: Callable[[RequestWorkflow], T | JSONResponse],
+) -> T | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
 
-    def run(session: Session) -> TransferDisputeReviewView | JSONResponse:
-        def invoke() -> TransferDisputeReviewView | JSONResponse:
+    def run(session: Session) -> T | JSONResponse:
+        def invoke() -> T | JSONResponse:
             try:
                 return action(RequestWorkflow(session, request))
             except DBAPIError as error:
@@ -339,6 +370,189 @@ def _run(
         return command(request, session, invoke)
 
     return execute(request, run)
+
+
+def _run_discovery[T: Contract](
+    request: Request,
+    response: Response,
+    audience: Audience,
+    action: Callable[[RequestWorkflow, AuthenticatedActor], T],
+) -> T | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> T | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, audience, operation="finance_transfer_dispute_discovery")
+
+        def read() -> T:
+            try:
+                session.execute(text("SET LOCAL statement_timeout = '5s'"))
+                return action(workflow, actor)
+            except DBAPIError as error:
+                match getattr(error.orig, "sqlstate", None):
+                    case "57014":
+                        raise JourneyError(
+                            "finance_transfer_dispute_discovery_unavailable", 503
+                        ) from None
+                    case "55P03":
+                        raise JourneyError("finance_transfer_dispute_busy", 409) from None
+                raise
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+def _summary_query(*, include_legacy: bool = False) -> Select[UUID, UUID, datetime, int, UUID]:
+    dispute, posting = FinanceTransferDispute, FinanceMemberTransferPosting
+    return select(
+        dispute.id, dispute.transfer_id, dispute.opened_at, dispute.amount_minor, dispute.opened_by
+    ).join(
+        posting,
+        and_(
+            posting.transfer_id == dispute.transfer_id,
+            posting.destination_wallet_id == dispute.destination_wallet_id,
+        ),
+        isouter=include_legacy,
+    )
+
+
+def _summary_rows(
+    session: Session,
+    query: Select[UUID, UUID, datetime, int, UUID],
+    cursor: UUID | None,
+    limit: int,
+) -> Sequence[Row[UUID, UUID, datetime, int, UUID]]:
+    dispute = FinanceTransferDispute
+    if cursor is not None:
+        marker = session.execute(query.where(dispute.id == cursor)).one_or_none()
+        if marker is None:
+            raise _not_found()
+        _, _, opened_at, _, _ = marker
+        query = query.where(tuple_(dispute.opened_at, dispute.id) < tuple_(opened_at, cursor))
+    return session.execute(
+        query.order_by(dispute.opened_at.desc(), dispute.id.desc()).limit(limit + 1)
+    ).all()
+
+
+@router.get(_CLIENT_COLLECTION, response_model=ParticipantTransferDisputePage)
+def list_participant_transfer_disputes(
+    request: Request,
+    response: Response,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> ParticipantTransferDisputePage | JSONResponse:
+    def read(
+        workflow: RequestWorkflow, actor: AuthenticatedActor
+    ) -> ParticipantTransferDisputePage:
+        dispute, posting = FinanceTransferDispute, FinanceMemberTransferPosting
+        leg = (
+            func.uvse_finance_member_transfer_leg(
+                dispute.transfer_id, dispute.destination_wallet_id, dispute.opened_by
+            )
+            .table_valued("batch_id", "recipient_id", "amount_minor")
+            .lateral("leg")
+        )
+        own_wallets = select(FinanceWallet.id).where(FinanceWallet.identity_id == actor.user_id)
+        # Wallet ownership narrows legacy candidates. Only the retained or verified posted leg
+        # establishes who may discover a dispute.
+        query = (
+            _summary_query(include_legacy=True)
+            .join(
+                leg,
+                and_(
+                    leg.c.batch_id == dispute.original_batch_id,
+                    leg.c.amount_minor == dispute.amount_minor,
+                ),
+            )
+            .where(
+                or_(
+                    dispute.opened_by == actor.user_id,
+                    posting.recipient_id == actor.user_id,
+                    and_(
+                        posting.allocation_id.is_(None),
+                        dispute.destination_wallet_id.in_(own_wallets),
+                    ),
+                ),
+                or_(dispute.opened_by == actor.user_id, leg.c.recipient_id == actor.user_id),
+            )
+        )
+        rows = _summary_rows(workflow.session, query, cursor, limit)
+        _fresh(workflow, actor)
+        return ParticipantTransferDisputePage(
+            items=[
+                ParticipantTransferDisputeSummary(
+                    dispute_id=dispute_id,
+                    transfer_id=transfer_id,
+                    opened_at=opened_at,
+                    amount_minor=str(amount_minor),
+                    currency="KES",
+                    participant_role="sender" if opened_by == actor.user_id else "recipient",
+                )
+                for dispute_id, transfer_id, opened_at, amount_minor, opened_by in rows[:limit]
+            ],
+            next_cursor=rows[limit - 1][0] if len(rows) > limit else None,
+        )
+
+    return _run_discovery(request, response, Audience.CLIENT, read)
+
+
+@router.get(_ADMIN_COLLECTION, response_model=TransferDisputePage)
+def list_admin_transfer_disputes(
+    request: Request,
+    response: Response,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> TransferDisputePage | JSONResponse:
+    def read(workflow: RequestWorkflow, actor: AuthenticatedActor) -> TransferDisputePage:
+        _fresh(workflow, actor, mfa=True)
+        current = workflow.session_view(actor)
+        assignment_id, organization_id = current.assignment_id, current.organization_id
+        if assignment_id is None or organization_id is None:
+            raise _not_found()
+        dispute, posting = FinanceTransferDispute, FinanceMemberTransferPosting
+        if current.role == "branch_admin":
+            scope = and_(
+                posting.sender_branch_id == organization_id,
+                posting.recipient_branch_id == organization_id,
+            )
+        elif current.role == "foundation_admin":
+            scope = and_(
+                posting.foundation_id == organization_id,
+                posting.sender_branch_id != posting.recipient_branch_id,
+            )
+        else:
+            raise _not_found()
+        # Filter by retained posting scope before evaluating the same reviewer authority as detail.
+        query = _summary_query().where(
+            scope,
+            func.uvse_finance_transfer_dispute_reviewer(
+                dispute.id, actor.user_id, assignment_id, func.clock_timestamp()
+            ),
+        )
+        rows = _summary_rows(workflow.session, query, cursor, limit)
+        _fresh(workflow, actor, mfa=True)
+        if rows:
+            current_rows = workflow.session.execute(
+                query.where(dispute.id.in_([row[0] for row in rows]))
+            ).all()
+            if len(current_rows) != len(rows):
+                raise _not_found()
+        return TransferDisputePage(
+            items=[
+                TransferDisputeSummary(
+                    dispute_id=dispute_id,
+                    transfer_id=transfer_id,
+                    opened_at=opened_at,
+                    amount_minor=str(amount_minor),
+                    currency="KES",
+                )
+                for dispute_id, transfer_id, opened_at, amount_minor, _ in rows[:limit]
+            ],
+            next_cursor=rows[limit - 1][0] if len(rows) > limit else None,
+        )
+
+    return _run_discovery(request, response, Audience.ADMIN, read)
 
 
 @router.get(f"{_CLIENT_PATH}/review", response_model=TransferDisputeReviewView)

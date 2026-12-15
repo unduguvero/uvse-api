@@ -1,23 +1,23 @@
 """Original private scopes and voluntary exact assent for transfer disputes."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, Row, Select, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_welfare_contributions import prepare_welfare_payer
 from test_finance_welfare_uses import _admin
-from test_signup_http import Setup, _seed_contribution_client_member
+from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
-from uvse_api.api.journeys import application, finance_requests
+from uvse_api.api.journeys import application, finance_requests, finance_transfer_dispute_review
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDisputeConsent,
@@ -29,8 +29,10 @@ from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWallet
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.profiles.models import Profile
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 
@@ -118,6 +120,19 @@ def _post_transfer(
                 failed_attempts=0,
             )
         )
+    return Transfer(
+        _send_transfer(setup, sender, source, destination),
+        sender,
+        recipient,
+        recipient_id,
+        membership_id,
+        source,
+        destination,
+        recipient_setup.branch_id,
+    )
+
+
+def _send_transfer(setup: Setup, sender: dict[str, str], source: UUID, destination: UUID) -> UUID:
     quote = setup.client.post(
         "/api/v1/client/finance/quotes",
         headers={**sender, "Idempotency-Key": token_urlsafe(24)},
@@ -135,16 +150,7 @@ def _post_transfer(
         json={"quote_id": quote.json()["quote_id"], "wallet_pin": "123456"},
     )
     assert sent.status_code == 201 and sent.json()["state"] == "posted", sent.text
-    return Transfer(
-        UUID(sent.json()["request_id"]),
-        sender,
-        recipient,
-        recipient_id,
-        membership_id,
-        source,
-        destination,
-        recipient_setup.branch_id,
-    )
+    return UUID(sent.json()["request_id"])
 
 
 def _open(setup: Setup, transfer: Transfer) -> UUID:
@@ -167,6 +173,181 @@ def _is_authorized(session: Session, dispute: UUID) -> bool:
             {"id": dispute},
         )
     )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("cross_branch", [False, True])
+def test_dispute_discovery_is_paged_and_scoped_to_original_parties_and_current_reviewer(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, cross_branch: bool
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    transfer = _post_transfer(setup, pg_engine, cross_branch=cross_branch)
+    first = _open(setup, transfer)
+    second_transfer = _send_transfer(
+        setup, transfer.sender, transfer.source_wallet, transfer.destination_wallet
+    )
+    second = _open(setup, replace(transfer, id=second_transfer))
+    client = "/api/v1/client/finance/transfer-disputes"
+    admin = "/api/v1/admin/finance/transfer-disputes"
+    scope_kind = "foundation" if cross_branch else "branch"
+    scope_id = setup.foundation_id if cross_branch else setup.branch_id
+    reviewer, reviewer_assignment = kyc_reviewer(
+        pg_engine, role=f"{scope_kind}_admin", organization_id=scope_id, kind=scope_kind
+    )
+    assert reviewer_assignment is not None
+    missing_mfa = setup.client.get(admin, headers=reviewer)
+    assert missing_mfa.status_code == 403
+    assert missing_mfa.json()["error"]["code"] == "mfa_recent_proof_required"
+    _add_recent_totp_proof(pg_engine, reviewer)
+
+    for path, headers, role in (
+        (client, transfer.sender, "sender"),
+        (client, transfer.recipient, "recipient"),
+        (admin, reviewer, None),
+    ):
+        response = setup.client.get(path, params={"limit": 1}, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert page["next_cursor"] == str(second)
+        assert len(page["items"]) == 1
+        summary = page["items"][0]
+        expected = {
+            "dispute_id": str(second),
+            "transfer_id": str(second_transfer),
+            "opened_at": summary["opened_at"],
+            "amount_minor": "150",
+            "currency": "KES",
+        }
+        if role is not None:
+            expected["participant_role"] = role
+        assert summary == expected
+        next_page = setup.client.get(
+            path, params={"limit": 1, "cursor": page["next_cursor"]}, headers=headers
+        )
+        assert next_page.status_code == 200, next_page.text
+        assert [row["dispute_id"] for row in next_page.json()["items"]] == [str(first)]
+        assert next_page.json()["next_cursor"] is None
+
+    outsider, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="dispute-discovery-outsider@example.test"
+    )
+    empty = {"items": [], "next_cursor": None}
+    assert setup.client.get(client, headers=outsider).json() == empty
+    assert (
+        setup.client.get(client, params={"cursor": str(first)}, headers=outsider).status_code == 404
+    )
+    assert setup.client.get(client, headers=reviewer).status_code == 401
+    assert setup.client.get(admin, headers=transfer.sender).status_code == 401
+    assert (
+        setup.client.get(client, params={"limit": 51}, headers=transfer.sender).status_code == 422
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        wrong_branch_id = _branch(session, setup.foundation_id).id
+        other_foundation = Organization(name="Other test foundation", kind="foundation")
+        session.add(other_foundation)
+        session.flush()
+        other_foundation_id = other_foundation.id
+    same_foundation, _ = _admin(pg_engine, "foundation_admin", setup.foundation_id, "foundation")
+    same_branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    wrong_branch, _ = _admin(pg_engine, "branch_admin", wrong_branch_id, "branch")
+    wrong_tenant, _ = _admin(pg_engine, "foundation_admin", other_foundation_id, "foundation")
+    linked, linked_assignment = _admin(pg_engine, f"{scope_kind}_admin", scope_id, scope_kind)
+    with Session(pg_engine) as session, session.begin():
+        person = VerifiedPerson(verification_method="manual_photo_id")
+        session.add(person)
+        session.flush()
+        session.add_all(
+            [
+                IdentityPersonBinding(
+                    identity_id=session.get_one(AdminAssignment, linked_assignment).user_id,
+                    person_id=person.id,
+                ),
+                IdentityPersonBinding(identity_id=transfer.recipient_id, person_id=person.id),
+            ]
+        )
+    for headers in (
+        wrong_branch,
+        wrong_tenant,
+        linked,
+        same_branch if cross_branch else same_foundation,
+    ):
+        assert setup.client.get(admin, headers=headers).json() == empty
+        assert (
+            setup.client.get(admin, params={"cursor": str(first)}, headers=headers).status_code
+            == 404
+        )
+    cbo_admin, _ = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
+    assert setup.client.get(admin, headers=cbo_admin).status_code == 404
+
+    with Session(pg_engine) as session, session.begin():
+        reviewer_user_id = session.get_one(AdminAssignment, reviewer_assignment).user_id
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == reviewer_user_id)
+        ).one()
+        proof.verified_at -= timedelta(minutes=6)
+        reviewer_session_id = proof.session_id
+    expired_mfa = setup.client.get(admin, headers=reviewer)
+    assert expired_mfa.status_code == 403
+    assert expired_mfa.json()["error"]["code"] == "mfa_recent_proof_required"
+    with Session(pg_engine) as session, session.begin():
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        session.get_one(MfaSessionProof, reviewer_session_id).verified_at = clock
+        assignment = session.get_one(AdminAssignment, reviewer_assignment)
+        assignment.state = "revoked"
+        assignment.revoked_at = clock
+        assignment.version += 1
+    assert setup.client.get(admin, headers=reviewer).status_code == 403
+    with Session(pg_engine) as session, session.begin():
+        clock = session.execute(select(func.clock_timestamp())).scalar_one()
+        session.get_one(IdentitySession, reviewer_session_id).revoked_at = clock
+        assert session.get_one(FinanceWalletBalance, transfer.source_wallet).posted_minor == 200
+        assert (
+            session.get_one(FinanceWalletBalance, transfer.destination_wallet).posted_minor == 300
+        )
+        assert session.get(FinanceTransferDisputeReview, first) is None
+        assert session.get(FinanceTransferDisputeReview, second) is None
+    assert setup.client.get(admin, headers=reviewer).status_code == 401
+
+    original_rows = finance_transfer_dispute_review._summary_rows
+
+    def revoke_after_page_read(
+        session: Session,
+        query: Select[UUID, UUID, datetime, int, UUID],
+        cursor: UUID | None,
+        limit: int,
+    ) -> Sequence[Row[UUID, UUID, datetime, int, UUID]]:
+        rows = original_rows(session, query, cursor, limit)
+        assert rows
+        with Session(pg_engine) as update, update.begin():
+            recipient_session = update.scalars(
+                select(IdentitySession).where(IdentitySession.user_id == transfer.recipient_id)
+            ).one()
+            recipient_session.revoked_at = update.execute(
+                select(func.clock_timestamp())
+            ).scalar_one()
+        return rows
+
+    monkeypatch.setattr(finance_transfer_dispute_review, "_summary_rows", revoke_after_page_read)
+    assert setup.client.get(client, headers=transfer.recipient).status_code == 401
+
+
+@pytest.mark.postgres
+def test_dispute_discovery_counts_denied_cursor_requests_toward_the_rate_budget(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    client, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="dispute-discovery-cursor@example.test"
+    )
+    path = "/api/v1/client/finance/transfer-disputes"
+    for _ in range(40):
+        response = setup.client.get(path, params={"cursor": str(uuid4())}, headers=client)
+        assert response.status_code == 404
+    limited = setup.client.get(path, headers=client)
+    assert limited.status_code == 429
+    assert limited.json()["error"]["code"] == "rate_limited"
 
 
 @pytest.mark.postgres
@@ -533,7 +714,16 @@ def test_legacy_dispute_retains_its_receipt_without_inferred_routing(
     assert review.status_code == 200 and review.json()["state"] == "pending_unrouted", review.text
     assert review.json()["review_scope_id"] is None
     assert review.json()["transfer_id"] == str(transfer.id)
+    for headers, role in ((transfer.sender, "sender"), (transfer.recipient, "recipient")):
+        page = setup.client.get("/api/v1/client/finance/transfer-disputes", headers=headers)
+        assert page.status_code == 200, page.text
+        assert [
+            (item["dispute_id"], item["participant_role"]) for item in page.json()["items"]
+        ] == [(str(dispute), role)]
     branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    no_routing = setup.client.get("/api/v1/admin/finance/transfer-disputes", headers=branch)
+    assert no_routing.status_code == 200
+    assert no_routing.json() == {"items": [], "next_cursor": None}
     assert (
         setup.client.get(
             f"/api/v1/admin/finance/transfer-disputes/{dispute}/review", headers=branch
