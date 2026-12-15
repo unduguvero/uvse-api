@@ -243,6 +243,24 @@ def test_collective_residual_requires_exact_quorum_and_returns_to_original_payer
     assert ready.status_code == 200, ready.text
     assert ready.json()["can_settle"] is True
     assert ready.json()["state"] == "ready_for_settlement"
+    admin_queue = setup.client.get(
+        "/api/v1/admin/grow/collective-goal-residual-refunds",
+        params={"limit": 1},
+        headers=case.reviewer,
+    )
+    assert admin_queue.status_code == 200, admin_queue.text
+    assert admin_queue.json() == {
+        "items": [
+            {
+                "goal_id": str(case.goal_id),
+                "closeout_id": closeout_id,
+                "amount_minor": "45001",
+                "state": "ready_for_settlement",
+                "can_settle": True,
+            }
+        ],
+        "next_after": None,
+    }
     with Session(pg_engine) as session, session.begin():
         stored_case = session.get_one(CollectiveGoalResidualCase, UUID(closeout_id))
         held_cycle = session.get_one(ContributionCycle, funded.cycle_id)
@@ -283,6 +301,14 @@ def test_collective_residual_requires_exact_quorum_and_returns_to_original_payer
         setup.client.post(f"{admin}/settlement", headers=_key(case.reviewer), json=body).json()
         == posted.json()
     )
+    receipt = setup.client.get(admin, headers=case.reviewer)
+    assert receipt.status_code == 200, receipt.text
+    assert receipt.json()["state"] == "posted"
+    assert receipt.json()["refund_count"] == 2
+    assert setup.client.get(
+        "/api/v1/admin/grow/collective-goal-residual-refunds",
+        headers=case.reviewer,
+    ).json() == {"items": [], "next_after": None}
     with Session(pg_engine) as session, session.begin():
         assert session.get_one(FinanceWalletBalance, funded.payer_wallet_id).posted_minor == 80_000
         assert (
@@ -390,6 +416,83 @@ def test_client_residual_discovery_scopes_actionable_cases_and_rejects_stale_mem
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["resolution_type"] == "residual_review"
+
+    # Keep this approved return older than the generic Admin program page. The
+    # residual queue must discover the obligation directly from its own cases.
+    with Session(pg_engine) as session, session.begin():
+        due_at = session.get_one(ContributionCycle, funded.cycle_id).due_at
+        session.add_all(
+            ContributionProgram(
+                owner_type="member",
+                owner_identity_id=case.proposer[1],
+                owner_organization_id=None,
+                scope_organization_id=case.organization_id,
+                initiator_identity_id=case.proposer[1],
+                program_type="personal_goal",
+                funding_mode="fixed_total",
+                title=f"Recent unrelated goal {index}",
+                beneficiary_type="member",
+                beneficiary_identity_id=case.proposer[1],
+                beneficiary_organization_id=None,
+                recurrence=None,
+                proposed_target_minor=1_000,
+                proposed_due_at=due_at,
+                state="active",
+                version=1,
+            )
+            for index in range(105)
+        )
+
+    admin_discovery_path = "/api/v1/admin/grow/collective-goal-residual-refunds"
+    admin_page = setup.client.get(
+        admin_discovery_path,
+        params={"limit": 1},
+        headers=case.reviewer,
+    )
+    assert admin_page.status_code == 200, admin_page.text
+    assert admin_page.headers["cache-control"] == "no-store"
+    assert admin_page.headers["pragma"] == "no-cache"
+    assert admin_page.json() == {
+        "items": [
+            {
+                "goal_id": str(case.goal_id),
+                "closeout_id": closeout_id,
+                "amount_minor": "20000",
+                "state": "awaiting_proposal",
+                "can_settle": False,
+            }
+        ],
+        "next_after": None,
+    }
+    assert str(case.proposer[1]) not in admin_page.text
+    assert str(case.beneficiary[1]) not in admin_page.text
+    assert str(funded.payer_wallet_id) not in admin_page.text
+    _add_recent_totp_proof(pg_engine, case.wrong_reviewer)
+    valid_cursor = setup.client.get(
+        admin_discovery_path,
+        params={"after": closeout_id},
+        headers=case.reviewer,
+    )
+    assert valid_cursor.status_code == 200, valid_cursor.text
+    assert valid_cursor.json() == {"items": [], "next_after": None}
+    wrong_scope = setup.client.get(
+        admin_discovery_path,
+        headers=case.wrong_reviewer,
+    )
+    assert wrong_scope.status_code == 200, wrong_scope.text
+    assert wrong_scope.json() == {"items": [], "next_after": None}
+    foreign_cursor = setup.client.get(
+        admin_discovery_path,
+        params={"after": closeout_id},
+        headers=case.wrong_reviewer,
+    )
+    assert foreign_cursor.status_code == 422, foreign_cursor.text
+    assert foreign_cursor.json()["error"]["code"] == "finance_collective_residual_cursor_invalid"
+    unauthenticated_audience = setup.client.get(
+        admin_discovery_path,
+        headers=case.proposer[0],
+    )
+    assert unauthenticated_audience.status_code == 401, unauthenticated_audience.text
 
     discovery_path = "/api/v1/client/grow/collective-goal-residual-refunds"
     before = setup.client.get(f"{discovery_path}?limit=1", headers=case.proposer[0])

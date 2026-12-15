@@ -132,6 +132,19 @@ class ResidualDiscoveryPage(Contract):
     next_after: UUID | None
 
 
+class AdminResidualDiscoveryItem(Contract):
+    goal_id: UUID
+    closeout_id: UUID
+    amount_minor: str
+    state: Literal["awaiting_proposal", "pending_office_approval", "ready_for_settlement"]
+    can_settle: bool
+
+
+class AdminResidualDiscoveryPage(Contract):
+    items: list[AdminResidualDiscoveryItem]
+    next_after: UUID | None
+
+
 @dataclass(frozen=True, slots=True)
 class ResidualScope:
     scope: OrganizationScope
@@ -423,6 +436,22 @@ def _discoverable_view(
             return None
         raise
     return view if view.can_propose or view.available_offices else None
+
+
+def _admin_discoverable_view(
+    workflow: RequestWorkflow,
+    actor: AuthenticatedActor,
+    goal_id: UUID,
+    closeout_id: UUID,
+) -> ResidualView | None:
+    try:
+        context = _case_scope(workflow, actor, goal_id, closeout_id)
+    except JourneyError as error:
+        if error.status == 404:
+            return None
+        raise
+    view = _view(workflow, actor, context)
+    return view if view.state != "posted" else None
 
 
 def _residual_candidates(
@@ -824,6 +853,103 @@ def list_client_collective_residuals(
             ):
                 raise JourneyError("finance_collective_residual_authority_changed", 403)
             return ResidualDiscoveryPage(
+                items=visible,
+                next_after=visible[-1].closeout_id if has_more and visible else None,
+            )
+
+        return command(request, session, read)
+
+    result = execute(request, run)
+    if isinstance(result, JSONResponse):
+        result.headers["Cache-Control"] = "no-store"
+        result.headers["Pragma"] = "no-cache"
+    return result
+
+
+@router.get(
+    "/admin/grow/collective-goal-residual-refunds",
+    response_model=AdminResidualDiscoveryPage,
+)
+def list_admin_collective_residuals(
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> AdminResidualDiscoveryPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    def run(session: Session) -> AdminResidualDiscoveryPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = workflow.actor(Audience.ADMIN, business=True)
+        workflow.budget("collective_residual_admin_discovery", str(actor.user_id), limit=25)
+        _sandbox(workflow)
+
+        def read() -> AdminResidualDiscoveryPage:
+            assignment_id = workflow.session_view(actor).assignment_id
+            if assignment_id is None:
+                raise JourneyError("contribution_access_denied", 403)
+            assignment = workflow.organizations.assignment(
+                assignment_id, actor.user_id, now=_clock(session)
+            )
+            if assignment is None:
+                raise JourneyError("contribution_access_denied", 403)
+            scope = _admin_scope(workflow, actor, assignment.scope.organization_id)
+            if not workflow.mfa.require_recent(actor):
+                raise JourneyError("mfa_recent_proof_required", 403)
+            scope_organization_ids = (scope.organization_id,)
+
+            if after is not None:
+                cursor = session.execute(
+                    _residual_candidates(scope_organization_ids, cursor=after)
+                ).one_or_none()
+                if (
+                    cursor is None
+                    or _admin_discoverable_view(workflow, actor, cursor[0], cursor[1]) is None
+                ):
+                    raise JourneyError("finance_collective_residual_cursor_invalid", 422)
+
+            visible: list[AdminResidualDiscoveryItem] = []
+            scan_after = after
+            has_more = False
+            while True:
+                batch = session.execute(
+                    _residual_candidates(scope_organization_ids, after=scan_after).limit(
+                        _DISCOVERY_BATCH_SIZE
+                    )
+                ).all()
+                if not batch:
+                    break
+                for goal_id, closeout_id in batch:
+                    scan_after = closeout_id
+                    view = _admin_discoverable_view(workflow, actor, goal_id, closeout_id)
+                    if view is None or view.state == "posted":
+                        continue
+                    if len(visible) == limit:
+                        has_more = True
+                        break
+                    visible.append(
+                        AdminResidualDiscoveryItem(
+                            goal_id=view.goal_id,
+                            closeout_id=view.closeout_id,
+                            amount_minor=view.amount_minor,
+                            state=view.state,
+                            can_settle=view.can_settle,
+                        )
+                    )
+                if has_more:
+                    break
+
+            current_assignment_id = workflow.session_view(actor).assignment_id
+            current_scope = _admin_scope(workflow, actor, scope.organization_id)
+            if (
+                workflow.actor(Audience.ADMIN, business=True) != actor
+                or current_assignment_id != assignment_id
+                or current_scope != scope
+                or not workflow.mfa.require_recent(actor)
+            ):
+                raise JourneyError("finance_collective_residual_authority_changed", 403)
+            return AdminResidualDiscoveryPage(
                 items=visible,
                 next_after=visible[-1].closeout_id if has_more and visible else None,
             )
