@@ -18,7 +18,7 @@ from test_signup_http import Setup, _seed_contribution_client_member
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDisputeConsent,
     FinanceTransferDisputeReview,
@@ -59,7 +59,13 @@ def _branch(session: Session, foundation_id: UUID) -> Organization:
     return branch
 
 
-def _post_transfer(setup: Setup, engine: Engine, *, cross_branch: bool) -> Transfer:
+def _post_transfer(
+    setup: Setup,
+    engine: Engine,
+    *,
+    cross_branch: bool,
+    recipient_secondary_cbo: UUID | None = None,
+) -> Transfer:
     recipient_setup = setup
     if cross_branch:
         with Session(engine) as session, session.begin():
@@ -79,6 +85,16 @@ def _post_transfer(setup: Setup, engine: Engine, *, cross_branch: bool) -> Trans
         assert sender_id is not None
         session.get_one(Identity, sender_id).email = "dispute-review-sender@example.com"
         destination = ensure_personal_wallet(session, identity_id=recipient_id).id
+        if recipient_secondary_cbo is not None:
+            original_member = session.get_one(Membership, membership_id)
+            session.add(
+                Membership(
+                    user_id=recipient_id,
+                    cbo_id=recipient_secondary_cbo,
+                    state="active",
+                    starts_at=original_member.starts_at,
+                )
+            )
         session.add(
             Profile(
                 user_id=recipient_id,
@@ -399,6 +415,95 @@ def test_pre_intake_cbo_reparenting_and_backdated_membership_keep_original_scope
                 {"transfer": transfer.id},
             )
         assert setup.client.get(admin, headers=owner).status_code == 404
+
+
+@pytest.mark.postgres
+def test_posted_transfer_with_two_eligible_recipient_memberships_keeps_private_unrouted_receipt(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    with Session(pg_engine) as session, session.begin():
+        alternate_branch = _branch(session, setup.foundation_id)
+        alternate_cbo = Organization(
+            name="Second original CBO",
+            kind="cbo",
+            parent_kind="branch",
+            parent_id=alternate_branch.id,
+        )
+        session.add(alternate_cbo)
+        session.flush()
+        alternate_branch_id, alternate_cbo_id = alternate_branch.id, alternate_cbo.id
+    transfer = _post_transfer(
+        setup, pg_engine, cross_branch=False, recipient_secondary_cbo=alternate_cbo_id
+    )
+    with Session(pg_engine) as session:
+        posting = session.scalars(
+            select(FinanceMemberTransferPosting).where(
+                FinanceMemberTransferPosting.transfer_id == transfer.id
+            )
+        ).one()
+        memberships = session.scalars(
+            select(Membership).where(
+                Membership.user_id == transfer.recipient_id,
+                Membership.state == "active",
+                Membership.starts_at <= posting.settled_at,
+            )
+        ).all()
+        assert {member.cbo_id for member in memberships} == {setup.cbo_id, alternate_cbo_id}
+        assert posting.recipient_id == transfer.recipient_id
+        assert posting.recipient_membership_id is None
+        assert posting.recipient_cbo_id is None and posting.recipient_branch_id is None
+        assert posting.foundation_id == setup.foundation_id
+        original = session.get_one(FinanceJournalBatch, posting.original_batch_id)
+        assert original.source_type == "finance.transfer" and original.source_id == transfer.id
+        original_batch_id = original.id
+        entries = session.execute(
+            select(
+                FinanceJournalEntry.account_id,
+                FinanceJournalEntry.direction,
+                FinanceJournalEntry.amount_minor,
+            ).where(FinanceJournalEntry.journal_batch_id == original.id)
+        ).all()
+        assert set(entries) == {
+            (posting.source_ledger_id, "debit", 150),
+            (posting.destination_ledger_id, "credit", 150),
+        }
+
+    dispute = _open(setup, transfer)
+    participant = f"/api/v1/client/finance/transfer-disputes/{dispute}/review"
+    payer_receipt = setup.client.get(participant, headers=transfer.sender)
+    recipient_receipt = setup.client.get(participant, headers=transfer.recipient)
+    assert payer_receipt.status_code == recipient_receipt.status_code == 200
+    receipt = payer_receipt.json()
+    assert recipient_receipt.json() == receipt
+    assert receipt["state"] == "pending_unrouted"
+    assert (
+        receipt["original_batch_id"] == str(original_batch_id) and receipt["amount_minor"] == "150"
+    )
+    assert receipt["provenance_sha256"] is None
+    assert receipt["review_scope_id"] is None and receipt["review_scope_kind"] is None
+    outsider, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="dispute-ambiguous-outsider@example.test"
+    )
+    assert setup.client.get(participant, headers=outsider).status_code == 404
+
+    admin = f"/api/v1/admin/finance/transfer-disputes/{dispute}/review"
+    for scope_kind, scope_id in (
+        ("branch", setup.branch_id),
+        ("branch", alternate_branch_id),
+        ("foundation", setup.foundation_id),
+    ):
+        reviewer, _ = _admin(pg_engine, f"{scope_kind}_admin", scope_id, scope_kind)
+        assert setup.client.get(admin, headers=reviewer).status_code == 404
+        decision = setup.client.post(
+            admin,
+            headers=reviewer,
+            json={"decision": "approved", "amount_minor": "150", "provenance_sha256": "a" * 64},
+        )
+        assert decision.status_code == 404, decision.text
+    with Session(pg_engine) as session:
+        assert session.get(FinanceTransferDisputeReview, dispute) is None
+        assert not _is_authorized(session, dispute)
 
 
 @pytest.mark.postgres
