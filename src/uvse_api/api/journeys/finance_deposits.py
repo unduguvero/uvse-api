@@ -9,6 +9,7 @@ from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from uvse_api.api.journeys.application import Workflow
@@ -22,7 +23,12 @@ from uvse_api.domains.finance.requests.models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
-from uvse_api.domains.iam.contracts import Audience, WalletOwnerAdmissionError
+from uvse_api.domains.iam.contracts import (
+    Audience,
+    WalletOwnerAdmissionBusy,
+    WalletOwnerAdmissionError,
+    lock_wallet_owner_status,
+)
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
@@ -211,12 +217,35 @@ def dispatch_stk_deposit(
         )
         if row is None or row.state != "ready" or row.dispatch_attempts != 0:
             return False
-        wallet = session.get(
-            FinanceWallet, row.wallet_id, with_for_update=True, populate_existing=True
-        )
+        # Closure may hold wallet or identity first and need to inspect the intent.
+        # Defer on contention without recording an attempt or a terminal failure.
+        try:
+            with session.begin_nested():
+                wallet = session.get(
+                    FinanceWallet,
+                    row.wallet_id,
+                    with_for_update={"nowait": True},
+                    populate_existing=True,
+                )
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) == "55P03":
+                return False
+            raise
         if wallet is None or wallet.identity_id != row.member_id or wallet.purpose != "personal":
             return False
+        failure_code: str | None
         if wallet.state == "closed":
+            failure_code = "wallet_closed_before_dispatch"
+        else:
+            try:
+                owner_status = lock_wallet_owner_status(session, identity_id=row.member_id)
+            except WalletOwnerAdmissionBusy:
+                return False
+            if owner_status is None:
+                return False
+            failure_code = "member_closed_before_dispatch" if owner_status == "closed" else None
+
+        if failure_code is not None:
             if any(
                 identifier is not None
                 for identifier in (
@@ -227,8 +256,19 @@ def dispatch_stk_deposit(
                 )
             ):
                 return False
+            if (
+                failure_code == "member_closed_before_dispatch"
+                and session.scalar(
+                    select(FinanceDepositCallbackReceipt.id)
+                    .where(FinanceDepositCallbackReceipt.deposit_intent_id == row.id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                # Preserve contradictory provider evidence for operational review.
+                return False
             row.state = "failed"
-            row.failure_code = "wallet_closed_before_dispatch"
+            row.failure_code = failure_code
             row.revision += 1
             append_audit(
                 session,
@@ -416,7 +456,7 @@ def create_client_deposit(
             try:
                 created = ensure_personal_wallet(session, identity_id=actor.user_id)
             except WalletOwnerAdmissionError as error:
-                retry_after = 1 if str(error) == "finance_wallet_provisioning_busy" else None
+                retry_after = 1 if isinstance(error, WalletOwnerAdmissionBusy) else None
                 raise JourneyError(
                     "finance_wallet_unavailable", 409, retry_after=retry_after
                 ) from None
@@ -432,6 +472,14 @@ def create_client_deposit(
 
         def create() -> DepositView:
             if wallet.state == "closed":
+                raise JourneyError("finance_wallet_unavailable", 409)
+            # Business authentication may have finished before owner closure.
+            # Apply the admission fence only when persisting a new command.
+            try:
+                owner_status = lock_wallet_owner_status(session, identity_id=actor.user_id)
+            except WalletOwnerAdmissionBusy:
+                raise JourneyError("finance_wallet_unavailable", 409, retry_after=1) from None
+            if owner_status in {None, "closed"}:
                 raise JourneyError("finance_wallet_unavailable", 409)
             deposit_id = uuid4()
             callback_token = token_urlsafe(32)

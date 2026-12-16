@@ -11,10 +11,16 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from uvse_api.domains.iam.identities.service import (
+    WalletOwnerAdmissionBusy as WalletOwnerAdmissionBusy,
+)
+from uvse_api.domains.iam.identities.service import (
     WalletOwnerAdmissionError as WalletOwnerAdmissionError,
 )
 from uvse_api.domains.iam.identities.service import (
     lock_identity_for_personal_wallet_provisioning as lock_identity_for_personal_wallet_provisioning,
+)
+from uvse_api.domains.iam.identities.service import (
+    lock_wallet_owner_status as lock_wallet_owner_status,
 )
 
 

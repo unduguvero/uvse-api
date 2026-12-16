@@ -344,11 +344,13 @@ class FinanceDepositIntent(Base):
         ),
         CheckConstraint("dispatch_attempts BETWEEN 0 AND 1", name="dispatch_attempts"),
         CheckConstraint(
-            "(state = 'ready' AND dispatch_attempts = 0 AND dispatch_started_at IS NULL) OR "
+            "(((state = 'ready' AND dispatch_attempts = 0 AND dispatch_started_at IS NULL) OR "
             "(state IN ('dispatching','processing','needs_reconciliation','settled','failed') "
-            "AND dispatch_attempts = 1 AND dispatch_started_at IS NOT NULL) OR "
+            "AND dispatch_attempts = 1 AND dispatch_started_at IS NOT NULL)) "
+            "AND failure_code IS DISTINCT FROM 'member_closed_before_dispatch') OR "
             "(state = 'failed' AND dispatch_attempts = 0 AND dispatch_started_at IS NULL "
-            "AND failure_code IS NOT DISTINCT FROM 'wallet_closed_before_dispatch' "
+            "AND failure_code IS NOT NULL "
+            "AND failure_code IN ('wallet_closed_before_dispatch','member_closed_before_dispatch') "
             "AND merchant_request_id IS NULL AND checkout_request_id IS NULL "
             "AND provider_receipt_id IS NULL AND settled_audit_id IS NULL)",
             name="dispatch_state",

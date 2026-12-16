@@ -19,21 +19,29 @@ class WalletOwnerAdmissionError(ValueError):
     """A new wallet cannot be provisioned for the selected identity."""
 
 
-def lock_identity_for_personal_wallet_provisioning(session: Session, *, identity_id: UUID) -> None:
-    """Fence first wallet creation against closure without waiting behind other scope locks."""
+class WalletOwnerAdmissionBusy(WalletOwnerAdmissionError):
+    """An owner status change is contending with admission."""
+
+
+def lock_wallet_owner_status(session: Session, *, identity_id: UUID) -> str | None:
+    """Hold the current identity status until commit without waiting on a status writer."""
     require_transaction(session)
     try:
         with session.begin_nested():
-            status = session.scalar(
+            return session.scalar(
                 select(Identity.status)
                 .where(Identity.id == identity_id)
                 .with_for_update(read=True, nowait=True)
             )
     except DBAPIError as error:
         if getattr(error.orig, "sqlstate", None) == "55P03":
-            raise WalletOwnerAdmissionError("finance_wallet_provisioning_busy") from None
+            raise WalletOwnerAdmissionBusy("finance_wallet_provisioning_busy") from None
         raise
-    if status in {None, "closed"}:
+
+
+def lock_identity_for_personal_wallet_provisioning(session: Session, *, identity_id: UUID) -> None:
+    """Fence first wallet creation against closure without waiting behind other scope locks."""
+    if lock_wallet_owner_status(session, identity_id=identity_id) in {None, "closed"}:
         raise WalletOwnerAdmissionError("finance_wallet_owner_unavailable")
 
 
