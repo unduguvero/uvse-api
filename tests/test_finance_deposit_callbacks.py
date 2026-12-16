@@ -742,21 +742,12 @@ def test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wal
         ready = deposit_setup.client.post(
             endpoint, headers={**headers, "Idempotency-Key": token_urlsafe(24)}, json=body
         )
-        evidenced = deposit_setup.client.post(
-            endpoint, headers={**headers, "Idempotency-Key": token_urlsafe(24)}, json=body
-        )
     assert ready.status_code == 202 and ready.json()["state"] == "ready"
-    assert evidenced.status_code == 202 and evidenced.json()["state"] == "ready"
     submitted_id = UUID(submitted.json()["deposit_id"])
     ready_id = UUID(ready.json()["deposit_id"])
-    evidenced_id = UUID(evidenced.json()["deposit_id"])
 
     with Session(deposit_setup.engine) as session, session.begin():
         session.get_one(Identity, deposit_setup.member_id).status = "closed"
-        intent = session.get_one(FinanceDepositIntent, evidenced_id)
-        evidenced_token = deposit_setup.crypto.open(
-            intent.callback_token_ciphertext, f"finance.deposit.callback:{evidenced_id}"
-        )
 
     callback_path = (
         f"/api/v1/integrations/payments/mpesa/stk/callback/{provider.attempts[0].callback_token}"
@@ -776,12 +767,6 @@ def test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wal
             }
         }
     }
-    assert (
-        deposit_setup.client.post(
-            f"/api/v1/integrations/payments/mpesa/stk/callback/{evidenced_token}", json=callback
-        ).status_code
-        == 200
-    )
     sessions = sessionmaker(deposit_setup.engine)
     for _ in range(2):
         assert (
@@ -809,15 +794,6 @@ def test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wal
             "state": "failed",
             "reason_code": "member_closed_before_dispatch",
         }
-        contradictory = session.get_one(FinanceDepositIntent, evidenced_id)
-        assert contradictory.state == "ready" and contradictory.dispatch_attempts == 0
-        assert contradictory.failure_code is None and contradictory.journal_batch_id is None
-        receipt = session.scalars(
-            select(FinanceDepositCallbackReceipt).where(
-                FinanceDepositCallbackReceipt.deposit_intent_id == evidenced_id
-            )
-        ).one()
-        assert receipt.receipt_id == "CLOSED123STK"
         prior = session.get_one(FinanceDepositIntent, submitted_id)
         assert prior.state == "settled" and prior.dispatch_attempts == 1
         assert prior.provider_receipt_id == "CLOSED123STK" and prior.journal_batch_id is not None
@@ -831,6 +807,81 @@ def test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wal
         ).all()
         assert sorted(entries) == [("credit", 1_000), ("debit", 1_000)]
         assert session.scalar(select(func.count()).select_from(FinanceProviderEvent)) == 1
+
+
+def test_stk_preserves_contradictory_ready_evidence_without_blocking_later_work(
+    deposit_setup: DepositSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = RecordingDepositProvider()
+    monkeypatch.setattr(
+        finance_deposits, "configured_daraja_stk_provider", lambda _settings: provider
+    )
+    with monkeypatch.context() as deferred:
+        deferred.setattr(finance_deposits, "dispatch_stk_deposit", lambda *_args, **_kwargs: False)
+        ready_ids: list[UUID] = []
+        for _ in range(2):
+            result = deposit_setup.client.post(
+                "/api/v1/client/finance/deposits",
+                headers={
+                    "Authorization": f"Bearer {deposit_setup.token}",
+                    "Idempotency-Key": token_urlsafe(24),
+                },
+                json={"amount_minor": "1000", "payer_phone": "+254712345678"},
+            )
+            assert result.status_code == 202 and result.json()["state"] == "ready"
+            ready_ids.append(UUID(result.json()["deposit_id"]))
+    evidenced_id, eligible_id = ready_ids
+    with Session(deposit_setup.engine) as session:
+        evidenced = session.get_one(FinanceDepositIntent, evidenced_id)
+        assert evidenced.created_at < session.get_one(FinanceDepositIntent, eligible_id).created_at
+        callback_token = deposit_setup.crypto.open(
+            evidenced.callback_token_ciphertext, f"finance.deposit.callback:{evidenced_id}"
+        )
+    callback = deposit_setup.client.post(
+        f"/api/v1/integrations/payments/mpesa/stk/callback/{callback_token}",
+        json={
+            "Body": {
+                "stkCallback": {
+                    "MerchantRequestID": "merchant-contradictory-stk",
+                    "CheckoutRequestID": "checkout-contradictory-stk",
+                    "ResultCode": 1032,
+                }
+            }
+        },
+    )
+    assert callback.status_code == 200
+
+    sessions = sessionmaker(deposit_setup.engine)
+    assert (
+        finance_deposits.dispatch_ready_stk_deposits(
+            sessions, provider, deposit_setup.crypto, limit=1
+        )
+        == 1
+    )
+    assert len(provider.attempts) == 1 and provider.attempts[0].deposit_id == str(eligible_id)
+    assert not finance_deposits.dispatch_stk_deposit(
+        sessions, provider, deposit_setup.crypto, deposit_id=evidenced_id
+    )
+
+    with Session(deposit_setup.engine) as session, session.begin():
+        session.get_one(Identity, deposit_setup.member_id).status = "closed"
+        session.get_one(FinanceWallet, deposit_setup.wallet_id).state = "closed"
+    assert not finance_deposits.dispatch_stk_deposit(
+        sessions, provider, deposit_setup.crypto, deposit_id=evidenced_id
+    )
+
+    with Session(deposit_setup.engine) as session:
+        row = session.get_one(FinanceDepositIntent, evidenced_id)
+        assert row.state == "ready" and row.dispatch_attempts == 0 and row.revision == 1
+        assert row.failure_code is None and row.dispatch_started_at is None
+        assert row.journal_batch_id is None
+        receipt = session.scalars(
+            select(FinanceDepositCallbackReceipt).where(
+                FinanceDepositCallbackReceipt.deposit_intent_id == evidenced_id
+            )
+        ).one()
+        assert receipt.result_code == 1032
+        assert len(provider.attempts) == 1
 
 
 def test_stk_owner_closure_migration_preserves_zero_attempt_history(

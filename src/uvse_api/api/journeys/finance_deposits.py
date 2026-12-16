@@ -11,6 +11,7 @@ from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql.selectable import Exists
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -200,6 +201,14 @@ def _transition_after_dispatch(
             apply_early_stk_deposit_callbacks(session, protector, intent=row, now=now)
 
 
+def _recorded_callback_exists() -> Exists:
+    return (
+        select(FinanceDepositCallbackReceipt.id)
+        .where(FinanceDepositCallbackReceipt.deposit_intent_id == FinanceDepositIntent.id)
+        .exists()
+    )
+
+
 def dispatch_stk_deposit(
     sessions: sessionmaker[Session],
     provider: StkDepositProvider,
@@ -216,6 +225,12 @@ def dispatch_stk_deposit(
             .execution_options(populate_existing=True)
         )
         if row is None or row.state != "ready" or row.dispatch_attempts != 0:
+            return False
+        # The provider receives the callback capability only after a committed attempt.
+        # Read any contradictory evidence after locking the intent, which callbacks also lock.
+        if session.scalar(
+            select(_recorded_callback_exists()).where(FinanceDepositIntent.id == row.id)
+        ):
             return False
         # Closure may hold wallet or identity first and need to inspect the intent.
         # Defer on contention without recording an attempt or a terminal failure.
@@ -255,17 +270,6 @@ def dispatch_stk_deposit(
                     row.settled_audit_id,
                 )
             ):
-                return False
-            if (
-                failure_code == "member_closed_before_dispatch"
-                and session.scalar(
-                    select(FinanceDepositCallbackReceipt.id)
-                    .where(FinanceDepositCallbackReceipt.deposit_intent_id == row.id)
-                    .limit(1)
-                )
-                is not None
-            ):
-                # Preserve contradictory provider evidence for operational review.
                 return False
             row.state = "failed"
             row.failure_code = failure_code
@@ -345,6 +349,7 @@ def dispatch_ready_stk_deposits(
             .where(
                 FinanceDepositIntent.state == "ready",
                 FinanceDepositIntent.dispatch_attempts == 0,
+                ~_recorded_callback_exists(),
             )
             .order_by(FinanceDepositIntent.created_at, FinanceDepositIntent.id)
             .with_for_update(skip_locked=True)
