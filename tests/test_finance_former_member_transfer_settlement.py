@@ -61,15 +61,16 @@ def test_exact_claim_can_credit_original_former_member_wallet(
         session.add(_completion_fixture(session, exiting, case_id, transfer.source_wallet))
 
     former = _former_login(setup, pg_engine, email=email, secret=secret)
-    intake_url = f"/api/v1/client/former-member/requests/{transfer.id}/disputes"
-    opened = setup.client.post(
-        intake_url,
-        headers=former,
-        json={
-            "destination_wallet_id": str(transfer.destination_wallet),
-            "reason": "incorrect_recipient",
-        },
-    )
+    receipts_url = "/api/v1/client/former-member/receipts"
+    receipts = setup.client.get(receipts_url, headers=former)
+    assert receipts.status_code == 200, receipts.text
+    [transfer_debit] = [
+        receipt
+        for receipt in receipts.json()["items"]
+        if receipt["operation"] == "finance.transfer" and receipt["direction"] == "debit"
+    ]
+    intake_url = f"{receipts_url}/{transfer_debit['entry_id']}/transfer-dispute"
+    opened = setup.client.post(intake_url, headers=former, json={"reason": "incorrect_recipient"})
     assert opened.status_code == 201, opened.text
     dispute_id = opened.json()["dispute_id"]
     archive = f"/api/v1/client/former-member/transfer-disputes/{dispute_id}"
@@ -114,6 +115,14 @@ def test_exact_claim_can_credit_original_former_member_wallet(
     assert same_receipt.status_code == 200 and same_receipt.json() == settled.json()
     status = setup.client.get(archive, headers=former)
     assert status.status_code == 200 and status.json()["state"] == "settled", status.text
+    history = setup.client.get(receipts_url, headers=former)
+    assert history.status_code == 200, history.text
+    [credit] = [
+        receipt
+        for receipt in history.json()["items"]
+        if receipt["operation"] == DISPUTE_SETTLEMENT_SOURCE
+    ]
+    assert (credit["direction"], credit["amount_minor"]) == ("credit", "150")
 
     journal_id = UUID(settled.json()["journal_batch_id"])
     with Session(pg_engine) as session:
