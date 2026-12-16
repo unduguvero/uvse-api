@@ -11,6 +11,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.safe_data import identifier
 
+_REQUIRED_UUID_DETAIL_KEYS = {"exit_case_id", "former_member_session_id"}
 _DETAIL_KEYS = {
     "state",
     "previous_state",
@@ -54,8 +55,7 @@ _DETAIL_KEYS = {
     "to_role",
     "assignment_id",
     "appointment_id",
-    "exit_case_id",
-    "former_member_session_id",
+    *_REQUIRED_UUID_DETAIL_KEYS,
 }
 _UUID_DETAIL_KEYS = {
     "appointment_id",
@@ -66,8 +66,7 @@ _UUID_DETAIL_KEYS = {
     "source_wallet_id",
     "approval_policy_id",
     "debit_limit_policy_id",
-    "exit_case_id",
-    "former_member_session_id",
+    *_REQUIRED_UUID_DETAIL_KEYS,
 }
 _ENUM_DETAIL_VALUES = {
     "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
@@ -108,6 +107,8 @@ def append_audit(
     if set(values) - _DETAIL_KEYS:
         raise ValueError("Audit metadata must use allowlisted machine fields")
     for key, value in values.items():
+        if key in _REQUIRED_UUID_DETAIL_KEYS and not isinstance(value, str):
+            raise ValueError("Audit reference must be a canonical UUID")
         if key in _ENUM_DETAIL_VALUES and (
             not isinstance(value, str) or value not in _ENUM_DETAIL_VALUES[key]
         ):

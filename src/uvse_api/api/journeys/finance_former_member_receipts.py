@@ -86,6 +86,10 @@ class FormerMemberTransferDisputeRequest(Contract):
     reason: DisputeReason
 
 
+class FormerMemberReceiptDisputeRequest(Contract):
+    reason: DisputeReason
+
+
 class FormerMemberTransferDisputeIntake(Contract):
     dispute_id: UUID
     amount_minor: str
@@ -450,6 +454,39 @@ def open_former_member_transfer_dispute(
     request: Request,
     response: Response,
 ) -> FormerMemberTransferDisputeIntake | JSONResponse:
+    return _open_transfer_dispute(
+        request,
+        response,
+        body.reason,
+        transfer_id=transfer_id,
+        destination_wallet_id=body.destination_wallet_id,
+    )
+
+
+@router.post(
+    f"{_RECEIPTS}/{{entry_id}}/transfer-dispute",
+    response_model=FormerMemberTransferDisputeIntake,
+    status_code=201,
+    responses={
+        200: {"model": FormerMemberTransferDisputeIntake},
+        409: {"model": ErrorResponse},
+    },
+)
+def open_former_member_receipt_dispute(
+    entry_id: UUID, body: FormerMemberReceiptDisputeRequest, request: Request, response: Response
+) -> FormerMemberTransferDisputeIntake | JSONResponse:
+    return _open_transfer_dispute(request, response, body.reason, entry_id=entry_id)
+
+
+def _open_transfer_dispute(
+    request: Request,
+    response: Response,
+    reason: DisputeReason,
+    *,
+    transfer_id: UUID | None = None,
+    destination_wallet_id: UUID | None = None,
+    entry_id: UUID | None = None,
+) -> FormerMemberTransferDisputeIntake | JSONResponse:
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
@@ -465,11 +502,37 @@ def open_former_member_transfer_dispute(
         )
 
         def create() -> FormerMemberTransferDisputeIntake:
+            original_transfer_id = transfer_id
+            if entry_id is not None:
+                # The caller sees only the journal entry ID. Resolve a transfer hint from
+                # their wallet, then bind and recheck that exact entry in the locked leg query.
+                original_transfer_id = session.scalar(
+                    select(FinanceJournalBatch.source_id)
+                    .join(
+                        FinanceJournalEntry,
+                        FinanceJournalEntry.journal_batch_id == FinanceJournalBatch.id,
+                    )
+                    .join(
+                        FinanceWallet,
+                        FinanceWallet.ledger_account_id == FinanceJournalEntry.account_id,
+                    )
+                    .where(
+                        FinanceJournalEntry.id == entry_id,
+                        FinanceJournalEntry.direction == "debit",
+                        FinanceJournalBatch.source_type == "finance.transfer",
+                        FinanceWallet.id == completion.wallet_id,
+                        FinanceWallet.identity_id == record.user_id,
+                    )
+                )
+                if original_transfer_id is None:
+                    _unexpired_clock(session, record)
+                    raise JourneyError("former_member_unavailable", 404)
+
             # Serialize against ordinary intake for the same exact transfer.
             try:
                 leg = session.execute(
                     text("""
-                        SELECT proof.original_batch_id, proof.amount_minor
+                        SELECT proof.original_batch_id, proof.amount_minor, proof.destination_wallet_id
                         FROM uvse_finance_member_transfer_posting proof
                         JOIN uvse_finance_request transfer ON transfer.id = proof.transfer_id
                         JOIN uvse_finance_wallet wallet ON wallet.id = proof.source_wallet_id
@@ -477,7 +540,21 @@ def open_former_member_transfer_dispute(
                         JOIN uvse_finance_account account ON account.id = proof.source_ledger_id
                         JOIN uvse_finance_journal_batch batch ON batch.id = proof.original_batch_id
                         WHERE proof.transfer_id = :transfer_id
-                          AND proof.destination_wallet_id = :destination_wallet_id
+                          AND (
+                            (CAST(:entry_id AS uuid) IS NULL AND proof.destination_wallet_id = :destination_wallet_id)
+                            OR (
+                                proof.journal_entry_count = 2
+                                AND (SELECT count(*) FROM uvse_finance_request_allocation
+                                     WHERE request_id = transfer.id) = 1
+                                AND EXISTS (
+                                    SELECT 1 FROM uvse_finance_journal_entry debit
+                                    WHERE debit.id = :entry_id AND debit.journal_batch_id = batch.id
+                                      AND debit.account_id = proof.source_ledger_id
+                                      AND debit.direction = 'debit' AND debit.currency = 'KES'
+                                      AND debit.amount_minor = transfer.total_debit_minor
+                                )
+                            )
+                          )
                           AND proof.sender_id = :owner_id AND proof.recipient_membership_id IS NOT NULL
                           AND wallet.id = :wallet_id AND wallet.identity_id = :owner_id
                           AND wallet.organization_id IS NULL AND wallet.purpose = 'personal'
@@ -495,8 +572,9 @@ def open_former_member_transfer_dispute(
                         FOR NO KEY UPDATE OF transfer NOWAIT FOR SHARE OF wallet, account NOWAIT
                     """),
                     {
-                        "transfer_id": transfer_id,
-                        "destination_wallet_id": body.destination_wallet_id,
+                        "transfer_id": original_transfer_id,
+                        "destination_wallet_id": destination_wallet_id,
+                        "entry_id": entry_id,
                         "owner_id": record.user_id,
                         "wallet_id": completion.wallet_id,
                         "owner_account_code": f"wallet:identity:{record.user_id}:personal",
@@ -515,8 +593,8 @@ def open_former_member_transfer_dispute(
 
             dispute = session.scalar(
                 select(FinanceTransferDispute).where(
-                    FinanceTransferDispute.transfer_id == transfer_id,
-                    FinanceTransferDispute.destination_wallet_id == body.destination_wallet_id,
+                    FinanceTransferDispute.transfer_id == original_transfer_id,
+                    FinanceTransferDispute.destination_wallet_id == leg.destination_wallet_id,
                     FinanceTransferDispute.opened_by == record.user_id,
                 )
             )
@@ -532,19 +610,19 @@ def open_former_member_transfer_dispute(
                     request_id=request_id(request),
                     outcome="success",
                     details={
-                        "purpose": body.reason,
+                        "purpose": reason,
                         "exit_case_id": str(completion.case_id),
                         "former_member_session_id": str(record.id),
                     },
                 )
                 dispute = FinanceTransferDispute(
                     id=dispute_id,
-                    transfer_id=transfer_id,
+                    transfer_id=original_transfer_id,
                     original_batch_id=leg.original_batch_id,
-                    destination_wallet_id=body.destination_wallet_id,
+                    destination_wallet_id=leg.destination_wallet_id,
                     opened_by=record.user_id,
                     amount_minor=leg.amount_minor,
-                    reason=body.reason,
+                    reason=reason,
                     opened_at=_unexpired_clock(session, record),
                     opened_audit_id=audit.id,
                 )
@@ -554,7 +632,7 @@ def open_former_member_transfer_dispute(
                 response.status_code = 200
             private = _private_dispute(session, completion, dispute.id)
             _unexpired_clock(session, record)
-            if dispute.reason != body.reason or dispute.evidence_id is not None:
+            if dispute.reason != reason or dispute.evidence_id is not None:
                 raise JourneyError("finance_transfer_dispute_already_open", 409)
             return FormerMemberTransferDisputeIntake(
                 dispute_id=dispute.id,

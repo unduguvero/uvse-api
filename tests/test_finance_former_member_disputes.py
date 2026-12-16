@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
 import pyotp
@@ -13,6 +14,7 @@ from test_finance_former_member_receipts import (
     _EMAIL,
     _LOGIN,
     _PASSWORD,
+    _RECEIPTS,
     _completion_fixture,
     _credentials,
     _reviewed_exit,
@@ -42,13 +44,18 @@ from uvse_api.domains.finance.requests.dispute_settlement_models import (
 from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 _PATH = "/api/v1/client/former-member/transfer-disputes"
 
 
-def _former_login(setup: Setup, engine: Engine, *, email: str, secret: str) -> dict[str, str]:
+def _former_login(
+    setup: Setup, engine: Engine, *, email: str, secret: str, next_totp_step: bool = False
+) -> dict[str, str]:
     started = setup.client.post(
         _LOGIN, json={"email": email, "password": _PASSWORD, "audience": "client"}
     )
@@ -61,7 +68,7 @@ def _former_login(setup: Setup, engine: Engine, *, email: str, secret: str) -> d
         json={
             "audience": "client",
             "challenge_token": started.json()["challenge_token"],
-            "code": pyotp.TOTP(secret).at(now),
+            "code": pyotp.TOTP(secret).at(now + timedelta(seconds=30 if next_totp_step else 0)),
         },
     )
     assert current.status_code == 200, current.text
@@ -287,6 +294,20 @@ def _money_snapshot(engine: Engine) -> tuple[object, ...]:
         )
 
 
+def _receipt_claim_path(entry_id: UUID) -> str:
+    return f"{_RECEIPTS}/{entry_id}/transfer-dispute"
+
+
+def _debit_receipt_entry(session: Session, transfer_id: UUID) -> UUID:
+    return session.scalars(
+        select(FinanceJournalEntry.id)
+        .join(
+            FinanceRequest, FinanceRequest.journal_batch_id == FinanceJournalEntry.journal_batch_id
+        )
+        .where(FinanceRequest.id == transfer_id, FinanceJournalEntry.direction == "debit")
+    ).one()
+
+
 @pytest.mark.postgres
 @pytest.mark.parametrize("cross_branch", [False, True])
 def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money(
@@ -301,9 +322,42 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
     second_transfer_id = _send_transfer(
         setup, transfer.sender, transfer.source_wallet, transfer.destination_wallet
     )
+    with Session(pg_engine) as session, session.begin():
+        outsider_wallet = ensure_personal_wallet(session, identity_id=actors.member_id).id
+        session.get_one(Identity, actors.member_id).email = _EMAIL
+        session.add(
+            Profile(
+                user_id=actors.member_id,
+                first_name="Synthetic",
+                last_name="Other Member",
+                phone="+254711111113",
+                revision=1,
+            )
+        )
+    quote = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers={**transfer.sender, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "operation": "internal_transfer",
+            "source_wallet_id": str(transfer.source_wallet),
+            "amount_minor": "100",
+            "allocations": [
+                {"destination_wallet_id": str(transfer.destination_wallet), "amount_minor": 75},
+                {"destination_wallet_id": str(outsider_wallet), "amount_minor": 25},
+            ],
+        },
+    )
+    assert quote.status_code == 201, quote.text
+    split = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers={**transfer.sender, "Idempotency-Key": token_urlsafe(24)},
+        json={"quote_id": quote.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert split.status_code == 201 and split.json()["state"] == "posted", split.text
+    split_transfer_id = UUID(split.json()["request_id"])
     intake = f"/api/v1/client/former-member/requests/{transfer.id}/disputes"
-    second_intake = f"/api/v1/client/former-member/requests/{second_transfer_id}/disputes"
     body = {"destination_wallet_id": str(transfer.destination_wallet), "reason": "incorrect_amount"}
+    receipt_body = {"reason": "incorrect_amount"}
 
     assert setup.client.post(intake, headers=transfer.sender, json=body).status_code == 404
     monkeypatch.setattr(finance_former_member_receipts, "is_local_sandbox", lambda _: True)
@@ -322,7 +376,25 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
             membership_id=posting.sender_membership_id,
         )
         batch_id = posting.original_batch_id
+        entry_id = _debit_receipt_entry(session, transfer.id)
+        second_entry_id = _debit_receipt_entry(session, second_transfer_id)
+        split_entry_id = _debit_receipt_entry(session, split_transfer_id)
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceMemberTransferPosting)
+                .where(FinanceMemberTransferPosting.transfer_id == split_transfer_id)
+            )
+            == 2
+        )
+        own_credit_id = session.scalars(
+            select(FinanceJournalEntry.id).where(
+                FinanceJournalEntry.account_id == posting.source_ledger_id,
+                FinanceJournalEntry.direction == "credit",
+            )
+        ).one()
         _retire_fixture_funds(session, transfer.source_wallet)
+        _retire_fixture_funds(session, outsider_wallet)
     exit_case_id = _reviewed_exit(setup, pg_engine, sender, member_has_recent_proof=True)
     outsider_case_id = _reviewed_exit(setup, pg_engine, actors, reviewer_has_recent_proof=True)
     email = "former-transfer-claim-sender@example.com"
@@ -330,15 +402,26 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
     outsider_secret = _credentials(setup, pg_engine, actors.member_id)
     with Session(pg_engine) as session, session.begin():
         session.add(_completion_fixture(session, sender, exit_case_id, transfer.source_wallet))
-        session.add(_completion_fixture(session, actors, outsider_case_id, None))
+        session.add(_completion_fixture(session, actors, outsider_case_id, outsider_wallet))
     headers = _former_login(setup, pg_engine, email=email, secret=sender_secret)
     outsider = _former_login(setup, pg_engine, email=_EMAIL, secret=outsider_secret)
     before = _money_snapshot(pg_engine)
+    history = setup.client.get(_RECEIPTS, headers=headers)
+    assert history.status_code == 200, history.text
+    assert any(
+        item["entry_id"] == str(entry_id) and item["direction"] == "debit"
+        for item in history.json()["items"]
+    )
+    receipt_intake = _receipt_claim_path(entry_id)
 
     for path, auth, terms in (
         (intake, outsider, body),
         (intake, headers, {**body, "destination_wallet_id": str(uuid4())}),
         (f"/api/v1/client/former-member/requests/{uuid4()}/disputes", headers, body),
+        (receipt_intake, outsider, receipt_body),
+        (_receipt_claim_path(own_credit_id), headers, receipt_body),
+        (_receipt_claim_path(split_entry_id), headers, receipt_body),
+        (_receipt_claim_path(uuid4()), headers, receipt_body),
     ):
         denied = setup.client.post(path, headers=auth, json=terms)
         assert denied.status_code == 404, denied.text
@@ -348,6 +431,14 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
             intake,
             headers=headers,
             json={**body, "amount_minor": "1"},
+        ).status_code
+        == 422
+    )
+    assert (
+        setup.client.post(
+            receipt_intake,
+            headers=headers,
+            json={**receipt_body, "recipient": str(actors.member_id)},
         ).status_code
         == 422
     )
@@ -363,7 +454,11 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
         assert busy.headers["Retry-After"] == "1"
         assert busy.json()["error"]["code"] == "finance_transfer_dispute_busy"
 
-    opened = setup.client.post(intake, headers=headers, json=body)
+    opened = setup.client.post(
+        intake if cross_branch else receipt_intake,
+        headers=headers,
+        json=body if cross_branch else receipt_body,
+    )
     assert opened.status_code == 201, opened.text
     assert opened.headers["Cache-Control"] == "no-store"
     dispute_id = opened.json()["dispute_id"]
@@ -377,6 +472,8 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
     assert opened.json() == receipt
     replayed = setup.client.post(intake, headers=headers, json=body)
     assert replayed.status_code == 200 and replayed.json() == receipt
+    receipt_replay = setup.client.post(receipt_intake, headers=headers, json=receipt_body)
+    assert receipt_replay.status_code == 200 and receipt_replay.json() == receipt
     conflict = setup.client.post(intake, headers=headers, json={**body, "reason": "other"})
     assert conflict.status_code == 409, conflict.text
     assert conflict.json()["error"]["code"] == "finance_transfer_dispute_already_open"
@@ -418,11 +515,26 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
             "former_member_session_id": str(login.id),
         }
         assert session.scalar(select(func.count()).select_from(FinanceTransferDispute)) == 1
+
+    assert (
+        setup.client.post("/api/v1/auth/former-member/logout", headers=headers).status_code == 204
+    )
+    assert setup.client.get(f"{_PATH}/{dispute_id}", headers=headers).status_code == 401
+    fresh = _former_login(setup, pg_engine, email=email, secret=sender_secret, next_totp_step=True)
+    assert fresh != headers
+    archived = setup.client.get(f"{_PATH}/{dispute_id}", headers=fresh)
+    assert archived.status_code == 200 and archived.json() == {**receipt, "state": "pending"}
+
+    fresh_digest = sha256(fresh["Authorization"].removeprefix("Bearer ").encode()).hexdigest()
+    with Session(pg_engine) as session, session.begin():
         # Expire a short-lived credential while a subsequent claim is still inside its transaction.
+        fresh_login = session.scalars(
+            select(IdentitySession).where(IdentitySession.token_digest == fresh_digest)
+        ).one()
         now = session.scalar(select(func.clock_timestamp()))
         assert now is not None
         expiry = now + timedelta(seconds=3)
-        login.expires_at = expiry
+        fresh_login.expires_at = expiry
 
     original_private_dispute = finance_former_member_receipts._private_dispute
 
@@ -434,7 +546,7 @@ def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_mone
         return result
 
     monkeypatch.setattr(finance_former_member_receipts, "_private_dispute", evaluate_after_expiry)
-    late = setup.client.post(second_intake, headers=headers, json=body)
+    late = setup.client.post(_receipt_claim_path(second_entry_id), headers=fresh, json=receipt_body)
     assert late.status_code == 401, late.text
     with Session(pg_engine) as session:
         assert session.scalar(select(func.count()).select_from(FinanceTransferDispute)) == 1
