@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.authentication import _run
@@ -19,6 +19,7 @@ from uvse_api.api.journeys.authentication_workflow import AuthenticationWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import FinanceStatementItem
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
+from uvse_api.api.journeys.finance_transfer_dispute_review import Provenance, _state
 from uvse_api.api.journeys.transport import (
     JourneyError,
     command,
@@ -34,6 +35,7 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalEntry,
 )
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
+from uvse_api.domains.finance.requests.dispute_models import FinanceTransferDisputeReview
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.authentication.service import LoginChallengeService
 from uvse_api.domains.iam.contracts import Audience
@@ -61,6 +63,14 @@ class FormerMemberSessionView(Contract):
 class FormerMemberReceipts(Contract):
     items: list[FinanceStatementItem]
     next_cursor: UUID | None = None
+
+
+class FormerMemberTransferDispute(Contract):
+    dispute_id: UUID
+    amount_minor: str
+    currency: Literal["KES"] = "KES"
+    opened_at: datetime
+    state: Literal["pending", "closed", "settled"]
 
 
 def _sandbox_error(request: Request, response: Response) -> JSONResponse | None:
@@ -266,5 +276,100 @@ def read_former_member_receipts(
             for entry, batch in rows[:limit]
         ]
         return receipt_page(items, next_cursor=items[-1].entry_id if len(rows) > limit else None)
+
+    return execute(request, lambda session: command(request, session, lambda: read(session)))
+
+
+@router.get(
+    "/client/former-member/transfer-disputes/{dispute_id}",
+    response_model=FormerMemberTransferDispute,
+)
+def read_former_member_transfer_dispute(
+    dispute_id: UUID, request: Request, response: Response
+) -> FormerMemberTransferDispute | JSONResponse:
+    if (unavailable := _sandbox_error(request, response)) is not None:
+        return unavailable
+
+    def read(session: Session) -> FormerMemberTransferDispute:
+        record = resolve_former_member_session(session, _authorization(request))
+        if record is None:
+            raise JourneyError("authentication_required", 401)
+        completion = _completion(session, record.user_id)
+        if completion is None:
+            raise JourneyError("authentication_required", 401)
+
+        dispute = session.execute(
+            text("""
+                SELECT dispute.amount_minor, dispute.opened_at, proof.scope_id, proof.scope_kind,
+                    proof.provenance_sha256, proof.recipient_membership_id
+                FROM uvse_finance_transfer_dispute dispute
+                JOIN uvse_finance_transfer_dispute_provenance(:dispute_id) proof
+                  ON proof.sender_id = dispute.opened_by
+                    AND proof.destination_wallet_id = dispute.destination_wallet_id
+                    AND proof.amount_minor = dispute.amount_minor
+                    AND proof.original_batch_id = dispute.original_batch_id
+                JOIN uvse_finance_wallet wallet ON wallet.id = proof.source_wallet_id
+                    AND wallet.ledger_account_id = proof.source_ledger_id
+                JOIN uvse_finance_account account ON account.id = proof.source_ledger_id
+                JOIN uvse_finance_journal_batch batch ON batch.id = proof.original_batch_id
+                JOIN uvse_audit_record intake ON intake.id = dispute.opened_audit_id
+                WHERE dispute.id = :dispute_id AND dispute.opened_by = :owner_id
+                  AND wallet.id = :wallet_id AND wallet.identity_id = :owner_id
+                  AND wallet.organization_id IS NULL AND wallet.purpose = 'personal'
+                  AND wallet.currency = 'KES' AND account.currency = 'KES'
+                  AND account.code = :owner_account_code
+                  AND account.account_type = 'liability' AND account.normal_side = 'credit'
+                  AND batch.posted_at <= :completed_at AND batch.created_at <= :completed_at
+                  AND proof.settled_at <= :completed_at AND dispute.opened_at <= :completed_at
+                  AND intake.occurred_at <= :completed_at
+                FOR SHARE OF wallet, account
+            """),
+            {
+                "dispute_id": dispute_id,
+                "owner_id": record.user_id,
+                "wallet_id": completion.wallet_id,
+                "owner_account_code": f"wallet:identity:{record.user_id}:personal",
+                "completed_at": completion.completed_at,
+            },
+        ).one_or_none()
+        if dispute is None:
+            raise JourneyError("former_member_unavailable", 404)
+
+        review_state = _state(
+            session,
+            dispute_id,
+            Provenance(
+                dispute.scope_id,
+                dispute.scope_kind,
+                dispute.provenance_sha256,
+                dispute.recipient_membership_id,
+            ),
+            session.get(FinanceTransferDisputeReview, dispute_id),
+        )
+        state: Literal["pending", "closed", "settled"] = "pending"
+        if review_state == "settled":
+            state = "settled"
+        elif review_state in {"review_declined", "recipient_declined", "revoked", "expired"}:
+            state = "closed"
+        append_audit(
+            session,
+            actor_type="user",
+            actor_id=record.user_id,
+            action="finance.member_exit.transfer_dispute_read",
+            resource_type="finance_transfer_dispute",
+            resource_id=dispute_id,
+            request_id=request_id(request),
+            outcome="success",
+            details={"state": state},
+        )
+        observed_at = session.scalar(select(func.clock_timestamp()))
+        if observed_at is None or observed_at >= record.expires_at:
+            raise JourneyError("authentication_required", 401)
+        return FormerMemberTransferDispute(
+            dispute_id=dispute_id,
+            amount_minor=str(dispute.amount_minor),
+            opened_at=dispute.opened_at,
+            state=state,
+        )
 
     return execute(request, lambda session: command(request, session, lambda: read(session)))

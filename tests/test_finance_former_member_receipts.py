@@ -43,13 +43,13 @@ _PASSWORD = "synthetic former member password for tests"
 _EMAIL = "voluntary-exit-owner@example.com"
 
 
-def _credentials(setup: Setup, engine: Engine, member_id: UUID) -> str:
+def _credentials(setup: Setup, engine: Engine, member_id: UUID, *, email: str = _EMAIL) -> str:
     secret = pyotp.random_base32()
     with Session(engine) as session, session.begin():
         factor = session.scalar(select(MfaFactor).where(MfaFactor.user_id == member_id))
         assert factor is not None
         factor.sealed_secret = setup.crypto.seal(secret, f"mfa-seed:{factor.id}")
-        session.get_one(Identity, member_id).email = _EMAIL
+        session.get_one(Identity, member_id).email = email
         session.add(PasswordCredential(user_id=member_id, password_hash=hash_password(_PASSWORD)))
     return secret
 
