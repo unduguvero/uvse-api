@@ -104,6 +104,12 @@ _CHECKLIST = text("""
         SELECT 1 FROM uvse_finance_payout_reversal_intent p
         WHERE p.member_id = :member AND p.state IN ('ready','dispatching','processing','needs_reconciliation')
       ) OR EXISTS (
+        SELECT 1 FROM uvse_finance_provider_correction correction
+        JOIN uvse_finance_payout_intent payout ON payout.id = correction.payout_intent_id
+        JOIN uvse_finance_request request ON request.id = payout.request_id
+        JOIN owner_wallet wallet ON wallet.id = request.source_wallet_id
+        WHERE correction.state IN ('ready','proposed')
+      ) OR EXISTS (
         SELECT 1 FROM uvse_finance_provider_statement_case c
         JOIN uvse_finance_provider_statement_result result ON result.id = c.finding_id
         LEFT JOIN uvse_finance_deposit_intent deposit ON deposit.id = result.deposit_intent_id

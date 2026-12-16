@@ -17,7 +17,11 @@ from test_finance_provider_payout_costs import (
     configured_sandbox_payout as configured_sandbox_payout,
 )
 from test_finance_provider_statement_authority import _second_operator
-from test_signup_http import Setup, _fund_synthetic_personal_wallet
+from test_signup_http import (
+    Setup,
+    _fund_synthetic_personal_wallet,
+    _seed_contribution_client_member,
+)
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import finance_payouts, finance_provider_correction_evidence
@@ -39,13 +43,14 @@ _PATH = "/api/v1/admin/finance/provider-corrections"
 
 @pytest.fixture
 def duplicate_history(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> tuple[UUID, UUID, dict[str, str]]:
     payout_id, wallet_id, request_id, member = _dispatched_payout(setup, pg_engine)
     with Session(pg_engine) as session, session.begin():
         payment = session.get_one(FinanceRequest, request_id)
+        additional_funding: int = getattr(request, "param", 100_000)
         _fund_synthetic_personal_wallet(
-            session, identity_id=payment.requester_id, amount_minor=100_000
+            session, identity_id=payment.requester_id, amount_minor=additional_funding
         )
         result = finance_payouts.CallbackResult(
             0, 0, "cost-test-originator", "cost-test-conversation", _RECEIPT, 100_000, _RECEIPT
@@ -92,6 +97,84 @@ def _derive(setup: Setup, request_id: UUID, headers: dict[str, str]) -> Response
     return setup.client.post(
         f"{_PATH}/duplicate-withdrawals/{request_id}/evidence", headers=headers
     )
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("correction_sandbox")
+@pytest.mark.parametrize(
+    ("duplicate_history", "decision", "remaining_blockers"),
+    [
+        pytest.param(4_000, "approve", ["personal_wallet_balance"], id="applied"),
+        pytest.param(4_000, "reject", [], id="rejected"),
+    ],
+    indirect=["duplicate_history"],
+)
+def test_exit_review_waits_for_pending_payout_correction_in_original_wallet(
+    setup: Setup,
+    pg_engine: Engine,
+    duplicate_history: tuple[UUID, UUID, dict[str, str]],
+    decision: str,
+    remaining_blockers: list[str],
+) -> None:
+    wallet_id, request_id, member = duplicate_history
+    outsider, _, _ = _seed_contribution_client_member(
+        setup, pg_engine, email="correction-exit-outsider@example.test"
+    )
+    _add_recent_totp_proof(pg_engine, outsider)
+    _add_recent_totp_proof(pg_engine, setup.admin_headers)
+    reviewer = _second_operator(pg_engine)
+    _add_recent_totp_proof(pg_engine, reviewer)
+
+    exit_path = "/api/v1/client/finance/exit-requests"
+    exit_request = {"expected_membership_version": 1, "confirm_voluntary_exit": True}
+    member_case = setup.client.post(exit_path, headers=_key(member), json=exit_request)
+    outsider_case = setup.client.post(exit_path, headers=_key(outsider), json=exit_request)
+    assert member_case.status_code == outsider_case.status_code == 201
+    member_url = f"{exit_path}/{member_case.json()['case_id']}"
+    outsider_url = f"{exit_path}/{outsider_case.json()['case_id']}"
+
+    def blockers(url: str, headers: dict[str, str]) -> list[str]:
+        response = setup.client.get(url, headers=headers)
+        assert response.status_code == 200, response.text
+        result: list[str] = response.json()["current_blockers"]
+        return result
+
+    before = setup.client.get(member_url, headers=member)
+    assert before.json()["current_blockers"] == []
+    with Session(pg_engine) as session:
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (0, 0)
+
+    derived = _derive(setup, request_id, _key(setup.admin_headers))
+    assert derived.status_code == 200, derived.text
+    correction = derived.json()
+    assert correction["state"] == "ready"
+    ready = setup.client.get(member_url, headers=member)
+    assert ready.json()["current_blockers"] == ["pending_provider_operations"]
+    assert ready.json()["checklist_sha256"] != before.json()["checklist_sha256"]
+    assert correction["correction_id"] not in ready.text and _RECEIPT not in ready.text
+    assert blockers(outsider_url, outsider) == []
+    assert setup.client.get(member_url, headers=outsider).status_code == 404
+
+    actions = f"{_PATH}/{correction['correction_id']}/actions"
+    proposal = {
+        "action": "propose",
+        "terms_sha256": correction["terms_sha256"],
+        "expected_version": 1,
+    }
+    proposed = setup.client.post(actions, headers=_key(setup.admin_headers), json=proposal)
+    assert proposed.status_code == 200, proposed.text
+    assert proposed.json()["state"] == "proposed"
+    assert blockers(member_url, member) == ["pending_provider_operations"]
+
+    resolved = setup.client.post(
+        actions,
+        headers=_key(reviewer),
+        json={**proposal, "action": decision, "expected_version": 2},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert blockers(member_url, member) == remaining_blockers
+    assert blockers(outsider_url, outsider) == []
 
 
 @pytest.mark.postgres
