@@ -54,6 +54,8 @@ _DETAIL_KEYS = {
     "to_role",
     "assignment_id",
     "appointment_id",
+    "exit_case_id",
+    "former_member_session_id",
 }
 _UUID_DETAIL_KEYS = {
     "appointment_id",
@@ -64,6 +66,8 @@ _UUID_DETAIL_KEYS = {
     "source_wallet_id",
     "approval_policy_id",
     "debit_limit_policy_id",
+    "exit_case_id",
+    "former_member_session_id",
 }
 _ENUM_DETAIL_VALUES = {
     "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
@@ -121,9 +125,7 @@ def append_audit(
                     if str(UUID(value)) != value:
                         raise ValueError
                 except ValueError:
-                    raise ValueError(
-                        "Audit organization reference must be a canonical UUID"
-                    ) from None
+                    raise ValueError("Audit reference must be a canonical UUID") from None
             else:
                 identifier(value, limit=64)
         elif value is not None and type(value) not in {int, bool}:

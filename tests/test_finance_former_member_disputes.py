@@ -1,6 +1,8 @@
 """Private prior dispute receipts for an exited member's original wallet."""
 
 from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pyotp
@@ -25,8 +27,10 @@ from test_signup_http import setup as setup
 from uvse_api.api.journeys import application, finance_former_member_receipts, finance_requests
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.requests.dispute_models import (
     FinanceTransferDispute,
     FinanceTransferDisputeConsent,
@@ -35,8 +39,10 @@ from uvse_api.domains.finance.requests.dispute_models import (
 from uvse_api.domains.finance.requests.dispute_settlement_models import (
     FinanceTransferDisputeSettlement,
 )
+from uvse_api.domains.finance.requests.models import FinanceRequest
 from uvse_api.domains.finance.requests.transfer_posting_models import FinanceMemberTransferPosting
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 _PATH = "/api/v1/client/former-member/transfer-disputes"
@@ -219,6 +225,14 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
         setup.client.get(archive, headers=outsider),
         setup.client.get(f"{_PATH}/{late_dispute}", headers=headers),
         setup.client.get(f"{_PATH}/{uuid4()}", headers=headers),
+        setup.client.post(
+            f"/api/v1/client/former-member/requests/{late_transfer}/disputes",
+            headers=headers,
+            json={
+                "destination_wallet_id": str(transfer.destination_wallet),
+                "reason": "incorrect_amount",
+            },
+        ),
     ):
         assert denied.status_code == 404, denied.text
         assert denied.json()["error"]["code"] == "former_member_unavailable"
@@ -254,3 +268,182 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
         setup.client.post("/api/v1/auth/former-member/logout", headers=headers).status_code == 204
     )
     assert setup.client.get(archive, headers=headers).status_code == 401
+
+
+def _money_snapshot(engine: Engine) -> tuple[object, ...]:
+    with Session(engine) as session:
+        return (
+            session.scalar(select(func.count()).select_from(FinanceJournalBatch)),
+            session.scalar(select(func.count()).select_from(FinanceJournalEntry)),
+            session.scalar(select(func.count()).select_from(FinanceHold)),
+            session.scalar(select(func.count()).select_from(FinanceTransferDisputeSettlement)),
+            session.execute(
+                select(
+                    FinanceWalletBalance.wallet_id,
+                    FinanceWalletBalance.posted_minor,
+                    FinanceWalletBalance.held_minor,
+                ).order_by(FinanceWalletBalance.wallet_id)
+            ).all(),
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("cross_branch", [False, True])
+def test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money(
+    setup: Setup,
+    pg_engine: Engine,
+    actors: ExitActors,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_branch: bool,
+) -> None:
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
+    transfer = _post_transfer(setup, pg_engine, cross_branch=cross_branch)
+    second_transfer_id = _send_transfer(
+        setup, transfer.sender, transfer.source_wallet, transfer.destination_wallet
+    )
+    intake = f"/api/v1/client/former-member/requests/{transfer.id}/disputes"
+    second_intake = f"/api/v1/client/former-member/requests/{second_transfer_id}/disputes"
+    body = {"destination_wallet_id": str(transfer.destination_wallet), "reason": "incorrect_amount"}
+
+    assert setup.client.post(intake, headers=transfer.sender, json=body).status_code == 404
+    monkeypatch.setattr(finance_former_member_receipts, "is_local_sandbox", lambda _: True)
+    assert setup.client.post(intake, headers=transfer.sender, json=body).status_code == 401
+
+    with Session(pg_engine) as session, session.begin():
+        posting = session.scalars(
+            select(FinanceMemberTransferPosting).where(
+                FinanceMemberTransferPosting.transfer_id == transfer.id
+            )
+        ).one()
+        sender = replace(
+            actors,
+            member=transfer.sender,
+            member_id=posting.sender_id,
+            membership_id=posting.sender_membership_id,
+        )
+        batch_id = posting.original_batch_id
+        _retire_fixture_funds(session, transfer.source_wallet)
+    exit_case_id = _reviewed_exit(setup, pg_engine, sender, member_has_recent_proof=True)
+    outsider_case_id = _reviewed_exit(setup, pg_engine, actors, reviewer_has_recent_proof=True)
+    email = "former-transfer-claim-sender@example.com"
+    sender_secret = _credentials(setup, pg_engine, sender.member_id, email=email)
+    outsider_secret = _credentials(setup, pg_engine, actors.member_id)
+    with Session(pg_engine) as session, session.begin():
+        session.add(_completion_fixture(session, sender, exit_case_id, transfer.source_wallet))
+        session.add(_completion_fixture(session, actors, outsider_case_id, None))
+    headers = _former_login(setup, pg_engine, email=email, secret=sender_secret)
+    outsider = _former_login(setup, pg_engine, email=_EMAIL, secret=outsider_secret)
+    before = _money_snapshot(pg_engine)
+
+    for path, auth, terms in (
+        (intake, outsider, body),
+        (intake, headers, {**body, "destination_wallet_id": str(uuid4())}),
+        (f"/api/v1/client/former-member/requests/{uuid4()}/disputes", headers, body),
+    ):
+        denied = setup.client.post(path, headers=auth, json=terms)
+        assert denied.status_code == 404, denied.text
+        assert denied.json()["error"]["code"] == "former_member_unavailable"
+    assert (
+        setup.client.post(
+            intake,
+            headers=headers,
+            json={**body, "amount_minor": "1"},
+        ).status_code
+        == 422
+    )
+
+    with Session(pg_engine) as session, session.begin():
+        session.execute(
+            select(FinanceRequest.id)
+            .where(FinanceRequest.id == transfer.id)
+            .with_for_update(key_share=True)
+        ).one()
+        busy = setup.client.post(intake, headers=headers, json=body)
+        assert busy.status_code == 409, busy.text
+        assert busy.headers["Retry-After"] == "1"
+        assert busy.json()["error"]["code"] == "finance_transfer_dispute_busy"
+
+    opened = setup.client.post(intake, headers=headers, json=body)
+    assert opened.status_code == 201, opened.text
+    assert opened.headers["Cache-Control"] == "no-store"
+    dispute_id = opened.json()["dispute_id"]
+    receipt = {
+        "dispute_id": dispute_id,
+        "amount_minor": "150",
+        "currency": "KES",
+        "opened_at": opened.json()["opened_at"],
+        "state": "submitted",
+    }
+    assert opened.json() == receipt
+    replayed = setup.client.post(intake, headers=headers, json=body)
+    assert replayed.status_code == 200 and replayed.json() == receipt
+    conflict = setup.client.post(intake, headers=headers, json={**body, "reason": "other"})
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "finance_transfer_dispute_already_open"
+    assert setup.client.get(f"{_PATH}/{dispute_id}", headers=outsider).status_code == 404
+    seen = setup.client.get(f"{_PATH}/{dispute_id}", headers=headers)
+    assert seen.status_code == 200 and seen.json() == {**receipt, "state": "pending"}
+
+    branch, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    foundation, _ = _admin(pg_engine, "foundation_admin", setup.foundation_id, "foundation")
+    intended, other = (foundation, branch) if cross_branch else (branch, foundation)
+    admin = "/api/v1/admin/finance/transfer-disputes"
+    listing = setup.client.get(admin, headers=intended)
+    assert listing.status_code == 200, listing.text
+    assert [item["dispute_id"] for item in listing.json()["items"]] == [dispute_id]
+    other_listing = setup.client.get(admin, headers=other)
+    assert other_listing.status_code == 200 and other_listing.json()["items"] == []
+    view = setup.client.get(f"{admin}/{dispute_id}/review", headers=intended)
+    assert view.status_code == 200, view.text
+    assert view.json()["state"] == "pending_review"
+
+    digest = sha256(headers["Authorization"].removeprefix("Bearer ").encode()).hexdigest()
+    with Session(pg_engine) as session, session.begin():
+        row = session.get_one(FinanceTransferDispute, UUID(dispute_id))
+        login = session.scalars(
+            select(IdentitySession).where(IdentitySession.token_digest == digest)
+        ).one()
+        assert row.original_batch_id == batch_id
+        assert row.amount_minor == 150
+        assert row.destination_wallet_id == transfer.destination_wallet
+        audit = session.get_one(AuditRecord, row.opened_audit_id)
+        assert (audit.actor_id, audit.resource_id, audit.scope_id) == (
+            sender.member_id,
+            row.id,
+            None,
+        )
+        assert audit.details == {
+            "purpose": "incorrect_amount",
+            "exit_case_id": str(exit_case_id),
+            "former_member_session_id": str(login.id),
+        }
+        assert session.scalar(select(func.count()).select_from(FinanceTransferDispute)) == 1
+        # Expire a short-lived credential while a subsequent claim is still inside its transaction.
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        expiry = now + timedelta(seconds=3)
+        login.expires_at = expiry
+
+    original_private_dispute = finance_former_member_receipts._private_dispute
+
+    def evaluate_after_expiry(
+        session: Session, completion: MemberExitCompletion, dispute_id: UUID
+    ) -> finance_former_member_receipts._PrivateDispute:
+        result = original_private_dispute(session, completion, dispute_id)
+        session.execute(select(func.pg_sleep_until(expiry)))
+        return result
+
+    monkeypatch.setattr(finance_former_member_receipts, "_private_dispute", evaluate_after_expiry)
+    late = setup.client.post(second_intake, headers=headers, json=body)
+    assert late.status_code == 401, late.text
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceTransferDispute)) == 1
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.action == "finance.transfer.dispute_opened")
+            )
+            == 1
+        )
+    assert _money_snapshot(pg_engine) == before
