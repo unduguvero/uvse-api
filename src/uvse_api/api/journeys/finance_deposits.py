@@ -211,6 +211,36 @@ def dispatch_stk_deposit(
         )
         if row is None or row.state != "ready" or row.dispatch_attempts != 0:
             return False
+        wallet = session.get(
+            FinanceWallet, row.wallet_id, with_for_update=True, populate_existing=True
+        )
+        if wallet is None or wallet.identity_id != row.member_id or wallet.purpose != "personal":
+            return False
+        if wallet.state == "closed":
+            if any(
+                identifier is not None
+                for identifier in (
+                    row.merchant_request_id,
+                    row.checkout_request_id,
+                    row.provider_receipt_id,
+                    row.settled_audit_id,
+                )
+            ):
+                return False
+            row.state = "failed"
+            row.failure_code = "wallet_closed_before_dispatch"
+            row.revision += 1
+            append_audit(
+                session,
+                actor_type="system",
+                action="finance.deposit.failed",
+                resource_type="finance_deposit",
+                resource_id=row.id,
+                request_id=row.id,
+                outcome="failure",
+                details={"state": row.state, "reason_code": row.failure_code},
+            )
+            return False
         now = session.scalar(select(func.clock_timestamp()))
         if now is None:
             raise RuntimeError("finance_clock_unavailable")
@@ -378,12 +408,15 @@ def create_client_deposit(
             .where(
                 FinanceWallet.identity_id == actor.user_id,
                 FinanceWallet.purpose == "personal",
-                FinanceWallet.state == "active",
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if wallet is None:
-            wallet = ensure_personal_wallet(session, identity_id=actor.user_id)
+            created = ensure_personal_wallet(session, identity_id=actor.user_id)
+            wallet = session.get_one(
+                FinanceWallet, created.id, with_for_update=True, populate_existing=True
+            )
         balance = session.get(FinanceWalletBalance, wallet.id)
         if balance is None or wallet.identity_id != actor.user_id:
             raise JourneyError("finance_wallet_unavailable", 409)
@@ -392,6 +425,8 @@ def create_client_deposit(
         payer_digest = protector.digest(phone, "finance.deposit.idempotency")
 
         def create() -> DepositView:
+            if wallet.state == "closed":
+                raise JourneyError("finance_wallet_unavailable", 409)
             deposit_id = uuid4()
             callback_token = token_urlsafe(32)
             phone_context = f"finance.deposit.payer:{deposit_id}"

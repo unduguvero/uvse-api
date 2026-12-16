@@ -29,7 +29,7 @@ from uvse_api.domains.finance.requests.models import (
     FinanceDepositIntent,
     FinanceProviderEvent,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -374,6 +374,101 @@ def test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches(
             )
             == 1
         )
+
+
+def test_closed_wallet_denies_new_stk_without_rewriting_past_provider_attempts(
+    deposit_setup: DepositSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[StkDepositInstruction] = []
+
+    class RecordingProvider:
+        provider_key = "mpesa_daraja_stk"
+
+        def initiate_deposit(self, instruction: StkDepositInstruction) -> StkDepositAcceptance:
+            attempts.append(instruction)
+            return StkDepositAcceptance("merchant-closed-wallet", "checkout-closed-wallet")
+
+    provider = RecordingProvider()
+    monkeypatch.setattr(
+        finance_deposits, "configured_daraja_stk_provider", lambda _settings: provider
+    )
+    endpoint = "/api/v1/client/finance/deposits"
+    authorization = {"Authorization": f"Bearer {deposit_setup.token}"}
+    submitted_headers = {**authorization, "Idempotency-Key": token_urlsafe(24)}
+    ready_headers = {**authorization, "Idempotency-Key": token_urlsafe(24)}
+    body = {"amount_minor": "1000", "payer_phone": "+254712345678"}
+
+    with Session(deposit_setup.engine) as session, session.begin():
+        session.get_one(FinanceWallet, deposit_setup.wallet_id).state = "frozen"
+
+    submitted = deposit_setup.client.post(endpoint, headers=submitted_headers, json=body)
+    assert submitted.status_code == 202, submitted.text
+    assert submitted.json()["state"] == "processing"
+    assert len(attempts) == 1
+    with monkeypatch.context() as deferred:
+        deferred.setattr(finance_deposits, "dispatch_stk_deposit", lambda *_args, **_kwargs: False)
+        ready = deposit_setup.client.post(endpoint, headers=ready_headers, json=body)
+    assert ready.status_code == 202, ready.text
+    assert ready.json()["state"] == "ready"
+    submitted_id = UUID(submitted.json()["deposit_id"])
+    ready_id = UUID(ready.json()["deposit_id"])
+
+    with Session(deposit_setup.engine) as session, session.begin():
+        session.get_one(FinanceWallet, deposit_setup.wallet_id).state = "closed"
+    fresh = deposit_setup.client.post(
+        endpoint, headers={**authorization, "Idempotency-Key": token_urlsafe(24)}, json=body
+    )
+    assert fresh.status_code == 409, fresh.text
+    assert fresh.json()["error"]["code"] == "finance_wallet_unavailable"
+    submitted_replay = deposit_setup.client.post(endpoint, headers=submitted_headers, json=body)
+    assert submitted_replay.status_code == 202, submitted_replay.text
+    assert submitted_replay.json() == submitted.json()
+
+    sessions = sessionmaker(deposit_setup.engine, expire_on_commit=False)
+    for _ in range(2):
+        assert (
+            finance_deposits.dispatch_ready_stk_deposits(sessions, provider, deposit_setup.crypto)
+            == 0
+        )
+    ready_replay = deposit_setup.client.post(endpoint, headers=ready_headers, json=body)
+    assert ready_replay.status_code == 202, ready_replay.text
+    assert ready_replay.json()["deposit_id"] == str(ready_id)
+    assert ready_replay.json()["state"] == "failed"
+    assert len(attempts) == 1
+
+    callback = deposit_setup.client.post(
+        f"/api/v1/integrations/payments/mpesa/stk/callback/{attempts[0].callback_token}",
+        json={
+            "Body": {
+                "stkCallback": {
+                    "MerchantRequestID": "merchant-closed-wallet",
+                    "CheckoutRequestID": "checkout-closed-wallet",
+                    "ResultCode": 1032,
+                }
+            }
+        },
+    )
+    assert callback.status_code == 200, callback.text
+    with Session(deposit_setup.engine) as session:
+        assert session.scalar(select(func.count()).select_from(FinanceDepositIntent)) == 2
+        queued = session.get_one(FinanceDepositIntent, ready_id)
+        assert queued.state == "failed" and queued.failure_code == "wallet_closed_before_dispatch"
+        assert queued.dispatch_attempts == 0 and queued.dispatch_started_at is None
+        assert queued.journal_batch_id is None
+        prior = session.get_one(FinanceDepositIntent, submitted_id)
+        assert prior.state == "failed" and prior.failure_code == "provider_declined"
+        assert prior.dispatch_attempts == 1 and prior.dispatch_started_at is not None
+        assert prior.journal_batch_id is None
+        terminal = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.deposit.failed", AuditRecord.resource_id == ready_id
+            )
+        ).all()
+        assert len(terminal) == 1
+        assert terminal[0].details == {
+            "state": "failed",
+            "reason_code": "wallet_closed_before_dispatch",
+        }
 
 
 def test_late_acceptance_after_stale_hold_applies_persisted_callback_once(
