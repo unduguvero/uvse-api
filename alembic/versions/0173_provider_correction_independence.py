@@ -16,6 +16,7 @@ def upgrade() -> None:
         DECLARE
             reviewer_id uuid;
             excluded_ids uuid[];
+            locked_ids uuid[];
         BEGIN
             IF NEW.state NOT IN ('applied', 'rejected') THEN
                 RETURN NEW;
@@ -49,11 +50,13 @@ def upgrade() -> None:
                 WHERE payout.id = NEW.payout_intent_id
             );
 
-            PERFORM identity.id FROM uvse_identity identity
-            WHERE identity.id = reviewer_id OR identity.id = ANY(excluded_ids)
-            ORDER BY identity.id FOR UPDATE NOWAIT;
+            locked_ids := ARRAY(
+                SELECT identity.id FROM uvse_identity identity
+                WHERE identity.id = reviewer_id OR identity.id = ANY(excluded_ids)
+                ORDER BY identity.id FOR UPDATE NOWAIT
+            );
 
-            IF EXISTS (
+            IF NOT (reviewer_id = ANY(locked_ids) AND excluded_ids <@ locked_ids) OR EXISTS (
                 SELECT 1 FROM unnest(excluded_ids) AS excluded(actor_id)
                 WHERE uvse_finance_group_same_person(reviewer_id, excluded.actor_id) IS NOT FALSE
             ) THEN

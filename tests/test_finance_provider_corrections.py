@@ -419,9 +419,18 @@ def test_terminal_failure_holds_until_review_and_never_posts_a_settlement(
 
 @pytest.mark.postgres
 @pytest.mark.usefixtures("correction_sandbox")
-@pytest.mark.parametrize("conflict", ["proposer", "requester", "original_approver"])
+@pytest.mark.parametrize(
+    ("conflict", "decision"),
+    [
+        ("proposer", "applied"),
+        ("requester", "applied"),
+        ("original_approver", "applied"),
+        ("unresolvable_reviewer", "applied"),
+        ("unresolvable_reviewer", "rejected"),
+    ],
+)
 def test_correction_history_requires_independent_decision_in_storage(
-    setup: Setup, pg_engine: Engine, conflict: str
+    setup: Setup, pg_engine: Engine, conflict: str, decision: str
 ) -> None:
     payout_id, wallet_id, request_id, member = _dispatched_payout(setup, pg_engine)
     path = _status_callback(setup, pg_engine, payout_id, request_id, member)
@@ -446,6 +455,8 @@ def test_correction_history_requires_independent_decision_in_storage(
         decision_actor = UUID(proposed.json()["proposed_by_id"])
         if conflict == "requester":
             decision_actor = session.get_one(FinanceRequest, request_id).requester_id
+        elif conflict == "unresolvable_reviewer":
+            decision_actor = uuid4()
         elif assignment_id is not None:
             decision_actor = session.get_one(AdminAssignment, assignment_id).user_id
             original_approval = append_audit(
@@ -470,6 +481,7 @@ def test_correction_history_requires_independent_decision_in_storage(
                 )
             )
 
+    action = f"finance.provider_correction.{decision}"
     with (
         pytest.raises(DBAPIError, match="provider correction requires an independent decision"),
         Session(pg_engine) as session,
@@ -480,7 +492,7 @@ def test_correction_history_requires_independent_decision_in_storage(
             session,
             actor_type="user",
             actor_id=decision_actor,
-            action="finance.provider_correction.applied",
+            action=action,
             resource_type="finance_provider_correction",
             resource_id=correction_id,
             request_id=uuid4(),
@@ -490,7 +502,7 @@ def test_correction_history_requires_independent_decision_in_storage(
                 "terms_sha256": f"sha256:{correction.terms_sha256}",
             },
         )
-        correction.state = "applied"
+        correction.state = decision
         correction.version = 3
         correction.decision_audit_id = audit.id
 
@@ -508,7 +520,7 @@ def test_correction_history_requires_independent_decision_in_storage(
                 select(AuditRecord.id)
                 .where(
                     AuditRecord.resource_id == correction_id,
-                    AuditRecord.action == "finance.provider_correction.applied",
+                    AuditRecord.action == action,
                 )
                 .exists()
             )
