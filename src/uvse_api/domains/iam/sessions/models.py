@@ -33,7 +33,8 @@ class IdentitySession(Base):
         CheckConstraint("credential_generation > 0", name="credential_generation"),
         CheckConstraint("audience IN ('client','admin')", name="audience"),
         CheckConstraint(
-            "purpose IN ('onboarding','business','activation_recovery')", name="purpose"
+            "purpose IN ('onboarding','business','activation_recovery','former_member')",
+            name="purpose",
         ),
         CheckConstraint("security_version > 0", name="security_version"),
         CheckConstraint("token_digest ~ '^[0-9a-f]{64}$'", name="token_digest"),
@@ -46,7 +47,9 @@ class IdentitySession(Base):
             "((assignment_id IS NOT NULL AND platform_grant_id IS NULL) OR "
             "(assignment_id IS NULL AND platform_grant_id IS NOT NULL))) OR "
             "(purpose = 'business' AND audience = 'client' AND membership_id IS NOT NULL "
-            "AND assignment_id IS NULL AND platform_grant_id IS NULL)",
+            "AND assignment_id IS NULL AND platform_grant_id IS NULL) OR "
+            "(purpose = 'former_member' AND audience = 'client' AND assignment_id IS NULL "
+            "AND platform_grant_id IS NULL AND membership_id IS NULL)",
             name="authority_binding",
         ),
         ForeignKeyConstraint(

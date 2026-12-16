@@ -66,7 +66,9 @@ def _dummy_hash() -> str:
     return hash_password(token_urlsafe(32))
 
 
-def verify_identity_password(session: Session, *, email: str, password: str) -> UUID | None:
+def verify_identity_password(
+    session: Session, *, email: str, password: str, closed_identity: bool = False
+) -> UUID | None:
     """Internal proof check. Login must additionally rate-limit, audit and verify TOTP."""
     try:
         canonical = normalize_email(email)
@@ -84,4 +86,5 @@ def verify_identity_password(session: Session, *, email: str, password: str) -> 
         return None
     identity, credential = row
     valid = verify_password(credential.password_hash, password)
-    return identity.id if valid and identity.status in {"pending", "active"} else None
+    allowed_statuses = {"closed"} if closed_identity else {"pending", "active"}
+    return identity.id if valid and identity.status in allowed_statuses else None

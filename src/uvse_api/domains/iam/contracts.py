@@ -10,6 +10,13 @@ from enum import StrEnum
 from typing import Literal, Protocol
 from uuid import UUID
 
+from uvse_api.domains.iam.identities.service import (
+    WalletOwnerAdmissionError as WalletOwnerAdmissionError,
+)
+from uvse_api.domains.iam.identities.service import (
+    lock_identity_for_personal_wallet_provisioning as lock_identity_for_personal_wallet_provisioning,
+)
+
 
 class Audience(StrEnum):
     CLIENT = "client"
@@ -22,6 +29,7 @@ class SessionPurpose(StrEnum):
     BUSINESS = "business"
     ONBOARDING = "onboarding"
     ACTIVATION_RECOVERY = "activation_recovery"
+    FORMER_MEMBER = "former_member"
 
 
 @dataclass(frozen=True, slots=True)

@@ -22,7 +22,7 @@ from uvse_api.domains.finance.requests.models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
-from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.contracts import Audience, WalletOwnerAdmissionError
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.delivery.service import SqlEmailQueue
@@ -413,7 +413,13 @@ def create_client_deposit(
             .execution_options(populate_existing=True)
         )
         if wallet is None:
-            created = ensure_personal_wallet(session, identity_id=actor.user_id)
+            try:
+                created = ensure_personal_wallet(session, identity_id=actor.user_id)
+            except WalletOwnerAdmissionError as error:
+                retry_after = 1 if str(error) == "finance_wallet_provisioning_busy" else None
+                raise JourneyError(
+                    "finance_wallet_unavailable", 409, retry_after=retry_after
+                ) from None
             wallet = session.get_one(
                 FinanceWallet, created.id, with_for_update=True, populate_existing=True
             )

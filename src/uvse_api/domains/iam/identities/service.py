@@ -5,6 +5,7 @@ from uuid import UUID
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -12,6 +13,28 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.safe_data import identifier
+
+
+class WalletOwnerAdmissionError(ValueError):
+    """A new wallet cannot be provisioned for the selected identity."""
+
+
+def lock_identity_for_personal_wallet_provisioning(session: Session, *, identity_id: UUID) -> None:
+    """Fence first wallet creation against closure without waiting behind other scope locks."""
+    require_transaction(session)
+    try:
+        with session.begin_nested():
+            status = session.scalar(
+                select(Identity.status)
+                .where(Identity.id == identity_id)
+                .with_for_update(read=True, nowait=True)
+            )
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise WalletOwnerAdmissionError("finance_wallet_provisioning_busy") from None
+        raise
+    if status in {None, "closed"}:
+        raise WalletOwnerAdmissionError("finance_wallet_owner_unavailable")
 
 
 def normalize_email(email: str) -> str:

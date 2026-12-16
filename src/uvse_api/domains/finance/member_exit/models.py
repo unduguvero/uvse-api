@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, String
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -71,3 +71,34 @@ class MemberExitReview(Base):
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class MemberExitCompletion(Base):
+    """Immutable evidence for the owner’s restricted access to their original wallet receipts."""
+
+    __tablename__ = "uvse_finance_member_exit_completion"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id", "review_number"],
+            ["uvse_finance_member_exit_review.case_id", "uvse_finance_member_exit_review.number"],
+            name="fk_member_exit_completion_review",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["wallet_id", "member_id"],
+            ["uvse_finance_wallet.id", "uvse_finance_wallet.identity_id"],
+            name="fk_member_exit_completion_wallet_owner",
+            ondelete="RESTRICT",
+        ),
+    )
+
+    case_id: Mapped[UUID] = mapped_column(primary_key=True)
+    review_number: Mapped[int]
+    member_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_identity.id", ondelete="RESTRICT"), unique=True
+    )
+    wallet_id: Mapped[UUID | None] = mapped_column(unique=True)
+    audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

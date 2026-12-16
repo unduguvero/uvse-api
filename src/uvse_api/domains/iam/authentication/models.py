@@ -13,6 +13,10 @@ class LoginChallenge(Base):
     __tablename__ = "uvse_login_challenge"
     __table_args__ = (
         CheckConstraint("audience IN ('client','admin')", name="audience"),
+        CheckConstraint(
+            "purpose = 'business' OR (purpose = 'former_member' AND audience = 'client')",
+            name="purpose",
+        ),
         CheckConstraint("status IN ('pending','proved','consumed')", name="status"),
         CheckConstraint("token_digest ~ '^[0-9a-f]{64}$'", name="token_digest"),
         CheckConstraint("attempts BETWEEN 0 AND 5", name="attempts"),
@@ -39,6 +43,7 @@ class LoginChallenge(Base):
     factor_revision: Mapped[int]
     security_version: Mapped[int]
     audience: Mapped[str] = mapped_column(String(16))
+    purpose: Mapped[str] = mapped_column(String(32), default="business", server_default="business")
     token_digest: Mapped[str] = mapped_column(String(64), unique=True)
     status: Mapped[str] = mapped_column(String(16), server_default="pending")
     attempts: Mapped[int] = mapped_column(server_default="0")

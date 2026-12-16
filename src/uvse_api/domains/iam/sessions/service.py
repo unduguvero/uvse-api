@@ -50,6 +50,7 @@ def _is_live(record: IdentitySession, identity: Identity, now: datetime) -> bool
         and record.revoked_at is None
         and record.created_at <= now < record.expires_at
         and record.security_version == identity.security_version
+        and record.purpose != SessionPurpose.FORMER_MEMBER
         and identity.status in {"pending", "active"}
         and (record.purpose == SessionPurpose.ONBOARDING or identity.status == "active")
     )
