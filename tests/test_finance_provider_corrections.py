@@ -3,7 +3,7 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from secrets import token_urlsafe
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select, text
@@ -21,7 +21,7 @@ from test_finance_provider_payout_costs import (
     configured_sandbox_payout as configured_sandbox_payout,
 )
 from test_finance_provider_statement_authority import _second_operator
-from test_signup_http import Setup
+from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import finance_provider_correction_evidence
@@ -31,7 +31,9 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection
 from uvse_api.domains.finance.requests.models import (
+    FinanceApprovalDecision,
     FinancePayoutIntent,
     FinancePayoutReversalIntent,
     FinanceProviderEvent,
@@ -42,6 +44,7 @@ from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.persons.service import SqlPersonLinkAuthority
 from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.organizations.models import AdminAssignment
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.integrations.payments.providers import (
     ReversalAcceptance,
@@ -411,6 +414,104 @@ def test_terminal_failure_holds_until_review_and_never_posts_a_settlement(
         assert balance.posted_minor == 200_000
         assert (payment.state, hold.state, balance.held_minor) == (
             ("failed", "released", 0) if approved else ("needs_reconciliation", "active", 102_000)
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("correction_sandbox")
+@pytest.mark.parametrize("conflict", ["proposer", "requester", "original_approver"])
+def test_correction_history_requires_independent_decision_in_storage(
+    setup: Setup, pg_engine: Engine, conflict: str
+) -> None:
+    payout_id, wallet_id, request_id, member = _dispatched_payout(setup, pg_engine)
+    path = _status_callback(setup, pg_engine, payout_id, request_id, member)
+    assert setup.client.post(path, json=_status_result()).status_code == 200
+    [item] = setup.client.get(_PATH, headers=setup.admin_headers).json()["items"]
+    correction_id = UUID(item["correction_id"])
+    _add_recent_totp_proof(pg_engine, setup.admin_headers)
+    proposed = setup.client.post(
+        f"{_PATH}/{correction_id}/actions",
+        headers=_key(setup.admin_headers),
+        json={"action": "propose", "expected_version": 1, "terms_sha256": item["terms_sha256"]},
+    )
+    assert proposed.status_code == 200, proposed.text
+
+    assignment_id = None
+    if conflict == "original_approver":
+        _, assignment_id = kyc_reviewer(
+            pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+        )
+        assert assignment_id is not None
+    with Session(pg_engine) as session, session.begin():
+        decision_actor = UUID(proposed.json()["proposed_by_id"])
+        if conflict == "requester":
+            decision_actor = session.get_one(FinanceRequest, request_id).requester_id
+        elif assignment_id is not None:
+            decision_actor = session.get_one(AdminAssignment, assignment_id).user_id
+            original_approval = append_audit(
+                session,
+                actor_type="user",
+                actor_id=decision_actor,
+                action="finance.withdrawal.approved",
+                resource_type="finance_request",
+                resource_id=request_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"state": "approved"},
+            )
+            session.add(
+                FinanceApprovalDecision(
+                    request_id=request_id,
+                    approver_id=decision_actor,
+                    approver_person_key=str(decision_actor),
+                    assignment_id=assignment_id,
+                    decision="approved",
+                    audit_record_id=original_approval.id,
+                )
+            )
+
+    with (
+        pytest.raises(DBAPIError, match="provider correction requires an independent decision"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
+        correction = session.get_one(FinanceProviderCorrection, correction_id)
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=decision_actor,
+            action="finance.provider_correction.applied",
+            resource_type="finance_provider_correction",
+            resource_id=correction_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={
+                "purpose": correction.kind,
+                "terms_sha256": f"sha256:{correction.terms_sha256}",
+            },
+        )
+        correction.state = "applied"
+        correction.version = 3
+        correction.decision_audit_id = audit.id
+
+    with Session(pg_engine) as session:
+        correction = session.get_one(FinanceProviderCorrection, correction_id)
+        assert (correction.state, correction.version, correction.decision_audit_id) == (
+            "proposed",
+            2,
+            None,
+        )
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 102_000
+        assert session.get_one(FinanceRequest, request_id).journal_batch_id is None
+        assert not session.scalar(
+            select(
+                select(AuditRecord.id)
+                .where(
+                    AuditRecord.resource_id == correction_id,
+                    AuditRecord.action == "finance.provider_correction.applied",
+                )
+                .exists()
+            )
         )
 
 
