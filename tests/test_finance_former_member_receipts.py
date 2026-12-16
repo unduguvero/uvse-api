@@ -89,9 +89,18 @@ def _historical_wallet_history(engine: Engine, member_id: UUID) -> UUID:
     return wallet_id
 
 
-def _reviewed_exit(setup: Setup, engine: Engine, people: ExitActors) -> UUID:
-    _add_recent_totp_proof(engine, people.member)
-    _add_recent_totp_proof(engine, people.reviewer)
+def _reviewed_exit(
+    setup: Setup,
+    engine: Engine,
+    people: ExitActors,
+    *,
+    member_has_recent_proof: bool = False,
+    reviewer_has_recent_proof: bool = False,
+) -> UUID:
+    if not member_has_recent_proof:
+        _add_recent_totp_proof(engine, people.member)
+    if not reviewer_has_recent_proof:
+        _add_recent_totp_proof(engine, people.reviewer)
     result = setup.client.post(
         "/api/v1/client/finance/exit-requests", headers=_key(people.member), json=_request_body()
     )

@@ -15,7 +15,6 @@ from test_finance_former_member_receipts import (
     _credentials,
     _reviewed_exit,
 )
-from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_member_exit import ExitActors
 from test_finance_member_exit import actors as actors
 from test_finance_transfer_dispute_review import _open, _post_transfer, _send_transfer
@@ -131,9 +130,8 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
     reviewer, _ = (
         _admin(pg_engine, "foundation_admin", setup.foundation_id, "foundation")
         if cross_branch
-        else (actors.reviewer, None)
+        else _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
     )
-    _add_recent_totp_proof(pg_engine, reviewer)
     review = setup.client.post(
         f"/api/v1/admin/finance/transfer-disputes/{dispute_id}/review",
         headers=reviewer,
@@ -159,8 +157,8 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
             membership_id=proof.sender_membership_id,
         )
         _retire_fixture_funds(session, transfer.source_wallet)
-    case_id = _reviewed_exit(setup, pg_engine, sender)
-    outsider_case_id = _reviewed_exit(setup, pg_engine, actors)
+    case_id = _reviewed_exit(setup, pg_engine, sender, member_has_recent_proof=True)
+    outsider_case_id = _reviewed_exit(setup, pg_engine, actors, reviewer_has_recent_proof=True)
     sender_email = "former-member-dispute-sender@example.test"
     secret = _credentials(setup, pg_engine, sender.member_id, email=sender_email)
     outsider_secret = _credentials(setup, pg_engine, actors.member_id)
