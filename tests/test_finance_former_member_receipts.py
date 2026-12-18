@@ -20,7 +20,7 @@ from test_signup_http import setup as setup
 from uvse_api.api.journeys import finance_former_member_receipts
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.member_exit.models import (
     MEMBER_EXIT_RESOURCE,
@@ -244,7 +244,11 @@ def test_former_member_can_read_only_original_wallet_receipts(
     }
     assert str(outsider_entry) not in first.text + second.text
 
-    with Session(pg_engine) as session, session.begin():
+    with (
+        pytest.raises(IntegrityError, match="Retained wallet custody is immutable"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
         wallet = session.get_one(FinanceWallet, wallet_id)
         wallet.ledger_account_id = ensure_account(
             session,
@@ -253,6 +257,10 @@ def test_former_member_can_read_only_original_wallet_receipts(
             account_type="liability",
             normal_side="credit",
         )
+    assert setup.client.get(_RECEIPTS, headers=headers).status_code == 200
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get_one(FinanceWallet, wallet_id)
+        session.get_one(FinanceAccount, wallet.ledger_account_id).normal_side = "debit"
     assert setup.client.get(_RECEIPTS, headers=headers).status_code == 404
 
     session_id = UUID(token["session_id"])

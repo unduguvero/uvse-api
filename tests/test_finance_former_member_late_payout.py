@@ -36,7 +36,6 @@ from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
 from uvse_api.api.journeys.transport import JourneyError
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.finance.holds.service import create_hold, release_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.member_exit.late_payout_models import (
     LATE_PAYOUT_RESOURCE,
@@ -50,7 +49,7 @@ from uvse_api.domains.finance.wallets.destinations import (
     record_sandbox_withdrawal_destination,
     revoke_withdrawal_destination,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -306,18 +305,13 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         == 404
     )
     with Session(pg_engine) as session, session.begin():
-        unrelated_hold = create_hold(
-            session,
-            wallet_id=wallet_id,
-            source_type="test.exit_payout",
-            source_id=uuid4(),
-            amount_minor=1,
-        ).id
+        # A retained but inconsistent legacy projection is still fail-closed.
+        session.get_one(FinanceWalletBalance, wallet_id).held_minor = 1
     held = setup.client.post(quote_url, json=phone, headers=auth)
     assert held.status_code == 409, held.text
     assert held.json()["error"]["code"] == "finance_exit_payout_credit_unavailable"
     with Session(pg_engine) as session, session.begin():
-        assert release_hold(session, hold_id=unrelated_hold)
+        session.get_one(FinanceWalletBalance, wallet_id).held_minor = 0
     quote_response = setup.client.post(quote_url, json=phone, headers=auth)
     assert quote_response.status_code == 200, quote_response.text
     quote = quote_response.json()
@@ -394,14 +388,8 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     revised = scenario in {"fee_revised", "destination_revised"}
     if scenario == "approved":
         with Session(pg_engine) as funding, funding.begin():
-            hold = create_hold(
-                funding,
-                wallet_id=wallet_id,
-                source_type="test.exit_late_review",
-                source_id=uuid4(),
-                amount_minor=1,
-            )
-            hold_id = hold.id
+            funding.get_one(FinanceWallet, wallet_id, with_for_update=True)
+            funding.get_one(FinanceWalletBalance, wallet_id).held_minor = 1
             with pytest.raises(DBAPIError) as busy:
                 _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
             assert getattr(busy.value.orig, "sqlstate", None) == "55P03"
@@ -409,7 +397,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
         assert "requires current exact financial terms" in str(encumbered.value.orig)
         with Session(pg_engine) as funding, funding.begin():
-            assert release_hold(funding, hold_id=hold_id)
+            funding.get_one(FinanceWalletBalance, wallet_id).held_minor = 0
     if decision == "declined" or revised:
         with pytest.raises(IntegrityError) as stale_terms:
             _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
