@@ -33,7 +33,14 @@ def upgrade() -> None:
         _CASE,
         sa.Column("id", sa.Uuid(), primary_key=True),
         _reference("completion_id", "uvse_finance_member_exit_completion.case_id"),
-        _reference("credit_entry_id", "uvse_finance_journal_entry.id", unique=True),
+        _reference("credit_entry_id", "uvse_finance_journal_entry.id"),
+        sa.Column(
+            "replaces_case_id",
+            sa.Uuid(),
+            sa.ForeignKey(f"{_CASE}.id", ondelete="RESTRICT"),
+            unique=True,
+            nullable=True,
+        ),
         _reference("source_wallet_id", "uvse_finance_wallet.id"),
         _reference("destination_id", "uvse_finance_withdrawal_destination.id"),
         sa.Column("destination_ciphertext", sa.Text(), nullable=False),
@@ -54,6 +61,13 @@ def upgrade() -> None:
         sa.CheckConstraint("terms_sha256 ~ '^[0-9a-f]{64}$'", name="digest"),
     )
     op.create_index("ix_exit_payout_completion", _CASE, ["completion_id", "requested_at"])
+    op.create_index(
+        "uq_exit_payout_root_credit",
+        _CASE,
+        ["credit_entry_id"],
+        unique=True,
+        postgresql_where=sa.text("replaces_case_id IS NULL"),
+    )
     op.create_table(
         _REVIEW,
         _reference("case_id", f"{_CASE}.id", primary=True),
@@ -111,8 +125,44 @@ def upgrade() -> None:
                         AND withdrawal.operation = 'withdrawal' AND withdrawal.state = 'posted'
                         AND withdrawal.requester_id = owner.id AND withdrawal.source_wallet_id = wallet.id
                         AND withdrawal.total_debit_minor = entry.amount_minor
+                        AND original.source_type = 'finance.withdrawal' AND original.source_id = withdrawal.id
+                        AND original.audit_record_id = withdrawal.settled_audit_id
                         AND original.created_at <= completed.completed_at
                         AND original.posted_at <= completed.completed_at
+                )
+                OR EXISTS (
+                    SELECT 1 FROM uvse_finance_provider_correction correction
+                    JOIN uvse_finance_payout_reversal_intent reversal ON reversal.id = correction.reversal_intent_id
+                        AND reversal.state = 'settled' AND reversal.journal_batch_id = batch.id
+                        AND reversal.settled_audit_id = batch.audit_record_id
+                        AND reversal.source_wallet_id = wallet.id AND reversal.member_id = owner.id
+                        AND reversal.total_debit_minor = entry.amount_minor
+                    JOIN uvse_finance_payout_reversal_event event ON event.id = correction.reversal_event_id
+                        AND event.reversal_intent_id = reversal.id AND event.event_kind = 'result'
+                        AND event.provider_receipt_id = reversal.provider_receipt_id
+                        AND event.provider_key = reversal.provider_key
+                    JOIN uvse_finance_payout_intent intent ON intent.id = reversal.payout_intent_id
+                        AND intent.id = correction.payout_intent_id AND intent.state = 'settled'
+                        AND intent.settled_at <= completed.completed_at
+                    JOIN uvse_finance_request withdrawal ON withdrawal.id = reversal.request_id
+                        AND withdrawal.id = intent.request_id AND withdrawal.requester_id = owner.id
+                        AND withdrawal.source_wallet_id = wallet.id AND withdrawal.operation = 'withdrawal'
+                        AND withdrawal.state = 'posted' AND withdrawal.total_debit_minor = entry.amount_minor
+                    JOIN uvse_finance_journal_batch original ON original.id = withdrawal.journal_batch_id
+                    JOIN uvse_audit_record approval ON approval.id = correction.decision_audit_id
+                        AND approval.action = 'finance.provider_correction.applied'
+                        AND approval.outcome = 'success' AND approval.resource_id = correction.id
+                    JOIN uvse_audit_record settled ON settled.id = reversal.settled_audit_id
+                        AND settled.request_id = approval.request_id AND settled.resource_id = reversal.id
+                        AND settled.action = 'finance.withdrawal.reversal.settled'
+                        AND settled.outcome = 'success'
+                        AND settled.details ->> 'terms_sha256' = 'sha256:' || correction.terms_sha256
+                    WHERE correction.kind = 'payout_reversal' AND correction.state = 'applied'
+                        AND correction.journal_batch_id = batch.id
+                        AND batch.source_type = 'finance.withdrawal.reversal' AND batch.source_id = reversal.id
+                        AND original.source_type = 'finance.withdrawal' AND original.source_id = withdrawal.id
+                        AND original.audit_record_id = withdrawal.settled_audit_id
+                        AND original.created_at <= completed.completed_at AND original.posted_at <= completed.completed_at
                 )
             );
         $$;
@@ -133,6 +183,31 @@ def upgrade() -> None:
 
         CREATE FUNCTION uvse_exit_payout_request_proof() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Exit payout requests require a current snapshot' USING ERRCODE = '23514';
+            END IF;
+            IF NEW.replaces_case_id IS NOT NULL THEN
+                PERFORM 1 FROM uvse_finance_exit_payout_case predecessor
+                    WHERE predecessor.id = NEW.replaces_case_id FOR UPDATE;
+                IF NOT EXISTS (
+                    SELECT 1 FROM uvse_finance_exit_payout_case predecessor
+                    JOIN uvse_finance_withdrawal_destination destination ON destination.id = predecessor.destination_id
+                    WHERE predecessor.id = NEW.replaces_case_id
+                        AND predecessor.completion_id = NEW.completion_id
+                        AND predecessor.credit_entry_id = NEW.credit_entry_id
+                        AND predecessor.source_wallet_id = NEW.source_wallet_id
+                        AND predecessor.terms_sha256 <> NEW.terms_sha256
+                        AND predecessor.requested_at <= NEW.requested_at
+                        AND (destination.revoked_at IS NOT NULL OR predecessor.fee_policy_id <> NEW.fee_policy_id)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM uvse_finance_exit_payout_review review
+                            WHERE review.case_id = predecessor.id AND review.decision = 'approved'
+                        )
+                ) THEN
+                    RAISE EXCEPTION 'Exit payout supersession requires stale and unapproved original terms'
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
             IF uvse_exit_payout_credit(NEW.completion_id, NEW.credit_entry_id) IS DISTINCT FROM NEW.gross_minor
                 OR NEW.terms_sha256 IS DISTINCT FROM uvse_exit_payout_terms(
                     NEW.completion_id, NEW.credit_entry_id, NEW.source_wallet_id,
@@ -166,6 +241,11 @@ def upgrade() -> None:
                     WHERE completed.case_id = NEW.completion_id AND completed.wallet_id = NEW.source_wallet_id
                         AND auth.created_at <= NEW.requested_at AND NEW.requested_at < auth.expires_at
                         AND mfa.verified_at <= NEW.requested_at AND NEW.requested_at < mfa.verified_at + interval '5 minutes'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM uvse_finance_fee_policy current_policy
+                            WHERE current_policy.policy_key = policy.policy_key AND current_policy.state = 'published'
+                                AND current_policy.version > policy.version AND current_policy.effective_at <= NEW.requested_at
+                        )
                         AND NEW.fee_minor = CASE WHEN NEW.principal_minor > policy.threshold_minor
                             THEN floor((NEW.principal_minor::numeric * policy.rate_basis_points + 5000) / 10000)
                             ELSE 0 END
@@ -186,6 +266,10 @@ def upgrade() -> None:
 
         CREATE FUNCTION uvse_exit_payout_review_proof() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Exit payout review requires a current snapshot' USING ERRCODE = '23514';
+            END IF;
+            PERFORM 1 FROM uvse_finance_exit_payout_case reviewed WHERE reviewed.id = NEW.case_id FOR UPDATE;
             IF NOT EXISTS (
                 SELECT 1 FROM uvse_finance_exit_payout_case payout
                 JOIN uvse_finance_member_exit_completion completed ON completed.case_id = payout.completion_id
@@ -219,6 +303,9 @@ def upgrade() -> None:
                     AND audit.details ->> 'state' = NEW.decision
                     AND audit.details ->> 'terms_sha256' = 'sha256:' || payout.terms_sha256
                 WHERE payout.id = NEW.case_id AND reviewer.id <> member.id
+                    AND NOT EXISTS (
+                        SELECT 1 FROM uvse_finance_exit_payout_case successor WHERE successor.replaces_case_id = payout.id
+                    )
                     AND NEW.decided_at >= payout.requested_at
                     AND assignment.starts_at <= NEW.decided_at
                     AND (assignment.expires_at IS NULL OR NEW.decided_at < assignment.expires_at)

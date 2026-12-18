@@ -12,13 +12,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_finance_duplicate_withdrawal_corrections import _PATH, _derive
 from test_finance_duplicate_withdrawal_corrections import duplicate_history as duplicate_history
-from test_finance_former_member_disputes import _former_login
+from test_finance_former_member_disputes import _former_login, _retire_fixture_funds
 from test_finance_former_member_receipts import _completion_fixture, _credentials, _reviewed_exit
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_member_exit import ExitActors
 from test_finance_member_exit import actors as actors
-from test_finance_provider_corrections import _key
+from test_finance_provider_corrections import _key, _reversal_callback, _reversal_result
 from test_finance_provider_corrections import correction_sandbox as correction_sandbox
+from test_finance_provider_payout_costs import _settled_payout
 from test_finance_provider_payout_costs import (
     configured_sandbox_payout as configured_sandbox_payout,
 )
@@ -77,17 +78,95 @@ def test_payout_splits_exact_credit_using_only_the_existing_fee() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.usefixtures("correction_sandbox")
+def test_verified_provider_reversal_can_quote_the_exact_late_credit(
+    setup: Setup, pg_engine: Engine, actors: ExitActors, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, wallet_id, withdrawal_id, old_member = _settled_payout(setup, pg_engine)
+    with Session(pg_engine) as session, session.begin():
+        member_id = session.get_one(FinanceRequest, withdrawal_id).requester_id
+        membership_id = session.scalars(
+            select(Membership.id).where(Membership.user_id == member_id)
+        ).one()
+        _retire_fixture_funds(session, wallet_id)
+    member = replace(actors, member=old_member, member_id=member_id, membership_id=membership_id)
+    exit_id = _reviewed_exit(setup, pg_engine, member, member_has_recent_proof=True)
+    callback, reversal_id = _reversal_callback(setup, pg_engine, withdrawal_id, old_member)
+    email = "late-exit-reversal@example.com"
+    secret = _credentials(setup, pg_engine, member_id, email=email)
+    with Session(pg_engine) as session, session.begin():
+        # Synthetic historical authority proves read/quote provenance only. The exit
+        # checklist would keep the actual case open while this reversal was pending.
+        session.add(_completion_fixture(session, member, exit_id, wallet_id))
+    received = setup.client.post(callback, json=_reversal_result())
+    assert received.status_code == 200, received.text
+    page = setup.client.get(_PATH, headers=setup.admin_headers)
+    assert page.status_code == 200, page.text
+    [correction] = [item for item in page.json()["items"] if item["kind"] == "payout_reversal"]
+    actions = f"{_PATH}/{correction['correction_id']}/actions"
+    propose = {
+        "action": "propose",
+        "expected_version": 1,
+        "terms_sha256": correction["terms_sha256"],
+    }
+    _add_recent_totp_proof(pg_engine, setup.admin_headers)
+    proposed = setup.client.post(actions, headers=_key(setup.admin_headers), json=propose)
+    assert proposed.status_code == 200, proposed.text
+    other_operator = _second_operator(pg_engine)
+    _add_recent_totp_proof(pg_engine, other_operator)
+    applied = setup.client.post(
+        actions,
+        headers=_key(other_operator),
+        json={**propose, "action": "approve", "expected_version": 2},
+    )
+    assert applied.status_code == 200, applied.text
+    with Session(pg_engine) as session:
+        posted = session.get_one(FinanceJournalBatch, UUID(applied.json()["journal_batch_id"]))
+        assert posted.source_id == reversal_id
+    monkeypatch.setattr(finance_former_member_receipts, "is_local_sandbox", lambda _: True)
+    former = _former_login(setup, pg_engine, email=email, secret=secret)
+    receipts = setup.client.get("/api/v1/client/former-member/receipts", headers=former)
+    [credit] = [
+        item
+        for item in receipts.json()["items"]
+        if item["operation"] == "finance.withdrawal.reversal"
+    ]
+    quoted = setup.client.post(
+        f"/api/v1/client/former-member/receipts/{credit['entry_id']}/late-payout/quote",
+        headers=former,
+        json={"previously_verified_phone": "+254712345678"},
+    )
+    assert quoted.status_code == 200, quoted.text
+    assert (
+        quoted.json()["gross_minor"],
+        quoted.json()["principal_minor"],
+        quoted.json()["fee_minor"],
+    ) == ("102000", "100000", "2000")
+    with Session(pg_engine) as session:
+        assert session.scalar(select(func.count()).select_from(FormerMemberLatePayout)) == 0
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("correction_sandbox")
 @pytest.mark.parametrize("duplicate_history", [4_000], indirect=True)
-@pytest.mark.parametrize("decision", ["approved", "declined"])
+@pytest.mark.parametrize("scenario", ["approved", "declined", "fee_revised", "destination_revised"])
 def test_late_payout_request_and_independent_review_retain_exact_evidence(
     setup: Setup,
     pg_engine: Engine,
     duplicate_history: tuple[UUID, UUID, dict[str, str]],
     actors: ExitActors,
     monkeypatch: pytest.MonkeyPatch,
-    decision: str,
+    scenario: str,
 ) -> None:
+    decision = "declined" if scenario == "declined" else "approved"
     wallet_id, withdrawal_id, old_member = duplicate_history
+    alternative_phone = {"previously_verified_phone": "+254712345677"}
+    with Session(pg_engine) as session, session.begin():
+        record_sandbox_withdrawal_destination(
+            session,
+            setup.crypto,
+            wallet_id=wallet_id,
+            phone=alternative_phone["previously_verified_phone"],
+        )
     with Session(pg_engine) as session:
         member_id = session.get_one(FinanceRequest, withdrawal_id).requester_id
         membership_id = session.scalars(
@@ -227,13 +306,60 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         )
         case = session.get_one(FormerMemberLatePayout, UUID(awaiting_review["case_id"]))
         assert phone["previously_verified_phone"] not in case.destination_ciphertext
-        if decision == "declined":
+        if scenario in {"declined", "destination_revised"}:
             revoke_withdrawal_destination(session, case.destination_id)
-    if decision == "declined":
+        if scenario == "fee_revised":
+            now = session.scalar(select(func.clock_timestamp()))
+            session.add(
+                FinanceFeePolicy(
+                    policy_key="kes.withdrawal.platform",
+                    version=2,
+                    state="published",
+                    threshold_minor=20_000,
+                    rate_basis_points=625,
+                    published_at=now,
+                    effective_at=now,
+                )
+            )
+    revised = scenario in {"fee_revised", "destination_revised"}
+    if decision == "declined" or revised:
         refused = setup.client.post(
             review_url, headers=independent, json={**review, "decision": "approved"}
         )
-        assert refused.status_code == 404, refused.text
+        assert refused.status_code == (409 if scenario == "fee_revised" else 404), refused.text
+    if revised:
+        later_phone = alternative_phone if scenario == "destination_revised" else phone
+        later = setup.client.post(quote_url, json=later_phone, headers=auth)
+        assert later.status_code == 200, later.text
+        terms = later.json()
+        assert terms["terms_sha256"] != quote["terms_sha256"]
+        if scenario == "fee_revised":
+            assert (terms["principal_minor"], terms["fee_minor"]) == ("96000", "6000")
+        revised_request = {
+            **later_phone,
+            "terms_sha256": terms["terms_sha256"],
+            "wallet_pin": "123456",
+        }
+        updated = setup.client.post(url, json=revised_request, headers=auth)
+        assert updated.status_code == 201, updated.text
+        updated_case = updated.json()
+        assert updated_case["replaces_case_id"] == awaiting_review["case_id"]
+        assert setup.client.post(url, json=revised_request, headers=auth).json() == updated_case
+        old_approval = setup.client.post(review_url, headers=independent, json=review)
+        assert (
+            old_approval.status_code == 409
+            and old_approval.json()["error"]["code"] == "finance_exit_payout_case_superseded"
+        )
+        case_states = {
+            case["case_id"]: case["state"]
+            for case in setup.client.get(scope_url, headers=independent).json()["items"]
+        }
+        assert case_states == {
+            awaiting_review["case_id"]: "superseded",
+            updated_case["case_id"]: "pending_review",
+        }
+        review_url = f"{scope_url}/{updated_case['case_id']}/review"
+        review = {**review, "terms_sha256": terms["terms_sha256"]}
     completed = setup.client.post(review_url, headers=independent, json=review)
     assert completed.status_code == 200, completed.text
     final_state = "approved_awaiting_settlement" if decision == "approved" else "declined"
@@ -256,7 +382,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         audit = session.scalars(
             select(AuditRecord).where(AuditRecord.action.like("finance.member_exit.payout_%"))
         ).all()
-        assert len(audit) == 2 and all(row.scope_id is None for row in audit)
+        assert len(audit) == (3 if revised else 2) and all(row.scope_id is None for row in audit)
         events = session.scalars(
             select(OutboxEvent).where(OutboxEvent.audit_record_id.in_([item.id for item in audit]))
         ).all()
@@ -267,3 +393,31 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     with pytest.raises(IntegrityError):
         with Session(pg_engine) as session, session.begin():
             session.execute(text("UPDATE uvse_finance_exit_payout_case SET fee_minor = fee_minor"))
+    if scenario == "approved":
+        with Session(pg_engine) as session, session.begin():
+            previously_approved = session.get_one(
+                FormerMemberLatePayout, UUID(awaiting_review["case_id"])
+            )
+            revoke_withdrawal_destination(session, previously_approved.destination_id)
+        later = setup.client.post(quote_url, json=alternative_phone, headers=auth)
+        assert later.status_code == 200, later.text
+        cannot_replace = setup.client.post(
+            url,
+            headers=auth,
+            json={
+                **alternative_phone,
+                "terms_sha256": later.json()["terms_sha256"],
+                "wallet_pin": "123456",
+            },
+        )
+        assert cannot_replace.status_code == 409, cannot_replace.text
+        assert cannot_replace.json()["error"]["code"] == "finance_exit_payout_case_already_exists"
+        # Expected denials still consume the authenticated owner's budget.
+        for _ in range(26):
+            denied = setup.client.post(
+                quote_url, json={"previously_verified_phone": "+254712345670"}, headers=auth
+            )
+            if denied.status_code == 429:
+                break
+            assert denied.status_code == 404, denied.text
+        assert denied.status_code == 429, denied.text

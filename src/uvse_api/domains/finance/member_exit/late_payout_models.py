@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -22,6 +22,12 @@ class FormerMemberLatePayout(Base):
         ),
         CheckConstraint("terms_sha256 ~ '^[0-9a-f]{64}$'", name="digest"),
         Index("ix_exit_payout_completion", "completion_id", "requested_at"),
+        Index(
+            "uq_exit_payout_root_credit",
+            "credit_entry_id",
+            unique=True,
+            postgresql_where=text("replaces_case_id IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -29,7 +35,10 @@ class FormerMemberLatePayout(Base):
         ForeignKey("uvse_finance_member_exit_completion.case_id", ondelete="RESTRICT")
     )
     credit_entry_id: Mapped[UUID] = mapped_column(
-        ForeignKey("uvse_finance_journal_entry.id", ondelete="RESTRICT"), unique=True
+        ForeignKey("uvse_finance_journal_entry.id", ondelete="RESTRICT")
+    )
+    replaces_case_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_exit_payout_case.id", ondelete="RESTRICT"), unique=True
     )
     source_wallet_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_finance_wallet.id", ondelete="RESTRICT")

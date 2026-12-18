@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, field_validator
 from sqlalchemy import Select, exists, func, select, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _FINANCE_POLICY_LOCK, _active_policies
@@ -53,7 +53,6 @@ from uvse_api.domains.iam.sessions.former_member import (
     resolve_former_member_session,
 )
 from uvse_api.domains.iam.sessions.models import IdentitySession
-from uvse_api.domains.organizations.contracts import AssignmentSnapshot
 from uvse_api.infrastructure.outbox.service import enqueue
 
 router = APIRouter(
@@ -64,7 +63,9 @@ router = APIRouter(
 _CLIENT = "/client/former-member/receipts/{entry_id}/late-payout"
 _ADMIN = "/admin/finance/branches/{branch_id}/former-member-late-payouts"
 type LateExitPayoutDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-type LateExitPayoutState = Literal["pending_review", "approved_awaiting_settlement", "declined"]
+type LateExitPayoutState = Literal[
+    "pending_review", "approved_awaiting_settlement", "declined", "superseded"
+]
 
 
 class LatePayoutQuoteRequest(Contract):
@@ -100,6 +101,7 @@ class LatePayoutTerms(Contract):
 
 class LatePayoutView(LatePayoutTerms):
     case_id: UUID
+    replaces_case_id: UUID | None = None
     requested_at: datetime
     state: LateExitPayoutState
     decided_at: datetime | None = None
@@ -265,8 +267,10 @@ def _terms(
 
 def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutView:
     review = session.get(FormerMemberLatePayoutReview, row.id)
+    superseded = _has_successor(session, row.id)
     return LatePayoutView(
         case_id=row.id,
+        replaces_case_id=row.replaces_case_id,
         credit_entry_id=row.credit_entry_id,
         gross_minor=str(row.gross_minor),
         principal_minor=str(row.principal_minor),
@@ -275,7 +279,9 @@ def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutVi
         terms_sha256=row.terms_sha256,
         requested_at=row.requested_at,
         state=(
-            "pending_review"
+            "superseded"
+            if superseded
+            else "pending_review"
             if review is None
             else "approved_awaiting_settlement"
             if review.decision == "approved"
@@ -288,12 +294,41 @@ def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutVi
 def _owner_case(
     session: Session, completion: MemberExitCompletion, entry_id: UUID
 ) -> FormerMemberLatePayout | None:
+    successor = aliased(FormerMemberLatePayout)
     return session.scalar(
         select(FormerMemberLatePayout).where(
             FormerMemberLatePayout.credit_entry_id == entry_id,
             FormerMemberLatePayout.completion_id == completion.case_id,
+            ~exists().where(successor.replaces_case_id == FormerMemberLatePayout.id),
         )
     )
+
+
+def _has_successor(session: Session, case_id: UUID) -> bool:
+    return (
+        session.scalar(select(exists().where(FormerMemberLatePayout.replaces_case_id == case_id)))
+        is True
+    )
+
+
+def _replace_stale_payout(
+    session: Session, current: FormerMemberLatePayout, terms: PayoutTerms
+) -> UUID:
+    review = session.get(FormerMemberLatePayoutReview, current.id)
+    destination = session.get(
+        FinanceWithdrawalDestination,
+        current.destination_id,
+        populate_existing=True,
+        with_for_update={"read": True, "nowait": True},
+    )
+    if (
+        (review is not None and review.decision == "approved")
+        or destination is None
+        or current.terms_sha256 == terms.digest
+        or (destination.revoked_at is None and current.fee_policy_id == terms.fee_policy_id)
+    ):
+        raise JourneyError("finance_exit_payout_case_already_exists", 409)
+    return current.id
 
 
 def _audit(
@@ -321,19 +356,40 @@ def _audit(
     return audit.id
 
 
-def _run[T](request: Request, operation: Callable[[Session], T]) -> T | JSONResponse:
+def _run[T, A](
+    request: Request,
+    authenticate: Callable[[RequestWorkflow], A],
+    operation: Callable[[RequestWorkflow, A], T],
+) -> T | JSONResponse:
     def invoke(session: Session) -> T | JSONResponse:
         # Keep the peer budget on invalid references and other rolled-back actions.
         peer = request.client.host if request.client is not None else "unknown"
-        RequestWorkflow(session, request).budget("finance_exit_payout_requests", peer, limit=100)
+        workflow = RequestWorkflow(session, request)
+        workflow.budget("finance_exit_payout_requests", peer, limit=100)
         try:
-            return command(request, session, lambda: operation(session))
+            # Authenticate and charge the subject budget before the operation savepoint.
+            actor = authenticate(workflow)
+            return command(request, session, lambda: operation(workflow, actor))
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) == "55P03":
                 raise _busy() from None
             raise
 
     return execute(request, invoke)
+
+
+def _client_owner(workflow: RequestWorkflow) -> tuple[IdentitySession, MemberExitCompletion]:
+    return _owner(workflow, write=False)
+
+
+def _client_requester(workflow: RequestWorkflow) -> tuple[IdentitySession, MemberExitCompletion]:
+    return _owner(workflow, write=True)
+
+
+def _admin_actor(workflow: RequestWorkflow) -> AuthenticatedActor:
+    actor = workflow.actor(Audience.ADMIN, business=True)
+    workflow.budget("finance_exit_payout_review", str(actor.user_id), limit=30)
+    return actor
 
 
 @router.post(f"{_CLIENT}/quote", response_model=LatePayoutTerms)
@@ -343,16 +399,17 @@ def quote_late_payout(
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
-    def run(session: Session) -> LatePayoutTerms:
-        workflow = RequestWorkflow(session, request)
-        record, completion = _owner(workflow, write=False)
+    def run(
+        workflow: RequestWorkflow, owner: tuple[IdentitySession, MemberExitCompletion]
+    ) -> LatePayoutTerms:
+        record, completion = owner
         terms = _terms(
             workflow,
             _credit(workflow, completion, entry_id),
             entry_id,
             body.previously_verified_phone.get_secret_value(),
         )
-        _unexpired_clock(session, record)
+        _unexpired_clock(workflow.session, record)
         return LatePayoutTerms(
             credit_entry_id=entry_id,
             gross_minor=str(terms.credit.gross_minor),
@@ -362,7 +419,7 @@ def quote_late_payout(
             terms_sha256=terms.digest,
         )
 
-    return _run(request, run)
+    return _run(request, _client_owner, run)
 
 
 @router.post(
@@ -377,15 +434,16 @@ def request_late_payout(
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
-    def run(session: Session) -> LatePayoutView | JSONResponse:
-        workflow = RequestWorkflow(session, request)
-        record, completion = _owner(workflow, write=True)
+    def run(
+        workflow: RequestWorkflow, owner: tuple[IdentitySession, MemberExitCompletion]
+    ) -> LatePayoutView | JSONResponse:
+        session = workflow.session
+        record, completion = owner
         old_case = _owner_case(session, completion, entry_id)
         phone = body.previously_verified_phone.get_secret_value()
-        if old_case is not None:
+        if old_case is not None and old_case.terms_sha256 == body.terms_sha256:
             if (
-                old_case.terms_sha256 != body.terms_sha256
-                or workflow.protector.open(
+                workflow.protector.open(
                     old_case.destination_ciphertext,
                     f"finance.exit.payout.destination:{old_case.id}",
                 )
@@ -399,6 +457,7 @@ def request_late_payout(
         terms = _terms(workflow, _credit(workflow, completion, entry_id), entry_id, phone)
         if terms.digest != body.terms_sha256:
             raise JourneyError("finance_exit_payout_terms_changed", 409)
+        replaces = _replace_stale_payout(session, old_case, terms) if old_case is not None else None
         if not workflow.pin.verify_former_member_late_payout(
             record, pin=body.wallet_pin.get_secret_value(), request_id=workflow.request_id
         ):
@@ -418,6 +477,7 @@ def request_late_payout(
             id=case_id,
             completion_id=completion.case_id,
             credit_entry_id=entry_id,
+            replaces_case_id=replaces,
             source_wallet_id=terms.credit.wallet.id,
             destination_id=terms.destination.id,
             destination_ciphertext=workflow.protector.seal(
@@ -437,7 +497,7 @@ def request_late_payout(
         session.flush()
         return _private_view(session, row)
 
-    return _run(request, run)
+    return _run(request, _client_requester, run)
 
 
 @router.get(_CLIENT, response_model=LatePayoutView)
@@ -447,23 +507,18 @@ def read_late_payout(
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
-    def run(session: Session) -> LatePayoutView:
-        record, completion = _owner(RequestWorkflow(session, request), write=False)
+    def run(
+        workflow: RequestWorkflow, owner: tuple[IdentitySession, MemberExitCompletion]
+    ) -> LatePayoutView:
+        session = workflow.session
+        record, completion = owner
         row = _owner_case(session, completion, entry_id)
         if row is None:
             raise _unavailable()
         _unexpired_clock(session, record)
         return _private_view(session, row)
 
-    return _run(request, run)
-
-
-def _reviewer_scope(
-    workflow: RequestWorkflow, branch_id: UUID
-) -> tuple[AuthenticatedActor, AssignmentSnapshot]:
-    actor = workflow.actor(Audience.ADMIN, business=True)
-    workflow.budget("finance_exit_payout_review", str(actor.user_id), limit=30)
-    return actor, _reviewer(workflow, actor, branch_id)
+    return _run(request, _client_owner, run)
 
 
 def _branch_cases(
@@ -491,8 +546,9 @@ def list_branch_payouts(
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
-    def run(session: Session) -> LatePayoutPage:
-        _, assignment = _reviewer_scope(RequestWorkflow(session, request), branch_id)
+    def run(workflow: RequestWorkflow, actor: AuthenticatedActor) -> LatePayoutPage:
+        session = workflow.session
+        assignment = _reviewer(workflow, actor, branch_id)
         query = _branch_cases(branch_id, assignment.scope.foundation_id)
         if after is not None:
             query = query.where(FormerMemberLatePayout.id > after)
@@ -502,7 +558,7 @@ def list_branch_payouts(
             next_after=rows[limit - 1][0].id if len(rows) > limit else None,
         )
 
-    return _run(request, run)
+    return _run(request, _admin_actor, run)
 
 
 @router.post(f"{_ADMIN}/{{case_id}}/review", response_model=LatePayoutView)
@@ -516,10 +572,8 @@ def review_branch_payout(
     if (unavailable := _sandbox_error(request, response)) is not None:
         return unavailable
 
-    def run(session: Session) -> LatePayoutView:
-        workflow = RequestWorkflow(session, request)
-        actor = workflow.actor(Audience.ADMIN, business=True)
-        workflow.budget("finance_exit_payout_review", str(actor.user_id), limit=30)
+    def run(workflow: RequestWorkflow, actor: AuthenticatedActor) -> LatePayoutView:
+        session = workflow.session
         # Resolve the selected grant before reading any case and lock both identities
         # in canonical order before taking the actual review authority locks.
         selected = workflow.session_view(actor)
@@ -546,6 +600,8 @@ def review_branch_payout(
         row, completion = session.execute(
             query.with_for_update(of=FormerMemberLatePayout, nowait=True)
         ).one()
+        if _has_successor(session, row.id):
+            raise JourneyError("finance_exit_payout_case_superseded", 409)
         bindings = {
             identity_id: person_id
             for identity_id, person_id in session.execute(
@@ -611,4 +667,4 @@ def review_branch_payout(
         session.flush()
         return _private_view(session, row)
 
-    return _run(request, run)
+    return _run(request, _admin_actor, run)

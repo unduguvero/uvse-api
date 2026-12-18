@@ -8,9 +8,9 @@ This runbook describes safe response using current UVSE-owned APIs and data. Nev
 
 ### Former-member late-credit payout review in the local sandbox
 
-The restricted receipt owner can quote and submit a case for a verified transfer compensation or duplicate-withdrawal correction from the original wallet. The request uses the previously verified, unrevoked wallet destination, Wallet PIN and recent sign-in TOTP. The configured withdrawal policy splits that single credit into a whole-KES principal and the disclosed fee only when the sum is exact.
+The restricted receipt owner can quote and submit a case for a verified transfer compensation, duplicate-withdrawal correction or independently approved provider reversal from the original wallet. The request uses the previously verified, unrevoked wallet destination, Wallet PIN and recent sign-in TOTP. The configured withdrawal policy splits that single credit into a whole-KES principal and the disclosed fee only when the sum is exact.
 
-The selected Branch Admin for the original exit Branch reviews the same terms digest with recent TOTP and verified independence. An approved case enters `approved_awaiting_settlement`. This review flow records the case, audit and outbox evidence before provider settlement is implemented.
+The selected Branch Admin for the original exit Branch reviews the same terms digest with recent TOTP and verified independence. If the fee policy changes or the destination is revoked before approval, the member can confirm revised terms with fresh TOTP and PIN. A new case supersedes the stale case while retaining its request and review history. An approved case enters `approved_awaiting_settlement`. The workflow requires verified exit completion and person-link evidence before a governed payment can proceed.
 
 ### Collective goal installments in the local sandbox
 
