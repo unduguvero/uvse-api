@@ -4,7 +4,7 @@ import argparse
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, Engine, ScalarSelect, and_, case, func, or_, select
+from sqlalchemy import ColumnElement, Engine, ScalarSelect, Select, and_, case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
@@ -22,10 +22,12 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.contributions.group_governance_models import (
     FinanceGroupPenaltyResolution,
+    FinanceGroupPenaltyWaiver,
 )
 from uvse_api.domains.finance.contributions.group_penalty_policy import group_penalty_for_cycle
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
+    FinanceGroupPenaltyPayment,
 )
 from uvse_api.domains.finance.contributions.service import calculate_late_penalty_minor
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
@@ -140,13 +142,11 @@ def member_has_unsettled_program_penalty(
     return bool(session.scalar(select(unsettled)))
 
 
-def materialize_group_penalty_assessments(session: Session, *, now: datetime, limit: int) -> int:
-    require_transaction(session)
-    if type(limit) is not int or not 1 <= limit <= 500:
-        raise ValueError("finance_group_penalty_limit_invalid")
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("finance_contribution_due_at_invalid")
-
+def _unassessed_group_penalty_candidates(
+    now: datetime | ColumnElement[datetime],
+) -> Select[
+    ContributionCycleParticipation, ContributionParticipation, ContributionCycle, UUID, int
+]:
     enrollment = ContributionCycleParticipation
     cycle = ContributionCycle
     participation = ContributionParticipation
@@ -161,7 +161,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
     cbo = aliased(Organization)
     branch = aliased(Organization)
     foundation = aliased(Organization)
-    scoped = (
+    return (
         select(enrollment, participation, cycle, program.scope_organization_id, own_paid)
         .join(participation, participation.id == enrollment.participation_id)
         .join(cycle, cycle.id == enrollment.cycle_id)
@@ -192,11 +192,47 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
             foundation.kind == "foundation",
             foundation.state == "active",
             ~has_assessment,
+            enrollment.assigned_minor > own_paid,
         )
     )
+
+
+def member_has_unresolved_group_penalty(session: Session, member_id: UUID) -> bool:
+    """Check both sides of assessment in one snapshot to preserve continuous visibility."""
+    assessment = FinanceGroupPenaltyAssessment
+    payment = FinanceGroupPenaltyPayment
+    waiver = FinanceGroupPenaltyWaiver
+    assessed = (
+        select(assessment.cycle_participation_id)
+        .outerjoin(payment, payment.assessment_id == assessment.cycle_participation_id)
+        .outerjoin(waiver, waiver.assessment_id == assessment.cycle_participation_id)
+        .where(
+            assessment.member_id == member_id,
+            assessment.amount_minor > func.coalesce(payment.amount_minor, 0),
+            waiver.assessment_id.is_(None),
+        )
+        .exists()
+    )
+    unassessed = (
+        _unassessed_group_penalty_candidates(func.statement_timestamp())
+        .where(ContributionParticipation.identity_id == member_id)
+        .exists()
+    )
+    return bool(session.scalar(select(or_(assessed, unassessed))))
+
+
+def materialize_group_penalty_assessments(session: Session, *, now: datetime, limit: int) -> int:
+    require_transaction(session)
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("finance_group_penalty_limit_invalid")
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("finance_contribution_due_at_invalid")
+
+    enrollment = ContributionCycleParticipation
+    cycle = ContributionCycle
+    scoped = _unassessed_group_penalty_candidates(now)
     selected = session.execute(
-        scoped.where(enrollment.assigned_minor > own_paid)
-        .order_by(cycle.due_at, enrollment.id)
+        scoped.order_by(cycle.due_at, enrollment.id)
         .limit(limit)
         .with_for_update(skip_locked=True, of=(cycle, enrollment))
     ).all()
@@ -240,7 +276,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
             details={"amount_minor": amount_minor, "version": policy_version},
         )
         session.add(
-            assessment(
+            FinanceGroupPenaltyAssessment(
                 cycle_participation_id=current_snapshot.id,
                 member_id=member_id,
                 group_id=group_id,

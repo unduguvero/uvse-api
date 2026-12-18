@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.finance_exit_inventory import _read_inventory
+from uvse_api.api.journeys.finance_group_penalties import member_has_unresolved_group_penalty
 from uvse_api.api.journeys.transport import JourneyError
 from uvse_api.domains.finance.member_exit.models import MemberExitCase
 
@@ -203,13 +204,6 @@ _CHECKLIST = text("""
         WHERE e.member_id = :member AND e.gross_minor > 0 AND p.entitlement_id IS NULL
       ) THEN 'pending_member_benefits' END,
       CASE WHEN EXISTS (
-        SELECT 1 FROM uvse_finance_group_penalty_assessment a
-        LEFT JOIN uvse_finance_group_penalty_payment p ON p.assessment_id = a.cycle_participation_id
-        LEFT JOIN uvse_finance_group_penalty_waiver w ON w.assessment_id = a.cycle_participation_id
-        WHERE a.member_id = :member AND a.amount_minor > coalesce(p.amount_minor, 0)
-          AND w.assessment_id IS NULL
-      ) THEN 'unresolved_penalties' END,
-      CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_mgr_cbo_guarantee_commitment c
         JOIN uvse_finance_mgr_cbo_guarantee_installment i ON i.commitment_id = c.id
         LEFT JOIN uvse_finance_mgr_cbo_guarantee_repayment p
@@ -273,6 +267,8 @@ def current_exit_blockers(session: Session, case: MemberExitCase) -> list[str]:
             _CHECKLIST, {"member": case.member_id, "membership": case.membership_id}
         ).scalar_one()
     )
+    if member_has_unresolved_group_penalty(session, case.member_id):
+        blockers.add("unresolved_penalties")
     _add_asset_positions(session, case.member_id, blockers)
     return sorted(blockers)
 

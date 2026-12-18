@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
@@ -27,15 +28,18 @@ from test_signup_http import (
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import application, finance_requests
+from uvse_api.api.journeys.finance_group_penalties import materialize_group_penalty_assessments
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.contribution_programs.models import (
     ContributionCycle,
+    ContributionCycleParticipation,
     ContributionParticipation,
     ContributionPaymentAllocation,
     ContributionProgram,
     ContributionRefund,
 )
+from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
 from uvse_api.domains.finance.holds.service import create_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.lending.guarantees import (
@@ -535,6 +539,109 @@ def test_exit_review_classifies_current_blockers_without_exposing_assets_or_movi
             == 2
         )
         assert hold_id is not None
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("opened_round", [True, False])
+def test_exit_checklist_keeps_overdue_mgr_penalty_visible_during_assessment(
+    setup: Setup, pg_engine: Engine, actors: ExitActors, opened_round: bool
+) -> None:
+    _add_recent_totp_proof(pg_engine, actors.member)
+    _add_recent_totp_proof(pg_engine, actors.reviewer)
+    opened = setup.client.post(_CLIENT, headers=_key(actors.member), json=_request_body())
+    assert opened.status_code == 201, opened.text
+    case_id = opened.json()["case_id"]
+    member_url = f"{_CLIENT}/{case_id}"
+    reviewer_url = f"{actors.admin_url}/{case_id}"
+    clear = setup.client.get(reviewer_url, headers=actors.reviewer)
+    assert clear.status_code == 200 and clear.json()["current_status"] == "no_known_blockers"
+    initial_review = {
+        "expected_review_number": clear.json()["next_review_number"],
+        "expected_checklist_sha256": clear.json()["checklist_sha256"],
+    }
+    with Session(pg_engine) as session, session.begin():
+        now = session.scalar(select(func.clock_timestamp()))
+        assert now is not None
+        program = ContributionProgram(
+            owner_type="organization",
+            owner_organization_id=setup.group_id,
+            scope_organization_id=setup.group_id,
+            initiator_identity_id=actors.member_id,
+            program_type="merry_go_round",
+            funding_mode="rotation",
+            title="Synthetic completed rotation",
+            beneficiary_type="organization",
+            beneficiary_organization_id=setup.group_id,
+            state="completed",
+        )
+        session.add(program)
+        session.flush()
+        cycle = ContributionCycle(
+            program_id=program.id,
+            cycle_number=1,
+            program_version=program.version,
+            target_minor=50_000,
+            state="completed" if opened_round else "expired",
+            starts_at=now - timedelta(days=8),
+            due_at=now - timedelta(days=1),
+            ended_at=now,
+        )
+        member = ContributionParticipation(
+            program_id=program.id,
+            target_type="member",
+            identity_id=actors.member_id,
+            state="approved",
+            assigned_minor=50_000,
+        )
+        session.add_all([cycle, member])
+        session.flush()
+        enrollment = ContributionCycleParticipation(
+            cycle_id=cycle.id,
+            participation_id=member.id,
+            assigned_minor=50_000,
+            state="enrolled",
+        )
+        session.add(enrollment)
+        session.flush()
+        enrollment_id = enrollment.id
+        journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    expected = ["unresolved_penalties"] if opened_round else []
+    before = setup.client.get(member_url, headers=actors.member)
+    assert before.status_code == 200 and before.json()["current_blockers"] == expected
+
+    with Session(pg_engine) as worker, worker.begin():
+        assert materialize_group_penalty_assessments(worker, now=now, limit=10) == int(opened_round)
+        # The other connection cannot see the worker's uncommitted assessment.
+        during = setup.client.get(member_url, headers=actors.member)
+        assert during.status_code == 200 and during.json()["current_blockers"] == expected
+        with Session(pg_engine) as observer:
+            assert observer.get(FinanceGroupPenaltyAssessment, enrollment_id) is None
+
+    after = setup.client.get(member_url, headers=actors.member)
+    assert after.status_code == 200 and after.json()["current_blockers"] == expected
+    reviewed = setup.client.post(
+        f"{reviewer_url}/reviews", headers=_key(actors.reviewer), json=initial_review
+    )
+    if opened_round:
+        assert reviewed.status_code == 409, reviewed.text
+        assert reviewed.json()["error"]["code"] == "finance_member_exit_checklist_changed"
+        blocked = setup.client.get(reviewer_url, headers=actors.reviewer)
+        assert blocked.status_code == 200 and "unresolved_penalties" not in blocked.text
+        reviewed = setup.client.post(
+            f"{reviewer_url}/reviews",
+            headers=_key(actors.reviewer),
+            json=initial_review | {"expected_checklist_sha256": blocked.json()["checklist_sha256"]},
+        )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["outcome"] == (
+        "resolution_required" if opened_round else "reviewed_clear"
+    )
+    with Session(pg_engine) as session:
+        assert bool(session.get(FinanceGroupPenaltyAssessment, enrollment_id)) is opened_round
+        assert session.get_one(Identity, actors.member_id).status == "active"
+        assert session.get_one(Membership, actors.membership_id).state == "active"
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journals
 
 
 @pytest.mark.postgres
