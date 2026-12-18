@@ -13,8 +13,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.audit.contracts import append_audit, find_successful_audit
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.passwords import hash_password
@@ -353,13 +352,11 @@ class PasswordResetService:
         clock = self._clock()
         if identity is None or row is None:
             return False
-        former_member_marker = self.session.scalar(
-            select(AuditRecord).where(
-                AuditRecord.action == _FORMER_MEMBER_RESET_REQUESTED,
-                AuditRecord.resource_type == "password_reset_challenge",
-                AuditRecord.resource_id == row.id,
-                AuditRecord.outcome == "success",
-            )
+        former_member_marker = find_successful_audit(
+            self.session,
+            action=_FORMER_MEMBER_RESET_REQUESTED,
+            resource_type="password_reset_challenge",
+            resource_id=row.id,
         )
         exit_evidence = exit_lookup(identity.id) if exit_lookup is not None else None
         if exit_lookup is None:

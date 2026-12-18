@@ -75,7 +75,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "_confirm",
-          "line": 483,
+          "line": 480,
           "actor_type": "'user'",
           "actor_id": "identity.id",
           "resource_type": "'identity'",
@@ -95,7 +95,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "_audit",
-          "line": 511,
+          "line": 508,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'password_reset_challenge'",
@@ -116,7 +116,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "start",
-          "line": 138,
+          "line": 137,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'password_reset_challenge'",
@@ -5051,7 +5051,7 @@
     {
       "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
       "function": "start_former_member",
-      "line": 256,
+      "line": 255,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'password_reset_challenge'",

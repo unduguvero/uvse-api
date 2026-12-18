@@ -172,3 +172,17 @@ def audit_matches_resource(
 def get_audit_reference(session: Session, audit_record_id: UUID) -> AuditRecord | None:
     """Load an audit reference for transactional outbox linkage."""
     return session.get(AuditRecord, audit_record_id)
+
+
+def find_successful_audit(
+    session: Session, *, action: str, resource_type: str, resource_id: UUID
+) -> AuditRecord | None:
+    """Read a successful event for an exact action and resource."""
+    return session.scalar(
+        select(AuditRecord).where(
+            AuditRecord.action == action,
+            AuditRecord.resource_type == resource_type,
+            AuditRecord.resource_id == resource_id,
+            AuditRecord.outcome == "success",
+        )
+    )
