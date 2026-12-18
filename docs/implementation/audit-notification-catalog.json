@@ -4535,7 +4535,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_member_exit.py",
       "function": "_audit",
-      "line": 303,
+      "line": 338,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "MEMBER_EXIT_RESOURCE",
@@ -5260,6 +5260,42 @@
     }
   ],
   "dynamic_policy_reviews": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_member_exit.py",
+      "function": "_audit",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.requested",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_exit_review_classifies_current_blockers_without_exposing_assets_or_moving_value"
+          ],
+          "recipient_channel_policy": "The member receives their private case response. The original Branch has scoped review access. A private audit and reference-only outbox event record the request."
+        },
+        {
+          "action": "finance.member_exit.reviewed",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_exit_review_classifies_current_blockers_without_exposing_assets_or_moving_value"
+          ],
+          "recipient_channel_policy": "The member can read the review results. The same Branch can read its review evidence with blocker details withheld. A private audit and reference-only outbox event record the exact review."
+        },
+        {
+          "action": "finance.member_exit.withdrawn",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_clear_review_is_immutable_point_in_time_evidence_and_member_can_withdraw"
+          ],
+          "recipient_channel_policy": "The member receives the private withdrawal response. A private audit and reference-only outbox event record the decision."
+        },
+        {
+          "action": "finance.member_exit.completed",
+          "test_references": [
+            "tests/test_finance_member_exit_completion.py::test_exit_completion_revokes_authority_without_moving_funds",
+            "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
+          ],
+          "recipient_channel_policy": "The member receives a private completion receipt and can sign in for private historical receipts. The original Branch can verify completion through the scoped case. Completion records private audit and a reference-only outbox event."
+        }
+      ]
+    },
     {
       "source": "src/uvse_api/api/journeys/finance_deposits.py",
       "function": "_transition_after_dispatch",

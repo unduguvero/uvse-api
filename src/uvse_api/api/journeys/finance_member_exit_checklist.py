@@ -172,6 +172,8 @@ _CHECKLIST = text("""
         WHERE a.payer_identity_id = :member AND r.state IN ('pending_approval','approved')
       ) OR uvse_member_has_collective_residual(:member) OR EXISTS (
         SELECT 1 FROM uvse_membership_transfer m WHERE m.member_id = :member AND m.state = 'pending'
+      ) OR EXISTS (
+        SELECT 1 FROM uvse_group_placement_request p WHERE p.user_id = :member AND p.state = 'pending'
       ) THEN 'collective_commitments' END,
       CASE WHEN EXISTS (
         SELECT 1 FROM uvse_finance_contribution_payout p

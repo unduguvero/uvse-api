@@ -101,8 +101,12 @@ def _reviewed_exit(
         _add_recent_totp_proof(engine, people.member)
     if not reviewer_has_recent_proof:
         _add_recent_totp_proof(engine, people.reviewer)
+    with Session(engine) as session:
+        membership_version = session.get_one(Membership, people.membership_id).version
     result = setup.client.post(
-        "/api/v1/client/finance/exit-requests", headers=_key(people.member), json=_request_body()
+        "/api/v1/client/finance/exit-requests",
+        headers=_key(people.member),
+        json=_request_body() | {"expected_membership_version": membership_version},
     )
     assert result.status_code == 201, result.text
     case_id = UUID(result.json()["case_id"])
@@ -188,8 +192,20 @@ def test_former_member_can_read_only_original_wallet_receipts(
     assert setup.client.post(_LOGIN, json=login).status_code == 403
     assert setup.client.get(_RECEIPTS, headers=actors.member).status_code == 401
 
-    with Session(pg_engine) as session, session.begin():
-        session.add(_completion_fixture(session, actors, case_id, wallet_id))
+    with Session(pg_engine) as session:
+        review = session.get_one(MemberExitReview, (case_id, 1))
+    completed = setup.client.post(
+        f"/api/v1/client/finance/exit-requests/{case_id}/complete",
+        headers=_key(actors.member),
+        json={
+            "expected_review_number": review.number,
+            "expected_checklist_sha256": review.checklist_sha256,
+            "confirm_permanent_exit": True,
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    with Session(pg_engine) as session:
+        assert session.get_one(MemberExitCompletion, case_id).wallet_id == wallet_id
     assert setup.client.post("/api/v1/auth/login", json=login).status_code == 403
     assert setup.client.post(_LOGIN, json={**login, "audience": "admin"}).status_code == 403
 

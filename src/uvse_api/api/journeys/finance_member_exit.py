@@ -1,4 +1,4 @@
-"""Bind voluntary exit reviews to the member and the original Branch."""
+"""Bind voluntary exit reviews and completion to the member and the original Branch."""
 
 from collections.abc import Callable
 from datetime import datetime
@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool, TypeAdapter
-from sqlalchemy import Text, func, literal, select
+from sqlalchemy import Text, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -23,9 +23,15 @@ from uvse_api.domains.finance.member_exit.models import (
     MEMBER_EXIT_RESOURCE,
     ExitOutcome,
     MemberExitCase,
+    MemberExitCompletion,
     MemberExitReview,
 )
+from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
+from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.sessions.models import IdentitySession
+from uvse_api.domains.iam.sessions.revocation import revoke_locked_sessions
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
     OrganizationKind,
@@ -64,6 +70,10 @@ class ExitWithdrawalRequest(Contract):
     expected_review_number: Annotated[int, Field(strict=True, ge=1)]
 
 
+class ExitCompletionRequest(ExitReviewRequest):
+    confirm_permanent_exit: StrictBool
+
+
 class ExitReceipt(Contract):
     case_id: UUID
     membership_id: UUID
@@ -79,13 +89,20 @@ class ExitReviewReceipt(Contract):
     reviewed_at: datetime
 
 
+class ExitCompletionReceipt(Contract):
+    case_id: UUID
+    review_number: int
+    completed_at: datetime
+
+
 class ExitStatus(ExitReceipt):
     latest_review: ExitReviewReceipt | None
     next_review_number: int | None
     current_status: Literal[
-        "resolution_required", "no_known_blockers", "scope_changed", "withdrawn"
+        "resolution_required", "no_known_blockers", "scope_changed", "withdrawn", "completed"
     ]
     checklist_sha256: Digest | None
+    completion: ExitCompletionReceipt | None
 
 
 class OwnerExitStatus(ExitStatus):
@@ -114,7 +131,9 @@ def _unavailable() -> JourneyError:
     return JourneyError("finance_member_exit_unavailable", 404)
 
 
-def _current_scope(session: Session, case: MemberExitCase) -> bool:
+def _current_scope(
+    session: Session, case: MemberExitCase, *, checked_at: datetime | None = None
+) -> bool:
     return (
         session.scalar(
             select(
@@ -124,7 +143,7 @@ def _current_scope(session: Session, case: MemberExitCase) -> bool:
                     case.membership_version,
                     case.branch_id,
                     case.foundation_id,
-                    func.clock_timestamp(),
+                    checked_at if checked_at is not None else func.clock_timestamp(),
                 )
             )
         )
@@ -194,16 +213,25 @@ def _review_receipt(row: MemberExitReview) -> ExitReviewReceipt:
     )
 
 
+def _completion_receipt(row: MemberExitCompletion) -> ExitCompletionReceipt:
+    return ExitCompletionReceipt(
+        case_id=row.case_id, review_number=row.review_number, completed_at=row.completed_at
+    )
+
+
 def _status(session: Session, case: MemberExitCase) -> tuple[ExitStatus, list[str], list[str]]:
     latest = _latest(session, case.id)
-    current = _current_scope(session, case)
+    completion = session.get(MemberExitCompletion, case.id)
+    current = completion is None and _current_scope(session, case)
     withdrawn = latest is not None and latest.outcome == "withdrawn"
     blockers = current_exit_blockers(session, case) if current and not withdrawn else []
     number = _next_number(latest) if current and not withdrawn else None
     status = ExitStatus(
         **_owner_receipt(case).model_dump(),
         current_status=(
-            "withdrawn"
+            "completed"
+            if completion is not None
+            else "withdrawn"
             if withdrawn
             else "scope_changed"
             if not current
@@ -214,6 +242,7 @@ def _status(session: Session, case: MemberExitCase) -> tuple[ExitStatus, list[st
         checklist_sha256=_digest(session, case, number, blockers) if number is not None else None,
         latest_review=_review_receipt(latest) if latest is not None else None,
         next_review_number=number,
+        completion=_completion_receipt(completion) if completion is not None else None,
     )
     return status, blockers, latest.blockers if latest is not None else []
 
@@ -258,6 +287,15 @@ def _reviewer(
     return grant
 
 
+def _independent_reviewer(workflow: RequestWorkflow, reviewer_id: UUID, member_id: UUID) -> None:
+    if (
+        reviewer_id == member_id
+        or workflow.person_links.shared_person(reviewer_id, member_id) is not None
+        or workflow.person_links.ever_shared_person(reviewer_id, member_id)
+    ):
+        raise JourneyError("finance_member_exit_independent_reviewer_required", 403)
+
+
 def _admin_case(
     workflow: RequestWorkflow,
     actor: AuthenticatedActor,
@@ -265,6 +303,7 @@ def _admin_case(
     case_id: UUID,
     *,
     lock: bool,
+    include_completed: bool = False,
 ) -> tuple[MemberExitCase, AssignmentSnapshot]:
     case = _case(workflow.session, case_id)
     if case.branch_id != branch_id:
@@ -273,17 +312,13 @@ def _admin_case(
         workflow.person_links.lock_identities((actor.user_id, case.member_id))
         case = _case(workflow.session, case_id, lock=True)
     grant = _reviewer(workflow, actor, branch_id)
-    if grant.scope.foundation_id != case.foundation_id or not _current_scope(
-        workflow.session, case
+    if grant.scope.foundation_id != case.foundation_id or not (
+        _current_scope(workflow.session, case)
+        or (include_completed and workflow.session.get(MemberExitCompletion, case.id) is not None)
     ):
         raise _unavailable()
     if lock:
-        if (
-            actor.user_id == case.member_id
-            or workflow.person_links.shared_person(actor.user_id, case.member_id) is not None
-            or workflow.person_links.ever_shared_person(actor.user_id, case.member_id)
-        ):
-            raise JourneyError("finance_member_exit_independent_reviewer_required", 403)
+        _independent_reviewer(workflow, actor.user_id, case.member_id)
         _recent(workflow, actor)
     return case, grant
 
@@ -346,7 +381,10 @@ def _once[T: Contract](
         raise JourneyError("idempotency_payload_conflict", 409) from None
     except DBAPIError as error:
         diagnostic = getattr(error.orig, "diag", None)
-        if getattr(diagnostic, "constraint_name", None) == "member_exit_evidence_proof":
+        if getattr(diagnostic, "constraint_name", None) in {
+            "member_exit_evidence_proof",
+            "member_exit_completion_proof",
+        }:
             raise JourneyError("finance_member_exit_evidence_changed", 409) from error
         if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
             raise JourneyError("finance_member_exit_busy", 409, retry_after=1) from error
@@ -434,6 +472,130 @@ def _persist_review(
     session.add(row)
     session.flush()
     return _review_receipt(row)
+
+
+def _approved_review(
+    review: MemberExitReview | None, body: ExitCompletionRequest
+) -> MemberExitReview:
+    if (
+        review is None
+        or review.outcome != "reviewed_clear"
+        or review.blockers
+        or review.number != body.expected_review_number
+        or review.checklist_sha256 != body.expected_checklist_sha256
+    ):
+        raise JourneyError("finance_member_exit_checklist_changed", 409)
+    return review
+
+
+def _lock_original_wallet(session: Session, member_id: UUID) -> UUID | None:
+    wallet_id = session.scalar(
+        select(FinanceWallet.id).where(
+            FinanceWallet.identity_id == member_id,
+            FinanceWallet.organization_id.is_(None),
+            FinanceWallet.purpose == "personal",
+        )
+    )
+    if wallet_id is not None:
+        if not lock_wallet_debit_admission(session, wallet_id, wait=False):
+            raise JourneyError("finance_member_exit_busy", 409, retry_after=1)
+        session.get(FinanceWallet, wallet_id, with_for_update={"nowait": True})
+        session.get(FinanceWalletBalance, wallet_id, with_for_update={"nowait": True})
+    return wallet_id
+
+
+def _require_current_approval(
+    workflow: RequestWorkflow, case: MemberExitCase, review: MemberExitReview
+) -> None:
+    identity = workflow.session.get(Identity, review.actor_id, populate_existing=True)
+    grant = (
+        workflow.organizations.assignment(
+            review.assignment_id, review.actor_id, now=_clock(workflow.session), lock=True
+        )
+        if review.assignment_id is not None
+        else None
+    )
+    if (
+        identity is None
+        or identity.status != "active"
+        or grant is None
+        or grant.role is not ScopedRole.BRANCH_ADMIN
+        or grant.scope.organization_id != case.branch_id
+        or grant.scope.foundation_id != case.foundation_id
+    ):
+        raise JourneyError("finance_member_exit_reviewer_authority_changed", 409)
+    _independent_reviewer(workflow, review.actor_id, case.member_id)
+
+
+def _persist_completion(
+    workflow: RequestWorkflow, actor: AuthenticatedActor, case_id: UUID, body: ExitCompletionRequest
+) -> ExitCompletionReceipt:
+    session = workflow.session
+    case = _case(session, case_id)
+    if case.member_id != actor.user_id:
+        raise _unavailable()
+    if not body.confirm_permanent_exit:
+        raise JourneyError("finance_member_exit_confirmation_required", 422)
+    hint = _approved_review(_latest(session, case_id), body)
+    workflow.person_links.lock_identities((actor.user_id, hint.actor_id), nowait=True)
+    case = _case(session, case_id, lock=True)
+    review = _approved_review(_latest(session, case_id), body)
+    _recent(workflow, actor)
+    if workflow.session_view(actor).membership_id != case.membership_id:
+        raise _unavailable()
+    records = list(
+        session.scalars(
+            select(IdentitySession)
+            .where(IdentitySession.user_id == actor.user_id)
+            .order_by(IdentitySession.id)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+    )
+    membership = session.get(
+        Membership, case.membership_id, with_for_update={"nowait": True}, populate_existing=True
+    )
+    if (
+        membership is None
+        or workflow.organizations.scope(membership.group_id or membership.cbo_id, lock=True) is None
+    ):
+        raise _unavailable()
+
+    wallet_id = _lock_original_wallet(session, case.member_id)
+    if current_exit_blockers(session, case):
+        raise JourneyError("finance_member_exit_checklist_changed", 409)
+    _require_current_approval(workflow, case, review)
+    _recent(workflow, actor)
+
+    at = _clock(session)
+    if not _current_scope(session, case, checked_at=at):
+        raise _unavailable()
+    audit_id = _audit(
+        workflow,
+        actor,
+        case.id,
+        "finance.member_exit.completed",
+        "completed",
+        review.checklist_sha256,
+    )
+    identity = session.get_one(Identity, actor.user_id, populate_existing=True)
+    membership.state = "revoked"
+    membership.revoked_at = at
+    membership.version += 1
+    identity.status = "closed"
+    identity.security_version += 1
+    revoke_locked_sessions(session, records, clock=at, reason="security_changed")
+    row = MemberExitCompletion(
+        case_id=case.id,
+        review_number=review.number,
+        member_id=actor.user_id,
+        wallet_id=wallet_id,
+        audit_id=audit_id,
+        completed_at=_clock(session),
+    )
+    session.add(row)
+    session.flush()
+    return _completion_receipt(row)
 
 
 @router.post(_CLIENT, response_model=ExitReceipt, status_code=201)
@@ -553,13 +715,18 @@ def list_branch_exit_cases(
             query = select(case).where(
                 case.branch_id == branch_id,
                 case.foundation_id == grant.scope.foundation_id,
-                func.uvse_member_exit_scope(
-                    case.member_id,
-                    case.membership_id,
-                    case.membership_version,
-                    case.branch_id,
-                    case.foundation_id,
-                    func.clock_timestamp(),
+                or_(
+                    func.uvse_member_exit_scope(
+                        case.member_id,
+                        case.membership_id,
+                        case.membership_version,
+                        case.branch_id,
+                        case.foundation_id,
+                        func.clock_timestamp(),
+                    ),
+                    select(MemberExitCompletion.case_id)
+                    .where(MemberExitCompletion.case_id == case.id)
+                    .exists(),
                 ),
             )
             if after is not None:
@@ -589,7 +756,9 @@ def read_branch_exit_case(
         actor = _actor(workflow, Audience.ADMIN)
 
         def read() -> ExitStatus:
-            case, _grant = _admin_case(workflow, actor, branch_id, case_id, lock=False)
+            case, _grant = _admin_case(
+                workflow, actor, branch_id, case_id, lock=False, include_completed=True
+            )
             return _status(session, case)[0]
 
         return command(request, session, read)
@@ -698,5 +867,40 @@ def withdraw_member_exit(
             )
 
         return command(request, session, withdraw)
+
+    return execute(request, run)
+
+
+@router.post(f"{_CLIENT}/{{case_id}}/complete", response_model=ExitCompletionReceipt)
+def complete_member_exit(
+    case_id: UUID,
+    body: ExitCompletionRequest,
+    request: Request,
+    response: Response,
+    key: Key,
+) -> ExitCompletionReceipt | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> ExitCompletionReceipt | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, Audience.CLIENT)
+        return command(
+            request,
+            session,
+            lambda: _once(
+                workflow,
+                actor,
+                operation="finance.member_exit.completed",
+                key=key,
+                payload={
+                    "case_id": str(case_id),
+                    "review_number": body.expected_review_number,
+                    "checklist_sha256": body.expected_checklist_sha256,
+                    "confirmed": body.confirm_permanent_exit,
+                },
+                result_type=ExitCompletionReceipt,
+                persist=lambda: _persist_completion(workflow, actor, case_id, body),
+            ),
+        )
 
     return execute(request, run)
