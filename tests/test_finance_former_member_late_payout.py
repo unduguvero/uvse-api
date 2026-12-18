@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -30,13 +31,13 @@ from test_signup_http import Setup
 from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.api.journeys import finance_former_member_receipts
+from uvse_api.api.journeys import finance_former_member_receipts, finance_provider_corrections
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
 from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
 from uvse_api.api.journeys.transport import JourneyError
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.member_exit.late_payout_models import (
     LATE_PAYOUT_RESOURCE,
     FormerMemberLatePayout,
@@ -260,6 +261,19 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     assert proposed.status_code == 200, proposed.text
     operator = _second_operator(pg_engine)
     _add_recent_totp_proof(pg_engine, operator)
+    if scenario == "approved":
+        with Session(pg_engine) as session:
+            closed_at = session.get_one(MemberExitCompletion, exit_id).completed_at
+        # Preserve a posting clock sampled before closure. Only wallet admission
+        # establishes the later credit order, even for this genuine correction.
+        monkeypatch.setattr(
+            finance_provider_corrections,
+            "post_journal",
+            partial(
+                finance_provider_corrections.post_journal,
+                posted_at=closed_at - timedelta(seconds=1),
+            ),
+        )
     applied = setup.client.post(
         actions,
         headers=_key(operator),
@@ -274,6 +288,12 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         for item in receipts.json()["items"]
         if item["operation"] == "finance.withdrawal.duplicate_correction"
     ]
+    with Session(pg_engine) as session:
+        entry = session.get_one(FinanceJournalEntry, UUID(credit["entry_id"]))
+        assert entry.post_exit_case_id == exit_id
+        if scenario == "approved":
+            batch = session.get_one(FinanceJournalBatch, entry.journal_batch_id)
+            assert batch.posted_at < session.get_one(MemberExitCompletion, exit_id).completed_at
     url = f"/api/v1/client/former-member/receipts/{credit['entry_id']}/late-payout"
     quote_url = f"{url}/quote"
     phone = {"previously_verified_phone": "+254712345678"}

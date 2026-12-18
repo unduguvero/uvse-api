@@ -28,6 +28,7 @@ from uvse_api.api.journeys.transport import JourneyError, execute
 from uvse_api.core.config import Settings
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection
 from uvse_api.domains.finance.requests.models import (
     FinancePayoutIntent,
@@ -296,6 +297,8 @@ def create_reversal(
             if owned is None:
                 raise JourneyError("finance_withdrawal_unavailable", 404)
             withdrawal, payout, wallet = owned
+            # A voluntary exit can win while this request waits for the wallet.
+            workflow.actor(Audience.CLIENT, business=True)
             existing = current.scalar(
                 select(FinancePayoutReversalIntent).where(
                     FinancePayoutReversalIntent.payout_intent_id == payout.id
@@ -497,6 +500,11 @@ def dispatch_next_reversal(
                 FinancePayoutIntent.state == "settled",
                 FinanceRequest.state == "posted",
                 FinanceWallet.state == "active",
+                ~select(MemberExitCompletion.case_id)
+                .where(
+                    MemberExitCompletion.wallet_id == FinancePayoutReversalIntent.source_wallet_id
+                )
+                .exists(),
             )
             .order_by(FinancePayoutReversalIntent.created_at, FinancePayoutReversalIntent.id)
             .with_for_update(skip_locked=True, of=FinancePayoutReversalIntent)
@@ -525,6 +533,15 @@ def dispatch_next_reversal(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        if (
+            session.scalar(
+                select(MemberExitCompletion.case_id).where(
+                    MemberExitCompletion.wallet_id == intent.source_wallet_id
+                )
+            )
+            is not None
+        ):
+            return None
         if (
             wallet is None
             or not _eligible(session, withdrawal, payout, wallet, settings=settings)

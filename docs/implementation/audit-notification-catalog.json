@@ -3314,7 +3314,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "dispatch_next_reversal",
-          "line": 545,
+          "line": 562,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3334,7 +3334,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 699,
+          "line": 716,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3345,7 +3345,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 793,
+          "line": 810,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3365,7 +3365,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "_record_dispatch_acceptance",
-          "line": 444,
+          "line": 447,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -3385,7 +3385,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "create",
-          "line": 322,
+          "line": 325,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_payout_reversal'",
@@ -3416,7 +3416,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 838,
+          "line": 855,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -4751,7 +4751,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "_record_dispatch_failure",
-      "line": 394,
+      "line": 397,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -4763,7 +4763,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "record_reversal_callback",
-      "line": 905,
+      "line": 922,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
