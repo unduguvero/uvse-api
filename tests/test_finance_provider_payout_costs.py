@@ -88,7 +88,7 @@ class _AcceptedProvider:
         )
 
 
-def _dispatched_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, dict[str, str]]:
+def _requested_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, dict[str, str]]:
     headers, member_id, _ = _seed_contribution_client_member(
         setup, engine, email="provider-payout-cost-member@example.com"
     )
@@ -135,9 +135,19 @@ def _dispatched_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, 
     )
     assert requested.status_code == 201, requested.text
     request_id = UUID(requested.json()["request_id"])
-    payout_id = dispatch_next_payout(sessionmaker(engine), _AcceptedProvider(), setup.crypto)
-    assert payout_id is not None
+    with Session(engine) as session:
+        payout_id = session.execute(
+            select(FinancePayoutIntent.id).where(FinancePayoutIntent.request_id == request_id)
+        ).scalar_one()
     return payout_id, wallet_id, request_id, headers
+
+
+def _dispatched_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, dict[str, str]]:
+    payout = _requested_payout(setup, engine)
+    assert (
+        dispatch_next_payout(sessionmaker(engine), _AcceptedProvider(), setup.crypto) == payout[0]
+    )
+    return payout
 
 
 def _settled_payout(setup: Setup, engine: Engine) -> tuple[UUID, UUID, UUID, dict[str, str]]:

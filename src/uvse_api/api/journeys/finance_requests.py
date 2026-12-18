@@ -25,6 +25,10 @@ from uvse_api.api.journeys.finance import (
     _require_verified_withdrawal_destination,
     _selected_member_scope,
 )
+from uvse_api.api.journeys.finance_request_expiry import (
+    expire_due_withdrawals,
+    lock_never_dispatched_withdrawal,
+)
 from uvse_api.api.journeys.finance_restrictions import selected_member_eligibility
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
@@ -487,6 +491,7 @@ def _expire_pending_requests(
     if (requester_id is None) == (organization_id is None) or not 1 <= limit <= 100:
         raise ValueError("finance_expiry_scope_invalid")
     query = select(FinanceRequest).where(
+        FinanceRequest.operation == "internal_transfer",
         FinanceRequest.state == "pending_approval",
         FinanceRequest.expires_at <= now,
     )
@@ -502,11 +507,10 @@ def _expire_pending_requests(
     )
     expired = 0
     for row in rows:
-        operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
         audit = append_audit(
             workflow.session,
             actor_type="system",
-            action=f"finance.{operation_label}.expired",
+            action="finance.transfer.expired",
             resource_type="finance_request",
             resource_id=row.id,
             scope_id=row.source_organization_id,
@@ -521,15 +525,6 @@ def _expire_pending_requests(
         )
         if hold is not None:
             release_hold(workflow.session, hold_id=hold.id, state="expired")
-        if row.operation == "withdrawal":
-            intent = workflow.session.scalar(
-                select(FinancePayoutIntent)
-                .where(FinancePayoutIntent.request_id == row.id)
-                .with_for_update()
-            )
-            if intent is not None and intent.state == "ready":
-                intent.state = "cancelled"
-                intent.revision += 1
         row.state = "expired"
         row.settled_audit_id = audit.id
         row.revision += 1
@@ -537,10 +532,20 @@ def _expire_pending_requests(
         _notify_requester(
             workflow,
             row,
-            notice_kind=f"finance.{operation_label}.expired",
+            notice_kind="finance.transfer.expired",
             audit_id=audit.id,
         )
         expired += 1
+    if expired < limit:
+        expired += expire_due_withdrawals(
+            workflow.session,
+            workflow.protector,
+            now=now,
+            limit=limit - expired,
+            requester_id=requester_id,
+            organization_id=organization_id,
+            audit_request_id=workflow.request_id,
+        )
     return expired
 
 
@@ -3043,13 +3048,26 @@ def decide_finance_request(
                 raise JourneyError("finance_request_access_denied", 403)
             if row.state != "pending_approval":
                 raise JourneyError("finance_request_not_pending", 409)
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
             if row.expires_at <= now:
-                operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
+                if row.operation == "withdrawal":
+                    expired = expire_due_withdrawals(
+                        session,
+                        workflow.protector,
+                        now=now,
+                        limit=1,
+                        withdrawal_id=row.id,
+                        audit_request_id=workflow.request_id,
+                        audit_actor_id=actor.user_id,
+                    )
+                    if not expired:
+                        raise JourneyError("finance_request_not_pending", 409)
+                    return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
                 audit = append_audit(
                     session,
                     actor_type="user",
                     actor_id=actor.user_id,
-                    action=f"finance.{operation_label}.expired",
+                    action="finance.transfer.expired",
                     resource_type="finance_request",
                     resource_id=row.id,
                     scope_id=row.source_organization_id,
@@ -3064,15 +3082,6 @@ def decide_finance_request(
                 )
                 if hold is not None:
                     release_hold(session, hold_id=hold.id, state="expired")
-                if row.operation == "withdrawal":
-                    intent = session.scalar(
-                        select(FinancePayoutIntent)
-                        .where(FinancePayoutIntent.request_id == row.id)
-                        .with_for_update()
-                    )
-                    if intent is not None and intent.state == "ready":
-                        intent.state = "cancelled"
-                        intent.revision += 1
                 row.state = "expired"
                 row.settled_audit_id = audit.id
                 row.revision += 1
@@ -3080,7 +3089,7 @@ def decide_finance_request(
                 _notify_requester(
                     workflow,
                     row,
-                    notice_kind=f"finance.{operation_label}.expired",
+                    notice_kind="finance.transfer.expired",
                     audit_id=audit.id,
                 )
                 return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
@@ -3116,6 +3125,11 @@ def decide_finance_request(
                 for decision in prior_decisions
             ):
                 raise JourneyError("finance_request_duplicate_approver", 409)
+            withdrawal_custody = None
+            if not body.approve and row.operation == "withdrawal":
+                withdrawal_custody = lock_never_dispatched_withdrawal(session, row)
+                if withdrawal_custody is None:
+                    raise JourneyError("finance_request_not_pending", 409)
             decision = "approved" if body.approve else "rejected"
             operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
@@ -3145,14 +3159,22 @@ def decide_finance_request(
             if not body.approve:
                 row.state = "rejected"
                 row.revision += 1
-                hold = session.scalar(
-                    select(FinanceHold).where(
-                        FinanceHold.source_type == "finance.request",
-                        FinanceHold.source_id == row.id,
+                if withdrawal_custody is not None:
+                    intent, hold = withdrawal_custody
+                    if not release_hold(session, hold_id=hold.id):
+                        raise JourneyError("finance_request_not_pending", 409)
+                    intent.state = "cancelled"
+                    intent.settled_audit_id = audit.id
+                    intent.revision += 1
+                else:
+                    transfer_hold = session.scalar(
+                        select(FinanceHold).where(
+                            FinanceHold.source_type == "finance.request",
+                            FinanceHold.source_id == row.id,
+                        )
                     )
-                )
-                if hold is not None:
-                    release_hold(session, hold_id=hold.id)
+                    if transfer_hold is not None:
+                        release_hold(session, hold_id=transfer_hold.id)
                 session.flush()
                 _notify_requester(
                     workflow,
@@ -3308,22 +3330,14 @@ def cancel_finance_request(
             )
             if row is None:
                 raise JourneyError("finance_request_unavailable", 404)
-            intent: FinancePayoutIntent | None = None
+            withdrawal_custody = None
             if row.operation == "withdrawal":
-                intent = session.scalar(
-                    select(FinancePayoutIntent)
-                    .where(FinancePayoutIntent.request_id == row.id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            cancellable = row.state == "pending_approval" or (
-                row.operation == "withdrawal"
-                and row.state == "approved"
-                and intent is not None
-                and intent.state == "ready"
-                and intent.dispatch_attempts == 0
-            )
-            if not cancellable:
+                if row.state not in {"approved", "pending_approval"}:
+                    raise JourneyError("finance_request_not_cancellable", 409)
+                withdrawal_custody = lock_never_dispatched_withdrawal(session, row)
+                if withdrawal_custody is None:
+                    raise JourneyError("finance_request_not_cancellable", 409)
+            elif row.state != "pending_approval":
                 raise JourneyError("finance_request_not_cancellable", 409)
             operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
@@ -3337,16 +3351,22 @@ def cancel_finance_request(
                 request_id=workflow.request_id,
                 outcome="success",
             )
-            hold = session.scalar(
-                select(FinanceHold).where(
-                    FinanceHold.source_type == "finance.request", FinanceHold.source_id == row.id
-                )
-            )
-            if hold is not None:
-                release_hold(session, hold_id=hold.id)
-            if intent is not None and intent.state == "ready":
+            if withdrawal_custody is not None:
+                intent, hold = withdrawal_custody
+                if not release_hold(session, hold_id=hold.id):
+                    raise JourneyError("finance_request_not_cancellable", 409)
                 intent.state = "cancelled"
+                intent.settled_audit_id = audit.id
                 intent.revision += 1
+            else:
+                transfer_hold = session.scalar(
+                    select(FinanceHold).where(
+                        FinanceHold.source_type == "finance.request",
+                        FinanceHold.source_id == row.id,
+                    )
+                )
+                if transfer_hold is not None:
+                    release_hold(session, hold_id=transfer_hold.id)
             row.state = "cancelled"
             row.settled_audit_id = audit.id
             row.revision += 1

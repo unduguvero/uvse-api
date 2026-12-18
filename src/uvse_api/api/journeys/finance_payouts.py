@@ -7,12 +7,14 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import ColumnElement, Select, and_, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.holds.service import consume_hold, release_hold
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.policies.models import FinanceQuote
 from uvse_api.domains.finance.requests.models import (
@@ -22,7 +24,7 @@ from uvse_api.domains.finance.requests.models import (
     FinanceStatusQuery,
 )
 from uvse_api.domains.finance.wallets.destinations import active_withdrawal_destination
-from uvse_api.domains.finance.wallets.models import FinanceWallet
+from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
@@ -161,6 +163,100 @@ def _failure_transition(
     del now
 
 
+def _withdrawal_dispatch_evidence() -> ColumnElement[bool]:
+    """Recognize retained attempt or settlement evidence even after mutable state drifts."""
+    return or_(
+        select(AuditRecord.id)
+        .where(
+            AuditRecord.action == "finance.withdrawal.dispatch_started",
+            AuditRecord.resource_type == "finance_request",
+            AuditRecord.resource_id == FinanceRequest.id,
+        )
+        .correlate(FinanceRequest)
+        .exists(),
+        select(FinanceProviderEvent.id)
+        .where(FinanceProviderEvent.payout_intent_id == FinancePayoutIntent.id)
+        .exists(),
+        select(FinanceStatusQuery.id)
+        .where(FinanceStatusQuery.payout_intent_id == FinancePayoutIntent.id)
+        .exists(),
+        select(FinanceJournalBatch.id)
+        .where(
+            FinanceJournalBatch.source_type == "finance.withdrawal",
+            FinanceJournalBatch.source_id == FinanceRequest.id,
+        )
+        .exists(),
+    )
+
+
+def withdrawal_ready_for_first_dispatch() -> ColumnElement[bool]:
+    """Require an untouched intent and absence of retained provider handoff evidence."""
+    return and_(
+        FinancePayoutIntent.state == "ready",
+        FinancePayoutIntent.dispatch_attempts == 0,
+        FinancePayoutIntent.dispatch_started_at.is_(None),
+        FinancePayoutIntent.failure_code.is_(None),
+        FinancePayoutIntent.originator_conversation_id.is_(None),
+        FinancePayoutIntent.conversation_id.is_(None),
+        FinancePayoutIntent.provider_receipt_id.is_(None),
+        FinancePayoutIntent.settled_audit_id.is_(None),
+        FinancePayoutIntent.settled_at.is_(None),
+        ~_withdrawal_dispatch_evidence(),
+    )
+
+
+def _funded_withdrawal_hold() -> Select[UUID]:
+    active_total = (
+        select(func.coalesce(func.sum(FinanceHold.amount_minor), 0))
+        .where(
+            FinanceHold.wallet_id == FinanceRequest.source_wallet_id, FinanceHold.state == "active"
+        )
+        .correlate(FinanceRequest)
+        .scalar_subquery()
+    )
+    return (
+        select(FinanceHold.id)
+        .join(FinanceWallet, FinanceWallet.id == FinanceHold.wallet_id)
+        .join(FinanceWalletBalance, FinanceWalletBalance.wallet_id == FinanceWallet.id)
+        .where(
+            FinanceHold.source_type == "finance.request",
+            FinanceHold.source_id == FinanceRequest.id,
+            FinanceHold.wallet_id == FinanceRequest.source_wallet_id,
+            FinanceHold.amount_minor == FinanceRequest.total_debit_minor,
+            FinanceHold.expires_at == FinanceRequest.expires_at,
+            FinanceHold.state == "active",
+            FinanceWallet.state == "active",
+            FinanceWalletBalance.held_minor == active_total,
+            FinanceWalletBalance.held_minor >= FinanceHold.amount_minor,
+            FinanceWalletBalance.posted_minor >= FinanceWalletBalance.held_minor,
+        )
+        .correlate(FinanceRequest)
+    )
+
+
+def _lock_funded_withdrawal_hold(session: Session, row: FinanceRequest) -> bool:
+    wallet_id = session.scalar(
+        select(FinanceWallet.id).where(FinanceWallet.id == row.source_wallet_id).with_for_update()
+    )
+    if wallet_id is None:
+        return False
+    balance_wallet_id = session.scalar(
+        select(FinanceWalletBalance.wallet_id)
+        .where(FinanceWalletBalance.wallet_id == wallet_id)
+        .with_for_update()
+    )
+    if balance_wallet_id is None:
+        return False
+    return (
+        session.scalar(
+            _funded_withdrawal_hold()
+            .where(FinanceRequest.id == row.id)
+            .with_for_update(of=FinanceHold)
+        )
+        is not None
+    )
+
+
 def dispatch_next_payout(
     sessions: sessionmaker[Session],
     provider: PayoutProvider,
@@ -179,11 +275,13 @@ def dispatch_next_payout(
             select(FinancePayoutIntent)
             .join(FinanceRequest, FinanceRequest.id == FinancePayoutIntent.request_id)
             .where(
-                FinancePayoutIntent.state == "ready",
-                FinancePayoutIntent.dispatch_attempts == 0,
+                withdrawal_ready_for_first_dispatch(),
                 FinanceRequest.operation == "withdrawal",
                 FinanceRequest.state == "approved",
                 FinanceRequest.expires_at > now,
+                FinanceRequest.settled_audit_id.is_(None),
+                FinanceRequest.journal_batch_id.is_(None),
+                _funded_withdrawal_hold().exists(),
             )
             .order_by(FinancePayoutIntent.created_at, FinancePayoutIntent.id)
             .with_for_update(skip_locked=True, of=FinancePayoutIntent)
@@ -198,8 +296,16 @@ def dispatch_next_payout(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if row is None or row.destination_wallet_id is not None:
-            raise RuntimeError("finance_withdrawal_request_unavailable")
+        if (
+            row is None
+            or row.operation != "withdrawal"
+            or row.state != "approved"
+            or row.destination_wallet_id is not None
+            or row.settled_audit_id is not None
+            or row.journal_batch_id is not None
+            or not _lock_funded_withdrawal_hold(session, row)
+        ):
+            return None
         recipient_context = f"finance.payout.recipient:{row.id}"
         callback_context = f"finance.payout.callback:{row.id}"
         phone = protector.open(intent.recipient_ciphertext, recipient_context)
@@ -212,21 +318,34 @@ def dispatch_next_payout(
         ):
             raise RuntimeError("finance_withdrawal_snapshot_invalid")
         quote = session.get(FinanceQuote, row.quote_id)
-        if (
-            quote is None
-            or quote.operation != "withdrawal"
-            or quote.source_wallet_id != row.source_wallet_id
-            or quote.snapshot_digest != row.snapshot_digest
-            or quote.withdrawal_destination_id is None
-            or active_withdrawal_destination(
+        destination = (
+            active_withdrawal_destination(
                 session,
                 protector,
                 wallet_id=row.source_wallet_id,
                 phone=phone,
                 destination_id=quote.withdrawal_destination_id,
             )
+            if quote is not None
+            and quote.operation == "withdrawal"
+            and quote.source_wallet_id == row.source_wallet_id
+            and quote.snapshot_digest == row.snapshot_digest
+            and quote.withdrawal_destination_id is not None
+            else None
+        )
+        if (
+            session.scalar(
+                select(FinancePayoutIntent.id)
+                .join(FinanceRequest, FinanceRequest.id == FinancePayoutIntent.request_id)
+                .where(FinancePayoutIntent.id == intent.id, withdrawal_ready_for_first_dispatch())
+            )
             is None
         ):
+            return None
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        if row.expires_at <= now:
+            return None
+        if destination is None:
             _failure_transition(
                 session,
                 protector,
