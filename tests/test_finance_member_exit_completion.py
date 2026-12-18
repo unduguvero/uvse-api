@@ -25,7 +25,7 @@ from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWallet
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.refresh_models import RefreshFamily
-from uvse_api.domains.organizations.models import AdminAssignment, Membership
+from uvse_api.domains.organizations.models import AdminAssignment, GroupPlacementRequest, Membership
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 pytestmark = pytest.mark.postgres
@@ -232,3 +232,50 @@ def test_exit_completion_rolls_back_authority_and_audit_when_the_command_fails(
     assert recovered.status_code == 200, recovered.text
     with Session(pg_engine) as session:
         assert session.get_one(MemberExitCompletion, case_id).wallet_id is None
+
+
+def test_exit_completion_checks_placement_for_the_membership_being_closed(
+    setup: Setup, pg_engine: Engine, actors: ExitActors
+) -> None:
+    case_id = _reviewed_exit(setup, pg_engine, actors)
+    url = f"{_CLIENT}/{case_id}/complete"
+    headers = _key(actors.member)
+    terms = _terms(pg_engine, case_id)
+    with Session(pg_engine) as session, session.begin():
+        previous_membership = Membership(
+            user_id=actors.member_id,
+            cbo_id=setup.cbo_id,
+            state="revoked",
+            revoked_at=session.execute(select(func.clock_timestamp())).scalar_one(),
+        )
+        session.add(previous_membership)
+        session.flush()
+        requests = [
+            GroupPlacementRequest(
+                user_id=actors.member_id,
+                membership_id=membership_id,
+                group_id=setup.group_id,
+                cbo_id=setup.cbo_id,
+            )
+            for membership_id in (previous_membership.id, actors.membership_id)
+        ]
+        session.add_all(requests)
+        session.flush()
+        old_id, current_id = (row.id for row in requests)
+
+    blocked = setup.client.post(url, headers=headers, json=terms)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "finance_member_exit_checklist_changed"
+
+    with Session(pg_engine) as session, session.begin():
+        row = session.get_one(GroupPlacementRequest, current_id)
+        review = session.get_one(MemberExitReview, (case_id, 1))
+        row.decided_at = session.execute(select(func.clock_timestamp())).scalar_one()
+        row.decided_by = review.actor_id
+        row.state = "rejected"
+        row.version += 1
+
+    completed = setup.client.post(url, headers=headers, json=terms)
+    assert completed.status_code == 200, completed.text
+    with Session(pg_engine) as session:
+        assert session.get_one(GroupPlacementRequest, old_id).state == "pending"

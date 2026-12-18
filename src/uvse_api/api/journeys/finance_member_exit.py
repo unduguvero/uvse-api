@@ -384,6 +384,7 @@ def _once[T: Contract](
         if getattr(diagnostic, "constraint_name", None) in {
             "member_exit_evidence_proof",
             "member_exit_completion_proof",
+            "member_exit_wallet_settlement",
         }:
             raise JourneyError("finance_member_exit_evidence_changed", 409) from error
         if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01", "40001"}:
