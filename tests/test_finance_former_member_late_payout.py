@@ -7,9 +7,10 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import migration_config
 from sqlalchemy import Engine, func, select, text
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 from test_finance_duplicate_withdrawal_corrections import _PATH, _derive
 from test_finance_duplicate_withdrawal_corrections import duplicate_history as duplicate_history
 from test_finance_former_member_disputes import _former_login, _retire_fixture_funds
@@ -19,7 +20,7 @@ from test_finance_member_exit import ExitActors
 from test_finance_member_exit import actors as actors
 from test_finance_provider_corrections import _key, _reversal_callback, _reversal_result
 from test_finance_provider_corrections import correction_sandbox as correction_sandbox
-from test_finance_provider_payout_costs import _settled_payout
+from test_finance_provider_payout_costs import _AcceptedProvider, _settled_payout
 from test_finance_provider_payout_costs import (
     configured_sandbox_payout as configured_sandbox_payout,
 )
@@ -28,16 +29,21 @@ from test_finance_welfare_uses import _admin
 from test_signup_http import Setup
 from test_signup_http import setup as setup
 
+from alembic import command
 from uvse_api.api.journeys import finance_former_member_receipts
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
+from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
 from uvse_api.api.journeys.transport import JourneyError
+from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.service import create_hold, release_hold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
 from uvse_api.domains.finance.member_exit.late_payout_models import (
+    LATE_PAYOUT_RESOURCE,
     FormerMemberLatePayout,
     FormerMemberLatePayoutReview,
 )
+from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.policies.models import FinanceFeePolicy
 from uvse_api.domains.finance.requests.models import FinancePayoutIntent, FinanceRequest
 from uvse_api.domains.finance.wallets.destinations import (
@@ -62,6 +68,49 @@ def _identity_session(session: Session, headers: dict[str, str]) -> IdentitySess
     ).one()
 
 
+def _insert_review_evidence(
+    engine: Engine, case_id: UUID, reviewer: dict[str, str], assignment_id: UUID
+) -> None:
+    with Session(engine) as session, session.begin():
+        case = session.get_one(FormerMemberLatePayout, case_id)
+        exit_record = session.get_one(MemberExitCompletion, case.completion_id)
+        auth = _identity_session(session, reviewer)
+        person_ids = {
+            identity_id: person_id
+            for identity_id, person_id in session.execute(
+                select(IdentityPersonBinding.identity_id, IdentityPersonBinding.person_id).where(
+                    IdentityPersonBinding.identity_id.in_((auth.user_id, exit_record.member_id))
+                )
+            )
+        }
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=auth.user_id,
+            action="finance.member_exit.payout_reviewed",
+            resource_type=LATE_PAYOUT_RESOURCE,
+            resource_id=case.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"state": "approved", "terms_sha256": f"sha256:{case.terms_sha256}"},
+        )
+        decided_at = session.scalar(select(func.clock_timestamp()))
+        assert decided_at is not None
+        session.add(
+            FormerMemberLatePayoutReview(
+                case_id=case.id,
+                reviewer_id=auth.user_id,
+                reviewer_person_id=person_ids[auth.user_id],
+                member_person_id=person_ids[exit_record.member_id],
+                assignment_id=assignment_id,
+                review_session_id=auth.id,
+                review_audit_id=audit.id,
+                decision="approved",
+                decided_at=decided_at,
+            )
+        )
+
+
 def test_payout_splits_exact_credit_using_only_the_existing_fee() -> None:
     policy = FinanceFeePolicy(threshold_minor=20_000, rate_basis_points=200)
     quote = _fee_split(102_000, policy)
@@ -74,6 +123,26 @@ def test_payout_splits_exact_credit_using_only_the_existing_fee() -> None:
     for gross in (50, 20_100, 102_001):
         with pytest.raises(JourneyError, match="finance_exit_payout_no_exact_fee_split"):
             _fee_split(gross, policy)
+
+
+@pytest.mark.postgres
+def test_late_payout_financial_review_guard_migration_round_trip(pg_engine: Engine) -> None:
+    config = migration_config()
+    triggers = text("""
+        SELECT tgname FROM pg_trigger
+        WHERE tgrelid = 'uvse_finance_exit_payout_review'::regclass AND NOT tgisinternal
+        ORDER BY tgname
+    """)
+    with pg_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        before = connection.scalars(triggers).all()
+        assert "exit_payout_review_terms_current" in before
+        command.downgrade(config, "0179_restrict_membership_expiry")
+        assert connection.scalars(triggers).all() == [
+            name for name in before if name != "exit_payout_review_terms_current"
+        ]
+        command.upgrade(config, "head")
+        assert connection.scalars(triggers).all() == before
 
 
 @pytest.mark.postgres
@@ -293,7 +362,8 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     assert setup.client.get(scope_url, headers=actors.outside).status_code == 404
     review = {"decision": decision, "terms_sha256": quote["terms_sha256"]}
     assert setup.client.post(review_url, headers=actors.reviewer, json=review).status_code == 403
-    independent, _ = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    independent, assignment_id = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
+    case_id = UUID(awaiting_review["case_id"])
     with Session(pg_engine) as session, session.begin():
         independent_person = VerifiedPerson(verification_method="manual_photo_id")
         session.add(independent_person)
@@ -304,7 +374,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 person_id=independent_person.id,
             )
         )
-        case = session.get_one(FormerMemberLatePayout, UUID(awaiting_review["case_id"]))
+        case = session.get_one(FormerMemberLatePayout, case_id)
         assert phone["previously_verified_phone"] not in case.destination_ciphertext
         if scenario in {"declined", "destination_revised"}:
             revoke_withdrawal_destination(session, case.destination_id)
@@ -322,7 +392,28 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 )
             )
     revised = scenario in {"fee_revised", "destination_revised"}
+    if scenario == "approved":
+        with Session(pg_engine) as funding, funding.begin():
+            hold = create_hold(
+                funding,
+                wallet_id=wallet_id,
+                source_type="test.exit_late_review",
+                source_id=uuid4(),
+                amount_minor=1,
+            )
+            hold_id = hold.id
+            with pytest.raises(DBAPIError) as busy:
+                _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
+            assert getattr(busy.value.orig, "sqlstate", None) == "55P03"
+        with pytest.raises(IntegrityError) as encumbered:
+            _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
+        assert "requires current exact financial terms" in str(encumbered.value.orig)
+        with Session(pg_engine) as funding, funding.begin():
+            assert release_hold(funding, hold_id=hold_id)
     if decision == "declined" or revised:
+        with pytest.raises(IntegrityError) as stale_terms:
+            _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
+        assert "requires current exact financial terms" in str(stale_terms.value.orig)
         refused = setup.client.post(
             review_url, headers=independent, json={**review, "decision": "approved"}
         )
@@ -368,6 +459,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         setup.client.post(review_url, headers=independent, json=review).json() == completed.json()
     )
     assert setup.client.get(url, headers=auth).json() == completed.json()
+    assert dispatch_next_payout(sessionmaker(pg_engine), _AcceptedProvider(), setup.crypto) is None
     with Session(pg_engine) as session:
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (102_000, 0)
@@ -399,6 +491,10 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 FormerMemberLatePayout, UUID(awaiting_review["case_id"])
             )
             revoke_withdrawal_destination(session, previously_approved.destination_id)
+        assert (
+            setup.client.post(review_url, headers=independent, json=review).json()
+            == completed.json()
+        )
         later = setup.client.post(quote_url, json=alternative_phone, headers=auth)
         assert later.status_code == 200, later.text
         cannot_replace = setup.client.post(
