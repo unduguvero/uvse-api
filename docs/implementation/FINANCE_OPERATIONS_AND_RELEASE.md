@@ -6,6 +6,12 @@
 
 This runbook describes safe response using current UVSE-owned APIs and data. Never repair balances by editing projections or journal rows, replay a provider request by resending it, or inspect a customer's full phone/identity value in logs. Use the immutable audit, request, provider-event, journal, inbox and delivery records as evidence. Escalate uncertain money states; preserve holds until reconciliation resolves them.
 
+### Former-member late-credit payout review in the local sandbox
+
+The restricted receipt owner can quote and submit a case for a verified transfer compensation or duplicate-withdrawal correction from the original wallet. The request uses the previously verified, unrevoked wallet destination, Wallet PIN and recent sign-in TOTP. The configured withdrawal policy splits that single credit into a whole-KES principal and the disclosed fee only when the sum is exact.
+
+The selected Branch Admin for the original exit Branch reviews the same terms digest with recent TOTP and verified independence. An approved case enters `approved_awaiting_settlement`. This review flow records the case, audit and outbox evidence before provider settlement is implemented.
+
 ### Collective goal installments in the local sandbox
 
 The selected Group Leader or CBO Admin who approved an installment can settle it with a fresh authenticator proof, the exact installment terms digest and the current funded cycle. The settlement checks the approved three-office business plan, the independent financial approval and the selected member beneficiary's current wallet. The receipt identifies one balanced journal. The scoped installment list shows the settled amount across the goal, and reconciliation reports the remaining cycle balance separately from gross collections.

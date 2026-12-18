@@ -13,6 +13,7 @@ from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.iam.authentication.contracts import ProvedLogin
 from uvse_api.domains.iam.contracts import Audience, SessionPurpose
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.revocation import revoke_locked_sessions
 from uvse_api.domains.iam.sessions.service import _TOKEN, IssuedSession, _clock
@@ -53,6 +54,18 @@ def issue_former_member_session(
     )
     session.add(record)
     session.flush()
+    session.add(
+        MfaSessionProof(
+            session_id=record.id,
+            user_id=identity.id,
+            audience=record.audience,
+            security_version=record.security_version,
+            factor_id=proof.factor_id,
+            factor_revision=proof.factor_revision,
+            method="totp",
+            verified_at=proof.verified_at,
+        )
+    )
     audit = append_audit(
         session,
         actor_type="user",
@@ -75,7 +88,7 @@ def issue_former_member_session(
 
 
 def resolve_former_member_session(
-    session: Session, token: str, *, for_revocation: bool = False
+    session: Session, token: str, *, for_revocation: bool = False, lock_identity: bool = False
 ) -> IdentitySession | None:
     """Resolve only this restricted purpose, keeping the normal token resolver closed."""
     require_transaction(session)
@@ -94,7 +107,7 @@ def resolve_former_member_session(
     identity = session.scalar(
         select(Identity)
         .where(Identity.id == hint.user_id)
-        .with_for_update(read=True)
+        .with_for_update(read=not lock_identity)
         .execution_options(populate_existing=True)
     )
     if identity is None or identity.status != "closed":
@@ -118,6 +131,41 @@ def resolve_former_member_session(
     ):
         return None
     return record
+
+
+def require_recent_former_member_totp(session: Session, *, session_id: UUID, user_id: UUID) -> None:
+    """Fence case-specific money approval under the caller's exclusive identity lock."""
+    require_transaction(session)
+    proof = session.execute(
+        select(IdentitySession, Identity, MfaSessionProof, MfaFactor)
+        .join(Identity, Identity.id == IdentitySession.user_id)
+        .join(MfaSessionProof, MfaSessionProof.session_id == IdentitySession.id)
+        .join(MfaFactor, MfaFactor.id == MfaSessionProof.factor_id)
+        .where(IdentitySession.id == session_id, IdentitySession.user_id == user_id)
+        .with_for_update(read=True, of=(IdentitySession, MfaSessionProof, MfaFactor))
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if proof is None:
+        raise PermissionError("former_member_mfa_recent_proof_required")
+    record, identity, mfa, factor = proof
+    clock = _clock(session)
+    if (
+        identity.status != "closed"
+        or record.purpose != SessionPurpose.FORMER_MEMBER
+        or record.audience != Audience.CLIENT
+        or record.revoked_at is not None
+        or not record.created_at <= clock < record.expires_at
+        or mfa.method != "totp"
+        or mfa.audience != Audience.CLIENT
+        or mfa.user_id != user_id
+        or record.security_version != identity.security_version
+        or mfa.security_version != identity.security_version
+        or factor.user_id != user_id
+        or factor.state != "verified"
+        or factor.revision != mfa.factor_revision
+        or not mfa.verified_at <= clock < mfa.verified_at + timedelta(seconds=300)
+    ):
+        raise PermissionError("former_member_mfa_recent_proof_required")
 
 
 def revoke_former_member_session(

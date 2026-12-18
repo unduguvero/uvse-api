@@ -90,6 +90,12 @@ from uvse_api.domains.finance.lending.models import (
     FinanceLoanGuaranteeWithdrawal,
     FinanceLoanProductPolicy,
 )
+from uvse_api.domains.finance.member_exit.late_payout_models import (
+    FormerMemberLatePayout as FormerMemberLatePayout,
+)
+from uvse_api.domains.finance.member_exit.late_payout_models import (
+    FormerMemberLatePayoutReview as FormerMemberLatePayoutReview,
+)
 from uvse_api.domains.finance.member_exit.models import MemberExitCase as MemberExitCase
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion as MemberExitCompletion
 from uvse_api.domains.finance.member_exit.models import MemberExitReview as MemberExitReview
