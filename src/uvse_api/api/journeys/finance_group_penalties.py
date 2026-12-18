@@ -143,7 +143,7 @@ def member_has_unsettled_program_penalty(
 
 
 def _unassessed_group_penalty_candidates(
-    now: datetime | ColumnElement[datetime],
+    now: datetime | ColumnElement[datetime], *, require_active_scope: bool
 ) -> Select[
     ContributionCycleParticipation, ContributionParticipation, ContributionCycle, UUID, int
 ]:
@@ -161,7 +161,7 @@ def _unassessed_group_penalty_candidates(
     cbo = aliased(Organization)
     branch = aliased(Organization)
     foundation = aliased(Organization)
-    return (
+    eligible = (
         select(enrollment, participation, cycle, program.scope_organization_id, own_paid)
         .join(participation, participation.id == enrollment.participation_id)
         .join(cycle, cycle.id == enrollment.cycle_id)
@@ -184,21 +184,25 @@ def _unassessed_group_penalty_candidates(
             program.owner_organization_id == program.scope_organization_id,
             program.state.in_(("active", "paused", "completed")),
             Organization.kind == "group",
-            Organization.state == "active",
             cbo.kind == "cbo",
-            cbo.state == "active",
             branch.kind == "branch",
-            branch.state == "active",
             foundation.kind == "foundation",
-            foundation.state == "active",
             ~has_assessment,
             enrollment.assigned_minor > own_paid,
         )
     )
+    if require_active_scope:
+        return eligible.where(
+            Organization.state == "active",
+            cbo.state == "active",
+            branch.state == "active",
+            foundation.state == "active",
+        )
+    return eligible
 
 
 def member_has_unresolved_group_penalty(session: Session, member_id: UUID) -> bool:
-    """Check both sides of assessment in one snapshot to preserve continuous visibility."""
+    """Check both sides of assessment in one snapshot, including scopes that could reopen."""
     assessment = FinanceGroupPenaltyAssessment
     payment = FinanceGroupPenaltyPayment
     waiver = FinanceGroupPenaltyWaiver
@@ -214,7 +218,7 @@ def member_has_unresolved_group_penalty(session: Session, member_id: UUID) -> bo
         .exists()
     )
     unassessed = (
-        _unassessed_group_penalty_candidates(func.statement_timestamp())
+        _unassessed_group_penalty_candidates(func.statement_timestamp(), require_active_scope=False)
         .where(ContributionParticipation.identity_id == member_id)
         .exists()
     )
@@ -230,7 +234,7 @@ def materialize_group_penalty_assessments(session: Session, *, now: datetime, li
 
     enrollment = ContributionCycleParticipation
     cycle = ContributionCycle
-    scoped = _unassessed_group_penalty_candidates(now)
+    scoped = _unassessed_group_penalty_candidates(now, require_active_scope=True)
     selected = session.execute(
         scoped.order_by(cycle.due_at, enrollment.id)
         .limit(limit)

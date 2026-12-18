@@ -542,9 +542,13 @@ def test_exit_review_classifies_current_blockers_without_exposing_assets_or_movi
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("opened_round", [True, False])
+@pytest.mark.parametrize(
+    ("opened_round", "archived_group"),
+    [(True, False), (False, False), (True, True), (False, True)],
+    ids=["completed", "never-opened", "archived-completed", "archived-never-opened"],
+)
 def test_exit_checklist_keeps_overdue_mgr_penalty_visible_during_assessment(
-    setup: Setup, pg_engine: Engine, actors: ExitActors, opened_round: bool
+    setup: Setup, pg_engine: Engine, actors: ExitActors, opened_round: bool, archived_group: bool
 ) -> None:
     _add_recent_totp_proof(pg_engine, actors.member)
     _add_recent_totp_proof(pg_engine, actors.reviewer)
@@ -562,16 +566,40 @@ def test_exit_checklist_keeps_overdue_mgr_penalty_visible_during_assessment(
     with Session(pg_engine) as session, session.begin():
         now = session.scalar(select(func.clock_timestamp()))
         assert now is not None
+        group_id = setup.group_id
+        if archived_group:
+            departed_cbo = Organization(
+                kind="cbo", name="Former CBO", parent_id=setup.branch_id, parent_kind="branch"
+            )
+            session.add(departed_cbo)
+            session.flush()
+            departed_group = Organization(
+                kind="group", name="Former Group", parent_id=departed_cbo.id, parent_kind="cbo"
+            )
+            session.add(departed_group)
+            session.flush()
+            group_id = departed_group.id
+            session.add(
+                Membership(
+                    user_id=actors.member_id,
+                    cbo_id=departed_cbo.id,
+                    group_id=group_id,
+                    group_parent_id=departed_cbo.id,
+                    state="revoked",
+                    starts_at=now - timedelta(days=10),
+                    revoked_at=now - timedelta(hours=1),
+                )
+            )
         program = ContributionProgram(
             owner_type="organization",
-            owner_organization_id=setup.group_id,
-            scope_organization_id=setup.group_id,
+            owner_organization_id=group_id,
+            scope_organization_id=group_id,
             initiator_identity_id=actors.member_id,
             program_type="merry_go_round",
             funding_mode="rotation",
             title="Synthetic completed rotation",
             beneficiary_type="organization",
-            beneficiary_organization_id=setup.group_id,
+            beneficiary_organization_id=group_id,
             state="completed",
         )
         session.add(program)
@@ -605,21 +633,13 @@ def test_exit_checklist_keeps_overdue_mgr_penalty_visible_during_assessment(
         session.flush()
         enrollment_id = enrollment.id
         journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+        if archived_group:
+            session.get_one(Organization, group_id).state = "inactive"
 
     expected = ["unresolved_penalties"] if opened_round else []
     before = setup.client.get(member_url, headers=actors.member)
     assert before.status_code == 200 and before.json()["current_blockers"] == expected
 
-    with Session(pg_engine) as worker, worker.begin():
-        assert materialize_group_penalty_assessments(worker, now=now, limit=10) == int(opened_round)
-        # The other connection cannot see the worker's uncommitted assessment.
-        during = setup.client.get(member_url, headers=actors.member)
-        assert during.status_code == 200 and during.json()["current_blockers"] == expected
-        with Session(pg_engine) as observer:
-            assert observer.get(FinanceGroupPenaltyAssessment, enrollment_id) is None
-
-    after = setup.client.get(member_url, headers=actors.member)
-    assert after.status_code == 200 and after.json()["current_blockers"] == expected
     reviewed = setup.client.post(
         f"{reviewer_url}/reviews", headers=_key(actors.reviewer), json=initial_review
     )
@@ -637,6 +657,24 @@ def test_exit_checklist_keeps_overdue_mgr_penalty_visible_during_assessment(
     assert reviewed.json()["outcome"] == (
         "resolution_required" if opened_round else "reviewed_clear"
     )
+
+    if archived_group:
+        with Session(pg_engine) as worker, worker.begin():
+            assert materialize_group_penalty_assessments(worker, now=now, limit=10) == 0
+            assert worker.get(FinanceGroupPenaltyAssessment, enrollment_id) is None
+        with Session(pg_engine) as session, session.begin():
+            session.get_one(Organization, group_id).state = "active"
+
+    with Session(pg_engine) as worker, worker.begin():
+        assert materialize_group_penalty_assessments(worker, now=now, limit=10) == int(opened_round)
+        # The other connection cannot see the worker's uncommitted assessment.
+        during = setup.client.get(member_url, headers=actors.member)
+        assert during.status_code == 200 and during.json()["current_blockers"] == expected
+        with Session(pg_engine) as observer:
+            assert observer.get(FinanceGroupPenaltyAssessment, enrollment_id) is None
+
+    after = setup.client.get(member_url, headers=actors.member)
+    assert after.status_code == 200 and after.json()["current_blockers"] == expected
     with Session(pg_engine) as session:
         assert bool(session.get(FinanceGroupPenaltyAssessment, enrollment_id)) is opened_round
         assert session.get_one(Identity, actors.member_id).status == "active"
