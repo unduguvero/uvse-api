@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 202,
-  "literal_call_site_count": 221,
-  "dynamic_call_site_count": 73,
+  "literal_action_count": 205,
+  "literal_call_site_count": 227,
+  "dynamic_call_site_count": 74,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -1461,12 +1461,33 @@
       "recipient_channel_policy": "Verified: immutable audit and outbox only; normalized callback facts wait for acceptance, with no recipient notice."
     },
     {
+      "action": "finance.deposit.failed",
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_closed_wallet_denies_new_stk_without_rewriting_past_provider_attempts",
+        "tests/test_finance_deposit_callbacks.py::test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wallet_settlement"
+      ],
+      "recipient_channel_policy": "This literal action records a terminal pre-dispatch denial for a proven closed wallet or owner before any provider attempt. The transition writes immutable system audit without publishing an inbox, email or outbox event. A provider failure after dispatch uses the separate notification path.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_deposits.py",
+          "function": "dispatch_stk_deposit",
+          "line": 277,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_deposit'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'failure'"
+        }
+      ]
+    },
+    {
       "action": "finance.deposit.reconciliation_required",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_deposits.py",
           "function": "recover_stale_stk_deposits",
-          "line": 319,
+          "line": 394,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -1475,8 +1496,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "Verified: affected Client receives same-transaction inbox and queued email notices through finance.deposit.reconciliation; audit and outbox are retained."
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+      ],
+      "recipient_channel_policy": "The affected Client receives same-transaction inbox and queued email notices through finance.deposit.reconciliation. The immutable audit and queued delivery evidence are retained."
     },
     {
       "action": "finance.deposit.requested",
@@ -1484,7 +1507,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_deposits.py",
           "function": "create",
-          "line": 399,
+          "line": 493,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1493,8 +1516,11 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_stk_creation_rechecks_owner_after_authentication",
+        "tests/test_finance_deposit_callbacks.py::test_stk_creation_contention_is_retryable_with_the_same_key"
+      ],
+      "recipient_channel_policy": "The authenticated wallet owner receives their private request response. This audit accompanies creation of the intent. A separate dispatch transition notifies the Client when the provider accepts the request."
     },
     {
       "action": "finance.eligibility_policy.draft.created",
@@ -2101,6 +2127,48 @@
       ]
     },
     {
+      "action": "finance.member_exit.receipts_read",
+      "test_references": [
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts",
+        "tests/test_finance_former_member_receipts.py::test_no_wallet_receipt_read_is_audited"
+      ],
+      "recipient_channel_policy": "Private audit of the restricted former member's receipt read, including an empty result. Records only the count under the retained exit case. The authorized member receives the private HTTP response. No inbox, email or outbox event is issued.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "receipt_page",
+          "line": 243,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_member_exit_case'",
+          "resource_id": "case_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.transfer_dispute_read",
+      "test_references": [
+        "tests/test_finance_former_member_disputes.py::test_former_member_can_read_only_own_dispute_filed_before_exit",
+        "tests/test_finance_former_member_disputes.py::test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money"
+      ],
+      "recipient_channel_policy": "Private audit of the owning former member's authorized dispute read. Records only the generic state. The authorized member receives the private HTTP response. No inbox, email or outbox event is issued.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "read",
+          "line": 420,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
       "action": "finance.policy.draft.created",
       "call_sites": [
         {
@@ -2658,6 +2726,17 @@
       "action": "finance.transfer.dispute_opened",
       "call_sites": [
         {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "create",
+          "line": 603,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
           "function": "create",
           "line": 148,
@@ -2669,8 +2748,11 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_finance_former_member_disputes.py::test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money",
+        "tests/test_finance_transfer_dispute_review.py::test_dispute_discovery_is_paged_and_scoped_to_original_parties_and_current_reviewer"
+      ],
+      "recipient_channel_policy": "The claimant receives a private response and eligible reviewers discover the retained case through the existing scoped queue. The former-member intake binds the request to restricted session and exit-case evidence in the audit. Intake creates no inbox, email or outbox event."
     },
     {
       "action": "finance.transfer.dispute_recipient_decided",
@@ -3564,7 +3646,7 @@
         {
           "source": "src/uvse_api/domains/iam/identities/service.py",
           "function": "create_identity",
-          "line": 48,
+          "line": 79,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'identity'",
@@ -3659,7 +3741,7 @@
         {
           "source": "src/uvse_api/domains/iam/identities/service.py",
           "function": "restrict_identity_by_operator",
-          "line": 94,
+          "line": 125,
           "actor_type": "'operator'",
           "actor_id": "operator_id",
           "resource_type": "'identity'",
@@ -3964,9 +4046,20 @@
       "action": "sessions.created",
       "call_sites": [
         {
+          "source": "src/uvse_api/domains/iam/sessions/former_member.py",
+          "function": "issue_former_member_session",
+          "line": 69,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/domains/iam/sessions/service.py",
           "function": "issue_onboarding_session",
-          "line": 146,
+          "line": 147,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'session'",
@@ -3975,8 +4068,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
+      ],
+      "recipient_channel_policy": "The restricted former-member path records a private session audit and reference-only outbox event. It does not queue an inbox or email notice. Other session paths remain under policy review."
     },
     {
       "action": "sessions.initial_issued",
@@ -4025,9 +4120,20 @@
       "action": "sessions.revoked",
       "call_sites": [
         {
+          "source": "src/uvse_api/domains/iam/sessions/former_member.py",
+          "function": "revoke_former_member_session",
+          "line": 179,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/domains/iam/sessions/service.py",
           "function": "revoke_own_session",
-          "line": 272,
+          "line": 273,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'session'",
@@ -4037,9 +4143,10 @@
         }
       ],
       "test_references": [
-        "tests/test_session_management.py::test_historical_revoked_target_with_unmarked_family_closes_once_without_deleting_lineage"
+        "tests/test_session_management.py::test_historical_revoked_target_with_unmarked_family_closes_once_without_deleting_lineage",
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
       ],
-      "recipient_channel_policy": "review_required"
+      "recipient_channel_policy": "The restricted former-member path records a private session audit and reference-only outbox event. It does not queue an inbox or email notice. Other session paths remain under policy review."
     },
     {
       "action": "sessions.signed_in",
@@ -4344,7 +4451,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_deposits.py",
       "function": "_transition_after_dispatch",
-      "line": 179,
+      "line": 186,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",
@@ -4364,6 +4471,18 @@
       "scope_id": "scope.branch_id",
       "outcome": "'success'",
       "action_expression": "'finance.emergency_review.approved' if body.decision == 'approved' else 'finance.emergency_review.declined'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
+      "function": "_audit",
+      "line": 337,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "LATE_PAYOUT_RESOURCE",
+      "resource_id": "case_id",
+      "scope_id": "None",
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_group_penalty_policy.py",
@@ -4920,7 +5039,7 @@
     {
       "source": "src/uvse_api/domains/iam/authentication/service.py",
       "function": "_effects",
-      "line": 64,
+      "line": 78,
       "actor_type": "'user'",
       "actor_id": "row.user_id",
       "resource_type": "'login_challenge'",
@@ -5004,11 +5123,11 @@
     {
       "source": "src/uvse_api/domains/iam/wallet_pin/service.py",
       "function": "_effects",
-      "line": 147,
+      "line": 149,
       "actor_type": "'user'",
-      "actor_id": "actor.user_id",
+      "actor_id": "user_id",
       "resource_type": "'wallet_pin'",
-      "resource_id": "actor.user_id",
+      "resource_id": "user_id",
       "scope_id": null,
       "outcome": "'success' if success else 'denied'",
       "action_expression": "action"
@@ -5125,6 +5244,87 @@
       "recipient_channel_policy": "Proposal, executive approval and settlement write audit and reference outbox evidence. Only credited original payers receive the private in-app settlement notice, and it has no email delivery.",
       "test_references": [
         "tests/test_finance_collective_goal_residual.py::test_collective_residual_requires_exact_quorum_and_returns_to_original_payers"
+      ]
+    }
+  ],
+  "dynamic_policy_reviews": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_deposits.py",
+      "function": "_transition_after_dispatch",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.deposit.prompt_sent",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+          ],
+          "recipient_channel_policy": "The deposit owner receives a private Client inbox notice and queued email after provider acceptance."
+        },
+        {
+          "action": "finance.deposit.failed",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_closed_wallet_denies_new_stk_without_rewriting_past_provider_attempts",
+            "tests/test_finance_deposit_callbacks.py::test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wallet_settlement"
+          ],
+          "recipient_channel_policy": "A definite provider rejection after dispatch queues the deposit owner's Client inbox and email notice. Pre-dispatch closure is a separate audit-only path."
+        },
+        {
+          "action": "finance.deposit.reconciliation_required",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+          ],
+          "recipient_channel_policy": "Ambiguous provider evidence preserves the exact request for reconciliation and queues the deposit owner's Client inbox notice and email."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
+      "function": "_audit",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.payout_requested",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The former member receives the private case response. The exact original Branch has scoped review access. The request records a private audit and reference-only outbox event without an inbox notice, email or provider command."
+        },
+        {
+          "action": "finance.member_exit.payout_reviewed",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Only the selected independent Branch reviewer can record the decision. The former member can read the decision through the private case route. The decision emits private audit and a reference-only outbox event. Delivery and notices remain outside the review command."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/domains/iam/wallet_pin/service.py",
+      "function": "_effects",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "wallet_pin.verified",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The restricted payout command records successful PIN proof in private audit and a reference-only outbox event. The credential is excluded."
+        },
+        {
+          "action": "wallet_pin.verification_failed",
+          "test_references": [
+            "tests/test_wallet_pin.py::test_concurrent_wrong_pin_guesses_share_one_persistent_attempt_budget",
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The owner receives the bounded command's failed verification response. Private audit and reference-only outbox evidence accompany the shared durable attempt counter."
+        },
+        {
+          "action": "wallet_pin.locked",
+          "test_references": [
+            "tests/test_wallet_pin.py::test_concurrent_wrong_pin_guesses_share_one_persistent_attempt_budget"
+          ],
+          "recipient_channel_policy": "The shared PIN attempt budget records locked status in private audit and a reference-only outbox event. The attempted credential is excluded."
+        }
       ]
     }
   ]

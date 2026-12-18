@@ -22,11 +22,21 @@ class AuditCallSite(TypedDict):
     action_expression: NotRequired[str | None]
 
 
-class CatalogEntry(TypedDict):
+class AuditPolicy(TypedDict):
     action: str
-    call_sites: list[AuditCallSite]
     test_references: list[str]
     recipient_channel_policy: str
+
+
+class CatalogEntry(AuditPolicy):
+    call_sites: list[AuditCallSite]
+
+
+class DynamicPolicyReview(TypedDict):
+    source: str
+    function: str
+    action_expression: str
+    action_policies: list[AuditPolicy]
 
 
 class AuditCatalog(TypedDict):
@@ -38,6 +48,7 @@ class AuditCatalog(TypedDict):
     recipient_channel_policy_complete: bool
     entries: list[CatalogEntry]
     dynamic_call_sites: list[AuditCallSite]
+    dynamic_policy_reviews: list[DynamicPolicyReview]
 
 
 def _source_inventory() -> tuple[dict[str, list[AuditCallSite]], list[AuditCallSite]]:
@@ -125,7 +136,22 @@ def test_catalog_covers_literal_and_dynamic_audit_writer_calls() -> None:
 
 def test_catalog_named_tests_and_policy_status_are_explicit() -> None:
     catalog = _catalog()
-    for entry in catalog["entries"]:
+    dynamic_sites = {
+        (site["source"], site["function"], site.get("action_expression"))
+        for site in catalog["dynamic_call_sites"]
+    }
+    reviewed_sites: set[tuple[str, str, str]] = set()
+    reviewed_actions: list[AuditPolicy] = []
+    for review in catalog["dynamic_policy_reviews"]:
+        target = (review["source"], review["function"], review["action_expression"])
+        assert target in dynamic_sites and target not in reviewed_sites
+        reviewed_sites.add(target)
+        actions = review["action_policies"]
+        assert actions and len({entry["action"] for entry in actions}) == len(actions)
+        assert all(entry["test_references"] for entry in actions)
+        reviewed_actions.extend(actions)
+    entries: list[AuditPolicy] = [*catalog["entries"], *reviewed_actions]
+    for entry in entries:
         assert entry["recipient_channel_policy"]
         for reference in entry["test_references"]:
             path_text, test_name = reference.split("::", maxsplit=1)
