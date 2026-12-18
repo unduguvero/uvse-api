@@ -1,6 +1,8 @@
 """Sandbox former-member recovery is a post-exit password reset, never a login grant."""
 
-from uuid import UUID
+from datetime import timedelta
+from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pyotp
 import pytest
@@ -22,9 +24,14 @@ from uvse_api.api.journeys import finance_former_member_receipts
 from uvse_api.api.journeys import former_member_password_reset as recovery_api
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.iam.authentication.models import LoginChallenge
+from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.credentials.models import PasswordCredential
 from uvse_api.domains.iam.credentials.passwords import verify_password
 from uvse_api.domains.iam.credentials.reset_models import PasswordResetChallenge
+from uvse_api.domains.iam.credentials.reset_service import (
+    PasswordResetEmailQueue,
+    PasswordResetService,
+)
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.mfa.models import MfaFactor
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -112,6 +119,117 @@ def test_start_is_generic_and_requires_local_sandbox_and_completed_client_exit(
         }
         assert session.scalar(select(LoginChallenge)) is None
     assert len(code) == 6
+
+
+@pytest.mark.postgres
+def test_reset_transaction_started_before_exit_does_not_issue_or_cancel_a_code(
+    setup: Setup, pg_engine: Engine, actors: ExitActors
+) -> None:
+    case_id = _reviewed_exit(setup, pg_engine, actors)
+    _verified_credentials(setup, pg_engine, actors.member_id)
+    ordinary = setup.client.post(
+        "/api/v1/auth/password-reset/start", json={"email": _EMAIL, "audience": "client"}
+    )
+    assert ordinary.status_code == 202
+    ordinary_id = UUID(ordinary.json()["challenge_id"])
+    email_queue = Mock(spec=PasswordResetEmailQueue)
+
+    with Session(pg_engine) as session, session.begin():
+        started_at = session.scalar(select(func.transaction_timestamp()))
+        _complete_exit(pg_engine, actors, case_id)
+        evidence = recovery_api._verified_exit(session, actors.member_id)
+        assert started_at is not None and evidence is not None and started_at < evidence[1]
+
+        started = PasswordResetService(session, setup.crypto, email_queue).start_former_member(
+            email=_EMAIL,
+            audience=Audience.CLIENT,
+            request_id=uuid4(),
+            exit_lookup=lambda member_id: recovery_api._verified_exit(session, member_id),
+        )
+        assert session.get(PasswordResetChallenge, started.challenge_id) is None
+        assert session.get_one(PasswordResetChallenge, ordinary_id).invalidated_at is None
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(AuditRecord.resource_id == started.challenge_id)
+            )
+            is None
+        )
+        assert not email_queue.mock_calls
+
+
+@pytest.mark.postgres
+def test_future_email_verification_cannot_start_or_confirm_former_member_reset(
+    setup: Setup, pg_engine: Engine, actors: ExitActors, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = _reviewed_exit(setup, pg_engine, actors)
+    _verified_credentials(setup, pg_engine, actors.member_id)
+    _complete_exit(pg_engine, actors, case_id)
+    monkeypatch.setattr(recovery_api, "is_local_sandbox", lambda _: True)
+    body = {"email": _EMAIL, "audience": "client"}
+    issued = setup.client.post(_START, json=body)
+    assert issued.status_code == 202
+    challenge_id = issued.json()["challenge_id"]
+    code = private_secret(pg_engine, setup.crypto, challenge_id)
+
+    with Session(pg_engine) as session, session.begin():
+        identity = session.get_one(Identity, actors.member_id)
+        clock = session.scalar(select(func.clock_timestamp()))
+        assert clock is not None
+        identity.email_verified_at = clock + timedelta(hours=1)
+
+    generic = setup.client.post(_START, json=body)
+    assert generic.status_code == 202
+    with Session(pg_engine) as session:
+        assert session.get(PasswordResetChallenge, generic.json()["challenge_id"]) is None
+        assert session.get_one(PasswordResetChallenge, challenge_id).invalidated_at is None
+
+    denied = setup.client.post(
+        _CONFIRM,
+        json={
+            "challenge_id": challenge_id,
+            "code": code,
+            "new_password": "replacement password for former member",
+        },
+    )
+    assert denied.status_code == 403
+    with Session(pg_engine) as session:
+        assert verify_password(
+            session.get_one(PasswordCredential, actors.member_id).password_hash, _PASSWORD
+        )
+
+
+@pytest.mark.postgres
+def test_former_member_reset_rechecks_expiry_after_locking_credential(
+    setup: Setup, pg_engine: Engine, actors: ExitActors, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = _reviewed_exit(setup, pg_engine, actors)
+    _verified_credentials(setup, pg_engine, actors.member_id)
+    _complete_exit(pg_engine, actors, case_id)
+    monkeypatch.setattr(recovery_api, "is_local_sandbox", lambda _: True)
+    issued = setup.client.post(_START, json={"email": _EMAIL, "audience": "client"})
+    assert issued.status_code == 202
+    challenge_id = issued.json()["challenge_id"]
+    code = private_secret(pg_engine, setup.crypto, challenge_id)
+    with Session(pg_engine) as session:
+        expires_at = session.get_one(PasswordResetChallenge, challenge_id).expires_at
+    clocks = iter((expires_at - timedelta(seconds=1), expires_at))
+    monkeypatch.setattr(PasswordResetService, "_clock", lambda _: next(clocks))
+
+    denied = setup.client.post(
+        _CONFIRM,
+        json={
+            "challenge_id": challenge_id,
+            "code": code,
+            "new_password": "replacement password for former member",
+        },
+    )
+    assert denied.status_code == 403
+    with Session(pg_engine) as session:
+        credential = session.get_one(PasswordCredential, actors.member_id)
+        challenge = session.get_one(PasswordResetChallenge, challenge_id)
+        assert verify_password(credential.password_hash, _PASSWORD)
+        assert challenge.consumed_at is None
+        assert challenge.invalidated_at is not None
 
 
 @pytest.mark.postgres

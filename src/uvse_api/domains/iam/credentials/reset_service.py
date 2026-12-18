@@ -198,12 +198,17 @@ class PasswordResetService:
 
         exit_evidence = exit_lookup(identity.id)
         credential = self.session.get(PasswordCredential, identity.id, populate_existing=True)
+        # AuditRecord.occurred_at defaults to the transaction start in PostgreSQL.
+        transaction_started_at: datetime = self.session.execute(
+            select(func.transaction_timestamp())
+        ).scalar_one()
         if (
             identity.status != "closed"
             or identity.email_verified_at is None
+            or identity.email_verified_at > clock
             or credential is None
             or exit_evidence is None
-            or exit_evidence[1] >= clock
+            or not exit_evidence[1] < transaction_started_at <= clock
         ):
             return PasswordResetStarted(uuid4(), clock + timedelta(minutes=10))
 
@@ -368,12 +373,14 @@ class PasswordResetService:
                 and former_member_marker.details.get("purpose") == "former_member"
                 and exit_evidence is not None
                 and former_member_marker.details.get("exit_case_id") == str(exit_evidence[0])
-                and former_member_marker.occurred_at > exit_evidence[1]
-                and row.created_at > exit_evidence[1]
+                and exit_evidence[1] < former_member_marker.occurred_at <= row.created_at <= clock
             )
             identity_status_valid = (
                 identity.status == "closed" and row.audience == Audience.CLIENT.value
             )
+        contact_verified = identity.email_verified_at is not None and (
+            exit_lookup is None or identity.email_verified_at <= clock
+        )
         presented_digest = self.protector.digest(
             code, f"password-reset-code:{challenge_id}:{row.audience}"
         )
@@ -388,7 +395,7 @@ class PasswordResetService:
             or row.attempts >= 5
             or not identity_status_valid
             or not purpose_valid
-            or identity.email_verified_at is None
+            or not contact_verified
             or not contact_matches
         ):
             if row.consumed_at is None and row.invalidated_at is None:
@@ -422,7 +429,8 @@ class PasswordResetService:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if credential is None:
+        clock_after_credential_lock = self._clock() if exit_lookup is not None else clock
+        if credential is None or not clock <= clock_after_credential_lock < row.expires_at:
             row.invalidated_at = clock
             self.email_queue.cancel_email(
                 resource_type="password_reset_challenge",
@@ -432,6 +440,7 @@ class PasswordResetService:
             self._audit(row, request_id, outcome="denied")
             return False
 
+        clock = clock_after_credential_lock
         credential.password_hash = hash_password(new_password)
         row.consumed_at = clock
         identity.security_version += 1

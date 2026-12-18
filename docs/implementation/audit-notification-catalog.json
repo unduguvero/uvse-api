@@ -75,7 +75,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "_confirm",
-          "line": 474,
+          "line": 483,
           "actor_type": "'user'",
           "actor_id": "identity.id",
           "resource_type": "'identity'",
@@ -95,7 +95,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "_audit",
-          "line": 502,
+          "line": 511,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'password_reset_challenge'",
@@ -5051,7 +5051,7 @@
     {
       "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
       "function": "start_former_member",
-      "line": 251,
+      "line": 256,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'password_reset_challenge'",
@@ -5320,7 +5320,10 @@
           "recipient_channel_policy": "Encrypted code sent only to the verified contact of a Client with current completed-exit evidence. Public acknowledgement is generic. The immutable marker preserves the exact exit case and restricted reset purpose.",
           "test_references": [
             "tests/test_former_member_password_reset.py::test_start_is_generic_and_requires_local_sandbox_and_completed_client_exit",
-            "tests/test_former_member_password_reset.py::test_former_reset_requires_purpose_route_and_preserves_restricted_mfa_login"
+            "tests/test_former_member_password_reset.py::test_former_reset_requires_purpose_route_and_preserves_restricted_mfa_login",
+            "tests/test_former_member_password_reset.py::test_reset_transaction_started_before_exit_does_not_issue_or_cancel_a_code",
+            "tests/test_former_member_password_reset.py::test_future_email_verification_cannot_start_or_confirm_former_member_reset",
+            "tests/test_former_member_password_reset.py::test_former_member_reset_rechecks_expiry_after_locking_credential"
           ]
         }
       ]
