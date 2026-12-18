@@ -189,6 +189,9 @@ from uvse_api.api.journeys.finance_welfare_uses import (
     review_queue_router as finance_welfare_review_queue_router,
 )
 from uvse_api.api.journeys.finance_welfare_uses import router as finance_welfare_uses_router
+from uvse_api.api.journeys.former_member_password_reset import (
+    router as former_member_password_reset_router,
+)
 from uvse_api.api.journeys.identity_links import router as identity_links_router
 from uvse_api.api.journeys.kyc import router as kyc_router
 from uvse_api.api.journeys.notifications import router as notifications_router
@@ -246,6 +249,7 @@ api_router.include_router(finance_exit_inventory_router)
 api_router.include_router(finance_member_exit_router)
 api_router.include_router(former_member_receipts_router)
 api_router.include_router(finance_former_member_payouts_router)
+api_router.include_router(former_member_password_reset_router)
 api_router.include_router(finance_succession_router)
 api_router.include_router(finance_goal_continuation_router)
 api_router.include_router(finance_goal_exceptions_router)
