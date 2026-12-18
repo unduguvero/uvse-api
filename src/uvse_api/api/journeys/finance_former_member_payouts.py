@@ -63,8 +63,8 @@ router = APIRouter(
 
 _CLIENT = "/client/former-member/receipts/{entry_id}/late-payout"
 _ADMIN = "/admin/finance/branches/{branch_id}/former-member-late-payouts"
-type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-type PayoutState = Literal["pending_review", "approved_awaiting_settlement", "declined"]
+type LateExitPayoutDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type LateExitPayoutState = Literal["pending_review", "approved_awaiting_settlement", "declined"]
 
 
 class LatePayoutQuoteRequest(Contract):
@@ -79,13 +79,13 @@ class LatePayoutQuoteRequest(Contract):
 
 
 class LatePayoutSubmission(LatePayoutQuoteRequest):
-    terms_sha256: Digest
+    terms_sha256: LateExitPayoutDigest
     wallet_pin: Annotated[SecretStr, Field(min_length=6, max_length=6)]
 
 
 class LatePayoutReviewRequest(Contract):
     decision: LatePayoutDecision
-    terms_sha256: Digest
+    terms_sha256: LateExitPayoutDigest
 
 
 class LatePayoutTerms(Contract):
@@ -95,13 +95,13 @@ class LatePayoutTerms(Contract):
     fee_minor: str
     currency: Literal["KES"] = "KES"
     destination_last_four: str
-    terms_sha256: Digest
+    terms_sha256: LateExitPayoutDigest
 
 
 class LatePayoutView(LatePayoutTerms):
     case_id: UUID
     requested_at: datetime
-    state: PayoutState
+    state: LateExitPayoutState
     decided_at: datetime | None = None
 
 

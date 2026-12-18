@@ -160,6 +160,9 @@ def upgrade() -> None:
                     JOIN uvse_audit_record audit ON audit.id = NEW.request_audit_id AND audit.actor_id = owner.id
                         AND audit.resource_id = NEW.id AND audit.resource_type = 'finance_exit_payout_case'
                         AND audit.action = 'finance.member_exit.payout_requested' AND audit.outcome = 'success'
+                        AND audit.actor_type = 'user' AND audit.scope_id IS NULL
+                        AND audit.details ->> 'state' = 'pending_review'
+                        AND audit.details ->> 'terms_sha256' = 'sha256:' || NEW.terms_sha256
                     WHERE completed.case_id = NEW.completion_id AND completed.wallet_id = NEW.source_wallet_id
                         AND auth.created_at <= NEW.requested_at AND NEW.requested_at < auth.expires_at
                         AND mfa.verified_at <= NEW.requested_at AND NEW.requested_at < mfa.verified_at + interval '5 minutes'
@@ -212,6 +215,7 @@ def upgrade() -> None:
                 JOIN uvse_audit_record audit ON audit.id = NEW.review_audit_id AND audit.actor_id = reviewer.id
                     AND audit.resource_id = payout.id AND audit.resource_type = 'finance_exit_payout_case'
                     AND audit.action = 'finance.member_exit.payout_reviewed' AND audit.outcome = 'success'
+                    AND audit.actor_type = 'user' AND audit.scope_id IS NULL
                     AND audit.details ->> 'state' = NEW.decision
                     AND audit.details ->> 'terms_sha256' = 'sha256:' || payout.terms_sha256
                 WHERE payout.id = NEW.case_id AND reviewer.id <> member.id

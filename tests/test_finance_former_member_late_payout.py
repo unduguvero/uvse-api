@@ -49,6 +49,7 @@ from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedP
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.models import Membership
+from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 def _identity_session(session: Session, headers: dict[str, str]) -> IdentitySession:
@@ -256,6 +257,13 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             select(AuditRecord).where(AuditRecord.action.like("finance.member_exit.payout_%"))
         ).all()
         assert len(audit) == 2 and all(row.scope_id is None for row in audit)
+        events = session.scalars(
+            select(OutboxEvent).where(OutboxEvent.audit_record_id.in_([item.id for item in audit]))
+        ).all()
+        assert {event.event_type for event in events} == {
+            "finance.member_exit.payout_requested",
+            "finance.member_exit.payout_reviewed",
+        }
     with pytest.raises(IntegrityError):
         with Session(pg_engine) as session, session.begin():
             session.execute(text("UPDATE uvse_finance_exit_payout_case SET fee_minor = fee_minor"))
