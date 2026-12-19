@@ -55,19 +55,24 @@ def _age_handoff(engine: Engine, payout_id: UUID) -> None:
 
 
 def _provider_result(
-    setup: Setup, engine: Engine, payout_id: UUID, *, pending: bool = False
+    setup: Setup,
+    engine: Engine,
+    payout_id: UUID,
+    *,
+    pending: bool = False,
+    failed: bool = False,
 ) -> str:
     with Session(engine) as session, session.begin():
         intent = session.get_one(FinancePayoutIntent, payout_id, with_for_update=True)
         row = session.get_one(FinanceRequest, intent.request_id, with_for_update=True)
-        receipt = None if pending else "STALE-WITHDRAWAL-RECEIPT-01"
+        receipt = None if pending or failed else "STALE-WITHDRAWAL-RECEIPT-01"
         result = CallbackResult(
             1 if pending else 0,
-            0,
+            17 if failed else 0,
             "cost-test-originator",
             "cost-test-conversation",
             receipt,
-            None if pending else 100_000,
+            None if pending or failed else 100_000,
             receipt,
         )
         return settle_verified_payout(
@@ -77,7 +82,7 @@ def _provider_result(
             row=row,
             result=result,
             event_digest=provider_event_digest(payout_id, result),
-            body_digest="1" * 64 if pending else "2" * 64,
+            body_digest=("1" if pending else "3" if failed else "2") * 64,
             now=session.execute(select(func.clock_timestamp())).scalar_one(),
             request_id=uuid4(),
         )
@@ -169,17 +174,18 @@ def test_recovered_withdrawal_acceptance_keeps_reconciliation_and_never_overwrit
             acceptance = super().initiate_payout(instruction)
             _age_handoff(pg_engine, payout_id)
             assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 1
-            assert (
-                _provider_result(setup, pg_engine, payout_id, pending=True)
-                == "needs_reconciliation"
-            )
-            if order == "result_then_acceptance":
-                assert _provider_result(setup, pg_engine, payout_id) == "settled"
             if order == "conflict":
                 with Session(pg_engine) as session, session.begin():
                     intent = session.get_one(FinancePayoutIntent, payout_id)
                     intent.originator_conversation_id = "retained-provider-originator"
                     intent.conversation_id = "retained-provider-conversation"
+            if order != "acceptance_then_result":
+                assert (
+                    _provider_result(setup, pg_engine, payout_id, pending=True)
+                    == "needs_reconciliation"
+                )
+            if order == "result_then_acceptance":
+                assert _provider_result(setup, pg_engine, payout_id) == "settled"
             return acceptance
 
     assert dispatch_next_payout(sessions, _DelayedProvider(), setup.crypto) == payout_id
@@ -218,3 +224,38 @@ def test_recovered_withdrawal_acceptance_keeps_reconciliation_and_never_overwrit
             )
         ).one()
         assert batch.id == session.get_one(FinanceRequest, request_id).journal_batch_id
+
+
+def test_pending_result_without_acceptance_remains_recoverable_and_terminal_failure_keeps_hold(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    sessions = sessionmaker(pg_engine)
+    payout_id, wallet_id, request_id, _ = _requested_payout(setup, pg_engine)
+
+    class _PendingWithoutAcceptance(_AcceptedProvider):
+        def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+            assert instruction.request_id == str(request_id)
+            assert _provider_result(setup, pg_engine, payout_id, pending=True) == "processing"
+            raise _WorkerStopped
+
+    with pytest.raises(_WorkerStopped):
+        dispatch_next_payout(sessions, _PendingWithoutAcceptance(), setup.crypto)
+    _age_handoff(pg_engine, payout_id)
+    assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 1
+
+    # Direct callback behavior with the separate sandbox correction option off.
+    assert _provider_result(setup, pg_engine, payout_id, failed=True) == "needs_reconciliation"
+    assert _provider_result(setup, pg_engine, payout_id, failed=True) == "duplicate"
+    assert dispatch_next_payout(sessions, _NoDispatch(), setup.crypto) is None
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        row = session.get_one(FinanceRequest, request_id)
+        assert intent.state == row.state == "needs_reconciliation"
+        assert intent.failure_code == "provider_dispatch_stale" and intent.dispatch_attempts == 1
+        assert intent.originator_conversation_id == "cost-test-originator"
+        assert intent.conversation_id == "cost-test-conversation"
+        assert row.settled_audit_id is None and row.journal_batch_id is None
+        hold = _hold(session, request_id)
+        assert hold.state == "active" and hold.finalized_at is None
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)

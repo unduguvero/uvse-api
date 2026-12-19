@@ -707,6 +707,22 @@ def _safe_provider_identifier(value: str) -> bool:
     )
 
 
+def _retain_withdrawal_correlation(
+    intent: FinancePayoutIntent, *, originator_id: str, conversation_id: str
+) -> None:
+    """Fill missing provider identifiers without replacing retained evidence."""
+    if (
+        _safe_provider_identifier(originator_id)
+        and _safe_provider_identifier(conversation_id)
+        and intent.originator_conversation_id in {None, originator_id}
+        and intent.conversation_id in {None, conversation_id}
+        and (intent.originator_conversation_id is None or intent.conversation_id is None)
+    ):
+        intent.originator_conversation_id = originator_id
+        intent.conversation_id = conversation_id
+        intent.revision += 1
+
+
 def _record_dispatch_failure(
     sessions: sessionmaker[Session],
     protector: ProofProtector,
@@ -776,27 +792,24 @@ def _record_dispatch_acceptance(
         )
         if not recovered and intent.state not in {"dispatching", "processing"}:
             return
-        correlation_matches = intent.originator_conversation_id in {
-            None,
-            acceptance.originator_conversation_id,
-        } and intent.conversation_id in {None, acceptance.conversation_id}
         if recovered:
             if (
-                correlation_matches
-                and intent.dispatch_attempts == 1
+                intent.dispatch_attempts == 1
                 and intent.provider_receipt_id is None
                 and intent.settled_audit_id is None
                 and row.settled_audit_id is None
                 and row.journal_batch_id is None
-                and _safe_provider_identifier(acceptance.originator_conversation_id)
-                and _safe_provider_identifier(acceptance.conversation_id)
-                and (intent.originator_conversation_id is None or intent.conversation_id is None)
             ):
-                intent.originator_conversation_id = acceptance.originator_conversation_id
-                intent.conversation_id = acceptance.conversation_id
-                intent.revision += 1
+                _retain_withdrawal_correlation(
+                    intent,
+                    originator_id=acceptance.originator_conversation_id,
+                    conversation_id=acceptance.conversation_id,
+                )
             return
-        if not correlation_matches:
+        if intent.originator_conversation_id not in {
+            None,
+            acceptance.originator_conversation_id,
+        } or intent.conversation_id not in {None, acceptance.conversation_id}:
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise RuntimeError("finance_clock_unavailable")
@@ -1020,9 +1033,25 @@ def settle_verified_payout(
             notice_kind="finance.withdrawal.reconciliation",
         )
         return "needs_reconciliation"
-    if intent.state == "needs_reconciliation" and (
-        (govern_correction and (result.result_type != 0 or code != "0"))
-        or (intent.failure_code == _STALE_WITHDRAWAL_DISPATCH and result.result_type != 0)
+    recovered_handoff = (
+        intent.state == row.state == "needs_reconciliation"
+        and intent.failure_code == _STALE_WITHDRAWAL_DISPATCH
+    )
+    if result.result_type == 1 and (
+        recovered_handoff or (intent.state == "dispatching" and row.state == "processing")
+    ):
+        _retain_withdrawal_correlation(
+            intent,
+            originator_id=result.originator_conversation_id,
+            conversation_id=result.conversation_id,
+        )
+        # A pending callback can supply correlation before the handoff
+        # acknowledgment returns. Keep this intent eligible for recovery.
+        return "needs_reconciliation" if recovered_handoff else "processing"
+    if (
+        intent.state == "needs_reconciliation"
+        and (govern_correction or recovered_handoff)
+        and (result.result_type != 0 or code != "0")
     ):
         return "needs_reconciliation"
     if result.result_type != 0:
