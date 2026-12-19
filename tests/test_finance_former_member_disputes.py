@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import pyotp
 import pytest
 from sqlalchemy import Engine, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from test_finance_former_member_receipts import (
     _EMAIL,
@@ -30,7 +31,7 @@ from uvse_api.api.journeys import application, finance_former_member_receipts, f
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.requests.dispute_models import (
@@ -259,6 +260,12 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
             None,
         )
         assert audits[0].details == {"state": "closed"}
+
+    with (
+        pytest.raises(IntegrityError, match="Retained wallet custody is immutable"),
+        Session(pg_engine) as session,
+        session.begin(),
+    ):
         wallet = session.get_one(FinanceWallet, transfer.source_wallet)
         wallet.ledger_account_id = ensure_account(
             session,
@@ -267,6 +274,10 @@ def test_former_member_can_read_only_own_dispute_filed_before_exit(
             account_type="liability",
             normal_side="credit",
         )
+    with Session(pg_engine) as session, session.begin():
+        wallet = session.get_one(FinanceWallet, transfer.source_wallet)
+        # A damaged legacy account must still fail application provenance checks.
+        session.get_one(FinanceAccount, wallet.ledger_account_id).normal_side = "debit"
     wrong_ledger = setup.client.get(archive, headers=headers)
     assert wrong_ledger.status_code == 404, wrong_ledger.text
     assert wrong_ledger.json()["error"]["code"] == "former_member_unavailable"
