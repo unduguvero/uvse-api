@@ -31,7 +31,11 @@ from uvse_api.api.journeys import application, finance_former_member_receipts, f
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
-from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.requests.dispute_models import (
