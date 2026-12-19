@@ -512,7 +512,11 @@ def _change(
         with_for_update={"nowait": True},
         populate_existing=True,
     )
-    if payout is None or ((source is None) != (correction.kind == "duplicate_internal_posting")):
+    if (
+        payout is None
+        or payout.request_id is None
+        or ((source is None) != (correction.kind == "duplicate_internal_posting"))
+    ):
         raise _unavailable()
     payment = session.get(
         FinanceRequest, payout.request_id, with_for_update={"nowait": True}, populate_existing=True

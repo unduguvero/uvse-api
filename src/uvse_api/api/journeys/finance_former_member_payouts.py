@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from secrets import token_urlsafe
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -25,6 +26,7 @@ from uvse_api.api.journeys.finance_member_exit import _clock, _recent, _reviewer
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.member_exit.late_payout_models import (
     LATE_PAYOUT_RESOURCE,
@@ -40,6 +42,7 @@ from uvse_api.domains.finance.policies.debit_limits import (
 )
 from uvse_api.domains.finance.policies.models import FinanceFeePolicy
 from uvse_api.domains.finance.policies.service import FeeBreakdown, calculate_withdrawal_quote
+from uvse_api.domains.finance.requests.models import FinancePayoutIntent
 from uvse_api.domains.finance.wallets.destinations import active_withdrawal_destination
 from uvse_api.domains.finance.wallets.models import (
     FinanceWallet,
@@ -356,6 +359,76 @@ def _audit(
     return audit.id
 
 
+def _prepare_approved_payout(
+    workflow: RequestWorkflow,
+    row: FormerMemberLatePayout,
+    review: FormerMemberLatePayoutReview,
+    *,
+    new_approval: bool,
+) -> None:
+    """Stage exactly one intent while the independently reviewed case is locked."""
+    session = workflow.session
+    if (
+        review.decision != "approved"
+        or session.scalar(
+            select(FinancePayoutIntent.id).where(FinancePayoutIntent.exit_payout_case_id == row.id)
+        )
+        is not None
+    ):
+        return
+    reservation = session.scalar(
+        select(FinanceHold).where(
+            FinanceHold.source_type == LATE_PAYOUT_RESOURCE, FinanceHold.source_id == row.id
+        )
+    )
+    if reservation is None and not new_approval:
+        return  # Historical review without the 0183 reservation is read-only.
+    if reservation is None:
+        raise JourneyError("finance_exit_payout_credit_unavailable", 409)
+    wallet = session.get(
+        FinanceWallet,
+        row.source_wallet_id,
+        with_for_update={"nowait": True},
+        populate_existing=True,
+    )
+    if wallet is None or wallet.state != "active":
+        raise JourneyError("finance_exit_payout_credit_unavailable", 409)
+    recipient_context = f"finance.exit.payout.destination:{row.id}"
+    phone = workflow.protector.open(row.destination_ciphertext, recipient_context)
+    if (
+        active_withdrawal_destination(
+            session,
+            workflow.protector,
+            wallet_id=wallet.id,
+            phone=phone,
+            destination_id=row.destination_id,
+        )
+        is None
+        or phone[-4:] != row.destination_last_four
+    ):
+        if new_approval:
+            raise JourneyError("finance_exit_payout_terms_changed", 409)
+        return  # A past review stays readable after its destination is revoked.
+    token = token_urlsafe(32)
+    session.add(
+        FinancePayoutIntent(
+            exit_payout_case_id=row.id,
+            exit_payout_hold_id=reservation.id,
+            provider_key="mpesa_daraja_b2c",
+            state="prepared",
+            recipient_ciphertext=row.destination_ciphertext,
+            recipient_digest=workflow.protector.digest(phone, recipient_context),
+            callback_token_ciphertext=workflow.protector.seal(
+                token, f"finance.exit.payout.callback:{row.id}"
+            ),
+            callback_token_digest=workflow.protector.digest(token, "finance.payout.callback"),
+            created_audit_id=review.review_audit_id,
+            created_at=_clock(session),
+        )
+    )
+    session.flush()
+
+
 def _run[T, A](
     request: Request,
     authenticate: Callable[[RequestWorkflow], A],
@@ -374,7 +447,10 @@ def _run[T, A](
             if getattr(error.orig, "sqlstate", None) == "55P03":
                 raise _busy() from None
             constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
-            if constraint == "exit_payout_review_current_financial_terms":
+            if constraint in {
+                "exit_payout_review_current_financial_terms",
+                "exit_payout_preparation_evidence",
+            }:
                 raise JourneyError("finance_exit_payout_terms_changed", 409) from None
             if constraint == "exit_payout_reservation_current_reviewer":
                 raise JourneyError("finance_exit_payout_review_authority_stale", 403) from None
@@ -633,6 +709,7 @@ def review_branch_payout(
         if existing is not None:
             if existing.reviewer_id != actor.user_id or existing.decision != body.decision:
                 raise JourneyError("finance_exit_payout_already_reviewed", 409)
+            _prepare_approved_payout(workflow, row, existing, new_approval=False)
             return _private_view(session, row)
         if body.decision == "approved":
             phone = workflow.protector.open(
@@ -656,20 +733,20 @@ def review_branch_payout(
             body.decision,
             "finance.member_exit.payout_reviewed",
         )
-        session.add(
-            FormerMemberLatePayoutReview(
-                case_id=row.id,
-                reviewer_id=actor.user_id,
-                reviewer_person_id=reviewer_person,
-                member_person_id=member_person,
-                assignment_id=assignment.id,
-                review_session_id=actor.session_id,
-                review_audit_id=audit,
-                decision=body.decision,
-                decided_at=_clock(session),
-            )
+        review = FormerMemberLatePayoutReview(
+            case_id=row.id,
+            reviewer_id=actor.user_id,
+            reviewer_person_id=reviewer_person,
+            member_person_id=member_person,
+            assignment_id=assignment.id,
+            review_session_id=actor.session_id,
+            review_audit_id=audit,
+            decision=body.decision,
+            decided_at=_clock(session),
         )
+        session.add(review)
         session.flush()
+        _prepare_approved_payout(workflow, row, review, new_approval=True)
         return _private_view(session, row)
 
     return _run(request, _admin_actor, run)

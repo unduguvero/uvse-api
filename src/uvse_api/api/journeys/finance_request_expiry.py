@@ -224,6 +224,8 @@ def expire_due_withdrawals(
     )
     expired = 0
     for intent in intents:
+        if intent.request_id is None:
+            continue
         # Dispatch locks intent then request. All claims here skip locked rows,
         # including an HTTP review that already holds its request lock.
         row = session.get(

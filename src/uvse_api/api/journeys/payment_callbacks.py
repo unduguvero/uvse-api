@@ -373,7 +373,10 @@ async def mpesa_b2c_callback(
             )
         intent = session.scalar(
             select(FinancePayoutIntent)
-            .where(FinancePayoutIntent.callback_token_digest == token_digest)
+            .where(
+                FinancePayoutIntent.callback_token_digest == token_digest,
+                FinancePayoutIntent.request_id.is_not(None),
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -796,7 +799,8 @@ def _persist_status_event(
     response = Response(_CALLBACK_ACK, status_code=200, media_type="application/json")
     intent_id = session.scalar(
         select(FinancePayoutIntent.id).where(
-            FinancePayoutIntent.callback_token_digest == token_digest
+            FinancePayoutIntent.callback_token_digest == token_digest,
+            FinancePayoutIntent.request_id.is_not(None),
         )
     )
     if intent_id is None:

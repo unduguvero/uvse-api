@@ -31,7 +31,11 @@ from test_signup_http import Setup, _fund_synthetic_personal_wallet
 from test_signup_http import setup as setup
 
 from alembic import command
-from uvse_api.api.journeys import finance_former_member_receipts, finance_provider_corrections
+from uvse_api.api.journeys import (
+    finance_former_member_payouts,
+    finance_former_member_receipts,
+    finance_provider_corrections,
+)
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
 from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
 from uvse_api.api.journeys.transport import JourneyError
@@ -47,7 +51,12 @@ from uvse_api.domains.finance.member_exit.late_payout_models import (
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
 from uvse_api.domains.finance.policies.debit_limits import _remaining_wallet_debit_limits
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy, FinanceFeePolicy
-from uvse_api.domains.finance.requests.models import FinancePayoutIntent, FinanceRequest
+from uvse_api.domains.finance.requests.models import (
+    FinancePayoutIntent,
+    FinanceProviderEvent,
+    FinanceRequest,
+    FinanceStatusQuery,
+)
 from uvse_api.domains.finance.wallets.destinations import (
     record_sandbox_withdrawal_destination,
     revoke_withdrawal_destination,
@@ -266,7 +275,16 @@ def test_verified_provider_reversal_can_quote_the_exact_late_credit(
 @pytest.mark.usefixtures("correction_sandbox")
 @pytest.mark.parametrize("duplicate_history", [4_000], indirect=True)
 @pytest.mark.parametrize(
-    "scenario", ["approved", "declined", "fee_revised", "destination_revised", "legacy_approved"]
+    "scenario",
+    [
+        "approved",
+        "declined",
+        "fee_revised",
+        "destination_revised",
+        "legacy_approved",
+        "reserved_approval",
+        "reserved_revoked",
+    ],
 )
 def test_late_payout_request_and_independent_review_retain_exact_evidence(
     setup: Setup,
@@ -366,6 +384,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         )
         journal_count = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
         payout_intent_count = session.scalar(select(func.count()).select_from(FinancePayoutIntent))
+        assert payout_intent_count is not None
     rejected = setup.client.post(
         quote_url, json={"previously_verified_phone": "+254712345679"}, headers=auth
     )
@@ -565,6 +584,26 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         review_url = f"{scope_url}/{updated_case['case_id']}/review"
         review = {**review, "terms_sha256": terms["terms_sha256"]}
     if scenario == "approved":
+        with Session(pg_engine) as session:
+            ordinary = session.scalar(
+                select(FinancePayoutIntent).where(FinancePayoutIntent.request_id == withdrawal_id)
+            )
+            assert ordinary is not None
+            ordinary_token = setup.crypto.open(
+                ordinary.callback_token_ciphertext, f"finance.payout.callback:{withdrawal_id}"
+            )
+        with monkeypatch.context() as collisions:
+            collisions.setattr(
+                finance_former_member_payouts, "token_urlsafe", lambda _: ordinary_token
+            )
+            failed = setup.client.post(review_url, headers=independent, json=review)
+        assert failed.status_code == 503
+        with Session(pg_engine) as session:
+            assert session.get(FormerMemberLatePayoutReview, case_id) is None
+            assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 0
+            assert not session.scalars(
+                select(FinanceHold).where(FinanceHold.source_type == LATE_PAYOUT_RESOURCE)
+            ).all()
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = (
                 pool.submit(setup.client.post, review_url, headers=independent, json=review)
@@ -579,27 +618,46 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             and result.json()["error"]["code"] == "finance_exit_payout_busy"
             for result in outcomes
         )
-    elif scenario == "legacy_approved":
+    elif scenario in {"legacy_approved", "reserved_approval", "reserved_revoked"}:
         config = migration_config()
         with pg_engine.begin() as connection:
             config.attributes["connection"] = connection
-            command.downgrade(config, "0182_exit_credit_origin")
-        completed = setup.client.post(review_url, headers=independent, json=review)
-        assert completed.status_code == 200, completed.text
+            command.downgrade(
+                config,
+                "0182_exit_credit_origin"
+                if scenario == "legacy_approved"
+                else "0183_exit_credit_reservation",
+            )
+        _insert_review_evidence(pg_engine, case_id, independent, assignment_id)
         with pg_engine.begin() as connection:
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
-        with pytest.raises(IntegrityError, match="requires exact approved wallet evidence"):
-            with Session(pg_engine) as session, session.begin():
-                session.add(
-                    FinanceHold(
-                        source_type=LATE_PAYOUT_RESOURCE,
-                        source_id=case_id,
-                        wallet_id=wallet_id,
-                        amount_minor=102_000,
-                        state="active",
+        with Session(pg_engine) as session, session.begin():
+            assert (
+                session.scalar(
+                    select(FinancePayoutIntent.id).where(
+                        FinancePayoutIntent.exit_payout_case_id == case_id
                     )
                 )
+                is None
+            )
+            if scenario == "reserved_revoked":
+                revoke_withdrawal_destination(
+                    session, session.get_one(FormerMemberLatePayout, case_id).destination_id
+                )
+        completed = setup.client.post(review_url, headers=independent, json=review)
+        if scenario == "legacy_approved":
+            with pytest.raises(IntegrityError, match="requires exact approved wallet evidence"):
+                with Session(pg_engine) as session, session.begin():
+                    session.add(
+                        FinanceHold(
+                            source_type=LATE_PAYOUT_RESOURCE,
+                            source_id=case_id,
+                            wallet_id=wallet_id,
+                            amount_minor=102_000,
+                            state="active",
+                        )
+                    )
     else:
         completed = setup.client.post(review_url, headers=independent, json=review)
     assert completed.status_code == 200, completed.text
@@ -611,6 +669,9 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     assert setup.client.get(url, headers=auth).json() == completed.json()
     assert dispatch_next_payout(sessionmaker(pg_engine), _AcceptedProvider(), setup.crypto) is None
     has_reservation = decision == "approved" and scenario != "legacy_approved"
+    has_intent = has_reservation and scenario != "reserved_revoked"
+    intent_id: UUID | None = None
+    callback: str | None = None
     with Session(pg_engine) as session:
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (
@@ -641,10 +702,30 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         assert (
             session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journal_count
         )
-        assert (
-            session.scalar(select(func.count()).select_from(FinancePayoutIntent))
-            == payout_intent_count
+        assert session.scalar(
+            select(func.count()).select_from(FinancePayoutIntent)
+        ) == payout_intent_count + int(has_intent)
+        final_case_id = UUID(completed.json()["case_id"])
+        intent = session.scalar(
+            select(FinancePayoutIntent).where(
+                FinancePayoutIntent.exit_payout_case_id == final_case_id
+            )
         )
+        if has_intent:
+            case = session.get_one(FormerMemberLatePayout, final_case_id)
+            approved_review = session.get_one(FormerMemberLatePayoutReview, final_case_id)
+            assert intent is not None
+            assert intent.request_id is None and intent.state == "prepared"
+            assert intent.exit_payout_hold_id == reservations[0].id
+            assert intent.created_audit_id == approved_review.review_audit_id
+            assert intent.recipient_ciphertext == case.destination_ciphertext
+            assert intent.dispatch_attempts == 0 and intent.dispatch_started_at is None
+            intent_id = intent.id
+            callback = setup.crypto.open(
+                intent.callback_token_ciphertext, f"finance.exit.payout.callback:{case.id}"
+            )
+        else:
+            assert intent is None
         assert session.scalar(select(func.count()).select_from(FormerMemberLatePayoutReview)) == 1
         audit = session.scalars(
             select(AuditRecord).where(AuditRecord.action.like("finance.member_exit.payout_%"))
@@ -653,14 +734,76 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         events = session.scalars(
             select(OutboxEvent).where(OutboxEvent.audit_record_id.in_([item.id for item in audit]))
         ).all()
-        assert {event.event_type for event in events} == {
-            "finance.member_exit.payout_requested",
-            "finance.member_exit.payout_reviewed",
-        }
+        expected_events = {"finance.member_exit.payout_requested"}
+        if scenario not in {"legacy_approved", "reserved_approval", "reserved_revoked"}:
+            expected_events.add("finance.member_exit.payout_reviewed")
+        assert {event.event_type for event in events} == expected_events
     with pytest.raises(IntegrityError):
         with Session(pg_engine) as session, session.begin():
             session.execute(text("UPDATE uvse_finance_exit_payout_case SET fee_minor = fee_minor"))
     if scenario == "approved":
+        assert intent_id is not None and callback is not None
+        for event_kind in ("result", "timeout", "status-result", "status-timeout"):
+            received = setup.client.post(
+                f"/api/v1/integrations/payments/mpesa/callback/{callback}/{event_kind}",
+                json={},
+            )
+            assert received.status_code == 200
+        with Session(pg_engine) as session:
+            assert not session.scalar(
+                select(FinanceProviderEvent.id).where(
+                    FinanceProviderEvent.payout_intent_id == intent_id
+                )
+            )
+        with pytest.raises(
+            IntegrityError, match="Prepared late-credit payout evidence is immutable"
+        ):
+            with pg_engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE uvse_finance_payout_intent SET state = 'ready' WHERE id = :intent"
+                    ),
+                    {"intent": intent_id},
+                )
+        for statement, match in (
+            (
+                "DELETE FROM uvse_finance_payout_intent WHERE id = :intent",
+                "finance payout intent snapshot is immutable",
+            ),
+            (
+                "TRUNCATE uvse_finance_payout_intent CASCADE",
+                "finance payout intent snapshot is immutable",
+            ),
+            (
+                "INSERT INTO uvse_finance_provider_statement_result (payout_intent_id) VALUES (:intent)",
+                "Provider activity requires an ordinary payout intent",
+            ),
+            (
+                "INSERT INTO uvse_finance_provider_correction (payout_intent_id) VALUES (:intent)",
+                "Provider activity requires an ordinary payout intent",
+            ),
+        ):
+            with pytest.raises(IntegrityError, match=match), pg_engine.connect() as connection:
+                connection.execute(text(statement), {"intent": intent_id})
+        with pytest.raises(
+            IntegrityError, match="Provider activity requires an ordinary payout intent"
+        ):
+            with Session(pg_engine) as session, session.begin():
+                prepared = session.get_one(FinancePayoutIntent, intent_id)
+                review_row = session.get_one(FormerMemberLatePayoutReview, case_id)
+                session.add(
+                    FinanceStatusQuery(
+                        payout_intent_id=intent_id,
+                        initiated_by=review_row.reviewer_id,
+                        original_conversation_id="synthetic-ref",
+                        requested_audit_id=prepared.created_audit_id,
+                    )
+                )
+        config = migration_config()
+        with pytest.raises(DBAPIError, match="Retain prepared late-credit payout evidence"):
+            with pg_engine.begin() as connection:
+                config.attributes["connection"] = connection
+                command.downgrade(config, "0183_exit_credit_reservation")
         for change, match in (
             (
                 "UPDATE uvse_finance_hold SET state = 'released', finalized_at = clock_timestamp() "

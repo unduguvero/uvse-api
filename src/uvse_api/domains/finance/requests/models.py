@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     Integer,
@@ -169,15 +170,17 @@ class FinanceApprovalDecision(Base):
 
 class FinancePayoutIntent(Base):
     __tablename__ = "uvse_finance_payout_intent"
+    # The prepared case columns are absent from older rollback schemas.
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         CheckConstraint("provider_key = 'mpesa_daraja_b2c'", name="provider"),
         CheckConstraint(
-            "state IN ('ready','dispatching','processing','needs_reconciliation','settled','failed','cancelled')",
+            "state IN ('prepared','ready','dispatching','processing','needs_reconciliation','settled','failed','cancelled')",
             name="state",
         ),
         CheckConstraint("dispatch_attempts BETWEEN 0 AND 1", name="dispatch_attempts"),
         CheckConstraint(
-            "(state IN ('ready','cancelled') AND dispatch_attempts = 0 AND dispatch_started_at IS NULL) OR "
+            "(state IN ('prepared','ready','cancelled') AND dispatch_attempts = 0 AND dispatch_started_at IS NULL) OR "
             "(state IN ('dispatching','processing','needs_reconciliation','settled','failed') AND dispatch_attempts = 1 AND dispatch_started_at IS NOT NULL)",
             name="dispatch_state",
         ),
@@ -188,7 +191,17 @@ class FinancePayoutIntent(Base):
         ),
         CheckConstraint("length(recipient_digest) = 64", name="recipient_digest"),
         CheckConstraint("length(callback_token_digest) = 64", name="callback_token_digest"),
+        CheckConstraint(
+            "(request_id IS NOT NULL AND exit_payout_case_id IS NULL AND exit_payout_hold_id IS NULL "
+            "AND state <> 'prepared') OR (request_id IS NULL AND exit_payout_case_id IS NOT NULL "
+            "AND exit_payout_hold_id IS NOT NULL AND state = 'prepared' AND revision = 1 "
+            "AND originator_conversation_id IS NULL AND conversation_id IS NULL "
+            "AND provider_receipt_id IS NULL AND failure_code IS NULL AND settled_audit_id IS NULL)",
+            name="source",
+        ),
         UniqueConstraint("request_id", name="uq_finance_payout_intent_request"),
+        UniqueConstraint("exit_payout_case_id", name="uq_finance_payout_intent_exit_case"),
+        UniqueConstraint("exit_payout_hold_id", name="uq_finance_payout_intent_exit_hold"),
         UniqueConstraint(
             "provider_key", "originator_conversation_id", name="uq_finance_payout_originator"
         ),
@@ -198,8 +211,26 @@ class FinancePayoutIntent(Base):
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    request_id: Mapped[UUID] = mapped_column(
+    request_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_finance_request.id", ondelete="RESTRICT")
+    )
+    exit_payout_case_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_exit_payout_review.case_id",
+            name="fk_finance_payout_intent_exit_review",
+            ondelete="RESTRICT",
+        ),
+        server_default=FetchedValue(),
+        deferred=True,
+    )
+    exit_payout_hold_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_hold.id",
+            name="fk_finance_payout_intent_exit_hold",
+            ondelete="RESTRICT",
+        ),
+        server_default=FetchedValue(),
+        deferred=True,
     )
     provider_key: Mapped[str] = mapped_column(String(32))
     state: Mapped[str] = mapped_column(String(32), default="ready", server_default="ready")
