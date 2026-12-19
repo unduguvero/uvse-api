@@ -3,7 +3,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
@@ -40,6 +40,8 @@ from uvse_api.integrations.payments.providers import (
     StatusQueryProvider,
     WithdrawalInstruction,
 )
+
+_STALE_WITHDRAWAL_DISPATCH = "provider_dispatch_stale"
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +257,65 @@ def _lock_funded_withdrawal_hold(session: Session, row: FinanceRequest) -> bool:
         )
         is not None
     )
+
+
+def recover_stale_withdrawal_dispatches(
+    sessions: sessionmaker[Session],
+    protector: ProofProtector,
+    *,
+    stale_after: timedelta = timedelta(minutes=5),
+    limit: int = 50,
+) -> int:
+    """Route unresolved provider handoffs to reconciliation, preserving custody."""
+    if stale_after <= timedelta(0) or not 1 <= limit <= 50:
+        raise ValueError("finance_withdrawal_recovery_arguments_invalid")
+    with sessions() as session, session.begin():
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        processing_withdrawal = (
+            FinanceRequest.operation == "withdrawal",
+            FinanceRequest.state == "processing",
+            FinanceRequest.settled_at.is_(None),
+            FinanceRequest.settled_audit_id.is_(None),
+            FinanceRequest.journal_batch_id.is_(None),
+        )
+        intents = session.scalars(
+            select(FinancePayoutIntent)
+            .join(FinanceRequest, FinanceRequest.id == FinancePayoutIntent.request_id)
+            .where(
+                FinancePayoutIntent.state == "dispatching",
+                FinancePayoutIntent.dispatch_attempts == 1,
+                FinancePayoutIntent.dispatch_started_at < now - stale_after,
+                FinancePayoutIntent.settled_at.is_(None),
+                FinancePayoutIntent.settled_audit_id.is_(None),
+                FinancePayoutIntent.provider_receipt_id.is_(None),
+                *processing_withdrawal,
+            )
+            .order_by(FinancePayoutIntent.dispatch_started_at, FinancePayoutIntent.id)
+            .with_for_update(skip_locked=True, of=FinancePayoutIntent)
+            .limit(limit)
+            .execution_options(populate_existing=True)
+        ).all()
+        recovered = 0
+        for intent in intents:
+            row = session.scalar(
+                select(FinanceRequest)
+                .where(FinanceRequest.id == intent.request_id, *processing_withdrawal)
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
+            if row is None:
+                continue
+            _failure_transition(
+                session,
+                protector,
+                intent=intent,
+                row=row,
+                now=now,
+                outcome=_STALE_WITHDRAWAL_DISPATCH,
+                ambiguous=True,
+            )
+            recovered += 1
+        return recovered
 
 
 def dispatch_next_payout(
@@ -707,12 +768,35 @@ def _record_dispatch_acceptance(
         )
         if intent is None or row is None:
             raise LookupError("finance_withdrawal_not_found")
-        if intent.state not in {"dispatching", "processing"}:
+        if intent.request_id != row.id:
+            raise RuntimeError("finance_withdrawal_acceptance_binding_invalid")
+        recovered = (
+            intent.state == row.state == "needs_reconciliation"
+            and intent.failure_code == _STALE_WITHDRAWAL_DISPATCH
+        )
+        if not recovered and intent.state not in {"dispatching", "processing"}:
             return
-        if intent.originator_conversation_id not in {
+        correlation_matches = intent.originator_conversation_id in {
             None,
             acceptance.originator_conversation_id,
-        } or intent.conversation_id not in {None, acceptance.conversation_id}:
+        } and intent.conversation_id in {None, acceptance.conversation_id}
+        if recovered:
+            if (
+                correlation_matches
+                and intent.dispatch_attempts == 1
+                and intent.provider_receipt_id is None
+                and intent.settled_audit_id is None
+                and row.settled_audit_id is None
+                and row.journal_batch_id is None
+                and _safe_provider_identifier(acceptance.originator_conversation_id)
+                and _safe_provider_identifier(acceptance.conversation_id)
+                and (intent.originator_conversation_id is None or intent.conversation_id is None)
+            ):
+                intent.originator_conversation_id = acceptance.originator_conversation_id
+                intent.conversation_id = acceptance.conversation_id
+                intent.revision += 1
+            return
+        if not correlation_matches:
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise RuntimeError("finance_clock_unavailable")
@@ -936,10 +1020,9 @@ def settle_verified_payout(
             notice_kind="finance.withdrawal.reconciliation",
         )
         return "needs_reconciliation"
-    if (
-        govern_correction
-        and intent.state == "needs_reconciliation"
-        and (result.result_type != 0 or code != "0")
+    if intent.state == "needs_reconciliation" and (
+        (govern_correction and (result.result_type != 0 or code != "0"))
+        or (intent.failure_code == _STALE_WITHDRAWAL_DISPATCH and result.result_type != 0)
     ):
         return "needs_reconciliation"
     if result.result_type != 0:

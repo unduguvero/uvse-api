@@ -1,0 +1,220 @@
+"""Keep a durable one-shot withdrawal and its reservation safe after worker loss."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from typing import Literal
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from test_finance_provider_payout_costs import _AcceptedProvider, _requested_payout
+from test_finance_provider_payout_costs import (
+    configured_sandbox_payout as configured_sandbox_payout,
+)
+from test_finance_withdrawal_expiry import _hold, _NoDispatch
+from test_signup_http import Setup
+from test_signup_http import setup as setup
+
+from uvse_api.api.journeys.finance_payouts import (
+    CallbackResult,
+    dispatch_next_payout,
+    provider_event_digest,
+    recover_stale_withdrawal_dispatches,
+    settle_verified_payout,
+)
+from uvse_api.api.journeys.finance_request_expiry import expire_pending_finance_requests
+from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+from uvse_api.domains.finance.requests.models import FinancePayoutIntent, FinanceRequest
+from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+from uvse_api.domains.notifications.delivery.models import EmailDelivery
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
+from uvse_api.infrastructure.outbox.models import OutboxEvent
+from uvse_api.integrations.payments.providers import PayoutAcceptance, WithdrawalInstruction
+
+pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("configured_sandbox_payout")]
+
+
+class _WorkerStopped(SystemExit):
+    pass
+
+
+class _InterruptedHandoff(_AcceptedProvider):
+    def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+        assert instruction.amount_minor == 100_000
+        raise _WorkerStopped
+
+
+def _age_handoff(engine: Engine, payout_id: UUID) -> None:
+    with Session(engine) as session, session.begin():
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        assert intent.state == "dispatching" and intent.dispatch_attempts == 1
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        intent.dispatch_started_at = now - timedelta(minutes=6)
+
+
+def _provider_result(
+    setup: Setup, engine: Engine, payout_id: UUID, *, pending: bool = False
+) -> str:
+    with Session(engine) as session, session.begin():
+        intent = session.get_one(FinancePayoutIntent, payout_id, with_for_update=True)
+        row = session.get_one(FinanceRequest, intent.request_id, with_for_update=True)
+        receipt = None if pending else "STALE-WITHDRAWAL-RECEIPT-01"
+        result = CallbackResult(
+            1 if pending else 0,
+            0,
+            "cost-test-originator",
+            "cost-test-conversation",
+            receipt,
+            None if pending else 100_000,
+            receipt,
+        )
+        return settle_verified_payout(
+            session,
+            setup.crypto,
+            intent=intent,
+            row=row,
+            result=result,
+            event_digest=provider_event_digest(payout_id, result),
+            body_digest="1" * 64 if pending else "2" * 64,
+            now=session.execute(select(func.clock_timestamp())).scalar_one(),
+            request_id=uuid4(),
+        )
+
+
+def test_stale_withdrawal_recovery_is_single_and_preserves_exact_custody(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    sessions = sessionmaker(pg_engine)
+    payout_id, wallet_id, request_id, _ = _requested_payout(setup, pg_engine)
+    with pytest.raises(_WorkerStopped):
+        dispatch_next_payout(sessions, _InterruptedHandoff(), setup.crypto)
+    assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 0
+    _age_handoff(pg_engine, payout_id)
+
+    with Session(pg_engine) as session:
+        held = _hold(session, request_id)
+        hold_snapshot = (held.id, held.wallet_id, held.amount_minor, held.expires_at)
+        started_at = session.get_one(FinancePayoutIntent, payout_id).dispatch_started_at
+        journals = session.scalar(select(func.count()).select_from(FinanceJournalBatch))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with Session(pg_engine) as blocker, blocker.begin():
+            blocker.get_one(FinanceRequest, request_id, with_for_update=True)
+            assert (
+                pool.submit(
+                    recover_stale_withdrawal_dispatches, sessions, setup.crypto, limit=1
+                ).result(timeout=5)
+                == 0
+            )
+        winners = [
+            pool.submit(recover_stale_withdrawal_dispatches, sessions, setup.crypto, limit=1)
+            for _ in range(2)
+        ]
+        assert sorted(winner.result(timeout=8) for winner in winners) == [0, 1]
+
+    assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 0
+    assert expire_pending_finance_requests(pg_engine, setup.crypto) == 0
+    assert dispatch_next_payout(sessions, _NoDispatch(), setup.crypto) is None
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        row = session.get_one(FinanceRequest, request_id)
+        assert intent.state == row.state == "needs_reconciliation"
+        assert (intent.dispatch_attempts, intent.dispatch_started_at) == (1, started_at)
+        assert intent.failure_code == "provider_dispatch_stale"
+        assert intent.settled_audit_id is row.settled_audit_id is row.journal_batch_id is None
+        held = _hold(session, request_id)
+        assert (held.id, held.wallet_id, held.amount_minor, held.expires_at) == hold_snapshot
+        assert held.state == "active" and held.finalized_at is None
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == journals
+        audit = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.action == "finance.withdrawal.reconciliation_required",
+                AuditRecord.resource_type == "finance_request",
+                AuditRecord.resource_id == request_id,
+            )
+        ).one()
+        assert (audit.actor_type, audit.outcome) == ("system", "success")
+        assert audit.details["reason_code"] == "provider_dispatch_stale"
+        inbox = session.scalars(
+            select(NotificationInboxItem).where(NotificationInboxItem.audit_record_id == audit.id)
+        ).one()
+        assert (inbox.audience, inbox.recipient_id, inbox.notice_kind) == (
+            "client",
+            row.requester_id,
+            "finance.withdrawal.reconciliation",
+        )
+        delivery = session.scalars(
+            select(EmailDelivery)
+            .join(OutboxEvent, OutboxEvent.id == EmailDelivery.outbox_id)
+            .where(OutboxEvent.audit_record_id == audit.id)
+        ).one()
+        assert (delivery.template, delivery.state) == ("notification", "queued")
+
+
+@pytest.mark.parametrize("order", ["acceptance_then_result", "result_then_acceptance", "conflict"])
+def test_recovered_withdrawal_acceptance_keeps_reconciliation_and_never_overwrites(
+    setup: Setup,
+    pg_engine: Engine,
+    order: Literal["acceptance_then_result", "result_then_acceptance", "conflict"],
+) -> None:
+    sessions = sessionmaker(pg_engine)
+    payout_id, wallet_id, request_id, _ = _requested_payout(setup, pg_engine)
+
+    class _DelayedProvider(_AcceptedProvider):
+        def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+            acceptance = super().initiate_payout(instruction)
+            _age_handoff(pg_engine, payout_id)
+            assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 1
+            assert (
+                _provider_result(setup, pg_engine, payout_id, pending=True)
+                == "needs_reconciliation"
+            )
+            if order == "result_then_acceptance":
+                assert _provider_result(setup, pg_engine, payout_id) == "settled"
+            if order == "conflict":
+                with Session(pg_engine) as session, session.begin():
+                    intent = session.get_one(FinancePayoutIntent, payout_id)
+                    intent.originator_conversation_id = "retained-provider-originator"
+                    intent.conversation_id = "retained-provider-conversation"
+            return acceptance
+
+    assert dispatch_next_payout(sessions, _DelayedProvider(), setup.crypto) == payout_id
+    assert dispatch_next_payout(sessions, _NoDispatch(), setup.crypto) is None
+
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        row = session.get_one(FinanceRequest, request_id)
+        hold = _hold(session, request_id)
+        assert intent.dispatch_attempts == 1
+        if order == "conflict":
+            assert intent.originator_conversation_id == "retained-provider-originator"
+            assert intent.conversation_id == "retained-provider-conversation"
+        else:
+            assert intent.originator_conversation_id == "cost-test-originator"
+            assert intent.conversation_id == "cost-test-conversation"
+        if order == "result_then_acceptance":
+            assert (intent.state, row.state, hold.state) == ("settled", "posted", "consumed")
+        else:
+            assert intent.state == row.state == "needs_reconciliation"
+            assert intent.failure_code == "provider_dispatch_stale"
+            assert hold.state == "active" and hold.finalized_at is None
+
+    if order == "conflict":
+        return
+    if order == "acceptance_then_result":
+        assert _provider_result(setup, pg_engine, payout_id) == "settled"
+    assert _provider_result(setup, pg_engine, payout_id) == "duplicate"
+    with Session(pg_engine) as session:
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (98_000, 0)
+        batch = session.scalars(
+            select(FinanceJournalBatch).where(
+                FinanceJournalBatch.source_type == "finance.withdrawal",
+                FinanceJournalBatch.source_id == request_id,
+            )
+        ).one()
+        assert batch.id == session.get_one(FinanceRequest, request_id).journal_batch_id

@@ -1,11 +1,14 @@
-"""Dispatch a bounded batch of one-shot M-Pesa sandbox withdrawal requests."""
+"""Recover stale handoffs and dispatch a bounded batch of M-Pesa sandbox withdrawals."""
 
 import argparse
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
+from uvse_api.api.journeys.finance_payouts import (
+    dispatch_next_payout,
+    recover_stale_withdrawal_dispatches,
+)
 from uvse_api.core.config import get_settings
 from uvse_api.infrastructure.database.session import get_engine
 from uvse_api.infrastructure.security.proofs import ProofProtector
@@ -34,6 +37,7 @@ def main() -> None:
             settings.proof_integrity_key.get_secret_value(),
         )
         sessions = sessionmaker(get_engine(), expire_on_commit=False)
+        recovered = recover_stale_withdrawal_dispatches(sessions, protector, limit=args.limit)
         dispatched = 0
         for _ in range(args.limit):
             if dispatch_next_payout(sessions, provider, protector) is None:
@@ -41,7 +45,7 @@ def main() -> None:
             dispatched += 1
     except (SQLAlchemyError, ValueError, RuntimeError):
         parser.error("finance_payout_dispatch_batch_failed")
-    print(f"claimed={dispatched}")
+    print(f"claimed={dispatched} recovered={recovered}")
 
 
 if __name__ == "__main__":
