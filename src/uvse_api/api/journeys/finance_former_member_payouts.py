@@ -373,11 +373,11 @@ def _run[T, A](
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) == "55P03":
                 raise _busy() from None
-            if (
-                getattr(getattr(error.orig, "diag", None), "constraint_name", None)
-                == "exit_payout_review_current_financial_terms"
-            ):
+            constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+            if constraint == "exit_payout_review_current_financial_terms":
                 raise JourneyError("finance_exit_payout_terms_changed", 409) from None
+            if constraint == "exit_payout_reservation_current_reviewer":
+                raise JourneyError("finance_exit_payout_review_authority_stale", 403) from None
             raise
 
     return execute(request, invoke)

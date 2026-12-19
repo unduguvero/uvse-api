@@ -16,6 +16,7 @@ from uvse_api.domains.finance.contribution_programs.models import (
 from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPayment
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.member_exit.late_payout_models import LATE_PAYOUT_RESOURCE
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
     MerryGoRoundCboGuaranteeUse,
 )
@@ -273,13 +274,13 @@ def _remaining_wallet_debit_limits(
         guarantee.state == "posted",
         guarantee.posted_at >= month,
     )
-    redemption_reservations = select(
+    standalone_reservations = select(
         FinanceHold.amount_minor,
         FinanceHold.created_at.label("settled_at"),
         (FinanceHold.state == "active").label("reserved"),
     ).where(
         FinanceHold.wallet_id == source.id,
-        FinanceHold.source_type == CAPITAL_REDEMPTION_FUNDING_HOLD,
+        FinanceHold.source_type.in_((CAPITAL_REDEMPTION_FUNDING_HOLD, LATE_PAYOUT_RESOURCE)),
         FinanceHold.state == "active",
     )
     usage = request_usage.union_all(
@@ -289,7 +290,7 @@ def _remaining_wallet_debit_limits(
         savings_usage,
         direct_journal_usage,
         guarantee_usage,
-        redemption_reservations,
+        standalone_reservations,
     ).subquery()
     daily_used, monthly_used = session.execute(
         select(
