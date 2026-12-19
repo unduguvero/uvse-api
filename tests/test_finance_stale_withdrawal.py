@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
+from test_finance_provider_corrections import _status_callback, _status_result
 from test_finance_provider_payout_costs import _AcceptedProvider, _requested_payout
 from test_finance_provider_payout_costs import (
     configured_sandbox_payout as configured_sandbox_payout,
@@ -16,6 +17,7 @@ from test_finance_withdrawal_expiry import _hold, _NoDispatch
 from test_signup_http import Setup
 from test_signup_http import setup as setup
 
+from uvse_api.api.journeys import finance_provider_correction_evidence
 from uvse_api.api.journeys.finance_payouts import (
     CallbackResult,
     dispatch_next_payout,
@@ -26,12 +28,22 @@ from uvse_api.api.journeys.finance_payouts import (
 from uvse_api.api.journeys.finance_request_expiry import expire_pending_finance_requests
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
-from uvse_api.domains.finance.requests.models import FinancePayoutIntent, FinanceRequest
+from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection
+from uvse_api.domains.finance.requests.models import (
+    FinancePayoutIntent,
+    FinanceProviderEvent,
+    FinanceRequest,
+    FinanceStatusQuery,
+)
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.infrastructure.outbox.models import OutboxEvent
-from uvse_api.integrations.payments.providers import PayoutAcceptance, WithdrawalInstruction
+from uvse_api.integrations.payments.providers import (
+    PayoutAcceptance,
+    ProviderOperationError,
+    WithdrawalInstruction,
+)
 
 pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("configured_sandbox_payout")]
 
@@ -259,3 +271,79 @@ def test_pending_result_without_acceptance_remains_recoverable_and_terminal_fail
         assert hold.state == "active" and hold.finalized_at is None
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)
+
+
+def test_withdrawal_rejection_after_a_pending_callback_keeps_the_reservation(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    sessions = sessionmaker(pg_engine)
+    payout_id, wallet_id, request_id, _ = _requested_payout(setup, pg_engine)
+
+    class _RejectedAfterPending(_AcceptedProvider):
+        def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+            assert instruction.request_id == str(request_id)
+            assert _provider_result(setup, pg_engine, payout_id, pending=True) == "processing"
+            raise ProviderOperationError("provider_rejected")
+
+    assert dispatch_next_payout(sessions, _RejectedAfterPending(), setup.crypto) == payout_id
+    assert dispatch_next_payout(sessions, _NoDispatch(), setup.crypto) is None
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        row = session.get_one(FinanceRequest, request_id)
+        assert intent.state == row.state == "needs_reconciliation"
+        assert intent.failure_code == "provider_rejection_after_pending"
+        assert intent.dispatch_attempts == 1 and row.journal_batch_id is None
+        hold = _hold(session, request_id)
+        assert hold.state == "active" and hold.finalized_at is None
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)
+
+
+def test_recovered_withdrawal_failed_status_query_keeps_hold_outside_correction_sandbox(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(finance_provider_correction_evidence, "enabled", lambda _: False)
+    sessions = sessionmaker(pg_engine)
+    payout_id, wallet_id, request_id, member = _requested_payout(setup, pg_engine)
+
+    class _RecoveredBeforeAcceptance(_AcceptedProvider):
+        def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+            acceptance = super().initiate_payout(instruction)
+            _age_handoff(pg_engine, payout_id)
+            assert recover_stale_withdrawal_dispatches(sessions, setup.crypto) == 1
+            return acceptance
+
+    assert dispatch_next_payout(sessions, _RecoveredBeforeAcceptance(), setup.crypto) == payout_id
+    callback = _status_callback(setup, pg_engine, payout_id, request_id, member)
+    for _ in range(2):
+        assert setup.client.post(callback, json=_status_result()).status_code == 200
+
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        row = session.get_one(FinanceRequest, request_id)
+        assert intent.state == row.state == "needs_reconciliation"
+        assert intent.failure_code == "provider_dispatch_stale"
+        assert intent.dispatch_attempts == 1 and row.journal_batch_id is None
+        hold = _hold(session, request_id)
+        assert hold.state == "active" and hold.finalized_at is None
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)
+        query = session.scalars(
+            select(FinanceStatusQuery).where(FinanceStatusQuery.payout_intent_id == payout_id)
+        ).one()
+        assert (query.state, query.provider_status) == ("needs_reconciliation", "failed")
+        evidence = session.scalars(
+            select(FinanceProviderEvent).where(
+                FinanceProviderEvent.payout_intent_id == payout_id,
+                FinanceProviderEvent.event_kind == "status_result",
+            )
+        ).one()
+        assert evidence.outcome_code == "transaction_failed"
+        assert (
+            session.scalar(
+                select(FinanceProviderCorrection.id).where(
+                    FinanceProviderCorrection.payout_intent_id == payout_id
+                )
+            )
+            is None
+        )

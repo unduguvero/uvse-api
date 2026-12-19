@@ -42,6 +42,7 @@ from uvse_api.integrations.payments.providers import (
 )
 
 _STALE_WITHDRAWAL_DISPATCH = "provider_dispatch_stale"
+_WITHDRAWAL_REJECTION_AFTER_PENDING = "provider_rejection_after_pending"
 
 
 @dataclass(frozen=True, slots=True)
@@ -747,6 +748,21 @@ def _record_dispatch_failure(
         )
         if intent is None or row is None or intent.state != "dispatching":
             return
+        if (
+            outcome == "provider_rejected"
+            and session.scalar(
+                select(FinanceProviderEvent.id)
+                .where(
+                    FinanceProviderEvent.payout_intent_id == intent.id,
+                    FinanceProviderEvent.event_kind == "result",
+                    FinanceProviderEvent.outcome_code == "awaiting_result",
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            outcome = _WITHDRAWAL_REJECTION_AFTER_PENDING
+            ambiguous = True
         now = session.scalar(select(func.clock_timestamp()))
         if now is None:
             raise RuntimeError("finance_clock_unavailable")
@@ -831,6 +847,14 @@ def _record_dispatch_acceptance(
         if row.state == "approved":
             row.state = "processing"
             row.revision += 1
+
+
+def withdrawal_handoff_requires_review(intent: FinancePayoutIntent) -> bool:
+    """Identify stale or contradictory handoffs that need independent hold release."""
+    return intent.state == "needs_reconciliation" and intent.failure_code in {
+        _STALE_WITHDRAWAL_DISPATCH,
+        _WITHDRAWAL_REJECTION_AFTER_PENDING,
+    }
 
 
 def settle_verified_payout(
@@ -1033,12 +1057,10 @@ def settle_verified_payout(
             notice_kind="finance.withdrawal.reconciliation",
         )
         return "needs_reconciliation"
-    recovered_handoff = (
-        intent.state == row.state == "needs_reconciliation"
-        and intent.failure_code == _STALE_WITHDRAWAL_DISPATCH
-    )
+    retained_handoff = withdrawal_handoff_requires_review(intent)
     if result.result_type == 1 and (
-        recovered_handoff or (intent.state == "dispatching" and row.state == "processing")
+        (retained_handoff and row.state == "needs_reconciliation")
+        or (intent.state == "dispatching" and row.state == "processing")
     ):
         _retain_withdrawal_correlation(
             intent,
@@ -1047,10 +1069,10 @@ def settle_verified_payout(
         )
         # A pending callback can supply correlation before the handoff
         # acknowledgment returns. Keep this intent eligible for recovery.
-        return "needs_reconciliation" if recovered_handoff else "processing"
+        return "needs_reconciliation" if retained_handoff else "processing"
     if (
         intent.state == "needs_reconciliation"
-        and (govern_correction or recovered_handoff)
+        and (govern_correction or retained_handoff)
         and (result.result_type != 0 or code != "0")
     ):
         return "needs_reconciliation"

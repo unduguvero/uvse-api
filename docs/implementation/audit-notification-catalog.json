@@ -1446,7 +1446,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_record_early_stk_callback",
-          "line": 683,
+          "line": 684,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -2901,7 +2901,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 939,
+          "line": 963,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_wallet'",
@@ -3217,7 +3217,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_payout",
-          "line": 426,
+          "line": 427,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3256,7 +3256,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 957,
+          "line": 981,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3274,7 +3274,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 881,
+          "line": 905,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3292,7 +3292,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "record_payout_timeout",
-          "line": 1234,
+          "line": 1256,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3310,7 +3310,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 984,
+          "line": 1008,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3328,7 +3328,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 1000,
+          "line": 1024,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3339,7 +3339,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 1065,
+          "line": 1067,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3479,7 +3479,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 1122,
+          "line": 1144,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3497,7 +3497,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 921,
+          "line": 923,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3515,7 +3515,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 684,
+          "line": 685,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3564,7 +3564,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_status_query",
-          "line": 541,
+          "line": 542,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3582,7 +3582,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_failure",
-          "line": 614,
+          "line": 615,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3593,7 +3593,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 668,
+          "line": 669,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -4710,7 +4710,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_payouts.py",
       "function": "_failure_transition",
-      "line": 116,
+      "line": 117,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -4902,7 +4902,7 @@
     {
       "source": "src/uvse_api/api/journeys/payment_callbacks.py",
       "function": "_apply_stk_callback",
-      "line": 539,
+      "line": 540,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",

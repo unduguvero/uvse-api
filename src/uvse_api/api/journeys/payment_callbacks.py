@@ -25,6 +25,7 @@ from uvse_api.api.journeys.finance_payouts import (
     provider_event_digest,
     record_payout_timeout,
     settle_verified_payout,
+    withdrawal_handoff_requires_review,
 )
 from uvse_api.api.journeys.finance_reversals import (
     ReversalCallbackResult,
@@ -853,6 +854,7 @@ def _persist_status_event(
     governed_hold_release = intent.state == "needs_reconciliation" and correction_evidence.enabled(
         workflow.settings
     )
+    retain_handoff_hold = withdrawal_handoff_requires_review(intent)
     previously_correlated_query = (
         result is not None
         and query.query_originator_conversation_id == result.query_originator_conversation_id
@@ -909,7 +911,7 @@ def _persist_status_event(
             normalized_state = "result_mismatch"
     invalid_failure_evidence = (
         result is not None
-        and governed_hold_release
+        and (governed_hold_release or retain_handoff_hold)
         and result.result_type == 0
         and result.result_code == 0
         and result.transaction_status == "failed"
@@ -1093,8 +1095,8 @@ def _persist_status_event(
             return response
         if intent.state in {"failed", "cancelled"}:
             return response
-        if governed_hold_release:
-            if retained_status_query and event is not None:
+        if governed_hold_release or retain_handoff_hold:
+            if governed_hold_release and retained_status_query and event is not None:
                 wallet = session.scalar(
                     select(FinanceWallet)
                     .where(FinanceWallet.id == row.source_wallet_id)
