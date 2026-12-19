@@ -802,9 +802,8 @@ def _record_dispatch_acceptance(
             raise LookupError("finance_withdrawal_not_found")
         if intent.request_id != row.id:
             raise RuntimeError("finance_withdrawal_acceptance_binding_invalid")
-        recovered = (
-            intent.state == row.state == "needs_reconciliation"
-            and intent.failure_code == _STALE_WITHDRAWAL_DISPATCH
+        recovered = row.state == "needs_reconciliation" and withdrawal_handoff_requires_review(
+            session, intent
         )
         if not recovered and intent.state not in {"dispatching", "processing"}:
             return
@@ -849,12 +848,28 @@ def _record_dispatch_acceptance(
             row.revision += 1
 
 
-def withdrawal_handoff_requires_review(intent: FinancePayoutIntent) -> bool:
-    """Identify stale or contradictory handoffs that need independent hold release."""
-    return intent.state == "needs_reconciliation" and intent.failure_code in {
-        _STALE_WITHDRAWAL_DISPATCH,
-        _WITHDRAWAL_REJECTION_AFTER_PENDING,
-    }
+def withdrawal_handoff_requires_review(session: Session, intent: FinancePayoutIntent) -> bool:
+    """Use the original immutable handoff finding even when later callbacks change the reason."""
+    if intent.state != "needs_reconciliation" or intent.dispatch_attempts != 1:
+        return False
+    return (
+        session.scalar(
+            select(AuditRecord.id)
+            .where(
+                AuditRecord.actor_type == "system",
+                AuditRecord.action == "finance.withdrawal.reconciliation_required",
+                AuditRecord.resource_type == "finance_request",
+                AuditRecord.resource_id == intent.request_id,
+                AuditRecord.request_id == intent.request_id,
+                AuditRecord.outcome == "success",
+                AuditRecord.details["reason_code"]
+                .as_string()
+                .in_((_STALE_WITHDRAWAL_DISPATCH, _WITHDRAWAL_REJECTION_AFTER_PENDING)),
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def settle_verified_payout(
@@ -1057,7 +1072,7 @@ def settle_verified_payout(
             notice_kind="finance.withdrawal.reconciliation",
         )
         return "needs_reconciliation"
-    retained_handoff = withdrawal_handoff_requires_review(intent)
+    retained_handoff = withdrawal_handoff_requires_review(session, intent)
     if result.result_type == 1 and (
         (retained_handoff and row.state == "needs_reconciliation")
         or (intent.state == "dispatching" and row.state == "processing")

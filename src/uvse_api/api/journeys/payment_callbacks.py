@@ -854,7 +854,7 @@ def _persist_status_event(
     governed_hold_release = intent.state == "needs_reconciliation" and correction_evidence.enabled(
         workflow.settings
     )
-    retain_handoff_hold = withdrawal_handoff_requires_review(intent)
+    retain_handoff_hold = withdrawal_handoff_requires_review(session, intent)
     previously_correlated_query = (
         result is not None
         and query.query_originator_conversation_id == result.query_originator_conversation_id

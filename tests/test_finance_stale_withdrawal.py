@@ -314,28 +314,40 @@ def test_recovered_withdrawal_failed_status_query_keeps_hold_outside_correction_
             return acceptance
 
     assert dispatch_next_payout(sessions, _RecoveredBeforeAcceptance(), setup.crypto) == payout_id
-    callback = _status_callback(setup, pg_engine, payout_id, request_id, member)
+    first = _status_callback(setup, pg_engine, payout_id, request_id, member)
+    incomplete = _status_result(status="Completed", extra_parameters=(("Amount", "1000.00"),))
+    assert setup.client.post(first, json=incomplete).status_code == 200
+    with Session(pg_engine) as session:
+        intent = session.get_one(FinancePayoutIntent, payout_id)
+        assert intent.failure_code == "status_result_mismatch"
+    later = _status_callback(setup, pg_engine, payout_id, request_id, member, query_suffix="-later")
     for _ in range(2):
-        assert setup.client.post(callback, json=_status_result()).status_code == 200
+        assert (
+            setup.client.post(later, json=_status_result(query_suffix="-later")).status_code == 200
+        )
 
     with Session(pg_engine) as session:
         intent = session.get_one(FinancePayoutIntent, payout_id)
         row = session.get_one(FinanceRequest, request_id)
         assert intent.state == row.state == "needs_reconciliation"
-        assert intent.failure_code == "provider_dispatch_stale"
+        assert intent.failure_code == "status_result_mismatch"
         assert intent.dispatch_attempts == 1 and row.journal_batch_id is None
         hold = _hold(session, request_id)
         assert hold.state == "active" and hold.finalized_at is None
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (200_000, 102_000)
         query = session.scalars(
-            select(FinanceStatusQuery).where(FinanceStatusQuery.payout_intent_id == payout_id)
+            select(FinanceStatusQuery).where(
+                FinanceStatusQuery.payout_intent_id == payout_id,
+                FinanceStatusQuery.query_conversation_id == "correction-status-conversation-later",
+            )
         ).one()
-        assert (query.state, query.provider_status) == ("needs_reconciliation", "failed")
+        assert (query.state, query.provider_status) == ("result_received", "failed")
         evidence = session.scalars(
             select(FinanceProviderEvent).where(
                 FinanceProviderEvent.payout_intent_id == payout_id,
                 FinanceProviderEvent.event_kind == "status_result",
+                FinanceProviderEvent.outcome_code == "transaction_failed",
             )
         ).one()
         assert evidence.outcome_code == "transaction_failed"
