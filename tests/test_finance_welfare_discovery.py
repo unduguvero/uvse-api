@@ -12,6 +12,7 @@ from test_finance_welfare_contributions import (
     record_synthetic_welfare_contribution,
 )
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
+from test_finance_welfare_funds import proposal_with_evidence
 from test_finance_welfare_uses import _admin, _custodied_body, _open, _read_evidence
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
@@ -40,16 +41,19 @@ def _propose_only(setup: Setup, engine, leader: dict[str, str]) -> tuple[UUID, U
     response = setup.client.post(
         path,
         headers=_key(leader),
-        json={
-            "beneficiary_id": str(beneficiary_id),
-            "beneficiary_membership_id": str(membership_id),
-            "purpose": "medical",
-            "target_minor": "2500",
-            "closes_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
-            "allow_partial_before_target": False,
-            "evidence_id": str(uuid4()),
-            "evidence_sha256": "d" * 64,
-        },
+        json=proposal_with_evidence(
+            setup,
+            path,
+            leader,
+            {
+                "beneficiary_id": str(beneficiary_id),
+                "beneficiary_membership_id": str(membership_id),
+                "purpose": "medical",
+                "target_minor": "2500",
+                "closes_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+                "allow_partial_before_target": False,
+            },
+        ),
     )
     assert response.status_code == 201, response.text
     return UUID(response.json()["proposal_id"]), beneficiary_id

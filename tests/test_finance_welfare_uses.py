@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
+from test_finance_welfare_funds import proposal_with_evidence
 from test_merry_go_round_wallet_collection import _wait_for_backend_lock
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
@@ -69,17 +70,20 @@ def _open(
     proposal = setup.client.post(
         base,
         headers={**leader, "Idempotency-Key": token_urlsafe(24)},
-        json={
-            "beneficiary_id": str(beneficiary_id),
-            "beneficiary_membership_id": str(membership_id),
-            "purpose": "disaster",
-            "target_minor": str(target),
-            "closes_at": deadline.isoformat(),
-            "allow_partial_before_target": partial,
-            "allow_residual_beneficiary_payout": residual,
-            "evidence_id": str(uuid4()),
-            "evidence_sha256": "c" * 64,
-        },
+        json=proposal_with_evidence(
+            setup,
+            base,
+            leader,
+            {
+                "beneficiary_id": str(beneficiary_id),
+                "beneficiary_membership_id": str(membership_id),
+                "purpose": "disaster",
+                "target_minor": str(target),
+                "closes_at": deadline.isoformat(),
+                "allow_partial_before_target": partial,
+                "allow_residual_beneficiary_payout": residual,
+            },
+        ),
     )
     assert proposal.status_code == 201, proposal.text
     assert (proposal.json()["residual_terms_sha256"] is not None) is residual

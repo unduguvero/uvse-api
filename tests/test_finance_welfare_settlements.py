@@ -16,6 +16,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
+from test_finance_welfare_funds import legacy_welfare_proposal
 from test_finance_welfare_uses import _admin, _body, _custodied_body, _open, _read_evidence
 from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
@@ -265,7 +266,7 @@ def test_posted_welfare_amount_counts_once_and_target_stays_met(
                 == 1
             )
     with (
-        pytest.raises(DBAPIError, match="Private welfare evidence requires retention"),
+        pytest.raises(DBAPIError, match="Private welfare proposal evidence requires retention"),
         pg_engine.begin() as connection,
     ):
         config = migration_config()
@@ -290,7 +291,9 @@ def test_legacy_approved_welfare_case_is_held_after_private_evidence_upgrade(
     leader, leader_assignment = _admin(pg_engine, "group_leader", setup.group_id, "group")
     cbo, cbo_assignment = _admin(pg_engine, "cbo_admin", setup.cbo_id, "cbo")
     branch, branch_assignment = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
-    fund_path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=1000)
+    fund_path, fund_id, beneficiary = legacy_welfare_proposal(
+        setup, pg_engine, leader_assignment, target=1000, opened=True
+    )
     _wallet(pg_engine, beneficiary)
     record_synthetic_welfare_contribution(setup, pg_engine, fund_id, 1000)
     config = migration_config()
@@ -653,8 +656,10 @@ def test_upgrade_does_not_recognize_legacy_unattributed_welfare_credits(
     setup: Setup,
     pg_engine: Engine,
 ) -> None:
-    leader, _ = _admin(pg_engine, "group_leader", setup.group_id, "group")
-    path, fund_id, _, beneficiary = _open(setup, pg_engine, leader, target=500, partial=True)
+    leader, assignment = _admin(pg_engine, "group_leader", setup.group_id, "group")
+    path, fund_id, beneficiary = legacy_welfare_proposal(
+        setup, pg_engine, assignment, target=500, partial=True, opened=True
+    )
     wallet = _wallet(pg_engine, beneficiary)
     config = migration_config()
     with pg_engine.begin() as connection:

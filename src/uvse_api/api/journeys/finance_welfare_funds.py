@@ -1,5 +1,6 @@
 """Collect private sandbox welfare proposals without opening a fund or moving money."""
 
+from asyncio import timeout
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Annotated, Literal, cast
@@ -7,43 +8,58 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, Field, JsonValue, StrictBool, field_validator
+from pydantic import AwareDatetime, JsonValue, StrictBool
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
-from uvse_api.api.journeys.transport import JourneyError, command, execute
+from uvse_api.api.journeys.finance_welfare_proposal_evidence import (
+    EvidenceDigest as EvidenceDigest,
+)
+from uvse_api.api.journeys.finance_welfare_proposal_evidence import (
+    WelfareProposalEvidenceView,
+    WelfareProposalTerms,
+    require_proposal_evidence,
+    save_proposal_evidence,
+)
+from uvse_api.api.journeys.finance_welfare_proposal_evidence import (
+    WelfarePurpose as WelfarePurpose,
+)
+from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.ledger.service import ensure_account
-from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.welfare.custody import welfare_fund_amounts, welfare_fund_ledger_code
 from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
 from uvse_api.domains.finance.welfare.use_models import WelfareResidualTerms
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor, ResourceScope
 from uvse_api.domains.iam.identities.models import Identity
+from uvse_api.domains.iam.profiles.models import Profile
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.organizations.contracts import (
     AssignmentSnapshot,
     OrganizationKind,
     ScopedRole,
 )
+from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
     StoredResult,
     execute_once,
 )
+from uvse_api.integrations.private_storage.cipher import MAX_DOCUMENT_BYTES
+from uvse_api.integrations.private_storage.images import canonical_image
 
 router = APIRouter(
     prefix="/admin/finance/groups/{group_id}/welfare-fund-proposals",
     tags=["Welfare fund proposals"],
     responses={code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 429, 503)},
 )
-type WelfarePurpose = Literal["medical", "bereavement", "disaster", "education", "other"]
 type IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)]
-type EvidenceDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 client_router = APIRouter(
     prefix="/client/finance/welfare-funds",
@@ -52,23 +68,22 @@ client_router = APIRouter(
 )
 
 
-class WelfareFundProposalRequest(Contract):
-    beneficiary_id: UUID
-    beneficiary_membership_id: UUID
-    purpose: WelfarePurpose
-    target_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
-    closes_at: AwareDatetime
+class WelfareFundProposalRequest(WelfareProposalTerms):
     allow_partial_before_target: StrictBool
     allow_residual_beneficiary_payout: StrictBool = False
     evidence_id: UUID
     evidence_sha256: EvidenceDigest
 
-    @field_validator("target_minor")
-    @classmethod
-    def signed_amount(cls, value: str) -> str:
-        if int(value) > MAX_MINOR_UNITS:
-            raise ValueError("Unsupported welfare target")
-        return value
+
+class WelfareProposalBeneficiaryView(Contract):
+    beneficiary_id: UUID
+    beneficiary_membership_id: UUID
+    display_name: str
+
+
+class WelfareProposalBeneficiaryPage(Contract):
+    items: list[WelfareProposalBeneficiaryView]
+    next_cursor: UUID | None
 
 
 class WelfareFundProposalView(WelfareFundProposalRequest):
@@ -358,7 +373,7 @@ def _beneficiary(
     workflow: CompletionWorkflow,
     group_id: UUID,
     cbo_id: UUID,
-    body: WelfareFundProposalRequest,
+    body: WelfareProposalTerms,
     *,
     lock: bool = True,
 ) -> None:
@@ -377,6 +392,229 @@ def _beneficiary(
         or identity.activated_at > now
     ):
         raise JourneyError("finance_welfare_beneficiary_unavailable", 409)
+
+
+_PROPOSAL_IMAGE_TYPES = ("image/jpeg", "image/png")
+_PROPOSAL_BINARY_CONTENT = {
+    media_type: {"schema": {"type": "string", "format": "binary"}}
+    for media_type in _PROPOSAL_IMAGE_TYPES
+}
+
+
+@router.get("/beneficiaries", response_model=WelfareProposalBeneficiaryPage)
+def list_welfare_proposal_beneficiaries(
+    group_id: UUID,
+    request: Request,
+    response: Response,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+) -> WelfareProposalBeneficiaryPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> WelfareProposalBeneficiaryPage | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_proposal_beneficiaries", limit=60)
+
+        def read() -> WelfareProposalBeneficiaryPage:
+            leader = _group_leader(workflow, actor, group_id)
+            now = _now(session)
+            eligible = (
+                select(Membership.id, Membership.user_id, Profile)
+                .join(Identity, Identity.id == Membership.user_id)
+                .outerjoin(Profile, Profile.user_id == Identity.id)
+                .where(
+                    Membership.group_id == group_id,
+                    Membership.cbo_id == leader.scope.ancestry[1],
+                    Membership.state == "active",
+                    Membership.starts_at <= now,
+                    or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+                    Identity.status == "active",
+                    Identity.activated_at <= now,
+                )
+            )
+            if cursor is not None:
+                if session.execute(eligible.where(Membership.id == cursor)).first() is None:
+                    raise JourneyError("finance_welfare_cursor_invalid", 422)
+                eligible = eligible.where(Membership.id > cursor)
+            rows = list(session.execute(eligible.order_by(Membership.id).limit(limit + 1)))
+            items: list[WelfareProposalBeneficiaryView] = []
+            for membership_id, user_id, profile in rows[:limit]:
+                name = (
+                    " ".join(
+                        part
+                        for part in (profile.first_name, profile.middle_name, profile.last_name)
+                        if part
+                    ).strip()
+                    if profile
+                    else ""
+                )
+                items.append(
+                    WelfareProposalBeneficiaryView(
+                        beneficiary_id=user_id,
+                        beneficiary_membership_id=membership_id,
+                        display_name=name or "Member",
+                    )
+                )
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            return WelfareProposalBeneficiaryPage(
+                items=items, next_cursor=rows[limit - 1][0] if len(rows) > limit else None
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/evidence",
+    response_model=WelfareProposalEvidenceView,
+    status_code=201,
+    openapi_extra={"requestBody": {"required": True, "content": _PROPOSAL_BINARY_CONTENT}},
+    responses={code: {"model": ErrorResponse} for code in (408, 413, 415)},
+)
+async def upload_welfare_proposal_evidence(
+    group_id: UUID,
+    terms: Annotated[WelfareProposalTerms, Query()],
+    request: Request,
+    response: Response,
+) -> WelfareProposalEvidenceView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def admit(session: Session) -> tuple[AuthenticatedActor, AssignmentSnapshot] | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_proposal_evidence_upload", limit=15)
+
+        def check() -> tuple[AuthenticatedActor, AssignmentSnapshot]:
+            leader = _group_leader(workflow, actor, group_id)
+            _beneficiary(workflow, group_id, leader.scope.ancestry[1], terms, lock=False)
+            if terms.closes_at <= _now(session):
+                raise JourneyError("finance_welfare_deadline_elapsed", 422)
+            return actor, leader
+
+        return command(request, session, check)
+
+    admitted = await run_in_threadpool(execute, request, admit)
+    if isinstance(admitted, JSONResponse):
+        return admitted
+    media_type = request.headers.get("content-type")
+    if media_type is None or media_type not in _PROPOSAL_IMAGE_TYPES:
+        return error_response(
+            request, JourneyError("finance_welfare_evidence_type_unsupported", 415)
+        )
+    content = bytearray()
+    try:
+        async with timeout(30):
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_DOCUMENT_BYTES:
+                    return error_response(
+                        request, JourneyError("finance_welfare_evidence_too_large", 413)
+                    )
+                content.extend(chunk)
+    except TimeoutError:
+        return error_response(request, JourneyError("request_timeout", 408))
+    except ClientDisconnect:
+        return error_response(request, JourneyError("finance_welfare_evidence_invalid", 422))
+    try:
+        image = await run_in_threadpool(canonical_image, bytes(content), content_type=media_type)
+    except ValueError:
+        return error_response(request, JourneyError("finance_welfare_evidence_invalid", 422))
+
+    def persist(session: Session) -> WelfareProposalEvidenceView | JSONResponse:
+        workflow = CompletionWorkflow(session, request)
+
+        def save() -> WelfareProposalEvidenceView:
+            actor = workflow.actor(Audience.ADMIN, business=True)
+            if actor != admitted[0]:
+                raise JourneyError("authentication_required", 401)
+            workflow.person_links.lock_identities((actor.user_id, terms.beneficiary_id))
+            leader = _group_leader(workflow, actor, group_id)
+            if leader != admitted[1]:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            _beneficiary(workflow, group_id, leader.scope.ancestry[1], terms)
+            now = _now(session)
+            if terms.closes_at <= now:
+                raise JourneyError("finance_welfare_deadline_elapsed", 422)
+            return save_proposal_evidence(workflow, actor, leader, terms, image, now)
+
+        return command(request, session, save)
+
+    return await run_in_threadpool(execute, request, persist)
+
+
+def _read_proposal_evidence(
+    workflow: CompletionWorkflow, proposal: WelfareFundProposal
+) -> tuple[bytes, str]:
+    residual = workflow.session.get(WelfareResidualTerms, proposal.id)
+    return require_proposal_evidence(
+        workflow,
+        _view(proposal, residual.terms_sha256 if residual else None),
+        evidence_id=proposal.evidence_id,
+        evidence_sha256=proposal.evidence_sha256,
+        group_id=proposal.group_id,
+        cbo_id=proposal.cbo_id,
+        branch_id=proposal.branch_id,
+        proposer_id=proposal.proposer_id,
+        assignment_id=proposal.proposer_assignment_id,
+        proposal_id=proposal.id,
+    )
+
+
+@router.get(
+    "/{proposal_id}/evidence",
+    response_class=Response,
+    responses={200: {"description": "Private proposal image", "content": _PROPOSAL_BINARY_CONTENT}},
+)
+def read_welfare_proposal_evidence(group_id: UUID, proposal_id: UUID, request: Request) -> Response:
+    def run(session: Session) -> Response:
+        workflow = CompletionWorkflow(session, request)
+        actor = _operator(workflow, operation="finance_welfare_proposal_evidence_read", limit=25)
+
+        def read() -> Response:
+            leader = _group_leader(workflow, actor, group_id)
+            proposal = session.scalar(
+                select(WelfareFundProposal).where(
+                    WelfareFundProposal.id == proposal_id,
+                    WelfareFundProposal.group_id == group_id,
+                    WelfareFundProposal.cbo_id == leader.scope.ancestry[1],
+                    WelfareFundProposal.branch_id == leader.scope.ancestry[2],
+                    WelfareFundProposal.proposer_id == actor.user_id,
+                    WelfareFundProposal.proposer_assignment_id == leader.id,
+                )
+            )
+            if proposal is None:
+                raise JourneyError("finance_welfare_proposal_not_found", 404)
+            content, media_type = _read_proposal_evidence(workflow, proposal)
+            if workflow.actor(Audience.ADMIN, business=True) != actor:
+                raise JourneyError("authentication_required", 401)
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            append_audit(
+                session,
+                actor_type="user",
+                actor_id=actor.user_id,
+                action="finance.welfare.proposal.evidence_read",
+                resource_type="finance_welfare_fund_proposal",
+                resource_id=proposal_id,
+                scope_id=group_id,
+                request_id=workflow.request_id,
+                outcome="success",
+                details={"assignment_id": str(leader.id)},
+            )
+            return Response(
+                content,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
+                    "Content-Disposition": "attachment",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
 
 
 @router.post("", response_model=WelfareFundProposalView, status_code=201)
@@ -452,6 +690,20 @@ def propose_welfare_fund(
                 _beneficiary(workflow, group_id, cbo_id, body)
                 if _group_leader(workflow, actor, group_id) != leader:
                     raise JourneyError("finance_welfare_scope_denied", 403)
+                if closes <= _now(current):
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                require_proposal_evidence(
+                    workflow,
+                    body,
+                    evidence_id=body.evidence_id,
+                    evidence_sha256=body.evidence_sha256,
+                    group_id=group_id,
+                    cbo_id=cbo_id,
+                    branch_id=branch_id,
+                    proposer_id=actor.user_id,
+                    assignment_id=leader.id,
+                    proposal_id=None,
+                )
                 proposal_id = uuid4()
                 now = _now(current)
                 if closes <= now:
@@ -617,6 +869,7 @@ def read_or_open_welfare_fund(
                 if not opening:
                     raise JourneyError("finance_welfare_fund_not_found", 404)
                 _beneficiary(workflow, group_id, proposal.cbo_id, _view(proposal))
+                _read_proposal_evidence(workflow, proposal)
                 now = _now(session)
                 if proposal.closes_at <= now:
                     raise JourneyError("finance_welfare_deadline_elapsed", 422)

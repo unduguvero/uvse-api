@@ -280,6 +280,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_org_savings_wallet_movement",
         "uvse_finance_org_savings_wallet_movement_decision",
         "uvse_finance_welfare_fund_proposal",
+        "uvse_finance_welfare_proposal_evidence",
         "uvse_finance_welfare_fund",
         "uvse_finance_welfare_contribution",
         "uvse_finance_welfare_settlement",

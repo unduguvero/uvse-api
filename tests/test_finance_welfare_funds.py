@@ -1,19 +1,52 @@
 """Exact-scope welfare proposals are private and create no financial effects."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
+from hashlib import sha256
+from io import BytesIO
 from secrets import token_urlsafe
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from conftest import migration_config
+from PIL import Image
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
+from alembic import command
+from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.welfare.custody import welfare_fund_ledger_code
+from uvse_api.domains.finance.welfare.models import WelfareFund, WelfareFundProposal
+from uvse_api.domains.organizations.models import AdminAssignment
+
 
 def _key(headers: dict[str, str]) -> dict[str, str]:
     return {**headers, "Idempotency-Key": token_urlsafe(24)}
+
+
+def proposal_with_evidence(
+    setup: Setup, path: str, leader: dict[str, str], terms: dict[str, str | bool]
+) -> dict[str, str | bool]:
+    image = BytesIO()
+    Image.new("RGB", (2, 2), "white").save(image, format="PNG")
+    uploaded = setup.client.post(
+        f"{path}/evidence",
+        headers={**leader, "Content-Type": "image/png"},
+        params=terms,
+        content=image.getvalue(),
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    assert uploaded.headers["Cache-Control"] == "no-store"
+    return {
+        **terms,
+        "evidence_id": uploaded.json()["evidence_id"],
+        "evidence_sha256": uploaded.json()["evidence_sha256"],
+    }
 
 
 @pytest.mark.postgres
@@ -34,13 +67,16 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
     )
     end = datetime.now(UTC) + timedelta(days=7)
     path = f"/api/v1/admin/finance/groups/{setup.group_id}/welfare-fund-proposals"
-    body = {
+    terms: dict[str, str | bool] = {
         "beneficiary_id": str(beneficiary_id),
         "beneficiary_membership_id": str(membership_id),
         "purpose": "bereavement",
         "target_minor": "920000",
         "closes_at": end.isoformat(),
         "allow_partial_before_target": True,
+    }
+    body = {
+        **terms,
         "evidence_id": str(uuid4()),
         "evidence_sha256": "a" * 64,
     }
@@ -69,6 +105,38 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
         == 422
     )
 
+    unverified = setup.client.post(path, headers=_key(group), json=body)
+    assert unverified.status_code == 409
+    assert unverified.json()["error"]["code"] == "finance_welfare_proposal_evidence_required"
+    roster = setup.client.get(f"{path}/beneficiaries", headers=group)
+    assert roster.status_code == 200
+    assert roster.headers["cache-control"] == "no-store"
+    assert [
+        (item["beneficiary_id"], item["beneficiary_membership_id"])
+        for item in roster.json()["items"]
+    ] == [
+        (str(beneficiary_id), str(membership_id)),
+    ]
+    assert (
+        setup.client.get(
+            f"{path}/beneficiaries", params={"cursor": str(outside_membership)}, headers=group
+        ).status_code
+        == 422
+    )
+    body = proposal_with_evidence(setup, path, group, terms)
+    assert (
+        setup.client.post(
+            path, headers=_key(group), json={**body, "target_minor": "920001"}
+        ).status_code
+        == 409
+    )
+    assert (
+        setup.client.post(
+            path, headers=_key(group), json={**body, "allow_residual_beneficiary_payout": True}
+        ).status_code
+        == 409
+    )
+
     headers = _key(group)
     proposed = setup.client.post(path, headers=headers, json=body)
     assert proposed.status_code == 201, proposed.text
@@ -94,7 +162,21 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
     )
     detail = f"{path}/{evidence['proposal_id']}"
     assert setup.client.get(detail, headers=group).json() == evidence
+    uploaded = setup.client.get(f"{detail}/evidence", headers=group)
+    assert uploaded.status_code == 200
+    assert uploaded.headers["cache-control"] == "no-store"
+    assert uploaded.headers["content-type"] == "image/png"
+    assert uploaded.content.startswith(b"\x89PNG")
     _add_recent_totp_proof(pg_engine, branch)
+    assert setup.client.get(f"{path}/beneficiaries", headers=branch).status_code == 403
+    assert setup.client.get(f"{detail}/evidence", headers=branch).status_code == 403
+    other_group_leader, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    _add_recent_totp_proof(pg_engine, other_group_leader)
+    assert setup.client.get(f"{detail}/evidence", headers=other_group_leader).status_code == 404
+    assert setup.client.post(path, headers=_key(group), json=body).status_code == 409
+
     denied = setup.client.get(detail, headers=branch)
     assert denied.status_code == 403
     assert str(beneficiary_id) not in denied.text
@@ -114,3 +196,184 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
             ),
             {"id": evidence["proposal_id"]},
         )
+
+
+@pytest.mark.postgres
+def test_welfare_proposal_upload_is_single_use_under_concurrent_requests(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    group, _ = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    _add_recent_totp_proof(pg_engine, group)
+    _, beneficiary_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="welfare-proposal-race@example.test", group_id=setup.group_id
+    )
+    path = f"/api/v1/admin/finance/groups/{setup.group_id}/welfare-fund-proposals"
+    body = proposal_with_evidence(
+        setup,
+        path,
+        group,
+        {
+            "beneficiary_id": str(beneficiary_id),
+            "beneficiary_membership_id": str(membership_id),
+            "purpose": "disaster",
+            "target_minor": "900",
+            "closes_at": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "allow_partial_before_target": False,
+        },
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(
+            executor.map(
+                lambda headers: setup.client.post(path, headers=headers, json=body),
+                (_key(group), _key(group)),
+            )
+        )
+    assert sorted(response.status_code for response in outcomes) == [201, 409]
+    with pg_engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text(
+                    "SELECT count(*) FROM uvse_finance_welfare_proposal_evidence WHERE proposal_id IS NOT NULL"
+                )
+            )
+            == 1
+        )
+
+
+def legacy_welfare_proposal(
+    setup: Setup,
+    engine: Engine,
+    leader_assignment: UUID,
+    *,
+    target: int,
+    opened: bool,
+    partial: bool = False,
+) -> tuple[str, UUID, UUID]:
+    """Create historical records before the proposal evidence table existed."""
+    _, beneficiary_id, membership_id = _seed_contribution_client_member(
+        setup,
+        engine,
+        email=f"welfare-proposal-legacy-{uuid4()}@example.test",
+        group_id=setup.group_id,
+    )
+    config = migration_config()
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0187_exit_payout_failure")
+    proposal_id, evidence_id = uuid4(), uuid4()
+    evidence_sha256 = "c" * 64
+    with Session(engine) as session, session.begin():
+        proposer = session.get_one(AdminAssignment, leader_assignment).user_id
+        now = session.execute(select(func.clock_timestamp())).scalar_one()
+        closes_at = (now + timedelta(days=1)).astimezone(UTC)
+        digest = sha256(
+            "\0".join(
+                (
+                    "uvse.welfare.proposal.v1",
+                    str(setup.group_id),
+                    str(setup.cbo_id),
+                    str(setup.branch_id),
+                    str(beneficiary_id),
+                    str(membership_id),
+                    "disaster",
+                    str(target),
+                    closes_at.isoformat(),
+                    "true" if partial else "false",
+                    str(evidence_id),
+                    evidence_sha256,
+                    "case_specific_hold",
+                )
+            ).encode()
+        ).hexdigest()
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=proposer,
+            action="finance.welfare.fund.proposed",
+            resource_type="finance_welfare_fund_proposal",
+            resource_id=proposal_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"purpose": "welfare_fund", "amount_minor": target},
+        )
+        session.add(
+            WelfareFundProposal(
+                id=proposal_id,
+                group_id=setup.group_id,
+                cbo_id=setup.cbo_id,
+                branch_id=setup.branch_id,
+                proposer_id=proposer,
+                proposer_assignment_id=leader_assignment,
+                beneficiary_id=beneficiary_id,
+                beneficiary_membership_id=membership_id,
+                purpose="disaster",
+                target_minor=target,
+                closes_at=closes_at,
+                allow_partial_before_target=partial,
+                evidence_id=evidence_id,
+                evidence_sha256=evidence_sha256,
+                terms_sha256=digest,
+                proposed_at=now,
+                audit_id=audit.id,
+            )
+        )
+        session.flush()
+        if opened:
+            ledger = ensure_account(
+                session,
+                code=welfare_fund_ledger_code(proposal_id),
+                name="Synthetic welfare fund",
+                account_type="liability",
+                normal_side="credit",
+            )
+            opening = append_audit(
+                session,
+                actor_type="user",
+                actor_id=proposer,
+                action="finance.welfare.fund.opened",
+                resource_type="finance_welfare_fund",
+                resource_id=proposal_id,
+                scope_id=setup.group_id,
+                request_id=uuid4(),
+                outcome="success",
+                details={"state": "open"},
+            )
+            session.add(
+                WelfareFund(
+                    proposal_id=proposal_id,
+                    ledger_account_id=ledger,
+                    opened_at=now,
+                    opened_audit_id=opening.id,
+                )
+            )
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    return (
+        f"/api/v1/admin/finance/groups/{setup.group_id}/welfare-fund-proposals/{proposal_id}/fund",
+        proposal_id,
+        beneficiary_id,
+    )
+
+
+@pytest.mark.postgres
+def test_welfare_upgrade_preserves_open_fund_and_holds_uncustodied_proposal(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    group, assignment = kyc_reviewer(
+        pg_engine, role="group_leader", organization_id=setup.group_id, kind="group"
+    )
+    assert assignment is not None
+    _add_recent_totp_proof(pg_engine, group)
+    old_open, _, _ = legacy_welfare_proposal(setup, pg_engine, assignment, target=1000, opened=True)
+    waiting, _, _ = legacy_welfare_proposal(setup, pg_engine, assignment, target=1000, opened=False)
+    fund = setup.client.get(old_open, headers=group)
+    assert fund.status_code == 200 and fund.json()["state"] == "open"
+    assert setup.client.put(old_open, headers=group).json() == fund.json()
+    assert setup.client.get(waiting.removesuffix("/fund"), headers=group).status_code == 200
+    refused = setup.client.put(waiting, headers=group)
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "finance_welfare_proposal_evidence_required"

@@ -50,3 +50,8 @@ class WelfareEvidenceCipher(_FinancialEvidenceCipher):
 class CapitalCaseEvidenceCipher(_FinancialEvidenceCipher):
     _purpose = b"uvse:issuer-capital-case-evidence:v1\x00"
     _label = "capital_case"
+
+
+class WelfareProposalEvidenceCipher(_FinancialEvidenceCipher):
+    _purpose = b"uvse:welfare-proposal-evidence:v1\x00"
+    _label = "welfare_proposal"

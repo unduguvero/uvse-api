@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from test_finance_lending_api import _add_recent_totp_proof
 from test_finance_welfare_contributions import record_synthetic_welfare_contribution
 from test_finance_welfare_contributions import welfare_pin_settings as welfare_pin_settings
+from test_finance_welfare_funds import proposal_with_evidence
 from test_signup_http import Setup, _seed_contribution_client_member, kyc_reviewer
 from test_signup_http import setup as setup
 
@@ -44,16 +45,19 @@ def test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance(
     proposed = setup.client.post(
         base,
         headers={**leader, "Idempotency-Key": token_urlsafe(24)},
-        json={
-            "beneficiary_id": str(beneficiary_id),
-            "beneficiary_membership_id": str(membership_id),
-            "purpose": "disaster",
-            "target_minor": "100000",
-            "closes_at": deadline.isoformat(),
-            "allow_partial_before_target": True,
-            "evidence_id": str(uuid4()),
-            "evidence_sha256": "c" * 64,
-        },
+        json=proposal_with_evidence(
+            setup,
+            base,
+            leader,
+            {
+                "beneficiary_id": str(beneficiary_id),
+                "beneficiary_membership_id": str(membership_id),
+                "purpose": "disaster",
+                "target_minor": "100000",
+                "closes_at": deadline.isoformat(),
+                "allow_partial_before_target": True,
+            },
+        ),
     )
     assert proposed.status_code == 201, proposed.text
     proposal_id = UUID(proposed.json()["proposal_id"])
