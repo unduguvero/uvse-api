@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -44,7 +44,13 @@ from uvse_api.api.journeys.finance_late_credit_settlement import (
     record_late_credit_payout_acceptance,
     settle_verified_late_credit_payout,
 )
-from uvse_api.api.journeys.finance_payouts import CallbackResult, dispatch_next_payout
+from uvse_api.api.journeys.finance_payouts import (
+    CallbackResult,
+    dispatch_next_payout,
+    provider_event_digest,
+    settle_verified_payout,
+)
+from uvse_api.api.journeys.finance_reversals import dispatch_next_reversal
 from uvse_api.api.journeys.transport import JourneyError
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
@@ -68,6 +74,7 @@ from uvse_api.domains.finance.policies.debit_limits import _remaining_wallet_deb
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy, FinanceFeePolicy
 from uvse_api.domains.finance.requests.models import (
     FinancePayoutIntent,
+    FinancePayoutReversalIntent,
     FinanceProviderEvent,
     FinanceRequest,
     FinanceStatusQuery,
@@ -83,6 +90,12 @@ from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.outbox.models import OutboxEvent
+from uvse_api.integrations.payments.providers import (
+    PayoutAcceptance,
+    ReversalAcceptance,
+    ReversalInstruction,
+    WithdrawalInstruction,
+)
 
 
 def _identity_session(session: Session, headers: dict[str, str]) -> IdentitySession:
@@ -293,6 +306,7 @@ def test_verified_provider_reversal_can_quote_the_exact_late_credit(
     "scenario",
     [
         "approved",
+        "multiple_credits",
         "declined",
         "fee_revised",
         "destination_revised",
@@ -324,8 +338,18 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         membership_id = session.scalars(
             select(Membership.id).where(Membership.user_id == member_id)
         ).one()
+    second_request = (
+        _create_second_original_withdrawal(setup, pg_engine, wallet_id, member_id, old_member)
+        if scenario == "multiple_credits"
+        else None
+    )
     member = replace(actors, member=old_member, member_id=member_id, membership_id=membership_id)
     exit_id = _reviewed_exit(setup, pg_engine, member, member_has_recent_proof=True)
+    second_callback = (
+        _open_second_reversal(setup, pg_engine, second_request, old_member)
+        if second_request is not None
+        else None
+    )
     email = "late-exit-payout@example.com"
     secret = _credentials(setup, pg_engine, member_id, email=email)
     with Session(pg_engine) as session, session.begin():
@@ -363,6 +387,8 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         json={**propose, "action": "approve", "expected_version": 2},
     )
     assert applied.status_code == 200, applied.text
+    if second_callback is not None:
+        _apply_second_reversal(setup, second_callback, operator)
     monkeypatch.setattr(finance_former_member_receipts, "is_local_sandbox", lambda _: True)
     auth = _former_login(setup, pg_engine, email=email, secret=secret)
     receipts = setup.client.get("/api/v1/client/former-member/receipts", headers=auth)
@@ -381,8 +407,9 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     quote_url = f"{url}/quote"
     phone = {"previously_verified_phone": "+254712345678"}
     with Session(pg_engine) as session, session.begin():
-        other_minor = 3_100 if scenario == "approved" else 0
-        if other_minor:
+        other_minor = 102_000 if scenario == "multiple_credits" else 0
+        if scenario == "approved":
+            other_minor = 3_100
             _fund_synthetic_personal_wallet(
                 session, identity_id=member_id, amount_minor=other_minor
             )
@@ -906,6 +933,16 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     if scenario == "reserved_approval":
         assert intent_id is not None
         _verify_ambiguous_late_settlement(pg_engine, intent_id, wallet_id)
+    if scenario == "multiple_credits":
+        assert intent_id is not None
+        [second_credit] = [
+            item
+            for item in receipts.json()["items"]
+            if item["operation"] == "finance.withdrawal.reversal"
+        ]
+        _verify_distinct_late_credit(
+            setup, pg_engine, intent_id, auth, independent, url, UUID(second_credit["entry_id"])
+        )
 
 
 def _verified_result() -> CallbackResult:
@@ -1108,3 +1145,189 @@ def _dispatch_audit_timeline(
     ).all()
     assert all(row.actor_type == "system" and row.scope_id is None for row in timeline)
     return [row.details for row in timeline]
+
+
+_SECOND_ORIGINAL_RECEIPT = "SYNTHETICSECONDORIGINAL"
+
+
+class _SecondAcceptedProvider:
+    provider_key = "mpesa_daraja_b2c"
+
+    def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+        assert instruction.amount_minor == 100_000
+        return PayoutAcceptance(
+            "processing", "second-sandbox-originator", "second-sandbox-conversation"
+        )
+
+    def initiate_reversal(self, instruction: ReversalInstruction) -> ReversalAcceptance:
+        assert instruction.original_transaction_id == _SECOND_ORIGINAL_RECEIPT
+        return ReversalAcceptance("second-reversal-originator", "second-reversal-conversation")
+
+
+def _create_second_original_withdrawal(
+    setup: Setup, engine: Engine, wallet_id: UUID, member_id: UUID, member: dict[str, str]
+) -> UUID:
+    with Session(engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=102_000)
+    quoted = setup.client.post(
+        "/api/v1/client/finance/quotes",
+        headers=_key(member),
+        json={
+            "operation": "withdrawal",
+            "source_wallet_id": str(wallet_id),
+            "amount_minor": "100000",
+            "recipient_phone": "+254712345678",
+        },
+    )
+    assert quoted.status_code == 201, quoted.text
+    requested = setup.client.post(
+        "/api/v1/client/finance/requests",
+        headers=_key(member),
+        json={"quote_id": quoted.json()["quote_id"], "wallet_pin": "123456"},
+    )
+    assert requested.status_code == 201, requested.text
+    request_id = UUID(requested.json()["request_id"])
+    intent_id = dispatch_next_payout(sessionmaker(engine), _SecondAcceptedProvider(), setup.crypto)
+    assert intent_id is not None
+    result = CallbackResult(
+        0,
+        0,
+        "second-sandbox-originator",
+        "second-sandbox-conversation",
+        _SECOND_ORIGINAL_RECEIPT,
+        100_000,
+        _SECOND_ORIGINAL_RECEIPT,
+    )
+    with Session(engine) as session, session.begin():
+        assert (
+            settle_verified_payout(
+                session,
+                setup.crypto,
+                intent=session.get_one(FinancePayoutIntent, intent_id),
+                row=session.get_one(FinanceRequest, request_id),
+                result=result,
+                event_digest=provider_event_digest(intent_id, result),
+                body_digest="d" * 64,
+                now=datetime.now(UTC),
+                request_id=uuid4(),
+            )
+            == "settled"
+        )
+    return request_id
+
+
+def _open_second_reversal(
+    setup: Setup, engine: Engine, request_id: UUID, member: dict[str, str]
+) -> str:
+    requested = setup.client.post(
+        f"/api/v1/client/finance/withdrawals/{request_id}/reversal", headers=_key(member)
+    )
+    assert requested.status_code == 201, requested.text
+    reversal_id = UUID(requested.json()["reversal_id"])
+    assert (
+        dispatch_next_reversal(sessionmaker(engine), _SecondAcceptedProvider(), setup.crypto)
+        == reversal_id
+    )
+    with Session(engine) as session:
+        intent = session.get_one(FinancePayoutReversalIntent, reversal_id)
+        token = setup.crypto.open(
+            intent.callback_token_ciphertext, f"finance.payout.reversal.callback:{reversal_id}"
+        )
+    path = f"/api/v1/integrations/payments/mpesa/reversal/callback/{token}"
+    assert setup.client.post(f"{path}/timeout").status_code == 200
+    return f"{path}/result"
+
+
+def _apply_second_reversal(setup: Setup, callback: str, operator: dict[str, str]) -> None:
+    received = setup.client.post(
+        callback,
+        json={
+            "Result": {
+                "ResultType": 0,
+                "ResultCode": 0,
+                "OriginatorConversationID": "second-reversal-originator",
+                "ConversationID": "second-reversal-conversation",
+                "TransactionID": "SYNTHETICSECONDREVERSAL",
+                "ResultParameters": {
+                    "ResultParameter": [
+                        {"Key": "Amount", "Value": "1000.00"},
+                        {"Key": "OriginalTransactionID", "Value": _SECOND_ORIGINAL_RECEIPT},
+                    ]
+                },
+            }
+        },
+    )
+    assert received.status_code == 200, received.text
+    page = setup.client.get(_PATH, headers=setup.admin_headers)
+    assert page.status_code == 200, page.text
+    [case] = [item for item in page.json()["items"] if item["kind"] == "payout_reversal"]
+    actions = f"{_PATH}/{case['correction_id']}/actions"
+    propose = {"action": "propose", "expected_version": 1, "terms_sha256": case["terms_sha256"]}
+    proposed = setup.client.post(actions, headers=_key(setup.admin_headers), json=propose)
+    assert proposed.status_code == 200, proposed.text
+    applied = setup.client.post(
+        actions,
+        headers=_key(operator),
+        json={**propose, "action": "approve", "expected_version": 2},
+    )
+    assert applied.status_code == 200, applied.text
+
+
+def _verify_distinct_late_credit(
+    setup: Setup,
+    engine: Engine,
+    first_intent_id: UUID,
+    owner: dict[str, str],
+    reviewer: dict[str, str],
+    first_url: str,
+    second_entry_id: UUID,
+) -> None:
+    second_url = f"/api/v1/client/former-member/receipts/{second_entry_id}/late-payout"
+    phone = {"previously_verified_phone": "+254712345678"}
+    blocked = setup.client.post(f"{second_url}/quote", headers=owner, json=phone)
+    assert blocked.status_code == 409 and blocked.json()["error"]["code"] == (
+        "finance_exit_payout_credit_unavailable"
+    )
+    result = _verified_result()
+    with Session(engine) as session, session.begin():
+        assert claim_late_credit_payout(session, intent_id=first_intent_id) is not None
+        assert _record_acceptance(session, first_intent_id, result)
+        _settle_late_payout(session, first_intent_id, result)
+    # Enough other funds exist to cover the same amount, but the first credit is spent.
+    spent = setup.client.post(f"{first_url}/quote", headers=owner, json=phone)
+    assert spent.status_code == 409 and spent.json()["error"]["code"] == (
+        "finance_exit_payout_credit_unavailable"
+    )
+    quoted = setup.client.post(f"{second_url}/quote", headers=owner, json=phone)
+    assert quoted.status_code == 200, quoted.text
+    assert quoted.json()["gross_minor"] == "102000"
+    terms = {"terms_sha256": quoted.json()["terms_sha256"]}
+    submitted = setup.client.post(
+        second_url, headers=owner, json={**phone, **terms, "wallet_pin": "123456"}
+    )
+    assert submitted.status_code == 201, submitted.text
+    case_id = UUID(submitted.json()["case_id"])
+    approved = setup.client.post(
+        f"/api/v1/admin/finance/branches/{setup.branch_id}/former-member-late-payouts/{case_id}/review",
+        headers=reviewer,
+        json={**terms, "decision": "approved"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["state"] == "approved_awaiting_settlement"
+    result = replace(
+        result,
+        originator_conversation_id="late_originator_two",
+        conversation_id="late_conversation_two",
+        transaction_id="late_transaction_two",
+        receipt_id="LATE_SYNTHETIC_RECEIPT_TWO",
+    )
+    with Session(engine) as session, session.begin():
+        case = session.get_one(FormerMemberLatePayout, case_id)
+        intent_id = session.execute(
+            select(FinancePayoutIntent.id).where(FinancePayoutIntent.exit_payout_case_id == case_id)
+        ).scalar_one()
+        assert claim_late_credit_payout(session, intent_id=intent_id) is not None
+        assert _record_acceptance(session, intent_id, result)
+        _settle_late_payout(session, intent_id, result)
+        balance = session.get_one(FinanceWalletBalance, case.source_wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (0, 0)

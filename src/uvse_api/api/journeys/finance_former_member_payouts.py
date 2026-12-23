@@ -27,7 +27,6 @@ from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.holds.models import FinanceHold
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.member_exit.late_payout_models import (
     LATE_PAYOUT_RESOURCE,
     FormerMemberLatePayout,
@@ -201,17 +200,9 @@ def _credit(
         FinanceWalletBalance, wallet_id, with_for_update={"nowait": True}, populate_existing=True
     )
     unattributed_debit = session.scalar(
-        select(
-            exists().where(
-                FinanceJournalEntry.account_id == wallet.ledger_account_id,
-                FinanceJournalEntry.direction == "debit",
-                FinanceJournalEntry.journal_batch_id == FinanceJournalBatch.id,
-                FinanceJournalBatch.created_at > completion.completed_at,
-            )
-        )
+        select(func.uvse_exit_payout_has_unattributed_debit(completion.case_id, entry_id))
     )
     if balance is None or balance.held_minor or balance.posted_minor < gross or unattributed_debit:
-        # There is no attribution for post-exit debits or holds in these review-only cases.
         raise JourneyError("finance_exit_payout_credit_unavailable", 409)
     try:
         authorize_wallet_debit(
