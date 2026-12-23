@@ -1,5 +1,6 @@
 """Reservations and provenance for organization savings wallet transfers."""
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid4
@@ -95,7 +96,12 @@ def proven_ordinary_withdrawal_batches(
     return batches
 
 
-def expire_org_savings_wallet_funding(engine: Engine, *, limit: int = 25) -> int:
+def expire_org_savings_wallet_funding(
+    engine: Engine,
+    *,
+    limit: int = 25,
+    notify: Callable[[Session, OrganizationSavingsWalletMovement], None] | None = None,
+) -> int:
     """Expire an ordered, locked batch without touching money beyond its source reservations."""
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("finance_expiry_limit_invalid")
@@ -112,4 +118,6 @@ def expire_org_savings_wallet_funding(engine: Engine, *, limit: int = 25) -> int
         )
         for request in records:
             terminate_wallet_funding(session, request, state="expired", request_id=uuid4())
+            if notify is not None:
+                notify(session, request)
     return len(records)
