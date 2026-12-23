@@ -1,7 +1,16 @@
+from pathlib import Path
+
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from uvse_api.core.config import Settings
-from uvse_api.infrastructure.database.presentation import presentation_binding
+from uvse_api.infrastructure.database.presentation import ALEMBIC_HEAD, presentation_binding
+
+
+def test_presentation_binding_pins_exact_migration_head() -> None:
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    assert ScriptDirectory.from_config(config).get_heads() == [ALEMBIC_HEAD]
 
 
 @pytest.fixture
