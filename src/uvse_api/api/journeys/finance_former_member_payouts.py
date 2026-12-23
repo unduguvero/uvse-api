@@ -66,7 +66,12 @@ _CLIENT = "/client/former-member/receipts/{entry_id}/late-payout"
 _ADMIN = "/admin/finance/branches/{branch_id}/former-member-late-payouts"
 type LateExitPayoutDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type LateExitPayoutState = Literal[
-    "pending_review", "approved_awaiting_settlement", "declined", "superseded"
+    "pending_review",
+    "approved_awaiting_settlement",
+    "declined",
+    "superseded",
+    "settled",
+    "needs_reconciliation",
 ]
 
 
@@ -261,7 +266,24 @@ def _terms(
 
 def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutView:
     review = session.get(FormerMemberLatePayoutReview, row.id)
-    superseded = _has_successor(session, row.id)
+    if _has_successor(session, row.id):
+        state: LateExitPayoutState = "superseded"
+    elif review is None:
+        state = "pending_review"
+    elif review.decision == "declined":
+        state = "declined"
+    else:
+        intent_state = session.scalar(
+            select(FinancePayoutIntent.state).where(
+                FinancePayoutIntent.exit_payout_case_id == row.id
+            )
+        )
+        if intent_state == "settled":
+            state = "settled"
+        elif intent_state == "needs_reconciliation":
+            state = "needs_reconciliation"
+        else:
+            state = "approved_awaiting_settlement"
     return LatePayoutView(
         case_id=row.id,
         replaces_case_id=row.replaces_case_id,
@@ -272,15 +294,7 @@ def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutVi
         destination_last_four=row.destination_last_four,
         terms_sha256=row.terms_sha256,
         requested_at=row.requested_at,
-        state=(
-            "superseded"
-            if superseded
-            else "pending_review"
-            if review is None
-            else "approved_awaiting_settlement"
-            if review.decision == "approved"
-            else "declined"
-        ),
+        state=state,
         decided_at=review.decided_at if review else None,
     )
 

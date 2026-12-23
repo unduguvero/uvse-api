@@ -4558,7 +4558,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
       "function": "_audit",
-      "line": 331,
+      "line": 345,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "LATE_PAYOUT_RESOURCE",

@@ -34,10 +34,15 @@ from alembic import command
 from uvse_api.api.journeys import (
     finance_former_member_payouts,
     finance_former_member_receipts,
+    finance_late_credit_dispatch,
     finance_late_credit_settlement,
     finance_provider_corrections,
 )
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
+from uvse_api.api.journeys.finance_late_credit_dispatch import (
+    dispatch_late_credit_payout,
+    recover_stale_late_credit_payouts,
+)
 from uvse_api.api.journeys.finance_late_credit_settlement import (
     claim_late_credit_payout,
     mark_late_credit_payout_uncertain,
@@ -52,6 +57,7 @@ from uvse_api.api.journeys.finance_payouts import (
 )
 from uvse_api.api.journeys.finance_reversals import dispatch_next_reversal
 from uvse_api.api.journeys.transport import JourneyError
+from uvse_api.core.config import Settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
@@ -92,6 +98,7 @@ from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.integrations.payments.providers import (
     PayoutAcceptance,
+    ProviderOperationError,
     ReversalAcceptance,
     ReversalInstruction,
     WithdrawalInstruction,
@@ -877,14 +884,8 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 ),
                 {"intent": intent_id},
             )
+        _dispatch_with_test_provider(setup, pg_engine, intent_id, result, monkeypatch)
         with Session(pg_engine) as session, session.begin():
-            claimed = claim_late_credit_payout(session, intent_id=intent_id)
-            assert claimed is not None and claimed.dispatch_attempts == 1
-            assert claim_late_credit_payout(session, intent_id=intent_id) is None
-            with pytest.raises(ValueError, match="late_credit_payout_result_mismatch"):
-                _settle_late_payout(session, intent_id, result)
-        with Session(pg_engine) as session, session.begin():
-            assert _record_acceptance(session, intent_id, result)
             assert not _record_acceptance(session, intent_id, result)
             with pytest.raises(ValueError, match="late_credit_payout_correlation_conflict"):
                 _record_acceptance(session, intent_id, replace(result, conversation_id="changed"))
@@ -903,6 +904,12 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             and later.json()["error"]["code"] == "finance_exit_payout_credit_unavailable"
         )
         assert setup.client.post(url, json=request, headers=auth).json() == completed.json()
+        _verify_exact_late_settlement(
+            pg_engine, intent_id, case_id, wallet_id, other_minor, result, monkeypatch
+        )
+        settled = {**completed.json(), "state": "settled"}
+        assert setup.client.get(url, headers=auth).json() == settled
+        assert setup.client.post(review_url, headers=independent, json=review).json() == settled
         # Expected denials still consume the authenticated owner's budget.
         for _ in range(26):
             denied = setup.client.post(
@@ -913,9 +920,6 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             assert denied.status_code == 409, denied.text
         assert denied.status_code == 429, denied.text
 
-        _verify_exact_late_settlement(
-            pg_engine, intent_id, case_id, wallet_id, other_minor, result, monkeypatch
-        )
         receipt_page = setup.client.get("/api/v1/client/former-member/receipts", headers=auth)
         assert receipt_page.status_code == 200, receipt_page.text
         assert receipt_page.headers["Cache-Control"] == "no-store"
@@ -932,7 +936,11 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 command.downgrade(config, "0184_exit_payout_preparation")
     if scenario == "reserved_approval":
         assert intent_id is not None
+        _dispatch_with_test_provider(setup, pg_engine, intent_id, None, monkeypatch)
         _verify_ambiguous_late_settlement(pg_engine, intent_id, wallet_id)
+        held = {**completed.json(), "state": "needs_reconciliation"}
+        assert setup.client.get(url, headers=auth).json() == held
+        assert setup.client.post(review_url, headers=independent, json=review).json() == held
     if scenario == "multiple_credits":
         assert intent_id is not None
         [second_credit] = [
@@ -943,6 +951,67 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         _verify_distinct_late_credit(
             setup, pg_engine, intent_id, auth, independent, url, UUID(second_credit["entry_id"])
         )
+
+
+def _dispatch_with_test_provider(
+    setup: Setup,
+    engine: Engine,
+    intent_id: UUID,
+    result: CallbackResult | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = sessionmaker(engine)
+    url = engine.url.render_as_string(hide_password=False)
+    settings = Settings(environment="staging", database_url=url)
+    calls: list[str] = []
+
+    class SyntheticPayoutProvider:
+        provider_key = "mpesa_daraja_b2c"
+
+        def initiate_payout(self, instruction: WithdrawalInstruction) -> PayoutAcceptance:
+            assert instruction.amount_minor == 100_000
+            assert instruction.phone_number == "254712345678"
+            with sessions.begin() as session:
+                # The provider uses a different database transaction from the committed claim.
+                intent = session.get_one(FinancePayoutIntent, intent_id)
+                assert intent.state == "dispatching" and intent.dispatch_attempts == 1
+                assert intent.exit_payout_hold_id is not None
+                assert session.get_one(FinanceHold, intent.exit_payout_hold_id).state == "active"
+                assert (
+                    setup.crypto.digest(instruction.callback_token, "finance.payout.callback")
+                    == intent.callback_token_digest
+                )
+                if result is not None:
+                    with pytest.raises(ValueError, match="late_credit_payout_result_mismatch"):
+                        _settle_late_payout(session, intent_id, result)
+            calls.append(instruction.request_id)
+            if result is None:
+                raise ProviderOperationError("provider_ambiguous")
+            return PayoutAcceptance(
+                "processing", result.originator_conversation_id, result.conversation_id
+            )
+
+    dispatch = partial(
+        dispatch_late_credit_payout,
+        sessions,
+        settings=settings,
+        provider=SyntheticPayoutProvider(),
+        protector=setup.crypto,
+        intent_id=intent_id,
+    )
+    with pytest.raises(ValueError, match="finance_exit_payout_dispatch_requires_local_sandbox"):
+        dispatch()
+    monkeypatch.setattr(finance_late_credit_dispatch, "is_local_sandbox", lambda _: True)
+    with pytest.raises(ValueError, match="finance_exit_payout_dispatch_database_mismatch"):
+        dispatch(
+            settings=Settings(environment="staging", database_url="postgresql+psycopg://unused")
+        )
+    assert not calls
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.submit(dispatch), executor.submit(dispatch)
+        assert {first.result(timeout=15), second.result(timeout=15)} == {None, intent_id}
+    assert calls == [str(intent_id)]
+    assert recover_stale_late_credit_payouts(sessions, settings=settings) == 0
 
 
 def _verified_result() -> CallbackResult:
@@ -1094,8 +1163,6 @@ def _verify_exact_late_settlement(
 def _verify_ambiguous_late_settlement(engine: Engine, intent_id: UUID, wallet_id: UUID) -> None:
     result = _verified_result()
     with Session(engine) as session, session.begin():
-        assert claim_late_credit_payout(session, intent_id=intent_id) is not None
-        assert mark_late_credit_payout_uncertain(session, intent_id=intent_id)
         assert not mark_late_credit_payout_uncertain(session, intent_id=intent_id)
     with Session(engine) as session, session.begin():
         assert _record_acceptance(session, intent_id, result)
