@@ -51,7 +51,7 @@ from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding
 from uvse_api.domains.iam.sessions.service import resolve_token, revoke_own_session
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
-from uvse_api.domains.organizations.models import AdminAssignment
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.idempotency.service import StoredResult
 
@@ -471,6 +471,34 @@ def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_cus
     posted = review.json()
     assert posted["state"] == "posted"
     assert setup.client.post(review_path, headers=review_key, json=review_body).json() == posted
+    history = setup.client.get(client, headers=case.proposer[0], params={"limit": 1})
+    assert history.status_code == 200, history.text
+    assert history.headers["cache-control"] == "no-store"
+    cursor = {"after": posted["request_id"]}
+    assert history.json() == {"items": [posted], "next_after": cursor["after"]}
+    older = setup.client.get(client, headers=case.proposer[0], params={**cursor, "limit": 1})
+    assert older.status_code == 200, older.text
+    assert older.json() == {"items": [cancelled.json()], "next_after": None}
+    assert setup.client.get(client, headers=case.secretary[0]).json() == {
+        "items": [],
+        "next_after": None,
+    }
+    wrong_requester = setup.client.get(client, headers=case.secretary[0], params=cursor)
+    assert wrong_requester.status_code == 422, wrong_requester.text
+    assert wrong_requester.headers["cache-control"] == "no-store"
+    assert wrong_requester.json()["error"]["code"] == "finance_org_savings_funding_cursor_invalid"
+    wrong_movement = setup.client.get(
+        client, headers=case.proposer[0], params={"after": funded["request_id"]}
+    )
+    assert wrong_movement.status_code == 422, wrong_movement.text
+    other_org = setup.cbo_id if kind == "group" else setup.group_id
+    wrong_scope = setup.client.get(
+        f"/api/v1/client/finance/organization-savings/{other_org}/withdrawal-requests",
+        headers=case.proposer[0],
+        params=cursor,
+    )
+    assert wrong_scope.status_code == (422 if kind == "group" else 404), wrong_scope.text
+    assert setup.client.get(client, headers=case.reviewer).status_code == 401
     receipt_id = contribution.json()["contribution_id"]
     own_receipt = setup.client.get(
         f"{root}/member-contributions/{receipt_id}", headers=case.proposer[0]
@@ -514,7 +542,11 @@ def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_cus
     assert after_post.status_code == 409 and after_post.json()["error"]["code"] == (
         "finance_organization_savings_unencumbered_balance_required"
     )
-    assert _request(setup, funding_client, case, 400)["state"] == "pending"
+    pending = _request(setup, funding_client, case, 400)
+    assert pending["state"] == "pending"
+    restored = setup.client.get(funding_client, headers=case.proposer[0])
+    assert restored.status_code == 200, restored.text
+    assert restored.json() == {"items": [pending, funded], "next_after": None}
     cap_exhausted = setup.client.post(
         funding_client,
         headers=_headers(case.proposer[0]),
@@ -522,6 +554,18 @@ def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_cus
     )
     assert cap_exhausted.status_code == 409
     assert cap_exhausted.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
+    if kind == "group":
+        with Session(pg_engine) as session, session.begin():
+            membership = session.get_one(Membership, case.proposer[2])
+            membership.group_id = None
+            membership.group_parent_id = None
+        assert setup.client.get(funding_client, headers=case.proposer[0]).status_code == 404
+        assert (
+            setup.client.get(
+                f"{funding_client}/{pending['request_id']}", headers=case.proposer[0]
+            ).status_code
+            == 404
+        )
 
 
 def test_unknown_savings_debit_blocks_withdrawal_settlement(

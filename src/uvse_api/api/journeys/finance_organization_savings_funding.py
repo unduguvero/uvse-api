@@ -2,13 +2,13 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -87,6 +87,11 @@ class MemberSavingsContributionReceipt(Contract):
     owner: Literal["organization"] = "organization"
     disclosure_sha256: str
     posted_at: datetime
+
+
+class MemberSavingsContributionPage(Contract):
+    items: list[MemberSavingsContributionReceipt]
+    next_before: UUID | None
 
 
 def _actor(workflow: RequestWorkflow) -> AuthenticatedActor:
@@ -320,6 +325,57 @@ def contribute_to_collective_savings(
             return MemberSavingsContributionReceipt.model_validate(stored.body)
 
         return command(request, session, contribute)
+
+    return execute(request, run)
+
+
+@router.get(
+    "/{organization_id}/member-contributions",
+    response_model=MemberSavingsContributionPage,
+)
+def list_own_collective_savings_contributions(
+    organization_id: UUID,
+    request: Request,
+    response: Response,
+    before: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> MemberSavingsContributionPage | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> MemberSavingsContributionPage | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+
+        def read() -> MemberSavingsContributionPage:
+            actor = _actor(workflow)
+            workflow.budget("finance_collective_savings_terms", str(actor.user_id), limit=60)
+            model = OrganizationSavingsMemberContribution
+            # Match the by-ID receipt policy: an individual's posted receipts do not
+            # depend on still being a member of the receiving organization.
+            statement = select(model).where(
+                model.payer_id == actor.user_id, model.organization_id == organization_id
+            )
+            if before is not None:
+                anchor = session.scalar(statement.where(model.id == before))
+                if anchor is None:
+                    raise JourneyError(
+                        "finance_collective_savings_contribution_cursor_invalid", 422
+                    )
+                statement = statement.where(
+                    tuple_(model.posted_at, model.id) < (anchor.posted_at, anchor.id)
+                )
+            rows = list(
+                session.scalars(
+                    statement.order_by(model.posted_at.desc(), model.id.desc()).limit(limit + 1)
+                )
+            )
+            if _actor(workflow) != actor:
+                raise JourneyError("finance_collective_savings_contribution_not_found", 404)
+            return MemberSavingsContributionPage(
+                items=[_receipt(row) for row in rows[:limit]],
+                next_before=rows[limit - 1].id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
 
     return execute(request, run)
 

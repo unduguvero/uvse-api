@@ -30,6 +30,7 @@ from uvse_api.domains.finance.savings.service import ensure_organization_savings
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.organizations.models import Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
 
@@ -69,7 +70,7 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
 ) -> None:
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     org = setup.group_id if kind == "group" else setup.cbo_id
-    actor, payer, _ = _seed_contribution_client_member(
+    actor, payer, membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="collective-savings-payer@example.test", group_id=setup.group_id
     )
     peer, _, _ = _seed_contribution_client_member(
@@ -205,3 +206,50 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
     assert after.json()["posted_minor"] == str(MAX_MINOR_UNITS - 200)
     with Session(pg_engine) as session:
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 400
+
+    second = setup.client.post(
+        command_path,
+        headers={**actor, "Idempotency-Key": token_urlsafe(24)},
+        json={**body, "amount_minor": 50},
+    )
+    assert second.status_code == 201, second.text
+    second_receipt = second.json()
+    history = setup.client.get(command_path, headers=actor, params={"limit": 1})
+    assert history.status_code == 200, history.text
+    assert history.headers["cache-control"] == "no-store"
+    cursor = {"before": second_receipt["contribution_id"]}
+    assert history.json() == {"items": [second_receipt], "next_before": cursor["before"]}
+    older = setup.client.get(command_path, headers=actor, params={**cursor, "limit": 1})
+    assert older.status_code == 200, older.text
+    assert older.json() == {"items": [receipt], "next_before": None}
+    assert setup.client.get(command_path, headers=peer).json() == {
+        "items": [],
+        "next_before": None,
+    }
+    wrong_payer = setup.client.get(command_path, headers=peer, params=cursor)
+    assert wrong_payer.status_code == 422, wrong_payer.text
+    assert wrong_payer.headers["cache-control"] == "no-store"
+    assert (
+        wrong_payer.json()["error"]["code"]
+        == "finance_collective_savings_contribution_cursor_invalid"
+    )
+    other_org = setup.cbo_id if kind == "group" else setup.group_id
+    wrong_org = setup.client.get(
+        f"/api/v1/client/finance/organization-savings/{other_org}/member-contributions",
+        headers=actor,
+        params=cursor,
+    )
+    assert wrong_org.status_code == 422, wrong_org.text
+    assert setup.client.get(command_path, headers=owner).status_code == 401
+    assert setup.client.get(command_path, headers=actor, params={"limit": 51}).status_code == 422
+
+    if kind == "group":
+        with Session(pg_engine) as session, session.begin():
+            membership = session.get_one(Membership, membership_id)
+            membership.group_id = None
+            membership.group_parent_id = None
+        assert setup.client.get(f"{root}/member-funding", headers=actor).status_code == 404
+        retained = setup.client.get(command_path, headers=actor)
+        assert retained.status_code == 200, retained.text
+        assert retained.json() == {"items": [second_receipt, receipt], "next_before": None}
+        assert setup.client.get(receipt_path, headers=actor).json() == receipt

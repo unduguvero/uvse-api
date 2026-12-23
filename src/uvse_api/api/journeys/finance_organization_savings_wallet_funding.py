@@ -1,5 +1,6 @@
 """Governed transfers between an organization’s general wallet and collective savings."""
 
+from collections import defaultdict
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Annotated, Literal, cast
@@ -8,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field
-from sqlalchemy import select, text
+from sqlalchemy import select, text, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -899,6 +900,68 @@ def list_organization_wallet_funding(
                 raise JourneyError("finance_org_savings_funding_review_denied", 403)
             return FundingQueue(
                 items=items,
+                next_after=rows[limit - 1].id if len(rows) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(_CLIENT, response_model=FundingQueue)
+def list_own_organization_wallet_funding(
+    organization_id: UUID,
+    movement: SavingsMovement,
+    request: Request,
+    response: Response,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> FundingQueue | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> FundingQueue | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+
+        def read() -> FundingQueue:
+            actor = _actor(workflow, Audience.CLIENT)
+            member = _selected_member_scope(workflow, actor, _now(session), lock=True)
+            kind = _scope(member, organization_id)
+            model = OrganizationSavingsWalletMovement
+            statement = select(model).where(
+                model.organization_id == organization_id,
+                model.organization_kind == kind,
+                model.movement == movement,
+                model.requester_id == actor.user_id,
+                model.membership_id == member.id,
+            )
+            if after is not None:
+                anchor = session.scalar(statement.where(model.id == after))
+                if anchor is None:
+                    raise JourneyError("finance_org_savings_funding_cursor_invalid", 422)
+                statement = statement.where(
+                    tuple_(model.created_at, model.id) < (anchor.created_at, anchor.id)
+                )
+            rows = list(
+                session.scalars(
+                    statement.order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1)
+                )
+            )
+            page = rows[:limit]
+            decisions: defaultdict[UUID, list[OrganizationSavingsWalletMovementDecision]] = (
+                defaultdict(list)
+            )
+            if page:
+                decision = OrganizationSavingsWalletMovementDecision
+                for item in session.scalars(
+                    select(decision).where(decision.request_id.in_([row.id for row in page]))
+                ):
+                    decisions[item.request_id].append(item)
+            _refresh_actor(workflow, actor)
+            current_member = _selected_member_scope(workflow, actor, _now(session), lock=True)
+            if current_member != member or _scope(current_member, organization_id) != kind:
+                raise JourneyError("finance_org_savings_funding_not_found", 404)
+            return FundingQueue(
+                items=[_view(row, decisions[row.id]) for row in page],
                 next_after=rows[limit - 1].id if len(rows) > limit else None,
             )
 

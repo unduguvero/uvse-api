@@ -2547,7 +2547,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_funding.py",
           "function": "persist",
-          "line": 238,
+          "line": 243,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_organization_savings_member_contribution'",
@@ -2567,7 +2567,7 @@
         {
           "source": "src/uvse_api/domains/finance/savings/organization_wallet_funding.py",
           "function": "terminate_wallet_funding",
-          "line": 35,
+          "line": 36,
           "actor_type": "'system' if actor_id is None else 'user'",
           "actor_id": "actor_id",
           "resource_type": "FUNDING_RESOURCE",
@@ -2588,7 +2588,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
           "function": "persist",
-          "line": 485,
+          "line": 486,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "FUNDING_RESOURCE",
@@ -2609,7 +2609,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
           "function": "persist",
-          "line": 794,
+          "line": 795,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "FUNDING_RESOURCE",
@@ -4810,7 +4810,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
       "function": "_post_wallet_movement",
-      "line": 689,
+      "line": 690,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "FUNDING_RESOURCE",
