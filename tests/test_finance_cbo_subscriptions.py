@@ -1,6 +1,6 @@
 """CBO subscription policy, period and durable obligation behavior."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -70,6 +70,128 @@ def _create_cbo(session, *, name: str, created_at: datetime):
     session.add(cbo)
     session.flush()
     return foundation, cbo
+
+
+@pytest.mark.postgres
+def test_subscription_policy_draft_requires_representable_due_dates(pg_engine) -> None:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.audit.records.models import AuditRecord
+    from uvse_api.domains.finance.policies.models import FinanceCboSubscriptionPolicy
+    from uvse_api.domains.finance.policies.service import create_cbo_subscription_policy_draft
+    from uvse_api.domains.iam.identities.service import create_identity
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    now = datetime.now(UTC)
+    with Session(pg_engine) as session, session.begin():
+        foundation, _ = _create_cbo(session, name="DraftCalendar", created_at=now)
+        admin = create_identity(session, email="draft-calendar@example.com", request_id=uuid4())
+        authority = SqlOrganizationAuthority(session)
+        scope = authority.scope(foundation.id)
+        assert scope is not None
+
+        def create(effective_at: datetime, period_months: int) -> FinanceCboSubscriptionPolicy:
+            return create_cbo_subscription_policy_draft(
+                session,
+                authority=authority,
+                foundation_scope=scope,
+                expected_version=0,
+                amount_minor=300_000,
+                period_months=period_months,
+                rationale="Synthetic subscription calendar boundary.",
+                effective_at=effective_at,
+                actor_id=admin.id,
+                request_id=uuid4(),
+            )
+
+        audit_count = session.scalar(select(func.count()).select_from(AuditRecord))
+        invalid_terms = (
+            (now + timedelta(days=1), 2_147_483_647),
+            (datetime(9999, 11, 1, tzinfo=UTC), 1),
+            (datetime(9999, 12, 31, 23, tzinfo=timezone(-timedelta(hours=2))), 1),
+            (now.replace(tzinfo=None) + timedelta(days=1), 1),
+        )
+        for effective_at, period_months in invalid_terms:
+            with pytest.raises(ValueError, match="^finance_cbo_subscription_policy_invalid$"):
+                create(effective_at, period_months)
+
+        assert session.scalar(select(func.count()).select_from(AuditRecord)) == audit_count
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceCboSubscriptionPolicy)
+                .where(FinanceCboSubscriptionPolicy.foundation_organization_id == foundation.id)
+            )
+            == 0
+        )
+        # The actual representable boundary is accepted without an arbitrary policy cap.
+        assert create(datetime(9999, 10, 1, tzinfo=UTC), 1).state == "draft"
+
+
+@pytest.mark.postgres
+def test_subscription_policy_publication_rejects_legacy_unrepresentable_draft(pg_engine) -> None:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.audit.contracts import append_audit
+    from uvse_api.domains.audit.records.models import AuditRecord
+    from uvse_api.domains.finance.policies.models import FinanceCboSubscriptionPolicy
+    from uvse_api.domains.finance.policies.service import publish_cbo_subscription_policy
+    from uvse_api.domains.iam.identities.service import create_identity
+
+    with Session(pg_engine) as session, session.begin():
+        foundation, _ = _create_cbo(session, name="PublishCalendar", created_at=datetime.now(UTC))
+        admin = create_identity(session, email="publish-calendar@example.com", request_id=uuid4())
+        default_id = session.scalar(
+            select(FinanceCboSubscriptionPolicy.id).where(
+                FinanceCboSubscriptionPolicy.foundation_organization_id.is_(None)
+            )
+        )
+        audit = append_audit(
+            session,
+            actor_type="user",
+            actor_id=admin.id,
+            action="finance.cbo_subscription_policy.draft.created",
+            resource_type="finance_cbo_subscription_policy",
+            resource_id=uuid4(),
+            scope_id=foundation.id,
+            request_id=uuid4(),
+            outcome="success",
+            details={"purpose": "cbo_subscription", "version": 1},
+        )
+        draft = FinanceCboSubscriptionPolicy(
+            id=audit.resource_id,
+            foundation_organization_id=foundation.id,
+            foundation_organization_kind="foundation",
+            previous_policy_id=default_id,
+            version=1,
+            state="draft",
+            amount_minor=300_000,
+            period_months=1,
+            rationale="Synthetic draft retained from before calendar validation.",
+            created_by=admin.id,
+            created_audit_record_id=audit.id,
+            effective_at=datetime(9999, 11, 1, tzinfo=UTC),
+        )
+        session.add(draft)
+        session.flush()
+        audit_count = session.scalar(select(func.count()).select_from(AuditRecord))
+
+        with pytest.raises(ValueError, match="^finance_cbo_subscription_policy_invalid$"):
+            publish_cbo_subscription_policy(
+                session,
+                policy_id=draft.id,
+                foundation_organization_id=foundation.id,
+                expected_version=1,
+                actor_id=admin.id,
+                request_id=uuid4(),
+            )
+
+        session.refresh(draft)
+        assert draft.state == "draft"
+        assert draft.published_at is None and draft.published_audit_record_id is None
+        assert session.scalar(select(func.count()).select_from(AuditRecord)) == audit_count
 
 
 @pytest.mark.postgres
