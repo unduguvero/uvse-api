@@ -655,6 +655,12 @@ def list_branch_payouts(
         session = workflow.session
         assignment = _reviewer(workflow, actor, branch_id)
         _recent(workflow, actor)
+        # A valid assignment can expire while the recent-proof check waits on its MFA lock.
+        current_assignment = workflow.organizations.assignment(
+            assignment.id, actor.user_id, now=_clock(session)
+        )
+        if current_assignment != assignment:
+            raise _unavailable()
         query = _branch_cases(branch_id, assignment.scope.foundation_id)
         if after is not None:
             query = query.where(FormerMemberLatePayout.id > after)

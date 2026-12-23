@@ -106,7 +106,7 @@ from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
-from uvse_api.domains.organizations.models import Membership
+from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.infrastructure.outbox.models import OutboxEvent
 from uvse_api.integrations.payments.providers import (
     PayoutAcceptance,
@@ -537,9 +537,10 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     assert setup.client.get(scope_url, headers=actors.reviewer).json()["items"] == [awaiting_review]
     assert setup.client.get(scope_url, headers=actors.outside).status_code == 404
     if scenario == "approved":
-        reader, _ = kyc_reviewer(
+        reader, reader_assignment_id = kyc_reviewer(
             pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
         )
+        assert reader_assignment_id is not None
         unproved = setup.client.get(scope_url, headers=reader)
         assert unproved.status_code == 403
         assert unproved.json()["error"]["code"] == "mfa_recent_proof_required"
@@ -550,7 +551,9 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             reader_proof = session.get_one(MfaSessionProof, reader_session_id)
             reader_verified_at = reader_proof.verified_at
             reader_proof.verified_at -= timedelta(seconds=301)
-        stale = setup.client.get(scope_url, headers=reader)
+        stale = setup.client.get(
+            scope_url, headers=reader, params={"after": awaiting_review["case_id"]}
+        )
         assert stale.status_code == 403
         assert stale.json()["error"]["code"] == "mfa_recent_proof_required"
         with Session(pg_engine) as session, session.begin():
@@ -560,6 +563,21 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         replaced = setup.client.get(scope_url, headers=reader)
         assert replaced.status_code == 403
         assert replaced.json()["error"]["code"] == "mfa_recent_proof_required"
+        with Session(pg_engine) as session, session.begin():
+            reader_proof = session.get_one(MfaSessionProof, reader_session_id)
+            session.get_one(
+                MfaFactor, reader_proof.factor_id
+            ).revision = reader_proof.factor_revision
+            now = session.scalar(select(func.clock_timestamp()))
+            assert now is not None
+            grant_expires_at = now + timedelta(minutes=15)
+            session.get_one(AdminAssignment, reader_assignment_id).expires_at = grant_expires_at
+        assert setup.client.get(scope_url, headers=reader).json()["items"] == [awaiting_review]
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                finance_former_member_payouts, "_clock", lambda _session: grant_expires_at
+            )
+            assert setup.client.get(scope_url, headers=reader).status_code == 404
     review = {"decision": decision, "terms_sha256": quote["terms_sha256"]}
     assert setup.client.post(review_url, headers=actors.reviewer, json=review).status_code == 403
     independent, assignment_id = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
