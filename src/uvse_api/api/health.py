@@ -4,6 +4,8 @@ import os
 
 import redis
 from fastapi import APIRouter, Response, status
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -30,7 +32,16 @@ def ready(response: Response) -> dict[str, str]:
     try:
         with get_engine().connect() as connection:
             connection.execute(text("SELECT 1"))
-        with redis.Redis.from_url(settings.redis_url, socket_connect_timeout=2) as client:
+        pool = redis.ConnectionPool.from_url(settings.redis_url)
+        # Bound this probe independently of Redis settings for application traffic.
+        pool.connection_kwargs.update(
+            socket_connect_timeout=2,
+            socket_timeout=1,
+            retry=Retry(NoBackoff(), 0),
+            retry_on_timeout=False,
+            health_check_interval=0,
+        )
+        with redis.Redis.from_pool(pool) as client:
             if not client.ping():
                 raise RuntimeError("Redis unavailable")
     except (SQLAlchemyError, redis.RedisError, OSError, RuntimeError, ValueError):
