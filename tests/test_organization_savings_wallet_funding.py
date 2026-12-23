@@ -488,7 +488,7 @@ def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_cus
     assert wrong_requester.headers["cache-control"] == "no-store"
     assert wrong_requester.json()["error"]["code"] == "finance_org_savings_funding_cursor_invalid"
     wrong_movement = setup.client.get(
-        client, headers=case.proposer[0], params={"after": funded["request_id"]}
+        client, headers=case.proposer[0], params={"after": str(funded["request_id"])}
     )
     assert wrong_movement.status_code == 422, wrong_movement.text
     other_org = setup.cbo_id if kind == "group" else setup.group_id
