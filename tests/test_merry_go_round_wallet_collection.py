@@ -1,6 +1,6 @@
 """Real PostgreSQL proof for exact, revocable MGR owner-wallet mandates."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hmac import digest
 from secrets import token_urlsafe
@@ -8,6 +8,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
+from httpx2 import Response
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -479,10 +480,15 @@ def test_future_window_and_revised_deadline_do_not_use_older_consent(
         assert _balance(session, wallet_id).posted_minor == 25_000
 
 
-def _wait_for_backend_lock(engine: Engine, blocker_pid: int) -> int:
-    limit = monotonic() + 5
+def _wait_for_backend_lock(
+    engine: Engine, blocker_pid: int, *, manual_post: Future[Response] | None = None
+) -> int:
+    limit = monotonic() + (10 if manual_post is not None else 5)
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
         while monotonic() < limit:
+            if manual_post is not None and manual_post.done():
+                status = manual_post.result().status_code
+                pytest.fail(f"Manual payment returned HTTP {status} before waiting for publication")
             blocked = observer.scalar(
                 text(
                     "SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)) LIMIT 1"
@@ -718,7 +724,7 @@ def test_manual_admission_and_worker_share_wallet_limit_without_lock_inversion(
             blocker_pid = publication.execute(select(func.pg_backend_pid())).scalar_one()
             lock_debit_limit_policy_publication(publication)
             manual = executor.submit(setup.client.post, path, headers=headers, json=body)
-            manual_pid = _wait_for_backend_lock(pg_engine, blocker_pid)
+            manual_pid = _wait_for_backend_lock(pg_engine, blocker_pid, manual_post=manual)
             worker = executor.submit(_dispatch, pg_engine)
             _wait_for_backend_lock(pg_engine, manual_pid)
         manual_result = manual.result(timeout=10)
