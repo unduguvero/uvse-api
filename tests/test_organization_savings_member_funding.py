@@ -30,8 +30,10 @@ from uvse_api.domains.finance.savings.service import ensure_organization_savings
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.credentials.passwords import hash_password
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 def _historical_credit(session: Session, destination: UUID, amount_minor: int) -> None:
@@ -146,6 +148,18 @@ def test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_re
         row = session.get_one(
             OrganizationSavingsMemberContribution, UUID(receipt["contribution_id"])
         )
+        notice = session.scalars(
+            select(NotificationInboxItem).where(NotificationInboxItem.resource_id == row.id)
+        ).one()
+        assert (notice.recipient_id, notice.audience, notice.notice_kind) == (
+            payer,
+            "client",
+            "finance.transfer.posted",
+        )
+        assert notice.audit_record_id == row.audit_id and notice.organization_id == org
+        outbox = session.scalars(select(OutboxEvent).where(OutboxEvent.resource_id == row.id)).one()
+        assert outbox.audit_record_id == row.audit_id
+        assert outbox.event_type == "finance.savings.organization.member_funded"
         account = session.get_one(FinanceSavingsAccount, row.savings_account_id)
         liability = session.get_one(FinanceAccount, account.ledger_account_id)
         wallet = session.get_one(FinanceWallet, wallet_id)

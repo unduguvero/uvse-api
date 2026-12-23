@@ -2547,10 +2547,10 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_funding.py",
           "function": "persist",
-          "line": 243,
+          "line": 248,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
-          "resource_type": "'finance_organization_savings_member_contribution'",
+          "resource_type": "MEMBER_CONTRIBUTION_RESOURCE",
           "resource_id": "contribution_id",
           "scope_id": "organization_id",
           "outcome": "'success'"
@@ -2559,7 +2559,7 @@
       "test_references": [
         "tests/test_organization_savings_member_funding.py::test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_receipt"
       ],
-      "recipient_channel_policy": "The exact Client payer receives their private contribution receipt. The full contribution belongs to the Group or CBO and appears in its statement without payer identity. General audit reads exclude the payer-bound receipt. No message or provider operation is triggered."
+      "recipient_channel_policy": "The payer receives a private Client receipt and inbox notice. The owning Group or CBO statement masks the payer. Audit, journal, receipt and reference-only outbox commit together."
     },
     {
       "action": "finance.savings.organization.wallet_movement_ended",
@@ -2580,7 +2580,7 @@
         "tests/test_organization_savings_wallet_funding.py::test_org_wallet_savings_policy_drift_and_expiry_release_reservations",
         "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
       ],
-      "recipient_channel_policy": "Cancellation, rejection or expiry retains the exact audit and releases the source reservation. No provider or email is called."
+      "recipient_channel_policy": "Cancellation, rejection or expiry retains the exact audit, releases the source reservation and writes a private requester inbox notice. The reference-only outbox commits with the terminal result."
     },
     {
       "action": "finance.savings.organization.wallet_movement_requested",
@@ -2588,7 +2588,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
           "function": "persist",
-          "line": 486,
+          "line": 491,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "FUNDING_RESOURCE",
@@ -2601,7 +2601,7 @@
         "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits",
         "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
       ],
-      "recipient_channel_policy": "The scoped executive receives the exact request receipt. The audit and internal outbox link the terms, approval policy and source reservation."
+      "recipient_channel_policy": "The scoped executive receives the exact request receipt and a private Client inbox notice. Independent source reviewers receive scoped Admin inbox notices. The audit and reference-only outbox link the terms, approval policy and source reservation."
     },
     {
       "action": "finance.savings.organization.wallet_movement_reviewed",
@@ -2609,7 +2609,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
           "function": "persist",
-          "line": 795,
+          "line": 821,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "FUNDING_RESOURCE",
@@ -4810,7 +4810,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
       "function": "_post_wallet_movement",
-      "line": 690,
+      "line": 714,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "FUNDING_RESOURCE",
@@ -5391,6 +5391,27 @@
     }
   ],
   "dynamic_policy_reviews": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+      "function": "_post_wallet_movement",
+      "action_expression": "journal_source",
+      "action_policies": [
+        {
+          "action": "finance.savings.organization.wallet_funded",
+          "test_references": [
+            "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
+          ],
+          "recipient_channel_policy": "The exact journal, final audit, reference-only outbox and private requester inbox notice commit after independent approval."
+        },
+        {
+          "action": "finance.savings.organization.wallet_withdrawn",
+          "test_references": [
+            "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+          ],
+          "recipient_channel_policy": "The exact withdrawal journal, final audit, reference-only outbox and private requester inbox notice commit after independent approval. Protected MGR funds remain reserved."
+        }
+      ]
+    },
     {
       "source": "src/uvse_api/api/journeys/finance_member_exit.py",
       "function": "_audit",

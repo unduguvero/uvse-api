@@ -13,6 +13,10 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_organization_savings_notices import (
+    MEMBER_CONTRIBUTION_RESOURCE,
+    notify_savings_party,
+)
 from uvse_api.api.journeys.finance_personal_savings import (
     IdempotencyKey,
     PersonalSavingsMovementRequest,
@@ -48,6 +52,7 @@ from uvse_api.infrastructure.idempotency.service import (
     StoredResult,
     execute_once,
 )
+from uvse_api.infrastructure.outbox.service import enqueue
 
 router = APIRouter(
     prefix="/client/finance/organization-savings",
@@ -245,7 +250,7 @@ def contribute_to_collective_savings(
                     actor_type="user",
                     actor_id=actor.user_id,
                     action="finance.savings.organization.member_funded",
-                    resource_type="finance_organization_savings_member_contribution",
+                    resource_type=MEMBER_CONTRIBUTION_RESOURCE,
                     resource_id=contribution_id,
                     scope_id=organization_id,
                     request_id=workflow.request_id,
@@ -288,6 +293,23 @@ def contribute_to_collective_savings(
                 )
                 current.add(receipt)
                 current.flush()
+                enqueue(
+                    current,
+                    audit=audit,
+                    event_type=audit.action,
+                    resource_type=MEMBER_CONTRIBUTION_RESOURCE,
+                    resource_id=contribution_id,
+                )
+                notify_savings_party(
+                    current,
+                    audit_id=audit.id,
+                    organization_id=organization_id,
+                    recipient_id=actor.user_id,
+                    audience=Audience.CLIENT,
+                    notice_kind="finance.transfer.posted",
+                    resource_type=MEMBER_CONTRIBUTION_RESOURCE,
+                    resource_id=contribution_id,
+                )
                 return StoredResult(201, _receipt(receipt).model_dump(mode="json"))
 
             try:

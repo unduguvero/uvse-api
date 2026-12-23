@@ -15,6 +15,11 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _FINANCE_POLICY_LOCK, _selected_member_scope
 from uvse_api.api.journeys.finance_organization_savings_funding import _now, _scope
+from uvse_api.api.journeys.finance_organization_savings_notices import (
+    notify_savings_party,
+    notify_savings_requester,
+    notify_savings_termination,
+)
 from uvse_api.api.journeys.finance_personal_savings import (
     IdempotencyKey,
     PersonalSavingsMovementRequest,
@@ -510,6 +515,25 @@ def request_organization_wallet_funding(
                     resource_type=FUNDING_RESOURCE,
                     resource_id=row_id,
                 )
+                notify_savings_requester(
+                    current,
+                    row,
+                    audit_id=audit.id,
+                    notice_kind="finance.transfer.request_submitted",
+                )
+                conflicts = GroupDecisionConflicts(workflow.person_links, (actor.user_id,))
+                for reviewer_id in {grant.user_id for grant in approvers}:
+                    if not conflicts.interested(reviewer_id):
+                        notify_savings_party(
+                            current,
+                            audit_id=audit.id,
+                            organization_id=organization_id,
+                            recipient_id=reviewer_id,
+                            audience=Audience.ADMIN,
+                            notice_kind="finance.transfer.approval_requested",
+                            resource_type=FUNDING_RESOURCE,
+                            resource_id=row_id,
+                        )
                 return StoredResult(201, _view(row, []).model_dump(mode="json"))
 
             try:
@@ -730,6 +754,7 @@ def _post_wallet_movement(
         resource_type=FUNDING_RESOURCE,
         resource_id=row.id,
     )
+    notify_savings_requester(session, row, audit_id=audit.id, notice_kind="finance.transfer.posted")
 
 
 @router.post(f"{_ADMIN}/{{funding_id}}/decisions", response_model=FundingView)
@@ -776,6 +801,7 @@ def review_organization_wallet_funding(
                     terminate_wallet_funding(
                         current, row, state="expired", request_id=workflow.request_id
                     )
+                    notify_savings_termination(current, row)
                     return StoredResult(200, _view(row, choices).model_dump(mode="json"))
                 if any(
                     conflicts.same_person(actor.user_id, other.reviewer_id) for other in choices
@@ -829,6 +855,7 @@ def review_organization_wallet_funding(
                         request_id=workflow.request_id,
                         actor_id=actor.user_id,
                     )
+                    notify_savings_termination(current, row)
                 elif len(reviewed) == row.required_approvals:
                     _post_wallet_movement(workflow, actor, reviewer.scope, row, reviewed)
                 enqueue(
@@ -1007,6 +1034,7 @@ def read_or_cancel_own_wallet_funding(
                     request_id=workflow.request_id,
                     actor_id=actor.user_id,
                 )
+                notify_savings_termination(session, row)
             receipt = _view(row, _decisions(session, row.id))
             _refresh_actor(workflow, actor)
             if writing:

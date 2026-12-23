@@ -22,6 +22,7 @@ from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewe
 from test_signup_http import setup as setup
 
 from uvse_api.api.journeys import finance_organization_savings_wallet_funding as movements
+from uvse_api.api.journeys.finance_organization_savings_notices import notify_savings_termination
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.finance.contribution_programs.models import MerryGoRoundObligationAllocation
@@ -51,6 +52,7 @@ from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding
 from uvse_api.domains.iam.sessions.service import resolve_token, revoke_own_session
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
+from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.domains.organizations.models import AdminAssignment, Membership
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 from uvse_api.infrastructure.idempotency.service import StoredResult
@@ -247,6 +249,43 @@ def test_same_organization_wallet_funding_uses_thresholds_holds_and_limits(
     assert member_statement.json()["posted_minor"] == ("1750" if kind == "cbo" else "1500")
     with Session(pg_engine) as session:
         row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(created["request_id"])))
+        approver_ids = set(
+            session.scalars(
+                select(OrganizationSavingsWalletMovementDecision.reviewer_id).where(
+                    OrganizationSavingsWalletMovementDecision.request_id == row.id
+                )
+            )
+        )
+        notices = session.execute(
+            select(
+                NotificationInboxItem.recipient_id,
+                NotificationInboxItem.audience,
+                NotificationInboxItem.notice_kind,
+                NotificationInboxItem.audit_record_id,
+            ).where(NotificationInboxItem.resource_id == row.id)
+        ).all()
+        assert len(notices) == 4
+        assert set(notices) == {
+            (
+                case.proposer[1],
+                "client",
+                "finance.transfer.request_submitted",
+                row.request_audit_id,
+            ),
+            (case.proposer[1], "client", "finance.transfer.posted", row.final_audit_id),
+            *(
+                (approver, "admin", "finance.transfer.approval_requested", row.request_audit_id)
+                for approver in approver_ids
+            ),
+        }
+        cancelled_notice = session.scalars(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.resource_id == UUID(str(other["request_id"])),
+                NotificationInboxItem.notice_kind == "finance.transfer.cancelled",
+            )
+        ).one()
+        assert cancelled_notice.recipient_id == case.proposer[1]
+        assert cancelled_notice.audience == "client"
         assert session.get_one(FinanceHold, row.hold_id).state == "consumed"
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (2500, 0)
@@ -325,12 +364,20 @@ def test_org_wallet_savings_policy_drift_and_expiry_release_reservations(
             break
         assert monotonic() < timeout
         sleep(0.05)
-    assert expire_org_savings_wallet_funding(pg_engine) == 1
-    assert expire_org_savings_wallet_funding(pg_engine) == 0
+    assert expire_org_savings_wallet_funding(pg_engine, notify=notify_savings_termination) == 1
+    assert expire_org_savings_wallet_funding(pg_engine, notify=notify_savings_termination) == 0
     own = setup.client.get(f"{client}/{created['request_id']}", headers=case.proposer[0])
     assert own.status_code == 200 and own.json()["state"] == "expired"
     with Session(pg_engine) as session:
         row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(created["request_id"])))
+        notice = session.scalars(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.resource_id == row.id,
+                NotificationInboxItem.notice_kind == "finance.transfer.expired",
+            )
+        ).one()
+        assert notice.recipient_id == case.proposer[1] and notice.audience == "client"
+        assert notice.audit_record_id == row.final_audit_id
         assert session.get_one(FinanceHold, row.hold_id).state == "expired"
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (4000, 0)
@@ -512,6 +559,14 @@ def test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_cus
     assert str(case.proposer[1]) not in statement.text
     with Session(pg_engine) as session:
         row = session.get_one(OrganizationSavingsWalletMovement, UUID(str(reserved["request_id"])))
+        notice = session.scalars(
+            select(NotificationInboxItem).where(
+                NotificationInboxItem.resource_id == row.id,
+                NotificationInboxItem.notice_kind == "finance.transfer.posted",
+            )
+        ).one()
+        assert notice.recipient_id == case.proposer[1] and notice.audience == "client"
+        assert notice.audit_record_id == row.final_audit_id
         assert session.get_one(FinanceWalletBalance, wallet_id).posted_minor == 4300
         assert session.get_one(FinanceWalletBalance, payer_wallet_id).posted_minor == 200
         entries = set(
