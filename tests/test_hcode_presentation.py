@@ -1,5 +1,6 @@
 import runpy
 from pathlib import Path
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from alembic.config import Config
@@ -26,6 +27,29 @@ def test_presentation_memory_diagnostics_ignore_missing_or_unbounded_counters(
     (tmp_path / "memory.max").write_text("max\n")
     (tmp_path / "memory.events").write_text("oom 1\noom_kill 0\nmax 42\n")
     assert report() == {"peak": 536870912, "oom": 1, "oom_kill": 0}
+
+
+def test_presentation_does_not_use_a_url_from_a_stalled_migration_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    validated_url = runpy.run_path(str(entrypoint))["validated_database_url"]
+    receive, send = MagicMock(), MagicMock()
+    receive.poll.return_value = True
+    receive.recv.return_value = (
+        "postgresql+psycopg://demo:synthetic@postgres-stage:5432/uvse_staging"
+    )
+    child = Mock(exitcode=None)
+    child.is_alive.side_effect = [True, False]
+    context = Mock()
+    context.Pipe.return_value = receive, send
+    context.Process.return_value = child
+    monkeypatch.setitem(validated_url.__globals__, "get_context", Mock(return_value=context))
+
+    assert validated_url() is None
+    assert child.join.call_args_list == [call(timeout=6), call(timeout=6)]
+    child.terminate.assert_called_once_with()
+    child.close.assert_called_once_with()
 
 
 @pytest.fixture

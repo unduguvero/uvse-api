@@ -155,7 +155,7 @@ def validated_database_url() -> str | None:
                         value = receive.recv()
                     except EOFError:
                         break
-                    child.join()
+                    child.join(timeout=6)
                     if child.exitcode == 0 and isinstance(value, str):
                         return value
                     break
