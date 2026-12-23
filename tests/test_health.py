@@ -83,7 +83,7 @@ def test_readiness_bounds_the_redis_probe_despite_url_options(
         database_url="postgresql+psycopg://db.example/app",
         redis_url=(
             "rediss://redis.example/3?socket_connect_timeout=60&socket_timeout=60"
-            "&retry_on_timeout=yes&health_check_interval=30"
+            "&retry_on_timeout=yes&retry_on_error=TimeoutError&health_check_interval=30"
         ),
     )
     with (
@@ -101,6 +101,7 @@ def test_readiness_bounds_the_redis_probe_despite_url_options(
     assert pool.connection_kwargs["socket_connect_timeout"] == 2
     assert pool.connection_kwargs["socket_timeout"] == 1
     assert pool.connection_kwargs["retry"].get_retries() == 0
+    assert pool.connection_kwargs["retry_on_error"] == []
     assert not pool.connection_kwargs["retry_on_timeout"]
     assert pool.connection_kwargs["health_check_interval"] == 0
     redis_client.ping.assert_called_once_with()

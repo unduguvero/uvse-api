@@ -38,6 +38,7 @@ def ready(response: Response) -> dict[str, str]:
             socket_connect_timeout=2,
             socket_timeout=1,
             retry=Retry(NoBackoff(), 0),
+            retry_on_error=[],
             retry_on_timeout=False,
             health_check_interval=0,
         )
