@@ -38,7 +38,7 @@ def proposal_with_evidence(
     uploaded = setup.client.post(
         f"{path}/evidence",
         headers={
-            **leader,
+            **_key(leader),
             "Content-Type": "image/png",
             "X-UVSE-Welfare-Proposal": json.dumps(terms, separators=(",", ":")),
         },
@@ -138,7 +138,11 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
     for raw_terms in invalid_headers:
         rejected = setup.client.post(
             upload_path,
-            headers={**group, "Content-Type": "image/png", "X-UVSE-Welfare-Proposal": raw_terms},
+            headers={
+                **_key(group),
+                "Content-Type": "image/png",
+                "X-UVSE-Welfare-Proposal": raw_terms,
+            },
             content=b"invalid-discarded-image",
         )
         assert rejected.status_code == 422
@@ -148,7 +152,7 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
         setup.client.post(
             upload_path,
             headers={
-                **group,
+                **_key(group),
                 "Content-Type": "image/png",
                 "X-UVSE-Welfare-Proposal": json.dumps(terms),
             },
@@ -157,7 +161,46 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
         ).status_code
         == 422
     )
-    body = proposal_with_evidence(setup, path, group, terms)
+    first_image = BytesIO()
+    Image.new("RGB", (2, 2), "white").save(first_image, format="PNG")
+    second_image = BytesIO()
+    Image.new("RGB", (2, 2), "blue").save(second_image, format="PNG")
+    upload_headers = {
+        **_key(group),
+        "Content-Type": "image/png",
+        "X-UVSE-Welfare-Proposal": json.dumps(terms, separators=(",", ":")),
+    }
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = list(
+            executor.map(
+                lambda _attempt: setup.client.post(
+                    upload_path, headers=upload_headers, content=first_image.getvalue()
+                ),
+                range(2),
+            )
+        )
+    assert all(result.status_code == 201 for result in attempts)
+    assert attempts[0].json() == attempts[1].json()
+    conflict = setup.client.post(
+        upload_path, headers=upload_headers, content=second_image.getvalue()
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_payload_conflict"
+    altered = setup.client.post(
+        upload_path,
+        headers={
+            **upload_headers,
+            "X-UVSE-Welfare-Proposal": json.dumps({**terms, "target_minor": "920001"}),
+        },
+        content=first_image.getvalue(),
+    )
+    assert altered.status_code == 409
+    assert altered.json()["error"]["code"] == "idempotency_payload_conflict"
+    body = {
+        **terms,
+        "evidence_id": attempts[0].json()["evidence_id"],
+        "evidence_sha256": attempts[0].json()["evidence_sha256"],
+    }
     assert (
         setup.client.post(
             path, headers=_key(group), json={**body, "target_minor": "920001"}
@@ -217,6 +260,10 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
     with pg_engine.connect() as connection:
         assert (
             connection.scalar(text("SELECT count(*) FROM uvse_finance_welfare_fund_proposal")) == 1
+        )
+        assert (
+            connection.scalar(text("SELECT count(*) FROM uvse_finance_welfare_proposal_evidence"))
+            == 1
         )
         assert connection.scalar(text("SELECT count(*) FROM uvse_finance_journal_batch")) == 0
         assert connection.scalar(text("SELECT count(*) FROM uvse_finance_hold")) == 0

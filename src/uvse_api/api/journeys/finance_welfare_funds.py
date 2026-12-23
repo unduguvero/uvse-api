@@ -475,6 +475,7 @@ def list_welfare_proposal_beneficiaries(
 )
 async def upload_welfare_proposal_evidence(
     group_id: UUID,
+    key: IdempotencyKey,
     proposal_header: Annotated[
         str,
         Header(
@@ -502,8 +503,6 @@ async def upload_welfare_proposal_evidence(
         def check() -> tuple[AuthenticatedActor, AssignmentSnapshot]:
             leader = _group_leader(workflow, actor, group_id)
             _beneficiary(workflow, group_id, leader.scope.ancestry[1], terms, lock=False)
-            if terms.closes_at <= _now(session):
-                raise JourneyError("finance_welfare_deadline_elapsed", 422)
             return actor, leader
 
         return command(request, session, check)
@@ -529,6 +528,7 @@ async def upload_welfare_proposal_evidence(
         return error_response(request, JourneyError("request_timeout", 408))
     except ClientDisconnect:
         return error_response(request, JourneyError("finance_welfare_evidence_invalid", 422))
+    body_sha256 = sha256(content).hexdigest()
     try:
         image = await run_in_threadpool(canonical_image, bytes(content), content_type=media_type)
     except ValueError:
@@ -546,10 +546,34 @@ async def upload_welfare_proposal_evidence(
             if leader != admitted[1]:
                 raise JourneyError("finance_welfare_scope_denied", 403)
             _beneficiary(workflow, group_id, leader.scope.ancestry[1], terms)
-            now = _now(session)
-            if terms.closes_at <= now:
-                raise JourneyError("finance_welfare_deadline_elapsed", 422)
-            return save_proposal_evidence(workflow, actor, leader, terms, image, now)
+
+            def upload(current: Session) -> StoredResult:
+                now = _now(current)
+                if terms.closes_at <= now:
+                    raise JourneyError("finance_welfare_deadline_elapsed", 422)
+                proof = save_proposal_evidence(workflow, actor, leader, terms, image, now)
+                return StoredResult(201, proof.model_dump(mode="json"))
+
+            try:
+                result = execute_once(
+                    session,
+                    principal_id=actor.user_id,
+                    operation=f"finance.welfare.proposal.evidence_upload:{group_id}",
+                    key=key,
+                    payload={
+                        "assignment_id": str(leader.id),
+                        "ancestry": [str(org_id) for org_id in leader.scope.ancestry],
+                        "terms": terms.model_dump(mode="json"),
+                        "media_type": media_type,
+                        "body_sha256": body_sha256,
+                    },
+                    command=upload,
+                )
+            except IdempotencyConflict:
+                raise JourneyError("idempotency_payload_conflict", 409) from None
+            if _group_leader(workflow, actor, group_id) != leader:
+                raise JourneyError("finance_welfare_scope_denied", 403)
+            return WelfareProposalEvidenceView.model_validate(result.body)
 
         return command(request, session, save)
 
