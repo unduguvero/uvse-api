@@ -1,5 +1,6 @@
 """Dispatch one approved former-member late-credit payout in the finance sandbox."""
 
+import os
 import re
 from datetime import timedelta
 from uuid import UUID
@@ -31,7 +32,11 @@ _MINIMUM_STALE_AGE = timedelta(minutes=5)
 
 
 def _require_local_sandbox(session: Session, settings: Settings) -> None:
-    if not is_local_sandbox(settings) or settings.database_url is None:
+    if (
+        os.environ.get("UVSE_HCODE_PRESENTATION")
+        or not is_local_sandbox(settings)
+        or settings.database_url is None
+    ):
         raise ValueError("finance_exit_payout_dispatch_requires_local_sandbox")
     if session.get_bind().engine.url != make_url(settings.database_url):
         raise ValueError("finance_exit_payout_dispatch_database_mismatch")

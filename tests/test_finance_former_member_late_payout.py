@@ -1002,6 +1002,10 @@ def _dispatch_with_test_provider(
     with pytest.raises(ValueError, match="finance_exit_payout_dispatch_requires_local_sandbox"):
         dispatch()
     monkeypatch.setattr(finance_late_credit_dispatch, "is_local_sandbox", lambda _: True)
+    with monkeypatch.context() as stage:
+        stage.setenv("UVSE_HCODE_PRESENTATION", "SYNTHETIC_KES_STAGING_ONLY")
+        with pytest.raises(ValueError, match="finance_exit_payout_dispatch_requires_local_sandbox"):
+            dispatch()
     with pytest.raises(ValueError, match="finance_exit_payout_dispatch_database_mismatch"):
         dispatch(
             settings=Settings(environment="staging", database_url="postgresql+psycopg://unused")

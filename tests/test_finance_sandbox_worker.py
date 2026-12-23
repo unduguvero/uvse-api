@@ -18,8 +18,11 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
         check: bool,
         timeout: int,
         stdin: int,
+        stdout: int | None,
+        stderr: int | None,
     ) -> subprocess.CompletedProcess[str]:
         assert not check and timeout == 60 and stdin == subprocess.DEVNULL
+        assert stdout is None and stderr is None
         calls.append(command[0])
         return subprocess.CompletedProcess(command, int(len(calls) == 1))
 
@@ -55,6 +58,22 @@ def test_local_worker_keeps_processing_other_jobs_after_one_fails(
     assert "uvse-close-welfare-funds" in calls
     assert "uvse-dispatch-finance-payouts" not in calls
     assert "uvse-dispatch-email" not in calls
+
+
+def test_presentation_stops_and_redacts_output_after_failed_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def run(command: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        calls.append(command[0])
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setenv("UVSE_HCODE_PRESENTATION", "SYNTHETIC_KES_STAGING_ONLY")
+    monkeypatch.setattr(finance_sandbox_worker.subprocess, "run", run)
+    assert not finance_sandbox_worker.run_batch(Event())
+    assert calls == ["uvse-expire-finance-requests"]
 
 
 def test_requested_stop_prevents_starting_another_job(monkeypatch: pytest.MonkeyPatch) -> None:
