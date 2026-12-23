@@ -194,6 +194,7 @@ def test_fresh_owned_migrations_match_metadata(pg_engine: Engine) -> None:
         "uvse_finance_member_exit_review",
         "uvse_finance_exit_payout_case",
         "uvse_finance_exit_payout_review",
+        "uvse_finance_exit_payout_failure",
         "uvse_finance_exit_payout_settlement",
         "uvse_finance_succession_decision",
         "uvse_finance_transfer_dispute",

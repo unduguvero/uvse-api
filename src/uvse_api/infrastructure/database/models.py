@@ -99,6 +99,9 @@ from uvse_api.domains.finance.member_exit.late_payout_models import (
 from uvse_api.domains.finance.member_exit.models import MemberExitCase as MemberExitCase
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion as MemberExitCompletion
 from uvse_api.domains.finance.member_exit.models import MemberExitReview as MemberExitReview
+from uvse_api.domains.finance.member_exit.payout_failure_models import (
+    FinanceExitPayoutFailure as FinanceExitPayoutFailure,
+)
 from uvse_api.domains.finance.member_exit.payout_settlement_models import (
     FinanceExitPayoutSettlement as FinanceExitPayoutSettlement,
 )
@@ -531,6 +534,7 @@ __all__ = [
     "FinanceDepositCallbackReceipt",
     "FinanceDepositIntent",
     "FinancePayoutIntent",
+    "FinanceExitPayoutFailure",
     "FinanceExitPayoutSettlement",
     "FinancePayoutReversalIntent",
     "FinancePayoutReversalEvent",

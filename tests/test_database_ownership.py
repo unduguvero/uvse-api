@@ -151,6 +151,7 @@ def test_default_manifest_owns_only_independent_owned_tables() -> None:
             "uvse_finance_member_exit_completion",
             "uvse_finance_exit_payout_case",
             "uvse_finance_exit_payout_review",
+            "uvse_finance_exit_payout_failure",
             "uvse_finance_exit_payout_settlement",
             "uvse_finance_succession_decision",
             "uvse_finance_emergency_review_scope",

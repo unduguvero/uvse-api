@@ -72,6 +72,7 @@ type LateExitPayoutState = Literal[
     "superseded",
     "settled",
     "needs_reconciliation",
+    "failed_hold_released",
 ]
 
 
@@ -207,7 +208,23 @@ def _credit(
     unattributed_debit = session.scalar(
         select(func.uvse_exit_payout_has_unattributed_debit(completion.case_id, entry_id))
     )
-    if balance is None or balance.held_minor or balance.posted_minor < gross or unattributed_debit:
+    previously_failed = session.scalar(
+        select(
+            exists().where(
+                FormerMemberLatePayout.credit_entry_id == entry_id,
+                FormerMemberLatePayout.completion_id == completion.case_id,
+                FinancePayoutIntent.exit_payout_case_id == FormerMemberLatePayout.id,
+                FinancePayoutIntent.state == "failed",
+            )
+        )
+    )
+    if (
+        balance is None
+        or balance.held_minor
+        or balance.posted_minor < gross
+        or unattributed_debit
+        or previously_failed
+    ):
         raise JourneyError("finance_exit_payout_credit_unavailable", 409)
     try:
         authorize_wallet_debit(
@@ -282,6 +299,8 @@ def _private_view(session: Session, row: FormerMemberLatePayout) -> LatePayoutVi
             state = "settled"
         elif intent_state == "needs_reconciliation":
             state = "needs_reconciliation"
+        elif intent_state == "failed":
+            state = "failed_hold_released"
         else:
             state = "approved_awaiting_settlement"
     return LatePayoutView(

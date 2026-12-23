@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 208,
-  "literal_call_site_count": 232,
-  "dynamic_call_site_count": 73,
+  "literal_action_count": 209,
+  "literal_call_site_count": 233,
+  "dynamic_call_site_count": 74,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -2122,6 +2122,26 @@
           "resource_type": "'finance_loan_product_policy'",
           "resource_id": "policy_id",
           "scope_id": "cbo_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.failure_retained",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "Private system audit retains only the exact terms digest. The original hold stays active pending operator decisions.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+          "function": "record_verified_late_credit_failure",
+          "line": 127,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",
+          "resource_id": "intent_id",
+          "scope_id": null,
           "outcome": "'success'"
         }
       ]
@@ -4558,7 +4578,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
       "function": "_audit",
-      "line": 345,
+      "line": 364,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "LATE_PAYOUT_RESOURCE",
@@ -4614,6 +4634,18 @@
       "scope_id": "row.review_cbo_id",
       "outcome": "'success'",
       "action_expression": "CBO_EVIDENCE_READ if grant else 'finance.grow.matching.own_claim_evidence_read'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+      "function": "decide_late_credit_failure_release",
+      "line": 205,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",
+      "resource_id": "intent_id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_member_exit.py",
@@ -5449,6 +5481,27 @@
             "tests/test_wallet_pin.py::test_concurrent_wrong_pin_guesses_share_one_persistent_attempt_budget"
           ],
           "recipient_channel_policy": "The shared PIN attempt budget records locked status in private audit and a reference-only outbox event. The attempted credential is excluded."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+      "function": "decide_late_credit_failure_release",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.failure_release_proposed",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Private operator decision and internal outbox reference. The hold stays active until independent approval."
+        },
+        {
+          "action": "finance.member_exit.failure_release_approved",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Private operator decision and internal outbox reference. The original receipt owner and scoped Branch reviewer can read the final hold-release state."
         }
       ]
     }

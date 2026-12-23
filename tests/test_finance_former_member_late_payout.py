@@ -12,6 +12,7 @@ from conftest import migration_config
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.requests import Request
 from test_finance_duplicate_withdrawal_corrections import _PATH, _derive
 from test_finance_duplicate_withdrawal_corrections import duplicate_history as duplicate_history
 from test_finance_former_member_disputes import _former_login, _retire_fixture_funds
@@ -35,13 +36,20 @@ from uvse_api.api.journeys import (
     finance_former_member_payouts,
     finance_former_member_receipts,
     finance_late_credit_dispatch,
+    finance_late_credit_failure,
     finance_late_credit_settlement,
     finance_provider_corrections,
 )
+from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
 from uvse_api.api.journeys.finance_late_credit_dispatch import (
     dispatch_late_credit_payout,
     recover_stale_late_credit_payouts,
+)
+from uvse_api.api.journeys.finance_late_credit_failure import (
+    LateCreditFailureTerms,
+    decide_late_credit_failure_release,
+    record_verified_late_credit_failure,
 )
 from uvse_api.api.journeys.finance_late_credit_settlement import (
     claim_late_credit_payout,
@@ -56,11 +64,13 @@ from uvse_api.api.journeys.finance_payouts import (
     settle_verified_payout,
 )
 from uvse_api.api.journeys.finance_reversals import dispatch_next_reversal
+from uvse_api.api.journeys.payment_callbacks import StatusCallbackResult
 from uvse_api.api.journeys.transport import JourneyError
-from uvse_api.core.config import Settings
+from uvse_api.core.config import Settings, get_settings
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
+from uvse_api.domains.finance.holds.service import release_hold
 from uvse_api.domains.finance.ledger.models import (
     FinanceAccount,
     FinanceJournalBatch,
@@ -72,6 +82,7 @@ from uvse_api.domains.finance.member_exit.late_payout_models import (
     FormerMemberLatePayoutReview,
 )
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
+from uvse_api.domains.finance.member_exit.payout_failure_models import FinanceExitPayoutFailure
 from uvse_api.domains.finance.member_exit.payout_settlement_models import (
     LATE_PAYOUT_SETTLEMENT_SOURCE,
     FinanceExitPayoutSettlement,
@@ -90,6 +101,7 @@ from uvse_api.domains.finance.wallets.destinations import (
     revoke_withdrawal_destination,
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.grants.models import PlatformGrant
 from uvse_api.domains.iam.mfa.models import MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
@@ -103,6 +115,7 @@ from uvse_api.integrations.payments.providers import (
     ReversalInstruction,
     WithdrawalInstruction,
 )
+from uvse_api.main import create_app
 
 
 def _identity_session(session: Session, headers: dict[str, str]) -> IdentitySession:
@@ -176,6 +189,12 @@ def test_payout_splits_exact_credit_using_only_the_existing_fee() -> None:
     for gross in (50, 20_100, 102_001):
         with pytest.raises(JourneyError, match="finance_exit_payout_no_exact_fee_split"):
             _fee_split(gross, policy)
+
+
+def test_late_credit_failure_contract_discloses_release_without_accepting_evidence() -> None:
+    schema = create_app().openapi()
+    assert "failed_hold_released" in schema["components"]["schemas"]["LateExitPayoutState"]["enum"]
+    assert all("late-credit-failure" not in path for path in schema["paths"])
 
 
 @pytest.mark.postgres
@@ -317,6 +336,7 @@ def test_verified_provider_reversal_can_quote_the_exact_late_credit(
         "settlement_began_before_exit",
         "settlement_began_before_credit",
         "declined",
+        "terminal_failure",
         "fee_revised",
         "destination_revised",
         "legacy_approved",
@@ -953,6 +973,11 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             with pg_engine.begin() as connection:
                 config.attributes["connection"] = connection
                 command.downgrade(config, "0184_exit_payout_preparation")
+    if scenario == "terminal_failure":
+        assert intent_id is not None
+        _verify_terminal_failure(
+            setup, pg_engine, intent_id, wallet_id, url, auth, operator, independent, monkeypatch
+        )
     if scenario == "reserved_approval":
         assert intent_id is not None
         _dispatch_with_test_provider(setup, pg_engine, intent_id, None, monkeypatch)
@@ -1470,3 +1495,157 @@ def _verify_delayed_admission_order(
     assert batch.created_at < original_batch.created_at
     assert credit.exit_credit_checked_at is not None and debit.exit_credit_checked_at is not None
     assert completion.completed_at < credit.exit_credit_checked_at < debit.exit_credit_checked_at
+
+
+def _verify_terminal_failure(
+    setup: Setup,
+    engine: Engine,
+    intent_id: UUID,
+    wallet_id: UUID,
+    receipt_url: str,
+    former: dict[str, str],
+    other_operator: dict[str, str],
+    branch_admin: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _verified_result()
+    status = StatusCallbackResult(
+        "verified_sandbox_query_originator",
+        "verified_sandbox_query_conversation",
+        0,
+        0,
+        "failed",
+        result.originator_conversation_id,
+        result.conversation_id,
+        100_000,
+        None,
+        True,
+    )
+    settings = get_settings()
+    with Session(engine) as session, session.begin():
+        assert claim_late_credit_payout(session, intent_id=intent_id) is not None
+        assert _record_acceptance(session, intent_id, result)
+        assert mark_late_credit_payout_uncertain(session, intent_id=intent_id)
+        with pytest.raises(ValueError, match="requires_local_sandbox"):
+            record_verified_late_credit_failure(
+                session,
+                settings=settings,
+                intent_id=intent_id,
+                status=status,
+                body_digest="1" * 64,
+                request_id=uuid4(),
+            )
+    monkeypatch.setattr(finance_late_credit_failure, "_require_local_sandbox", lambda *_: None)
+
+    def retain(
+        session: Session, value: StatusCallbackResult, digest: str = "1" * 64
+    ) -> LateCreditFailureTerms:
+        return record_verified_late_credit_failure(
+            session,
+            settings=settings,
+            intent_id=intent_id,
+            status=value,
+            body_digest=digest,
+            request_id=uuid4(),
+        )
+
+    with Session(engine) as session, session.begin():
+        with pytest.raises(ValueError, match="late_credit_terminal_failure_mismatch"):
+            retain(session, replace(status, amount_minor=99_999))
+        with pytest.raises(ValueError, match="late_credit_terminal_failure_evidence_required"):
+            retain(session, replace(status, transaction_status="unknown"))
+        terms = retain(session, status)
+        assert retain(session, status) == terms
+        with pytest.raises(ValueError, match="late_credit_terminal_failure_conflict"):
+            retain(session, status, "2" * 64)
+    with pytest.raises(IntegrityError, match="Retain the late-credit reservation"):
+        with Session(engine) as session, session.begin():
+            release_hold(session, hold_id=terms.hold_id)
+
+    def operator_workflow(session: Session, headers: dict[str, str]) -> CompletionWorkflow:
+        request = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (name.lower().encode(), value.encode()) for name, value in headers.items()
+                ],
+            }
+        )
+        return CompletionWorkflow(session, request)
+
+    def decide(headers: dict[str, str], *, approve: bool, digest: str = terms.terms_sha256) -> bool:
+        with Session(engine) as session, session.begin():
+            return decide_late_credit_failure_release(
+                operator_workflow(session, headers),
+                intent_id=intent_id,
+                terms_sha256=digest,
+                approve=approve,
+            )
+
+    maker = setup.admin_headers
+    with pytest.raises(JourneyError, match="finance_provider_statement_access_denied"):
+        decide(branch_admin, approve=False)
+    with pytest.raises(JourneyError, match="late_credit_failure_release_state_unavailable"):
+        decide(other_operator, approve=True)
+    with pytest.raises(JourneyError, match="late_credit_failure_release_terms_unavailable"):
+        decide(maker, approve=False, digest="f" * 64)
+    assert decide(maker, approve=False)
+    assert not decide(maker, approve=False)
+    with pytest.raises(JourneyError, match="finance_provider_correction_independence_required"):
+        decide(maker, approve=True)
+    with Session(engine) as session:
+        assert session.get_one(FinanceHold, terms.hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == terms.gross_minor
+    held = setup.client.get(receipt_url, headers=former)
+    assert held.status_code == 200
+    assert held.json()["state"] == "needs_reconciliation"
+    with pytest.raises(
+        IntegrityError, match="Late-credit failure evidence and independent decisions"
+    ):
+        with Session(engine) as session, session.begin():
+            grant_id = _identity_session(session, maker).platform_grant_id
+            assert grant_id is not None
+            grant = session.get_one(PlatformGrant, grant_id)
+            revoked_at = session.scalar(select(func.clock_timestamp()))
+            grant.status = "revoked"
+            grant.revoked_at = revoked_at
+            decide_late_credit_failure_release(
+                operator_workflow(session, other_operator),
+                intent_id=intent_id,
+                terms_sha256=terms.terms_sha256,
+                approve=True,
+            )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(decide, other_operator, approve=True)
+        second = executor.submit(decide, other_operator, approve=True)
+        assert sorted((first.result(timeout=15), second.result(timeout=15))) == [False, True]
+    assert not decide(other_operator, approve=True)
+    result_page = setup.client.get(receipt_url, headers=former)
+    assert result_page.status_code == 200
+    assert result_page.json()["state"] == "failed_hold_released"
+    assert status.query_originator_conversation_id not in result_page.text
+    blocked = setup.client.post(
+        f"{receipt_url}/quote",
+        headers=former,
+        json={"previously_verified_phone": "+254712345678"},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "finance_exit_payout_credit_unavailable"
+    with Session(engine) as session, session.begin():
+        intent = session.get_one(FinancePayoutIntent, intent_id)
+        failure = session.get_one(FinanceExitPayoutFailure, intent_id)
+        assert failure.decision_audit_id is not None and failure.proposal_audit_id is not None
+        assert session.get_one(FinanceHold, terms.hold_id).state == "released"
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (terms.gross_minor, 0)
+        assert intent.state == "failed" and intent.provider_receipt_id is None
+        assert not session.scalar(
+            select(FinanceJournalBatch.id).where(
+                FinanceJournalBatch.source_type == LATE_PAYOUT_SETTLEMENT_SOURCE,
+                FinanceJournalBatch.source_id == terms.case_id,
+            )
+        )
+        assert claim_late_credit_payout(session, intent_id=intent_id) is None
+        with pytest.raises(ValueError, match="late_credit_payout_not_accepted"):
+            _settle_late_payout(session, intent_id, result)
+        assert retain(session, status) == terms

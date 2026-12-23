@@ -197,9 +197,9 @@ class FinancePayoutIntent(Base):
             "AND exit_payout_hold_id IS NOT NULL AND ((state = 'prepared' AND revision = 1 "
             "AND originator_conversation_id IS NULL AND conversation_id IS NULL "
             "AND provider_receipt_id IS NULL AND failure_code IS NULL AND settled_audit_id IS NULL) "
-            "OR (state IN ('dispatching','processing','needs_reconciliation','settled') "
+            "OR (state IN ('dispatching','processing','needs_reconciliation','settled','failed') "
             "AND revision > 1 AND (state = 'settled' OR (provider_receipt_id IS NULL AND "
-            "settled_audit_id IS NULL)) AND (state NOT IN ('processing','settled') OR "
+            "settled_audit_id IS NULL)) AND (state NOT IN ('processing','settled','failed') OR "
             "(originator_conversation_id IS NOT NULL AND conversation_id IS NOT NULL)))))",
             name="source",
         ),
