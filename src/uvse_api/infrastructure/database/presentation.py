@@ -18,7 +18,7 @@ from uvse_api.core.config import Settings
 CONFIRMATION = "SYNTHETIC_KES_STAGING_ONLY"
 DATABASE_NAME = "uvse_staging"
 HCODE_DATABASE_NAME = "db_uvse-staging"
-ALEMBIC_HEAD = "0187_exit_payout_failure"
+ALEMBIC_HEAD = "0188_welfare_proposal_evidence"
 _READ_IDENTITY = (
     "SELECT current_database(), current_user, session_user, "
     "pg_catalog.shobj_description(oid, 'pg_database'), "
