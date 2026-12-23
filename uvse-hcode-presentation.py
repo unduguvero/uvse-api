@@ -7,24 +7,13 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
+from pathlib import Path
 from threading import Event
 
-import redis
-from alembic.config import Config
-from sqlalchemy import create_engine, literal, text
-from sqlalchemy.engine import make_url
-
-from alembic import command
-from uvse_api.core.config import Settings
-from uvse_api.infrastructure.database.presentation import (
-    ALEMBIC_HEAD,
-    CONFIRMATION,
-    presentation_binding,
-    read_database_marker,
-)
-from uvse_api.server import get_port
-
 REDIS_URL = "redis://127.0.0.1:6379/0"
+MEMORY_CGROUP = Path("/sys/fs/cgroup")
 halt = Event()
 
 
@@ -45,8 +34,15 @@ class BindingProbeHandler(BaseHTTPRequestHandler):
         return
 
 
-def run_binding_probe(settings: Settings) -> int:
+def run_binding_probe() -> int:
     """Inspect the platform attachment without opening any database connection."""
+    from sqlalchemy.engine import make_url
+
+    from uvse_api.core.config import Settings
+    from uvse_api.infrastructure.database.presentation import CONFIRMATION
+    from uvse_api.server import get_port
+
+    settings = Settings()
     if (
         settings.environment != "staging"
         or os.environ.get("UVSE_HCODE_PRESENTATION") != CONFIRMATION
@@ -78,10 +74,22 @@ def run_binding_probe(settings: Settings) -> int:
     return 0
 
 
-def initialise_database() -> None:
+def initialise_database() -> str:
+    from alembic.config import Config
+    from sqlalchemy import create_engine, literal, text
+
+    from alembic import command
+    from uvse_api.core.config import Settings
+    from uvse_api.infrastructure.database.presentation import (
+        ALEMBIC_HEAD,
+        presentation_binding,
+        read_database_marker,
+    )
+
     url, expected_marker = presentation_binding(Settings())
     assert url.username is not None and url.database is not None
-    os.environ["DATABASE_URL"] = url.render_as_string(hide_password=False)
+    database_url = url.render_as_string(hide_password=False)
+    os.environ["DATABASE_URL"] = database_url
     engine = create_engine(url, connect_args={"connect_timeout": 10})
     try:
         with engine.begin() as connection:
@@ -120,6 +128,46 @@ def initialise_database() -> None:
     finally:
         engine.dispose()
     print("presentation database guard and migrations passed", flush=True)
+    return database_url
+
+
+def prepare_database(output: Connection) -> None:
+    with output:
+        try:
+            output.send(initialise_database())
+        except Exception as exc:
+            print(f"presentation database startup denied: {type(exc).__name__}", flush=True)
+            raise SystemExit(1) from None
+
+
+def validated_database_url() -> str | None:
+    """Keep migration imports and their retained memory out of the supervisor."""
+    context = get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    with receive, send:
+        child = context.Process(target=prepare_database, args=(send,))
+        child.start()
+        send.close()
+        try:
+            while not halt.is_set():
+                if receive.poll(0.25):
+                    try:
+                        value = receive.recv()
+                    except EOFError:
+                        break
+                    child.join()
+                    if child.exitcode == 0 and isinstance(value, str):
+                        return value
+                    break
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=6)
+                if child.is_alive():
+                    child.kill()
+                    child.join()
+            child.close()
+    return None
 
 
 def stop_processes(processes: Sequence[subprocess.Popen[bytes]]) -> None:
@@ -135,6 +183,8 @@ def stop_processes(processes: Sequence[subprocess.Popen[bytes]]) -> None:
 
 
 def wait_for_redis(process: subprocess.Popen[bytes]) -> bool:
+    import redis
+
     with redis.Redis.from_url(REDIS_URL, socket_connect_timeout=1, socket_timeout=1) as client:
         for _ in range(20):
             if halt.is_set() or process.poll() is not None:
@@ -144,6 +194,25 @@ def wait_for_redis(process: subprocess.Popen[bytes]) -> bool:
             except (redis.ConnectionError, redis.TimeoutError):
                 halt.wait(0.25)
     return False
+
+
+def memory_diagnostics() -> dict[str, int]:
+    """Report numeric container memory counters when cgroup v2 exposes them."""
+    counters: dict[str, int] = {}
+    for field in ("current", "peak", "max"):
+        try:
+            counters[field] = int((MEMORY_CGROUP / f"memory.{field}").read_text().strip())
+        except (OSError, ValueError):
+            continue
+    try:
+        events = (MEMORY_CGROUP / "memory.events").read_text().splitlines()
+    except OSError:
+        return counters
+    for event in events:
+        key, _, value = event.partition(" ")
+        if key in {"oom", "oom_kill", "oom_group_kill"} and value.isdecimal():
+            counters[key] = int(value)
+    return counters
 
 
 def main() -> int:
@@ -160,16 +229,19 @@ def main() -> int:
     )
     try:
         if os.environ.get("UVSE_PRESENTATION_MODE") == "inspect-binding":
-            return run_binding_probe(Settings())
-        initialise_database()
+            return run_binding_probe()
+        database_url = validated_database_url()
     except Exception as exc:
         print(f"presentation database startup denied: {type(exc).__name__}", flush=True)
         return 1
+    if database_url is None:
+        return 0 if halt.is_set() else 1
+    os.environ["DATABASE_URL"] = database_url
     os.environ.pop("UVSE_PRESENTATION_INITIALISE", None)
 
     if halt.is_set():
         return 0
-    processes: list[subprocess.Popen[bytes]] = []
+    processes: dict[str, subprocess.Popen[bytes]] = {}
     try:
         cache = subprocess.Popen(
             [
@@ -190,19 +262,36 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        processes.append(cache)
+        processes["redis"] = cache
         if not wait_for_redis(cache):
             print("presentation private Redis failed to start", flush=True)
             return 1
-        for module in ("uvse_api.server", "uvse_api.api.journeys.finance_sandbox_worker"):
-            processes.append(subprocess.Popen([sys.executable, "-m", module]))
+        processes["api"] = subprocess.Popen([sys.executable, "-m", "uvse_api.server"])
+        processes["sandbox_worker"] = subprocess.Popen(
+            [sys.executable, "-m", "uvse_api.api.journeys.finance_sandbox_worker"]
+        )
         while not halt.wait(0.5):
-            if any(process.poll() is not None for process in processes):
+            exits = {
+                name: code
+                for name, process in processes.items()
+                if (code := process.poll()) is not None
+            }
+            if exits:
                 print("presentation child exited", flush=True)
+                print(
+                    "presentation child diagnostics="
+                    + json.dumps(
+                        {
+                            "exit_codes": exits,
+                            "memory_cgroup_bytes_and_events": memory_diagnostics(),
+                        }
+                    ),
+                    flush=True,
+                )
                 return 1
         return 0
     finally:
-        stop_processes(processes)
+        stop_processes(tuple(processes.values()))
 
 
 if __name__ == "__main__":

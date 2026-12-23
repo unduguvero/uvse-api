@@ -1,3 +1,4 @@
+import runpy
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,20 @@ from uvse_api.infrastructure.database.presentation import ALEMBIC_HEAD, presenta
 def test_presentation_binding_pins_exact_migration_head() -> None:
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     assert ScriptDirectory.from_config(config).get_heads() == [ALEMBIC_HEAD]
+
+
+def test_presentation_memory_diagnostics_ignore_missing_or_unbounded_counters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    report = runpy.run_path(str(entrypoint))["memory_diagnostics"]
+    monkeypatch.setitem(report.__globals__, "MEMORY_CGROUP", tmp_path)
+    assert report() == {}
+
+    (tmp_path / "memory.peak").write_text("536870912\n")
+    (tmp_path / "memory.max").write_text("max\n")
+    (tmp_path / "memory.events").write_text("oom 1\noom_kill 0\nmax 42\n")
+    assert report() == {"peak": 536870912, "oom": 1, "oom_kill": 0}
 
 
 @pytest.fixture
