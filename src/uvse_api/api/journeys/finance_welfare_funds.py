@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, JsonValue, StrictBool
+from pydantic import AwareDatetime, JsonValue, StrictBool, ValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -475,11 +475,25 @@ def list_welfare_proposal_beneficiaries(
 )
 async def upload_welfare_proposal_evidence(
     group_id: UUID,
-    terms: Annotated[WelfareProposalTerms, Query()],
+    proposal_header: Annotated[
+        str,
+        Header(
+            alias="X-UVSE-Welfare-Proposal",
+            min_length=2,
+            max_length=1024,
+            description="Compact JSON containing all exact proposal terms except the evidence reference.",
+        ),
+    ],
     request: Request,
     response: Response,
 ) -> WelfareProposalEvidenceView | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
+    if request.url.query or not proposal_header.isascii():
+        return error_response(request, JourneyError("finance_welfare_proposal_terms_invalid", 422))
+    try:
+        terms = WelfareProposalTerms.model_validate_json(proposal_header, strict=True)
+    except ValidationError:
+        return error_response(request, JourneyError("finance_welfare_proposal_terms_invalid", 422))
 
     def admit(session: Session) -> tuple[AuthenticatedActor, AssignmentSnapshot] | JSONResponse:
         workflow = CompletionWorkflow(session, request)

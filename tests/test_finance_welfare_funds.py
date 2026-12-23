@@ -1,5 +1,6 @@
 """Exact-scope welfare proposals are private and create no financial effects."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
@@ -36,8 +37,11 @@ def proposal_with_evidence(
     Image.new("RGB", (2, 2), "white").save(image, format="PNG")
     uploaded = setup.client.post(
         f"{path}/evidence",
-        headers={**leader, "Content-Type": "image/png"},
-        params=terms,
+        headers={
+            **leader,
+            "Content-Type": "image/png",
+            "X-UVSE-Welfare-Proposal": json.dumps(terms, separators=(",", ":")),
+        },
         content=image.getvalue(),
     )
     assert uploaded.status_code == 201, uploaded.text
@@ -120,6 +124,36 @@ def test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_te
     assert (
         setup.client.get(
             f"{path}/beneficiaries", params={"cursor": str(outside_membership)}, headers=group
+        ).status_code
+        == 422
+    )
+    upload_path = f"{path}/evidence"
+    private_marker = "synthetic-invalid-private-term"
+    invalid_headers = (
+        "{" + private_marker,
+        json.dumps({**terms, "allow_partial_before_target": private_marker}),
+        json.dumps({**terms, "allow_partial_before_target": "true"}),
+        "x" * 1025 + private_marker,
+    )
+    for raw_terms in invalid_headers:
+        rejected = setup.client.post(
+            upload_path,
+            headers={**group, "Content-Type": "image/png", "X-UVSE-Welfare-Proposal": raw_terms},
+            content=b"invalid-discarded-image",
+        )
+        assert rejected.status_code == 422
+        assert rejected.headers["cache-control"] == "no-store"
+        assert private_marker not in rejected.text
+    assert (
+        setup.client.post(
+            upload_path,
+            headers={
+                **group,
+                "Content-Type": "image/png",
+                "X-UVSE-Welfare-Proposal": json.dumps(terms),
+            },
+            params={"unexpected": "reject-terms-in-query"},
+            content=b"invalid-discarded-image",
         ).status_code
         == 422
     )
