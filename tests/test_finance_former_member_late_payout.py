@@ -314,6 +314,8 @@ def test_verified_provider_reversal_can_quote_the_exact_late_credit(
     [
         "approved",
         "multiple_credits",
+        "settlement_began_before_exit",
+        "settlement_began_before_credit",
         "declined",
         "fee_revised",
         "destination_revised",
@@ -329,7 +331,13 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     actors: ExitActors,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
+    request: pytest.FixtureRequest,
 ) -> None:
+    multiple_credits = scenario in {
+        "multiple_credits",
+        "settlement_began_before_exit",
+        "settlement_began_before_credit",
+    }
     decision = "declined" if scenario == "declined" else "approved"
     wallet_id, withdrawal_id, old_member = duplicate_history
     alternative_phone = {"previously_verified_phone": "+254712345677"}
@@ -347,7 +355,12 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         ).one()
     second_request = (
         _create_second_original_withdrawal(setup, pg_engine, wallet_id, member_id, old_member)
-        if scenario == "multiple_credits"
+        if multiple_credits
+        else None
+    )
+    pending = (
+        _start_delayed_settlement(pg_engine, request)
+        if scenario == "settlement_began_before_exit"
         else None
     )
     member = replace(actors, member=old_member, member_id=member_id, membership_id=membership_id)
@@ -361,6 +374,8 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     secret = _credentials(setup, pg_engine, member_id, email=email)
     with Session(pg_engine) as session, session.begin():
         session.add(_completion_fixture(session, member, exit_id, wallet_id))
+    if scenario == "settlement_began_before_credit":
+        pending = _start_delayed_settlement(pg_engine, request)
     _add_recent_totp_proof(pg_engine, setup.admin_headers)
     ready = _derive(setup, withdrawal_id, _key(setup.admin_headers))
     assert ready.status_code == 200, ready.text
@@ -414,7 +429,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     quote_url = f"{url}/quote"
     phone = {"previously_verified_phone": "+254712345678"}
     with Session(pg_engine) as session, session.begin():
-        other_minor = 102_000 if scenario == "multiple_credits" else 0
+        other_minor = 102_000 if multiple_credits else 0
         if scenario == "approved":
             other_minor = 3_100
             _fund_synthetic_personal_wallet(
@@ -464,34 +479,38 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         "2000",
     )
     assert phone["previously_verified_phone"] not in quote_response.text
-    request = {**phone, "terms_sha256": quote["terms_sha256"], "wallet_pin": "123456"}
-    mismatch = setup.client.post(url, json={**request, "terms_sha256": "0" * 64}, headers=auth)
+    payout_request = {**phone, "terms_sha256": quote["terms_sha256"], "wallet_pin": "123456"}
+    mismatch = setup.client.post(
+        url, json={**payout_request, "terms_sha256": "0" * 64}, headers=auth
+    )
     assert mismatch.status_code == 409, mismatch.text
     with Session(pg_engine) as session, session.begin():
         proved = session.get_one(MfaSessionProof, _identity_session(session, auth).id)
         proof_time = proved.verified_at
         proved.verified_at -= timedelta(seconds=301)
-    denied = setup.client.post(url, json=request, headers=auth)
+    denied = setup.client.post(url, json=payout_request, headers=auth)
     assert denied.status_code == 403, denied.text
     with Session(pg_engine) as session, session.begin():
         session.get_one(
             MfaSessionProof, _identity_session(session, auth).id
         ).verified_at = proof_time
-    wrong_pin = setup.client.post(url, json={**request, "wallet_pin": "000000"}, headers=auth)
+    wrong_pin = setup.client.post(
+        url, json={**payout_request, "wallet_pin": "000000"}, headers=auth
+    )
     assert wrong_pin.status_code == 422, wrong_pin.text
     with Session(pg_engine) as session:
         assert session.get_one(WalletPin, member_id).failed_attempts == 1
         assert session.scalar(select(func.count()).select_from(FormerMemberLatePayout)) == 0
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(setup.client.post, url, json=request, headers=auth)
-        second = pool.submit(setup.client.post, url, json=request, headers=auth)
+        first = pool.submit(setup.client.post, url, json=payout_request, headers=auth)
+        second = pool.submit(setup.client.post, url, json=payout_request, headers=auth)
         results = [first.result(), second.result()]
     assert sorted(result.status_code for result in results) == [200, 201]
     created = next(result for result in results if result.status_code == 201)
     assert results[0].json() == results[1].json()
     awaiting_review = created.json()
     assert awaiting_review["state"] == "pending_review"
-    assert setup.client.post(url, json=request, headers=auth).json() == awaiting_review
+    assert setup.client.post(url, json=payout_request, headers=auth).json() == awaiting_review
     assert setup.client.get(url, headers=auth).json() == awaiting_review
     scope_url = f"/api/v1/admin/finance/branches/{setup.branch_id}/former-member-late-payouts"
     review_url = f"{scope_url}/{awaiting_review['case_id']}/review"
@@ -903,7 +922,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             later.status_code == 409
             and later.json()["error"]["code"] == "finance_exit_payout_credit_unavailable"
         )
-        assert setup.client.post(url, json=request, headers=auth).json() == completed.json()
+        assert setup.client.post(url, json=payout_request, headers=auth).json() == completed.json()
         _verify_exact_late_settlement(
             pg_engine, intent_id, case_id, wallet_id, other_minor, result, monkeypatch
         )
@@ -941,7 +960,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
         held = {**completed.json(), "state": "needs_reconciliation"}
         assert setup.client.get(url, headers=auth).json() == held
         assert setup.client.post(review_url, headers=independent, json=review).json() == held
-    if scenario == "multiple_credits":
+    if multiple_credits:
         assert intent_id is not None
         [second_credit] = [
             item
@@ -949,7 +968,15 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             if item["operation"] == "finance.withdrawal.reversal"
         ]
         _verify_distinct_late_credit(
-            setup, pg_engine, intent_id, auth, independent, url, UUID(second_credit["entry_id"])
+            setup,
+            pg_engine,
+            intent_id,
+            auth,
+            independent,
+            url,
+            UUID(second_credit["entry_id"]),
+            pending=pending,
+            began_before_exit=scenario == "settlement_began_before_exit",
         )
 
 
@@ -1344,6 +1371,13 @@ def _apply_second_reversal(setup: Setup, callback: str, operator: dict[str, str]
     assert applied.status_code == 200, applied.text
 
 
+def _start_delayed_settlement(engine: Engine, request: pytest.FixtureRequest) -> Session:
+    session = Session(engine)
+    request.addfinalizer(session.close)
+    session.execute(select(func.current_timestamp()))
+    return session
+
+
 def _verify_distinct_late_credit(
     setup: Setup,
     engine: Engine,
@@ -1352,6 +1386,9 @@ def _verify_distinct_late_credit(
     reviewer: dict[str, str],
     first_url: str,
     second_entry_id: UUID,
+    *,
+    pending: Session | None,
+    began_before_exit: bool,
 ) -> None:
     second_url = f"/api/v1/client/former-member/receipts/{second_entry_id}/late-payout"
     phone = {"previously_verified_phone": "+254712345678"}
@@ -1360,10 +1397,18 @@ def _verify_distinct_late_credit(
         "finance_exit_payout_credit_unavailable"
     )
     result = _verified_result()
-    with Session(engine) as session, session.begin():
-        assert claim_late_credit_payout(session, intent_id=first_intent_id) is not None
+    with pending or Session(engine) as session:
+        if not session.in_transaction():
+            session.begin()
+        first = claim_late_credit_payout(session, intent_id=first_intent_id)
+        assert first is not None and first.exit_payout_case_id is not None
         assert _record_acceptance(session, first_intent_id, result)
-        _settle_late_payout(session, first_intent_id, result)
+        batch_id = _settle_late_payout(session, first_intent_id, result)
+        if pending is not None:
+            _verify_delayed_admission_order(
+                session, first.exit_payout_case_id, batch_id, began_before_exit
+            )
+        session.commit()
     # Enough other funds exist to cover the same amount, but the first credit is spent.
     spent = setup.client.post(f"{first_url}/quote", headers=owner, json=phone)
     assert spent.status_code == 409 and spent.json()["error"]["code"] == (
@@ -1402,3 +1447,26 @@ def _verify_distinct_late_credit(
         _settle_late_payout(session, intent_id, result)
         balance = session.get_one(FinanceWalletBalance, case.source_wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (0, 0)
+
+
+def _verify_delayed_admission_order(
+    session: Session, case_id: UUID, batch_id: UUID, began_before_exit: bool
+) -> None:
+    case = session.get_one(FormerMemberLatePayout, case_id)
+    completion = session.get_one(MemberExitCompletion, case.completion_id)
+    credit = session.get_one(FinanceJournalEntry, case.credit_entry_id)
+    original_batch = session.get_one(FinanceJournalBatch, credit.journal_batch_id)
+    batch = session.get_one(FinanceJournalBatch, batch_id)
+    debit = session.execute(
+        select(FinanceJournalEntry).where(
+            FinanceJournalEntry.journal_batch_id == batch_id,
+            FinanceJournalEntry.direction == "debit",
+        )
+    ).scalar_one()
+    if began_before_exit:
+        assert batch.created_at < completion.completed_at
+    else:
+        assert completion.completed_at < batch.created_at
+    assert batch.created_at < original_batch.created_at
+    assert credit.exit_credit_checked_at is not None and debit.exit_credit_checked_at is not None
+    assert completion.completed_at < credit.exit_credit_checked_at < debit.exit_credit_checked_at

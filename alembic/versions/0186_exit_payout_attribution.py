@@ -17,8 +17,9 @@ def upgrade() -> None:
                 JOIN uvse_finance_wallet wallet ON wallet.id = completed.wallet_id
                 JOIN uvse_finance_journal_entry debit ON debit.account_id = wallet.ledger_account_id
                     AND debit.direction = 'debit'
+                -- The admission stamp records order under the wallet lock for new postings.
                 JOIN uvse_finance_journal_batch batch ON batch.id = debit.journal_batch_id
-                    AND batch.created_at > completed.completed_at
+                    AND coalesce(debit.exit_credit_checked_at, batch.created_at) > completed.completed_at
                 WHERE completed.case_id = $1 AND NOT EXISTS (
                     SELECT 1
                     FROM uvse_finance_exit_payout_case paid_case
@@ -42,8 +43,8 @@ def upgrade() -> None:
                         AND prior_credit.account_id = debit.account_id AND prior_credit.direction = 'credit'
                         AND prior_credit.currency = debit.currency AND prior_credit.amount_minor = debit.amount_minor
                     JOIN uvse_finance_journal_batch prior_batch ON prior_batch.id = prior_credit.journal_batch_id
-                        AND prior_batch.created_at <= batch.created_at
-                        AND coalesce(prior_credit.exit_credit_checked_at, prior_batch.created_at) <= proof.confirmed_at
+                        AND coalesce(prior_credit.exit_credit_checked_at, prior_batch.created_at)
+                            <= least(proof.confirmed_at, coalesce(debit.exit_credit_checked_at, batch.created_at))
                     WHERE batch.source_type = 'finance.exit.payout.settlement' AND batch.source_id = paid_case.id
                         AND paid_case.completion_id = completed.case_id AND paid_case.source_wallet_id = wallet.id
                         AND paid_case.credit_entry_id <> $2 AND paid_case.gross_minor = debit.amount_minor
