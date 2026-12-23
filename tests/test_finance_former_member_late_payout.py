@@ -1589,8 +1589,62 @@ def _verify_terminal_failure(
         decide(other_operator, approve=True)
     with pytest.raises(JourneyError, match="late_credit_failure_release_terms_unavailable"):
         decide(maker, approve=False, digest="f" * 64)
+    with pytest.raises(JourneyError, match="late_credit_failure_release_person_proof_required"):
+        decide(maker, approve=False)
+    with pytest.raises(JourneyError, match="finance_provider_correction_independence_required"):
+        with Session(engine) as session, session.begin():
+            maker_identity = _identity_session(session, maker).user_id
+            review = session.get_one(FormerMemberLatePayoutReview, terms.case_id)
+            session.add(
+                IdentityPersonBinding(identity_id=maker_identity, person_id=review.member_person_id)
+            )
+            session.flush()
+            decide_late_credit_failure_release(
+                operator_workflow(session, maker),
+                intent_id=intent_id,
+                terms_sha256=terms.terms_sha256,
+                approve=False,
+            )
+    with Session(engine) as session, session.begin():
+        maker_binding = _bind_failure_operator(session, maker)
+        maker_person_id = maker_binding.person_id
     assert decide(maker, approve=False)
     assert not decide(maker, approve=False)
+    with pytest.raises(JourneyError, match="late_credit_failure_release_person_proof_required"):
+        decide(other_operator, approve=True)
+    with pytest.raises(JourneyError, match="finance_provider_correction_independence_required"):
+        with Session(engine) as session, session.begin():
+            alias = _identity_session(session, other_operator).user_id
+            session.add(IdentityPersonBinding(identity_id=alias, person_id=maker_person_id))
+            session.flush()
+            decide_late_credit_failure_release(
+                operator_workflow(session, other_operator),
+                intent_id=intent_id,
+                terms_sha256=terms.terms_sha256,
+                approve=True,
+            )
+    with Session(engine) as session, session.begin():
+        decider_binding = _bind_failure_operator(session, other_operator)
+        decider_person_id = decider_binding.person_id
+    with pytest.raises(JourneyError, match="late_credit_failure_release_person_proof_required"):
+        with Session(engine) as session, session.begin():
+            maker_identity = _identity_session(session, maker).user_id
+            current = session.execute(
+                select(IdentityPersonBinding).where(
+                    IdentityPersonBinding.identity_id == maker_identity
+                )
+            ).scalar_one()
+            replacement = VerifiedPerson(verification_method="manual_photo_id")
+            session.add(replacement)
+            session.flush()
+            current.person_id = replacement.id
+            session.flush()
+            decide_late_credit_failure_release(
+                operator_workflow(session, other_operator),
+                intent_id=intent_id,
+                terms_sha256=terms.terms_sha256,
+                approve=True,
+            )
     with pytest.raises(JourneyError, match="finance_provider_correction_independence_required"):
         decide(maker, approve=True)
     with Session(engine) as session:
@@ -1615,6 +1669,19 @@ def _verify_terminal_failure(
                 terms_sha256=terms.terms_sha256,
                 approve=True,
             )
+
+    def fail_notice(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("synthetic failure release outbox failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(finance_late_credit_failure, "enqueue", fail_notice)
+        with pytest.raises(RuntimeError, match="synthetic failure release outbox failure"):
+            decide(other_operator, approve=True)
+    with Session(engine) as session:
+        assert session.get_one(FinanceHold, terms.hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == terms.gross_minor
+        assert session.get_one(FinanceExitPayoutFailure, intent_id).decision_audit_id is None
+
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(decide, other_operator, approve=True)
         second = executor.submit(decide, other_operator, approve=True)
@@ -1635,6 +1702,13 @@ def _verify_terminal_failure(
         intent = session.get_one(FinancePayoutIntent, intent_id)
         failure = session.get_one(FinanceExitPayoutFailure, intent_id)
         assert failure.decision_audit_id is not None and failure.proposal_audit_id is not None
+        assert failure.proposal_person_id == maker_person_id
+        assert failure.decision_person_id == decider_person_id
+        assert failure.proposal_grant_id == _identity_session(session, maker).platform_grant_id
+        assert (
+            failure.decision_grant_id
+            == _identity_session(session, other_operator).platform_grant_id
+        )
         assert session.get_one(FinanceHold, terms.hold_id).state == "released"
         balance = session.get_one(FinanceWalletBalance, wallet_id)
         assert (balance.posted_minor, balance.held_minor) == (terms.gross_minor, 0)
@@ -1649,3 +1723,15 @@ def _verify_terminal_failure(
         with pytest.raises(ValueError, match="late_credit_payout_not_accepted"):
             _settle_late_payout(session, intent_id, result)
         assert retain(session, status) == terms
+
+
+def _bind_failure_operator(session: Session, headers: dict[str, str]) -> IdentityPersonBinding:
+    person = VerifiedPerson(verification_method="manual_photo_id")
+    session.add(person)
+    session.flush()
+    binding = IdentityPersonBinding(
+        identity_id=_identity_session(session, headers).user_id, person_id=person.id
+    )
+    session.add(binding)
+    session.flush()
+    return binding

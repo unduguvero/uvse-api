@@ -2136,7 +2136,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
           "function": "record_verified_late_credit_failure",
-          "line": 127,
+          "line": 128,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",
@@ -4638,7 +4638,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
       "function": "decide_late_credit_failure_release",
-      "line": 205,
+      "line": 226,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",

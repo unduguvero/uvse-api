@@ -72,6 +72,26 @@ def upgrade() -> None:
         sa.Column(
             "decision_session_id", sa.Uuid(), sa.ForeignKey("uvse_session.id", ondelete="RESTRICT")
         ),
+        sa.Column(
+            "proposal_person_id",
+            sa.Uuid(),
+            sa.ForeignKey("uvse_verified_person.id", ondelete="RESTRICT"),
+        ),
+        sa.Column(
+            "proposal_grant_id",
+            sa.Uuid(),
+            sa.ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT"),
+        ),
+        sa.Column(
+            "decision_person_id",
+            sa.Uuid(),
+            sa.ForeignKey("uvse_verified_person.id", ondelete="RESTRICT"),
+        ),
+        sa.Column(
+            "decision_grant_id",
+            sa.Uuid(),
+            sa.ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT"),
+        ),
         sa.Column("posted_before_minor", sa.BigInteger()),
         sa.CheckConstraint(
             "principal_minor > 0 AND body_digest ~ '^[0-9a-f]{64}$' AND terms_sha256 ~ '^[0-9a-f]{64}$'",
@@ -79,7 +99,11 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "(proposal_audit_id IS NULL) = (proposal_session_id IS NULL) AND "
+            "(proposal_audit_id IS NULL) = (proposal_person_id IS NULL) AND "
+            "(proposal_audit_id IS NULL) = (proposal_grant_id IS NULL) AND "
             "(decision_audit_id IS NULL) = (decision_session_id IS NULL) AND "
+            "(decision_audit_id IS NULL) = (decision_person_id IS NULL) AND "
+            "(decision_audit_id IS NULL) = (decision_grant_id IS NULL) AND "
             "(decision_audit_id IS NULL) = (posted_before_minor IS NULL) AND "
             "(decision_audit_id IS NULL OR proposal_audit_id IS NOT NULL)",
             name="governance",
@@ -106,8 +130,16 @@ def _custody_evidence() -> None:
             WHERE intent.id = intent_ref;
         $$;
 
+        CREATE FUNCTION uvse_exit_failure_person(identity_ref uuid) RETURNS uuid LANGUAGE sql AS $$
+            SELECT person.id FROM uvse_identity_person_binding binding
+            JOIN uvse_verified_person person ON person.id = binding.person_id AND person.state = 'active'
+            WHERE binding.identity_id = $1
+            FOR SHARE OF binding, person NOWAIT;
+        $$;
+
         CREATE FUNCTION uvse_exit_failure_operator(
-            session_ref uuid, audit_ref uuid, intent_ref uuid, terms text, action_name text, current_session boolean
+            session_ref uuid, grant_ref uuid, audit_ref uuid, intent_ref uuid,
+            terms text, action_name text, current_session boolean
         ) RETURNS uuid LANGUAGE plpgsql AS $$
         DECLARE actor_ref uuid; checked_at timestamptz := clock_timestamp();
         BEGIN
@@ -115,7 +147,7 @@ def _custody_evidence() -> None:
             FROM uvse_session auth
             JOIN uvse_identity actor ON actor.id = auth.user_id AND actor.status = 'active'
                 AND actor.activated_at <= checked_at
-            JOIN uvse_platform_grant grant_row ON grant_row.id = auth.platform_grant_id
+            JOIN uvse_platform_grant grant_row ON grant_row.id = grant_ref AND grant_row.id = auth.platform_grant_id
                 AND grant_row.user_id = actor.id AND grant_row.status = 'active'
                 AND grant_row.revoked_at IS NULL AND grant_row.starts_at <= checked_at
                 AND (grant_row.expires_at IS NULL OR checked_at < grant_row.expires_at)
@@ -145,9 +177,11 @@ def _custody_evidence() -> None:
 
         CREATE FUNCTION uvse_guard_exit_payout_failure() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE member_ref uuid; branch_reviewer uuid; proposer uuid; approver uuid; posted bigint;
+            member_person uuid; branch_person uuid;
         BEGIN
-            SELECT completed.member_id, review.reviewer_id, balance.posted_minor
-            INTO member_ref, branch_reviewer, posted
+            SELECT completed.member_id, review.reviewer_id, balance.posted_minor,
+                review.member_person_id, review.reviewer_person_id
+            INTO member_ref, branch_reviewer, posted, member_person, branch_person
             FROM uvse_finance_payout_intent intent
             JOIN uvse_finance_exit_payout_case payout ON payout.id = intent.exit_payout_case_id
             JOIN uvse_finance_exit_payout_review review ON review.case_id = payout.id
@@ -192,10 +226,10 @@ def _custody_evidence() -> None:
                     ) THEN RETURN NEW;
                 END IF;
             ELSIF OLD.decision_audit_id IS NULL AND
-                (to_jsonb(OLD) - ARRAY['proposal_audit_id','proposal_session_id','decision_audit_id',
-                    'decision_session_id','posted_before_minor'])
-                = (to_jsonb(NEW) - ARRAY['proposal_audit_id','proposal_session_id','decision_audit_id',
-                    'decision_session_id','posted_before_minor'])
+                (to_jsonb(OLD) - ARRAY['proposal_audit_id','proposal_session_id','proposal_person_id','proposal_grant_id',
+                    'decision_audit_id','decision_session_id','decision_person_id','decision_grant_id','posted_before_minor'])
+                = (to_jsonb(NEW) - ARRAY['proposal_audit_id','proposal_session_id','proposal_person_id','proposal_grant_id',
+                    'decision_audit_id','decision_session_id','decision_person_id','decision_grant_id','posted_before_minor'])
             THEN
                 -- Identity relinking locks these same rows.
                 PERFORM id FROM uvse_identity WHERE id IN (
@@ -204,21 +238,27 @@ def _custody_evidence() -> None:
                     (SELECT user_id FROM uvse_session WHERE id = NEW.decision_session_id)
                 ) ORDER BY id FOR UPDATE NOWAIT;
                 proposer := uvse_exit_failure_operator(
-                    NEW.proposal_session_id, NEW.proposal_audit_id, NEW.intent_id, NEW.terms_sha256,
-                    'finance.member_exit.failure_release_proposed', OLD.proposal_audit_id IS NULL
+                    NEW.proposal_session_id, NEW.proposal_grant_id, NEW.proposal_audit_id, NEW.intent_id,
+                    NEW.terms_sha256, 'finance.member_exit.failure_release_proposed', OLD.proposal_audit_id IS NULL
                 );
                 IF proposer IS NOT NULL
+                    AND uvse_exit_failure_person(proposer) = NEW.proposal_person_id
+                    AND uvse_exit_failure_person(member_ref) = member_person
+                    AND uvse_exit_failure_person(branch_reviewer) = branch_person
                     AND uvse_finance_group_same_person(proposer, member_ref) IS FALSE
                     AND uvse_finance_group_same_person(proposer, branch_reviewer) IS FALSE THEN
                     IF OLD.proposal_audit_id IS NULL AND NEW.decision_audit_id IS NULL THEN RETURN NEW; END IF;
                     IF OLD.proposal_audit_id = NEW.proposal_audit_id
                         AND OLD.proposal_session_id = NEW.proposal_session_id
+                        AND OLD.proposal_person_id = NEW.proposal_person_id
+                        AND OLD.proposal_grant_id = NEW.proposal_grant_id
                         AND NEW.posted_before_minor = posted THEN
                         approver := uvse_exit_failure_operator(
-                            NEW.decision_session_id, NEW.decision_audit_id, NEW.intent_id, NEW.terms_sha256,
-                            'finance.member_exit.failure_release_approved', true
+                            NEW.decision_session_id, NEW.decision_grant_id, NEW.decision_audit_id, NEW.intent_id,
+                            NEW.terms_sha256, 'finance.member_exit.failure_release_approved', true
                         );
                         IF approver IS NOT NULL
+                            AND uvse_exit_failure_person(approver) = NEW.decision_person_id
                             AND uvse_finance_group_same_person(proposer, approver) IS FALSE
                             AND uvse_finance_group_same_person(approver, member_ref) IS FALSE
                             AND uvse_finance_group_same_person(approver, branch_reviewer) IS FALSE
@@ -368,7 +408,8 @@ def downgrade() -> None:
         DROP FUNCTION uvse_assert_exit_payout_failure_complete();
         DROP TRIGGER exit_payout_failure_guard ON uvse_finance_exit_payout_failure;
         DROP FUNCTION uvse_guard_exit_payout_failure();
-        DROP FUNCTION uvse_exit_failure_operator(uuid, uuid, uuid, text, text, boolean);
+        DROP FUNCTION uvse_exit_failure_operator(uuid, uuid, uuid, uuid, text, text, boolean);
+        DROP FUNCTION uvse_exit_failure_person(uuid);
         DROP FUNCTION uvse_exit_payout_failure_terms(uuid, text, text, text);
     """)
     _source_check(allow_failure=False)

@@ -12,6 +12,10 @@ The restricted receipt owner can quote and submit a case for a verified transfer
 
 The selected Branch Admin for the original exit Branch reviews the same terms digest with recent TOTP and verified independence. If the fee policy changes or the destination is revoked before approval, the member can confirm revised terms with fresh TOTP and PIN. A new case supersedes the stale case while retaining its request and review history. An approved case enters `approved_awaiting_settlement`. The workflow requires verified exit completion and person-link evidence before a governed payment can proceed.
 
+The separate local sandbox terminal-failure correction accepts a verified status bound to the original payout and exact terms. Independent Platform Admins with current verified person bindings and distinct original parties must propose and approve the release. Approval releases the original reservation and keeps the posted balance and original review. The private case status becomes `failed_hold_released`.
+
+If the proposal's grant is revoked or its verified person binding changes, the case stays pending with its hold intact. This candidate has no replacement, retry or reopening action. The correction uses an internal sandbox boundary and requires a separate compatibility candidate before any operational rollout.
+
 ### Collective goal installments in the local sandbox
 
 The selected Group Leader or CBO Admin who approved an installment can settle it with a fresh authenticator proof, the exact installment terms digest and the current funded cycle. The settlement checks the approved three-office business plan, the independent financial approval and the selected member beneficiary's current wallet. The receipt identifies one balanced journal. The scoped installment list shows the settled amount across the goal, and reconciliation reports the remaining cycle balance separately from gross collections.

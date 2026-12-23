@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Uuid, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -32,6 +32,7 @@ from uvse_api.domains.finance.member_exit.payout_failure_models import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.infrastructure.outbox.service import enqueue
 
 
@@ -151,6 +152,10 @@ def record_verified_late_credit_failure(
     return terms
 
 
+def _verified_person(session: Session, identity_id: UUID) -> UUID | None:
+    return session.scalar(select(func.uvse_exit_failure_person(identity_id, type_=Uuid)))
+
+
 def decide_late_credit_failure_release(
     workflow: CompletionWorkflow, *, intent_id: UUID, terms_sha256: str, approve: bool
 ) -> bool:
@@ -183,12 +188,25 @@ def decide_late_credit_failure_release(
     completed = session.get_one(MemberExitCompletion, case.completion_id)
     review = session.get_one(FormerMemberLatePayoutReview, case.id)
     excluded = {completed.member_id, review.reviewer_id}
+    proposer = None
     if failure.proposal_audit_id is not None:
         proposal = get_audit_reference(session, failure.proposal_audit_id)
         if proposal is None or proposal.actor_id is None:
             raise JourneyError("late_credit_failure_release_state_unavailable", 409)
-        excluded.add(proposal.actor_id)
+        proposer = proposal.actor_id
+        excluded.add(proposer)
     _lock_authority_identities(workflow, actor.user_id, *excluded)
+    actor_person = _verified_person(session, actor.user_id)
+    if (
+        actor_person is None
+        or _verified_person(session, completed.member_id) != review.member_person_id
+        or _verified_person(session, review.reviewer_id) != review.reviewer_person_id
+        or (
+            proposer is not None
+            and _verified_person(session, proposer) != failure.proposal_person_id
+        )
+    ):
+        raise JourneyError("late_credit_failure_release_person_proof_required", 403)
     if any(
         session.scalar(select(func.uvse_finance_group_same_person(actor.user_id, peer)))
         is not False
@@ -196,6 +214,9 @@ def decide_late_credit_failure_release(
     ):
         raise JourneyError("finance_provider_correction_independence_required", 403)
     _retain_operator_authority(workflow, actor, write=True)
+    actor_grant = session.get_one(IdentitySession, actor.session_id).platform_grant_id
+    if actor_grant is None:
+        raise JourneyError("finance_provider_statement_access_denied", 403)
 
     action = (
         "finance.member_exit.failure_release_approved"
@@ -223,6 +244,8 @@ def decide_late_credit_failure_release(
         )
         failure.decision_audit_id = audit.id
         failure.decision_session_id = actor.session_id
+        failure.decision_person_id = actor_person
+        failure.decision_grant_id = actor_grant
         failure.posted_before_minor = balance.posted_minor
         session.flush()
         if not release_hold(session, hold_id=intent.exit_payout_hold_id):
@@ -233,6 +256,8 @@ def decide_late_credit_failure_release(
     else:
         failure.proposal_audit_id = audit.id
         failure.proposal_session_id = actor.session_id
+        failure.proposal_person_id = actor_person
+        failure.proposal_grant_id = actor_grant
     enqueue(
         session,
         audit=audit,

@@ -20,7 +20,11 @@ class FinanceExitPayoutFailure(Base):
         ),
         CheckConstraint(
             "(proposal_audit_id IS NULL) = (proposal_session_id IS NULL) AND "
+            "(proposal_audit_id IS NULL) = (proposal_person_id IS NULL) AND "
+            "(proposal_audit_id IS NULL) = (proposal_grant_id IS NULL) AND "
             "(decision_audit_id IS NULL) = (decision_session_id IS NULL) AND "
+            "(decision_audit_id IS NULL) = (decision_person_id IS NULL) AND "
+            "(decision_audit_id IS NULL) = (decision_grant_id IS NULL) AND "
             "(decision_audit_id IS NULL) = (posted_before_minor IS NULL) AND "
             "(decision_audit_id IS NULL OR proposal_audit_id IS NOT NULL)",
             name="governance",
@@ -46,10 +50,22 @@ class FinanceExitPayoutFailure(Base):
     proposal_session_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_session.id", ondelete="RESTRICT")
     )
+    proposal_person_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_verified_person.id", ondelete="RESTRICT")
+    )
+    proposal_grant_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT")
+    )
     decision_audit_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
     )
     decision_session_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("uvse_session.id", ondelete="RESTRICT")
+    )
+    decision_person_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_verified_person.id", ondelete="RESTRICT")
+    )
+    decision_grant_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT")
     )
     posted_before_minor: Mapped[int | None] = mapped_column(BigInteger)
