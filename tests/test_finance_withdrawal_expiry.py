@@ -280,15 +280,23 @@ def test_dispatch_rechecks_deadline_after_waiting_on_a_row(
             )
             deadline = monotonic() + 4.0
             with Session(pg_engine) as observer:
-                while not observer.scalar(
-                    text("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM pg_stat_activity
-                        WHERE datname = current_database() AND :blocker = ANY(pg_blocking_pids(pid))
-                    )
-                """),
-                    {"blocker": blocker_pid},
-                ):
+                while True:
+                    # The worker can connect after the observer's first activity snapshot.
+                    observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+                    if observer.scalar(
+                        text("""
+                            SELECT EXISTS (
+                                SELECT 1 FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                AND :blocker = ANY(pg_blocking_pids(pid))
+                            )
+                        """),
+                        {"blocker": blocker_pid},
+                    ):
+                        break
+                    if dispatch.done():
+                        dispatch.result()
+                        pytest.fail(f"Dispatch completed before waiting for the {blocked_row} row")
                     assert monotonic() < deadline, "Dispatch did not wait for the test lock"
                     sleep(0.025)
             _wait_until_due(pg_engine, request_id)
