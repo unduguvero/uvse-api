@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 209,
-  "literal_call_site_count": 233,
+  "literal_action_count": 211,
+  "literal_call_site_count": 235,
   "dynamic_call_site_count": 74,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -508,7 +508,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "create_cbo_subscription_policy_draft",
-          "line": 264,
+          "line": 274,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_cbo_subscription_policy'",
@@ -528,7 +528,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "publish_cbo_subscription_policy",
-          "line": 328,
+          "line": 339,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_cbo_subscription_policy'",
@@ -1528,7 +1528,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "create_eligibility_policy_draft",
-          "line": 96,
+          "line": 97,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_eligibility_policy'",
@@ -1548,7 +1548,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "publish_eligibility_policy",
-          "line": 158,
+          "line": 159,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_eligibility_policy'",
@@ -3114,7 +3114,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "operate",
-          "line": 630,
+          "line": 921,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund'",
@@ -3134,7 +3134,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
           "function": "persist",
-          "line": 465,
+          "line": 755,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_welfare_fund_proposal'",
@@ -3147,6 +3147,46 @@
         "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
       ],
       "recipient_channel_policy": "The selected Group Leader receives the private proposal receipt after recent TOTP. The general audit record identifies the proposal and submitting actor without the beneficiary or evidence details. No member notice or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.proposal.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "read",
+          "line": 630,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund_proposal'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "Only the original submitting Group Leader under the current exact assignment can read the image with recent TOTP. The response is private and no-store. The audit identifies the proposal and assignment. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.proposal.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_proposal_evidence.py",
+          "function": "save_proposal_evidence",
+          "line": 102,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_proposal_evidence'",
+          "resource_id": "evidence_id",
+          "scope_id": "leader.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "The authenticated Group Leader receives a private digest-bound upload receipt after recent TOTP. Evidence is encrypted and bound to the exact proposal terms and current assignment. No notification is queued."
     },
     {
       "action": "finance.welfare.use.decided",
