@@ -1,7 +1,8 @@
 """CBO subscription policy, period and durable obligation behavior."""
 
 from datetime import UTC, datetime, timedelta, timezone
-from uuid import uuid4
+from typing import NamedTuple
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -466,34 +467,32 @@ def test_subscription_scheduler_catches_up_and_applies_policy_at_next_period_bou
         assert [row.due_at for row in obligations] == [first_due, second_due, third_due]
 
 
-@pytest.mark.postgres
-def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) -> None:
-    from sqlalchemy import func, select
+class SubscriptionFundingCase(NamedTuple):
+    cbo_id: UUID
+    foundation_id: UUID
+    requester_id: UUID
+    reviewer_id: UUID
+    cbo_assignment_id: UUID
+    branch_assignment_id: UUID
+    wallet_id: UUID
+    obligation_id: UUID
+    due_at: datetime
+
+
+@pytest.fixture
+def subscription_funding_case(pg_engine) -> SubscriptionFundingCase:
+    from sqlalchemy import select
     from sqlalchemy.orm import Session
 
-    from uvse_api.api.journeys.finance_cbo_subscription_funding import (
-        cancel_subscription_funding,
-        decide_subscription_funding,
-        request_subscription_funding,
-    )
-    from uvse_api.api.journeys.finance_cbo_subscription_overdue import run_cbo_subscription_overdue
     from uvse_api.api.journeys.finance_cbo_subscription_worker import run_cbo_subscription_scheduler
     from uvse_api.domains.audit.contracts import append_audit
-    from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
-    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
     from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
     from uvse_api.domains.finance.policies.service import (
         create_cbo_subscription_policy_draft,
         publish_cbo_subscription_policy,
     )
-    from uvse_api.domains.finance.subscriptions.models import (
-        FinanceCboSubscriptionNotice,
-        FinanceCboSubscriptionObligation,
-        FinanceCboSubscriptionPayment,
-        FinanceCboSubscriptionReceipt,
-    )
-    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+    from uvse_api.domains.finance.subscriptions.models import FinanceCboSubscriptionObligation
     from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
     from uvse_api.domains.iam.identities.service import create_identity
     from uvse_api.domains.organizations.contracts import OrganizationKind, OrganizationScope
@@ -612,15 +611,61 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         )
         == 1
     )
-    with Session(pg_engine) as session, session.begin():
+    with Session(pg_engine) as session:
         obligation = session.scalar(
             select(FinanceCboSubscriptionObligation).where(
                 FinanceCboSubscriptionObligation.cbo_organization_id == cbo_id
             )
         )
         assert obligation is not None
-        obligation_id = obligation.id
-        due_at = obligation.due_at
+        return SubscriptionFundingCase(
+            cbo_id,
+            foundation_id,
+            requester_id,
+            reviewer_id,
+            cbo_assignment_id,
+            branch_assignment_id,
+            wallet_id,
+            obligation.id,
+            obligation.due_at,
+        )
+
+
+@pytest.mark.postgres
+def test_subscription_partial_funding_holds_until_exact_settlement(
+    pg_engine, subscription_funding_case: SubscriptionFundingCase
+) -> None:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.api.journeys.finance_cbo_subscription_funding import (
+        cancel_subscription_funding,
+        decide_subscription_funding,
+        request_subscription_funding,
+    )
+    from uvse_api.api.journeys.finance_cbo_subscription_overdue import run_cbo_subscription_overdue
+    from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
+    from uvse_api.domains.finance.subscriptions.models import (
+        FinanceCboSubscriptionNotice,
+        FinanceCboSubscriptionPayment,
+        FinanceCboSubscriptionReceipt,
+    )
+    from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+
+    (
+        cbo_id,
+        foundation_id,
+        requester_id,
+        reviewer_id,
+        cbo_assignment_id,
+        branch_assignment_id,
+        wallet_id,
+        obligation_id,
+        due_at,
+    ) = subscription_funding_case
+
+    with Session(pg_engine) as session, session.begin():
         first = request_subscription_funding(
             session,
             obligation_id=obligation_id,
@@ -757,6 +802,155 @@ def test_subscription_partial_funding_holds_until_exact_settlement(pg_engine) ->
         )
         == 0
     )
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("blocked_at", "expires", "approve"),
+    [
+        ("balance", "payment", True),
+        ("ledger", "reviewer", True),
+        ("admission", "requester", True),
+        ("identity", "payment", False),
+    ],
+)
+def test_subscription_review_rechecks_expiry_after_blocking_locks(
+    pg_engine,
+    subscription_funding_case: SubscriptionFundingCase,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_at: str,
+    expires: str,
+    approve: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    from sqlalchemy import func, select, text
+    from sqlalchemy.orm import Session
+
+    from uvse_api.api.journeys import finance_cbo_subscription_funding as funding
+    from uvse_api.domains.audit.records.models import AuditRecord
+    from uvse_api.domains.finance.holds.models import FinanceHold
+    from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalBatch
+    from uvse_api.domains.finance.ledger.service import ensure_account
+    from uvse_api.domains.finance.policies.debit_limits import lock_wallet_debit_admission
+    from uvse_api.domains.finance.subscriptions.models import (
+        FinanceCboSubscriptionPayment,
+        FinanceCboSubscriptionReceipt,
+    )
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.organizations.models import AdminAssignment
+
+    case = subscription_funding_case
+    test_window = timedelta(seconds=3)
+    if expires == "payment":
+        monkeypatch.setattr(funding, "_APPROVAL_WINDOW", test_window)
+    with Session(pg_engine) as session, session.begin():
+        account_id = ensure_account(
+            session,
+            code=f"subscription:foundation:{case.foundation_id}",
+            name="Foundation subscription funds",
+            account_type="liability",
+            normal_side="credit",
+        )
+        payment = funding.request_subscription_funding(
+            session,
+            obligation_id=case.obligation_id,
+            cbo_id=case.cbo_id,
+            requester_id=case.requester_id,
+            assignment_id=case.cbo_assignment_id,
+            amount_minor=300_000,
+            request_id=uuid4(),
+        )
+        payment_id = payment.id
+        expires_at = payment.expires_at
+        if expires != "payment":
+            expiring_id = (
+                case.branch_assignment_id if expires == "reviewer" else case.cbo_assignment_id
+            )
+            assignment = session.get(AdminAssignment, expiring_id)
+            assert assignment is not None
+            database_time: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            expires_at = database_time + test_window
+            assignment.expires_at = expires_at
+
+    decision_request_id = uuid4()
+
+    def review() -> None:
+        with Session(pg_engine) as session, session.begin():
+            funding.decide_subscription_funding(
+                session,
+                payment_id=payment_id,
+                cbo_id=case.cbo_id,
+                reviewer_id=case.reviewer_id,
+                assignment_id=case.branch_assignment_id,
+                approve=approve,
+                request_id=decision_request_id,
+                environment="staging",
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as blocker, blocker.begin():
+            match blocked_at:
+                case "balance":
+                    assert (
+                        blocker.get(FinanceWalletBalance, case.wallet_id, with_for_update=True)
+                        is not None
+                    )
+                case "ledger":
+                    assert blocker.get(FinanceAccount, account_id, with_for_update=True) is not None
+                case "admission":
+                    assert lock_wallet_debit_admission(blocker, case.wallet_id)
+                case "identity":
+                    assert blocker.get(Identity, case.reviewer_id, with_for_update=True) is not None
+            blocker_pid = blocker.execute(select(func.pg_backend_pid())).scalar_one()
+            pending = executor.submit(review)
+            with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+                observed_before_expiry = False
+                deadline = monotonic() + 9
+                while monotonic() < deadline:
+                    waiting, clock = observer.execute(
+                        text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                            "AND :blocker = ANY(pg_blocking_pids(pid))), clock_timestamp()"
+                        ),
+                        {"blocker": blocker_pid},
+                    ).one()
+                    observed_before_expiry |= waiting and clock < expires_at
+                    if observed_before_expiry and waiting and clock >= expires_at:
+                        break
+                    assert not pending.done(), "the subscription review did not wait on its lock"
+                    sleep(0.02)
+                else:
+                    pytest.fail("the review did not remain blocked through the database deadline")
+
+        if expires == "payment":
+            with pytest.raises(ValueError, match="^finance_cbo_subscription_payment_not_pending$"):
+                pending.result(timeout=10)
+        else:
+            with pytest.raises(
+                PermissionError, match="^finance_cbo_subscription_funding_access_denied$"
+            ):
+                pending.result(timeout=10)
+
+    with Session(pg_engine) as session:
+        persisted = session.get(FinanceCboSubscriptionPayment, payment_id)
+        assert persisted is not None and persisted.state == "pending"
+        assert persisted.hold_id is None and persisted.decision_audit_id is None
+        assert session.scalar(select(func.count()).select_from(FinanceHold)) == 0
+        assert session.get(FinanceCboSubscriptionReceipt, case.obligation_id) is None
+        assert session.scalar(select(func.count()).select_from(FinanceJournalBatch)) == 1
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditRecord)
+                .where(AuditRecord.request_id == decision_request_id)
+            )
+            == 0
+        )
+        balance = session.get(FinanceWalletBalance, case.wallet_id)
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (380_000, 0)
 
 
 @pytest.mark.postgres
