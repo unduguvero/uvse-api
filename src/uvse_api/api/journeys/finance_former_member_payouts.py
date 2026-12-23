@@ -654,6 +654,7 @@ def list_branch_payouts(
     def run(workflow: RequestWorkflow, actor: AuthenticatedActor) -> LatePayoutPage:
         session = workflow.session
         assignment = _reviewer(workflow, actor, branch_id)
+        _recent(workflow, actor)
         query = _branch_cases(branch_id, assignment.scope.foundation_id)
         if after is not None:
             query = query.where(FormerMemberLatePayout.id > after)

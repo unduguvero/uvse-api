@@ -28,7 +28,7 @@ from test_finance_provider_payout_costs import (
 )
 from test_finance_provider_statement_authority import _second_operator
 from test_finance_welfare_uses import _admin
-from test_signup_http import Setup, _fund_synthetic_personal_wallet
+from test_signup_http import Setup, _fund_synthetic_personal_wallet, kyc_reviewer
 from test_signup_http import setup as setup
 
 from alembic import command
@@ -102,7 +102,7 @@ from uvse_api.domains.finance.wallets.destinations import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 from uvse_api.domains.iam.grants.models import PlatformGrant
-from uvse_api.domains.iam.mfa.models import MfaSessionProof
+from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
 from uvse_api.domains.iam.persons.models import IdentityPersonBinding, VerifiedPerson
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.wallet_pin.models import WalletPin
@@ -536,6 +536,30 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
     review_url = f"{scope_url}/{awaiting_review['case_id']}/review"
     assert setup.client.get(scope_url, headers=actors.reviewer).json()["items"] == [awaiting_review]
     assert setup.client.get(scope_url, headers=actors.outside).status_code == 404
+    if scenario == "approved":
+        reader, _ = kyc_reviewer(
+            pg_engine, role="branch_admin", organization_id=setup.branch_id, kind="branch"
+        )
+        unproved = setup.client.get(scope_url, headers=reader)
+        assert unproved.status_code == 403
+        assert unproved.json()["error"]["code"] == "mfa_recent_proof_required"
+        _add_recent_totp_proof(pg_engine, reader)
+        assert setup.client.get(scope_url, headers=reader).json()["items"] == [awaiting_review]
+        with Session(pg_engine) as session, session.begin():
+            reader_session_id = _identity_session(session, reader).id
+            reader_proof = session.get_one(MfaSessionProof, reader_session_id)
+            reader_verified_at = reader_proof.verified_at
+            reader_proof.verified_at -= timedelta(seconds=301)
+        stale = setup.client.get(scope_url, headers=reader)
+        assert stale.status_code == 403
+        assert stale.json()["error"]["code"] == "mfa_recent_proof_required"
+        with Session(pg_engine) as session, session.begin():
+            reader_proof = session.get_one(MfaSessionProof, reader_session_id)
+            reader_proof.verified_at = reader_verified_at
+            session.get_one(MfaFactor, reader_proof.factor_id).revision += 1
+        replaced = setup.client.get(scope_url, headers=reader)
+        assert replaced.status_code == 403
+        assert replaced.json()["error"]["code"] == "mfa_recent_proof_required"
     review = {"decision": decision, "terms_sha256": quote["terms_sha256"]}
     assert setup.client.post(review_url, headers=actors.reviewer, json=review).status_code == 403
     independent, assignment_id = _admin(pg_engine, "branch_admin", setup.branch_id, "branch")
