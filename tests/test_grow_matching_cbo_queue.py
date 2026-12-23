@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from secrets import token_urlsafe
 from uuid import UUID
 
 import pytest
@@ -79,12 +80,41 @@ def test_selected_cbo_queue_lists_private_claims_across_authorized_programs(
     )
     assert second_claim.status_code == 201, second_claim.text
 
+    now = datetime.now(UTC)
+    revision = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/{second_program_id}/revisions",
+        headers={**sponsor, "Idempotency-Key": token_urlsafe(24)},
+        json={
+            "expected_version": 1,
+            "title": "Revised enterprise cohort",
+            "objective": "Support member-led local businesses.",
+            "sponsor": "Foundation Grow team",
+            "eligibility": "Eligible members of this Foundation community only.",
+            "capacity": None,
+            "enrollment_mode": "open",
+            "enrollment_opens_at": (now - timedelta(days=1)).isoformat(),
+            "enrollment_closes_at": (now + timedelta(days=30)).isoformat(),
+            "schedule": "Monthly cohort sessions.",
+            "budget_minor": None,
+            "benefits": "Business mentoring.",
+            "terms": "Participation terms v2.",
+        },
+    )
+    assert revision.status_code == 201, revision.text
+    published_revision = setup.client.post(
+        f"/api/v1/admin/grow/program-catalogue/{second_program_id}/publish",
+        headers={**sponsor, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_version": 2},
+    )
+    assert published_revision.status_code == 200, published_revision.text
+
     queue_path = "/api/v1/admin/grow/matching-claims"
     first_page = setup.client.get(queue_path, headers=first.reviewer, params={"limit": 1})
     assert first_page.status_code == 200, first_page.text
     assert first_page.headers["cache-control"] == "no-store"
     assert len(first_page.json()["items"]) == 1
     first_item = first_page.json()["items"][0]
+    assert set(first_item) == {"program_id", "member_id", "claim"}
     assert first_item["member_id"] == str(first.member_id)
     assert first_item["program_id"] in {first.program_id.__str__(), second_program_id}
     assert first_page.json()["next_after"] == first_item["claim"]["claim_id"]
@@ -102,6 +132,27 @@ def test_selected_cbo_queue_lists_private_claims_across_authorized_programs(
     assert second_item["program_id"] != first_item["program_id"]
     assert second_page.json()["next_after"] is None
 
+    review_path = "/api/v1/admin/grow/matching-claims/review"
+    contextual = setup.client.get(review_path, headers=first.reviewer, params={"limit": 50})
+    assert contextual.status_code == 200, contextual.text
+    assert contextual.headers["cache-control"] == "no-store"
+    contextual_items = contextual.json()["items"]
+    revised_program_items = [
+        item for item in contextual_items if item["program_id"] == second_program_id
+    ]
+    assert len(revised_program_items) == 1
+    old_context = revised_program_items[0]["verification_context"]
+    assert old_context == {
+        "program_title": "Community enterprise cohort",
+        "program_version": 1,
+        "eligibility": "Active members of a Foundation community.",
+        "milestone_code": "equipment",
+        "milestone_opens_at": milestone.json()["opens_at"],
+        "milestone_closes_at": milestone.json()["closes_at"],
+        "match_cap_bps": 5000,
+        "maximum_award_minor": "400",
+    }
+
     unrelated_cbo_reviewer, _ = kyc_reviewer(
         pg_engine,
         role="branch_admin",
@@ -109,6 +160,10 @@ def test_selected_cbo_queue_lists_private_claims_across_authorized_programs(
         kind="branch",
     )
     _add_recent_totp_proof(pg_engine, unrelated_cbo_reviewer)
+    denied_context = setup.client.get(review_path, headers=unrelated_cbo_reviewer)
+    assert denied_context.status_code == 403
+    assert denied_context.headers["cache-control"] == "no-store"
+
     denied = setup.client.get(queue_path, headers=unrelated_cbo_reviewer)
     assert denied.status_code == 403
     assert denied.headers["cache-control"] == "no-store"
