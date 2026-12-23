@@ -1,8 +1,8 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 206,
-  "literal_call_site_count": 230,
+  "literal_action_count": 208,
+  "literal_call_site_count": 232,
   "dynamic_call_site_count": 73,
   "recipient_channel_policy_complete": false,
   "entries": [
@@ -1446,7 +1446,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_record_early_stk_callback",
-          "line": 684,
+          "line": 687,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -2122,6 +2122,46 @@
           "resource_type": "'finance_loan_product_policy'",
           "resource_id": "policy_id",
           "scope_id": "cbo_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.payout_settled",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "The original wallet owner can read the private ledger receipt through restricted former-member sign-in. The transaction records a scope-free audit and internal event. No external notification is sent.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_settlement.py",
+          "function": "settle_verified_late_credit_payout",
+          "line": 222,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_RESOURCE",
+          "resource_id": "case.id",
+          "scope_id": "None",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.payout_transitioned",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "This operational audit retains the case reference, revision, previous and resulting state, and machine reason. This evidence stays in the internal audit trail.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_settlement.py",
+          "function": "_audit_transition",
+          "line": 59,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_RESOURCE",
+          "resource_id": "intent.exit_payout_case_id",
+          "scope_id": null,
           "outcome": "'success'"
         }
       ]
@@ -3235,7 +3275,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_request_expiry.py",
           "function": "expire_due_withdrawals",
-          "line": 243,
+          "line": 245,
           "actor_type": "'user' if audit_actor_id is not None else 'system'",
           "actor_id": "audit_actor_id",
           "resource_type": "'finance_request'",
@@ -3339,7 +3379,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 1067,
+          "line": 1071,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -3497,7 +3537,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 923,
+          "line": 927,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -4518,7 +4558,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
       "function": "_audit",
-      "line": 337,
+      "line": 340,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "LATE_PAYOUT_RESOURCE",
@@ -4722,7 +4762,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
       "function": "_change",
-      "line": 540,
+      "line": 544,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "RESOURCE",
@@ -4902,7 +4942,7 @@
     {
       "source": "src/uvse_api/api/journeys/payment_callbacks.py",
       "function": "_apply_stk_callback",
-      "line": 540,
+      "line": 543,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",

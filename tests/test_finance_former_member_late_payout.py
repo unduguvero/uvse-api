@@ -34,21 +34,36 @@ from alembic import command
 from uvse_api.api.journeys import (
     finance_former_member_payouts,
     finance_former_member_receipts,
+    finance_late_credit_settlement,
     finance_provider_corrections,
 )
 from uvse_api.api.journeys.finance_former_member_payouts import _fee_split
-from uvse_api.api.journeys.finance_payouts import dispatch_next_payout
+from uvse_api.api.journeys.finance_late_credit_settlement import (
+    claim_late_credit_payout,
+    mark_late_credit_payout_uncertain,
+    record_late_credit_payout_acceptance,
+    settle_verified_late_credit_payout,
+)
+from uvse_api.api.journeys.finance_payouts import CallbackResult, dispatch_next_payout
 from uvse_api.api.journeys.transport import JourneyError
 from uvse_api.domains.audit.contracts import append_audit
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.finance.holds.models import FinanceHold
-from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
 from uvse_api.domains.finance.member_exit.late_payout_models import (
     LATE_PAYOUT_RESOURCE,
     FormerMemberLatePayout,
     FormerMemberLatePayoutReview,
 )
 from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
+from uvse_api.domains.finance.member_exit.payout_settlement_models import (
+    LATE_PAYOUT_SETTLEMENT_SOURCE,
+    FinanceExitPayoutSettlement,
+)
 from uvse_api.domains.finance.policies.debit_limits import _remaining_wallet_debit_limits
 from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy, FinanceFeePolicy
 from uvse_api.domains.finance.requests.models import (
@@ -755,9 +770,7 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                     FinanceProviderEvent.payout_intent_id == intent_id
                 )
             )
-        with pytest.raises(
-            IntegrityError, match="Prepared late-credit payout evidence is immutable"
-        ):
+        with pytest.raises(IntegrityError, match="Late-credit intent snapshots are immutable"):
             with pg_engine.begin() as connection:
                 connection.execute(
                     text(
@@ -822,6 +835,32 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
             with pytest.raises(IntegrityError, match=match):
                 with Session(pg_engine) as session, session.begin():
                     session.execute(text(change), {"wallet": wallet_id})
+        result = _verified_result()
+        with (
+            pytest.raises(
+                IntegrityError,
+                match="Late-credit dispatch transitions require immutable system audit",
+            ),
+            pg_engine.begin() as connection,
+        ):
+            connection.execute(
+                text(
+                    "UPDATE uvse_finance_payout_intent SET state = 'dispatching', revision = revision + 1, "
+                    "dispatch_attempts = 1, dispatch_started_at = clock_timestamp() WHERE id = :intent"
+                ),
+                {"intent": intent_id},
+            )
+        with Session(pg_engine) as session, session.begin():
+            claimed = claim_late_credit_payout(session, intent_id=intent_id)
+            assert claimed is not None and claimed.dispatch_attempts == 1
+            assert claim_late_credit_payout(session, intent_id=intent_id) is None
+            with pytest.raises(ValueError, match="late_credit_payout_result_mismatch"):
+                _settle_late_payout(session, intent_id, result)
+        with Session(pg_engine) as session, session.begin():
+            assert _record_acceptance(session, intent_id, result)
+            assert not _record_acceptance(session, intent_id, result)
+            with pytest.raises(ValueError, match="late_credit_payout_correlation_conflict"):
+                _record_acceptance(session, intent_id, replace(result, conversation_id="changed"))
         with Session(pg_engine) as session, session.begin():
             previously_approved = session.get_one(
                 FormerMemberLatePayout, UUID(awaiting_review["case_id"])
@@ -846,3 +885,226 @@ def test_late_payout_request_and_independent_review_retain_exact_evidence(
                 break
             assert denied.status_code == 409, denied.text
         assert denied.status_code == 429, denied.text
+
+        _verify_exact_late_settlement(
+            pg_engine, intent_id, case_id, wallet_id, other_minor, result, monkeypatch
+        )
+        receipt_page = setup.client.get("/api/v1/client/former-member/receipts", headers=auth)
+        assert receipt_page.status_code == 200, receipt_page.text
+        assert receipt_page.headers["Cache-Control"] == "no-store"
+        [receipt] = [
+            item
+            for item in receipt_page.json()["items"]
+            if item["operation"] == LATE_PAYOUT_SETTLEMENT_SOURCE
+        ]
+        assert (receipt["direction"], receipt["amount_minor"]) == ("debit", "102000")
+        assert result.receipt_id is not None and result.receipt_id not in receipt_page.text
+        with pytest.raises(DBAPIError, match="Retain late-credit payout execution evidence"):
+            with pg_engine.begin() as connection:
+                config.attributes["connection"] = connection
+                command.downgrade(config, "0184_exit_payout_preparation")
+    if scenario == "reserved_approval":
+        assert intent_id is not None
+        _verify_ambiguous_late_settlement(pg_engine, intent_id, wallet_id)
+
+
+def _verified_result() -> CallbackResult:
+    return CallbackResult(
+        result_type=0,
+        result_code=0,
+        originator_conversation_id="synthetic_originator",
+        conversation_id="synthetic_conversation",
+        transaction_id="synthetic_transaction",
+        amount_minor=100_000,
+        receipt_id="LATE_SYNTHETIC_RECEIPT",
+    )
+
+
+def _settle_late_payout(session: Session, intent_id: UUID, result: CallbackResult) -> UUID:
+    return settle_verified_late_credit_payout(
+        session, intent_id=intent_id, result=result, body_digest="a" * 64, request_id=uuid4()
+    )
+
+
+def _record_acceptance(session: Session, intent_id: UUID, result: CallbackResult) -> bool:
+    return record_late_credit_payout_acceptance(
+        session,
+        intent_id=intent_id,
+        originator_conversation_id=result.originator_conversation_id,
+        conversation_id=result.conversation_id,
+    )
+
+
+def _verify_exact_late_settlement(
+    engine: Engine,
+    intent_id: UUID,
+    case_id: UUID,
+    wallet_id: UUID,
+    other_minor: int,
+    result: CallbackResult,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with Session(engine) as session, session.begin():
+        with pytest.raises(ValueError, match="late_credit_payout_result_mismatch"):
+            _settle_late_payout(session, intent_id, replace(result, amount_minor=100_001))
+        with pytest.raises(ValueError, match="late_credit_payout_result_mismatch"):
+            _settle_late_payout(session, intent_id, replace(result, conversation_id="unknown"))
+        with pytest.raises(ValueError, match="late_credit_payout_verified_success_required"):
+            _settle_late_payout(session, intent_id, replace(result, receipt_id=None))
+
+    def fail_posting(*args: object, **kwargs: object) -> UUID:
+        raise RuntimeError("synthetic journal failure")
+
+    with monkeypatch.context() as patch, Session(engine) as session, session.begin():
+        patch.setattr(finance_late_credit_settlement, "post_journal", fail_posting)
+        with pytest.raises(RuntimeError, match="synthetic journal failure"):
+            _settle_late_payout(session, intent_id, result)
+        intent = session.get_one(FinancePayoutIntent, intent_id)
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (102_000 + other_minor, 102_000)
+        assert intent.state == "processing" and intent.exit_payout_hold_id is not None
+        assert session.get_one(FinanceHold, intent.exit_payout_hold_id).state == "active"
+        assert session.get(FinanceExitPayoutSettlement, intent_id) is None
+        assert not session.scalar(
+            select(FinanceProviderEvent.id).where(
+                FinanceProviderEvent.payout_intent_id == intent_id
+            )
+        )
+
+    with (
+        pytest.raises(IntegrityError, match="Retain an exact settled result"),
+        Session(engine) as session,
+        session.begin(),
+    ):
+        intent = session.get_one(FinancePayoutIntent, intent_id)
+        session.add(
+            FinanceProviderEvent(
+                payout_intent_id=intent_id,
+                provider_key=intent.provider_key,
+                event_digest="b" * 64,
+                body_digest="c" * 64,
+                event_kind="result",
+                outcome_code="success",
+                provider_receipt_id="UNPROVEN_RECEIPT",
+                audit_record_id=intent.created_audit_id,
+            )
+        )
+
+    def settle_in_transaction() -> UUID:
+        with Session(engine) as session, session.begin():
+            return _settle_late_payout(session, intent_id, result)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(settle_in_transaction)
+        second = executor.submit(settle_in_transaction)
+        batch_id = first.result(timeout=15)
+        assert second.result(timeout=15) == batch_id
+
+    with Session(engine) as session, session.begin():
+        with pytest.raises(ValueError, match="late_credit_payout_result_conflict"):
+            _settle_late_payout(session, intent_id, replace(result, receipt_id="changed"))
+        intent = session.get_one(FinancePayoutIntent, intent_id)
+        assert intent.state == "settled" and intent.provider_receipt_id == result.receipt_id
+        assert intent.dispatch_attempts == 1 and intent.exit_payout_hold_id is not None
+        hold = session.get_one(FinanceHold, intent.exit_payout_hold_id)
+        assert hold.state == "consumed" and hold.amount_minor == 102_000
+        balance = session.get_one(FinanceWalletBalance, wallet_id)
+        assert (balance.posted_minor, balance.held_minor) == (other_minor, 0)
+        wallet = session.get_one(FinanceWallet, wallet_id)
+        batch = session.get_one(FinanceJournalBatch, batch_id)
+        assert (batch.source_type, batch.source_id) == (LATE_PAYOUT_SETTLEMENT_SOURCE, case_id)
+        assert {
+            tuple(row)
+            for row in session.execute(
+                select(
+                    FinanceAccount.code,
+                    FinanceJournalEntry.direction,
+                    FinanceJournalEntry.amount_minor,
+                )
+                .join(FinanceAccount, FinanceAccount.id == FinanceJournalEntry.account_id)
+                .where(FinanceJournalEntry.journal_batch_id == batch_id)
+            )
+        } == {
+            (f"wallet:identity:{wallet.identity_id}:personal", "debit", 102_000),
+            ("finance.mpesa.b2c_clearing", "credit", 100_000),
+            ("finance.withdrawal.fee_income", "credit", 2_000),
+        }
+        evidence = session.get_one(FinanceExitPayoutSettlement, intent_id)
+        assert evidence.audit_id == intent.settled_audit_id == batch.audit_record_id
+        assert evidence.posted_before_minor == 102_000 + other_minor
+        event = session.get_one(FinanceProviderEvent, evidence.provider_event_id)
+        assert event.provider_receipt_id == result.receipt_id and event.body_digest == "a" * 64
+        assert _dispatch_audit_timeline(session, case_id) == [
+            {
+                "previous_state": "prepared",
+                "state": "dispatching",
+                "version": 2,
+                "reason_code": "dispatch_claimed",
+            },
+            {
+                "previous_state": "dispatching",
+                "state": "processing",
+                "version": 3,
+                "reason_code": "provider_acceptance_recorded",
+            },
+        ]
+        notices = session.scalars(
+            select(OutboxEvent).where(OutboxEvent.audit_record_id == evidence.audit_id)
+        ).all()
+        assert [notice.event_type for notice in notices] == ["finance.member_exit.payout_settled"]
+
+
+def _verify_ambiguous_late_settlement(engine: Engine, intent_id: UUID, wallet_id: UUID) -> None:
+    result = _verified_result()
+    with Session(engine) as session, session.begin():
+        assert claim_late_credit_payout(session, intent_id=intent_id) is not None
+        assert mark_late_credit_payout_uncertain(session, intent_id=intent_id)
+        assert not mark_late_credit_payout_uncertain(session, intent_id=intent_id)
+    with Session(engine) as session, session.begin():
+        assert _record_acceptance(session, intent_id, result)
+        assert not _record_acceptance(session, intent_id, result)
+        with pytest.raises(ValueError, match="late_credit_payout_not_accepted"):
+            _settle_late_payout(session, intent_id, result)
+        assert claim_late_credit_payout(session, intent_id=intent_id) is None
+        intent = session.get_one(FinancePayoutIntent, intent_id)
+        assert intent.state == "needs_reconciliation" and intent.dispatch_attempts == 1
+        assert intent.exit_payout_hold_id is not None
+        assert session.get_one(FinanceHold, intent.exit_payout_hold_id).state == "active"
+        assert session.get_one(FinanceWalletBalance, wallet_id).held_minor == 102_000
+        assert session.get(FinanceExitPayoutSettlement, intent_id) is None
+        assert intent.exit_payout_case_id is not None
+        assert _dispatch_audit_timeline(session, intent.exit_payout_case_id) == [
+            {
+                "previous_state": "prepared",
+                "state": "dispatching",
+                "version": 2,
+                "reason_code": "dispatch_claimed",
+            },
+            {
+                "previous_state": "dispatching",
+                "state": "needs_reconciliation",
+                "version": 3,
+                "reason_code": "dispatch_uncertain",
+            },
+            {
+                "previous_state": "needs_reconciliation",
+                "state": "needs_reconciliation",
+                "version": 4,
+                "reason_code": "provider_acceptance_recorded",
+            },
+        ]
+
+
+def _dispatch_audit_timeline(
+    session: Session, case_id: UUID
+) -> list[dict[str, str | int | bool | None]]:
+    timeline = session.scalars(
+        select(AuditRecord)
+        .where(
+            AuditRecord.resource_id == case_id,
+            AuditRecord.action == "finance.member_exit.payout_transitioned",
+        )
+        .order_by(AuditRecord.details["version"].as_integer())
+    ).all()
+    assert all(row.actor_type == "system" and row.scope_id is None for row in timeline)
+    return [row.details for row in timeline]

@@ -17,6 +17,9 @@ from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyPay
 from uvse_api.domains.finance.holds.models import FinanceHold
 from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
 from uvse_api.domains.finance.member_exit.late_payout_models import LATE_PAYOUT_RESOURCE
+from uvse_api.domains.finance.member_exit.payout_settlement_models import (
+    LATE_PAYOUT_SETTLEMENT_SOURCE,
+)
 from uvse_api.domains.finance.merry_go_round.cbo_guarantee_use_models import (
     MerryGoRoundCboGuaranteeUse,
 )
@@ -247,6 +250,7 @@ def _remaining_wallet_debit_limits(
                 batch.source_type.in_(
                     (
                         DISPUTE_SETTLEMENT_SOURCE,
+                        LATE_PAYOUT_SETTLEMENT_SOURCE,
                         PERSONAL_SAVINGS_FUNDING_SOURCE,
                         ORGANIZATION_SAVINGS_MEMBER_FUNDING_SOURCE,
                         FIXED_DEPOSIT_FUNDING_SOURCE,

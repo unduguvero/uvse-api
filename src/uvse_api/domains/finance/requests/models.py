@@ -194,9 +194,13 @@ class FinancePayoutIntent(Base):
         CheckConstraint(
             "(request_id IS NOT NULL AND exit_payout_case_id IS NULL AND exit_payout_hold_id IS NULL "
             "AND state <> 'prepared') OR (request_id IS NULL AND exit_payout_case_id IS NOT NULL "
-            "AND exit_payout_hold_id IS NOT NULL AND state = 'prepared' AND revision = 1 "
+            "AND exit_payout_hold_id IS NOT NULL AND ((state = 'prepared' AND revision = 1 "
             "AND originator_conversation_id IS NULL AND conversation_id IS NULL "
-            "AND provider_receipt_id IS NULL AND failure_code IS NULL AND settled_audit_id IS NULL)",
+            "AND provider_receipt_id IS NULL AND failure_code IS NULL AND settled_audit_id IS NULL) "
+            "OR (state IN ('dispatching','processing','needs_reconciliation','settled') "
+            "AND revision > 1 AND (state = 'settled' OR (provider_receipt_id IS NULL AND "
+            "settled_audit_id IS NULL)) AND (state NOT IN ('processing','settled') OR "
+            "(originator_conversation_id IS NOT NULL AND conversation_id IS NOT NULL)))))",
             name="source",
         ),
         UniqueConstraint("request_id", name="uq_finance_payout_intent_request"),
