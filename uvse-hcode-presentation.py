@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing import get_context
@@ -14,6 +15,7 @@ from threading import Event
 
 REDIS_URL = "redis://127.0.0.1:6379/0"
 MEMORY_CGROUP = Path("/sys/fs/cgroup")
+DATABASE_STARTUP_TIMEOUT_SECONDS = 300
 halt = Event()
 
 
@@ -144,18 +146,36 @@ def validated_database_url() -> str | None:
     """Keep migration imports and their retained memory out of the supervisor."""
     context = get_context("spawn")
     receive, send = context.Pipe(duplex=False)
+    timed_out = False
     with receive, send:
         child = context.Process(target=prepare_database, args=(send,))
         child.start()
         send.close()
+        deadline = time.monotonic() + DATABASE_STARTUP_TIMEOUT_SECONDS
         try:
             while not halt.is_set():
-                if receive.poll(0.25):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if receive.poll(min(0.25, remaining)):
                     try:
                         value = receive.recv()
                     except EOFError:
                         break
-                    child.join(timeout=6)
+                    remaining = deadline - time.monotonic()
+                    if halt.is_set():
+                        break
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    child.join(timeout=min(6, remaining))
+                    remaining = deadline - time.monotonic()
+                    if halt.is_set():
+                        break
+                    if remaining <= 0:
+                        timed_out = True
+                        break
                     if child.exitcode == 0 and isinstance(value, str):
                         return value
                     break
@@ -167,6 +187,8 @@ def validated_database_url() -> str | None:
                     child.kill()
                     child.join()
             child.close()
+    if timed_out:
+        print("presentation database startup timed out", file=sys.stderr, flush=True)
     return None
 
 
