@@ -784,3 +784,43 @@ def review_capital_redemption(
         return command(request, session, review)
 
     return execute(request, run)
+
+
+class CapitalRedemptionIssuerView(Contract):
+    issuer_id: UUID
+    issuer_name: str
+
+
+@router.get(_ADMIN + "/{quote_id}/issuer", response_model=CapitalRedemptionIssuerView)
+def read_admin_capital_redemption_issuer(
+    branch_id: UUID,
+    quote_id: UUID,
+    request: Request,
+    response: Response,
+) -> CapitalRedemptionIssuerView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> CapitalRedemptionIssuerView | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, Audience.ADMIN)
+
+        def read() -> CapitalRedemptionIssuerView:
+            foundation_id, _ = _selected_custody(
+                workflow, actor, branch_id=branch_id, role=None, lock_for_change=False
+            )
+            quote = _quote(session, quote_id, branch_id=branch_id)
+            _require_bound_custody(quote, foundation_id)
+            terms = session.get_one(FinanceShareCapitalIssuerTerms, quote.issuer_terms_id)
+            issuer_name = session.scalar(
+                select(Organization.name).where(
+                    Organization.id == terms.issuer_id,
+                    Organization.id.in_((branch_id, foundation_id)),
+                )
+            )
+            if terms.custody_branch_id != branch_id or issuer_name is None:
+                raise JourneyError("capital_redemption_unavailable", 404)
+            return CapitalRedemptionIssuerView(issuer_id=terms.issuer_id, issuer_name=issuer_name)
+
+        return command(request, session, read)
+
+    return execute(request, run)

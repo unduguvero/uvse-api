@@ -382,3 +382,76 @@ def test_competing_quotes_and_rejection_release_only_their_lot_reservations(
             )
             == 4
         )
+
+
+def test_admin_can_read_foundation_issuer_name_with_existing_scope_and_no_store(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    issued_redemption_lot: RedemptionFixture,
+) -> None:
+    deal = issued_redemption_lot
+    quoted = setup.client.post(
+        _CLIENT,
+        headers=_key(recovery_case.actor[0]),
+        json=_quote_body(deal.custody_id, 1),
+    )
+    assert quoted.status_code == 201, quoted.text
+    quote_id = quoted.json()["quote_id"]
+    with Session(pg_engine) as session:
+        expected_name = session.get_one(Organization, deal.funder_id).name
+
+    endpoint = f"{deal.admin}/{quote_id}/issuer"
+    for reviewer in (deal.branch, deal.foundation):
+        response = setup.client.get(endpoint, headers=_key(reviewer))
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "issuer_id": str(deal.funder_id),
+            "issuer_name": expected_name,
+        }
+
+    renamed_name = f"{expected_name} (renamed)"
+    with Session(pg_engine) as session, session.begin():
+        session.get_one(Organization, deal.funder_id).name = renamed_name
+    renamed = setup.client.get(endpoint, headers=_key(deal.branch))
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.headers["cache-control"] == "no-store"
+    assert renamed.json() == {"issuer_id": str(deal.funder_id), "issuer_name": renamed_name}
+
+    wrong_branch = setup.client.get(
+        f"/api/v1/admin/finance/share-capital/issuers/{deal.funder_id}/redemptions/{quote_id}/issuer",
+        headers=_key(deal.foundation),
+    )
+    assert wrong_branch.status_code == 404
+    unknown_quote = setup.client.get(f"{deal.admin}/{uuid4()}/issuer", headers=_key(deal.branch))
+    assert unknown_quote.status_code == 404
+    wrong_audience = setup.client.get(endpoint, headers=_key(recovery_case.actor[0]))
+    assert wrong_audience.status_code == 401
+
+
+def test_admin_can_read_branch_issuer_name_from_approved_branch_terms(
+    setup: Setup,
+    pg_engine: Engine,
+    recovery_case: RecoveryFixture,
+    branch_issued_redemption_lot: RedemptionFixture,
+) -> None:
+    deal = branch_issued_redemption_lot
+    quoted = setup.client.post(
+        _CLIENT,
+        headers=_key(recovery_case.actor[0]),
+        json=_quote_body(deal.custody_id, 1),
+    )
+    assert quoted.status_code == 201, quoted.text
+    with Session(pg_engine) as session:
+        expected_name = session.get_one(Organization, deal.funder_id).name
+
+    response = setup.client.get(
+        f"{deal.admin}/{quoted.json()['quote_id']}/issuer", headers=_key(deal.foundation)
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "issuer_id": str(deal.funder_id),
+        "issuer_name": expected_name,
+    }
