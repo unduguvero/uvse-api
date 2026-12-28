@@ -346,6 +346,21 @@ def test_competing_quotes_and_rejection_release_only_their_lot_reservations(
     assert rejected.status_code == 200 and rejected.json()["state"] == "rejected", rejected.text
     reopened = setup.client.post(_CLIENT, headers=_key(holder), json=request)
     assert reopened.status_code == 201, reopened.text
+    first_page = setup.client.get(_CLIENT, headers=holder, params={"limit": 2})
+    assert first_page.status_code == 200, first_page.text
+    assert [item["quote_id"] for item in first_page.json()["items"]] == [
+        reopened.json()["quote_id"],
+        separate.json()["quote_id"],
+    ]
+    assert first_page.json()["next_after"] == separate.json()["quote_id"]
+    second_page = setup.client.get(
+        _CLIENT,
+        headers=holder,
+        params={"limit": 2, "after": first_page.json()["next_after"]},
+    )
+    assert second_page.status_code == 200, second_page.text
+    assert [item["quote_id"] for item in second_page.json()["items"]] == [quote_id]
+    assert second_page.json()["next_after"] is None
     with Session(pg_engine) as session:
         assert (
             session.scalar(
