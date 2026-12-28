@@ -11,6 +11,7 @@ from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.safe_data import identifier
 
+_REQUIRED_UUID_DETAIL_KEYS = {"exit_case_id", "former_member_session_id"}
 _DETAIL_KEYS = {
     "state",
     "previous_state",
@@ -34,12 +35,16 @@ _DETAIL_KEYS = {
     "request_type",
     "cycle_version",
     "ordering_algorithm",
+    "rounding_policy",
     "rotation_number",
     "input_membership_set_sha256",
     "ordered_membership_sequence_sha256",
+    "terms_sha256",
+    "agreement_sha256",
     "participation_id",
     "amount_minor",
     "source_wallet_id",
+    "approval_policy_id",
     "debit_limit_policy_id",
     "share_capital_minor",
     "cbo_savings_minor",
@@ -48,16 +53,24 @@ _DETAIL_KEYS = {
     "from_role",
     "to_organization_id",
     "to_role",
+    "assignment_id",
+    "appointment_id",
+    *_REQUIRED_UUID_DETAIL_KEYS,
 }
 _UUID_DETAIL_KEYS = {
+    "appointment_id",
+    "assignment_id",
     "participation_id",
     "from_organization_id",
     "to_organization_id",
     "source_wallet_id",
+    "approval_policy_id",
     "debit_limit_policy_id",
+    *_REQUIRED_UUID_DETAIL_KEYS,
 }
 _ENUM_DETAIL_VALUES = {
     "ordering_algorithm": {"secrets_system_random_shuffle_v1"},
+    "rounding_policy": {"largest_remainder_pot_tiebreak_v1"},
     "request_type": {"completion", "end"},
 }
 _POSITIVE_INT_DETAIL_KEYS = {"cycle_version", "rotation_number", "units"}
@@ -68,7 +81,12 @@ _POSITIVE_MINOR_DETAIL_KEYS = {
     "cbo_savings_minor",
     "cycle_pot_minor",
 }
-_SHA256_DETAIL_KEYS = {"input_membership_set_sha256", "ordered_membership_sequence_sha256"}
+_SHA256_DETAIL_KEYS = {
+    "agreement_sha256",
+    "input_membership_set_sha256",
+    "ordered_membership_sequence_sha256",
+    "terms_sha256",
+}
 
 
 def append_audit(
@@ -89,6 +107,8 @@ def append_audit(
     if set(values) - _DETAIL_KEYS:
         raise ValueError("Audit metadata must use allowlisted machine fields")
     for key, value in values.items():
+        if key in _REQUIRED_UUID_DETAIL_KEYS and not isinstance(value, str):
+            raise ValueError("Audit reference must be a canonical UUID")
         if key in _ENUM_DETAIL_VALUES and (
             not isinstance(value, str) or value not in _ENUM_DETAIL_VALUES[key]
         ):
@@ -106,9 +126,7 @@ def append_audit(
                     if str(UUID(value)) != value:
                         raise ValueError
                 except ValueError:
-                    raise ValueError(
-                        "Audit organization reference must be a canonical UUID"
-                    ) from None
+                    raise ValueError("Audit reference must be a canonical UUID") from None
             else:
                 identifier(value, limit=64)
         elif value is not None and type(value) not in {int, bool}:
@@ -154,3 +172,17 @@ def audit_matches_resource(
 def get_audit_reference(session: Session, audit_record_id: UUID) -> AuditRecord | None:
     """Load an audit reference for transactional outbox linkage."""
     return session.get(AuditRecord, audit_record_id)
+
+
+def find_successful_audit(
+    session: Session, *, action: str, resource_type: str, resource_id: UUID
+) -> AuditRecord | None:
+    """Read a successful event for an exact action and resource."""
+    return session.scalar(
+        select(AuditRecord).where(
+            AuditRecord.action == action,
+            AuditRecord.resource_type == resource_type,
+            AuditRecord.resource_id == resource_id,
+            AuditRecord.outcome == "success",
+        )
+    )

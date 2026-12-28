@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, String, func
+from sqlalchemy import CheckConstraint, DateTime, Index, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,6 +16,13 @@ class AuditRecord(Base):
         CheckConstraint("actor_type IN ('user','operator','system')", name="actor_type"),
         CheckConstraint("outcome IN ('success','denied','failure')", name="outcome"),
         CheckConstraint("actor_type = 'system' OR actor_id IS NOT NULL", name="actor_identity"),
+        Index(
+            "ix_grow_matching_claim_evidence_review",
+            "resource_id",
+            "actor_id",
+            "occurred_at",
+            postgresql_where=text("action = 'finance.grow.matching.claim_evidence_reviewed'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

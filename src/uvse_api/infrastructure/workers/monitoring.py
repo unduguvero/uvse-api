@@ -1,4 +1,4 @@
-"""Read-only health and backlog checks for scheduled contribution workers."""
+"""Read-only backlog and optional threshold checks for scheduled workers."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import json
 import subprocess
 from datetime import datetime
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from sqlalchemy import func, select
 
@@ -33,6 +33,24 @@ class WorkerBacklog(TypedDict):
     durable_jobs_oldest_active_heartbeat_age_seconds: int
     durable_jobs_oldest_expired_lease_age_seconds: int
     durable_jobs_oldest_schedule_lag_seconds: int
+    durable_jobs_dead_letter_count: int
+
+
+type DurableLimitMetric = Literal[
+    "durable_jobs_oldest_due_age_seconds",
+    "durable_jobs_oldest_active_heartbeat_age_seconds",
+    "durable_jobs_oldest_expired_lease_age_seconds",
+    "durable_jobs_oldest_schedule_lag_seconds",
+    "durable_jobs_dead_letter_count",
+]
+
+_DURABLE_LIMITS: dict[str, DurableLimitMetric] = {
+    "max-durable-due-seconds": "durable_jobs_oldest_due_age_seconds",
+    "max-durable-heartbeat-seconds": "durable_jobs_oldest_active_heartbeat_age_seconds",
+    "max-durable-expired-lease-seconds": "durable_jobs_oldest_expired_lease_age_seconds",
+    "max-durable-schedule-lag-seconds": "durable_jobs_oldest_schedule_lag_seconds",
+    "max-durable-dead-letters": "durable_jobs_dead_letter_count",
+}
 
 
 def _unit_state(unit: str) -> str:
@@ -52,7 +70,7 @@ def _unit_state(unit: str) -> str:
 def _database_backlog() -> WorkerBacklog:
     with get_engine().connect() as connection:
         with connection.begin():
-            connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             now = connection.scalar(select(func.clock_timestamp()))
             if not isinstance(now, datetime):
                 raise RuntimeError("database_clock_unavailable")
@@ -115,6 +133,9 @@ def _database_backlog() -> WorkerBacklog:
             "oldest_expired_lease_age_seconds"
         ],
         "durable_jobs_oldest_schedule_lag_seconds": durable_jobs["oldest_schedule_lag_seconds"],
+        "durable_jobs_dead_letter_count": sum(
+            metrics["dead_letter_count"] for metrics in durable_jobs["by_type"].values()
+        ),
     }
 
 
@@ -126,7 +147,16 @@ def main() -> None:
     parser.add_argument("--max-cycle-starts-due", type=int, default=0)
     parser.add_argument("--max-past-deadline-cycles", type=int, default=0)
     parser.add_argument("--max-oldest-email-seconds", type=int, default=900)
+    for option, metric in _DURABLE_LIMITS.items():
+        parser.add_argument(
+            f"--{option}", type=int, help=f"Fail the check when {metric} exceeds this value"
+        )
     args = parser.parse_args()
+    durable_limits = {
+        metric: limit
+        for option, metric in _DURABLE_LIMITS.items()
+        if (limit := getattr(args, option.replace("-", "_"))) is not None
+    }
     if any(
         value < 0
         for value in (
@@ -135,6 +165,7 @@ def main() -> None:
             args.max_cycle_starts_due,
             args.max_past_deadline_cycles,
             args.max_oldest_email_seconds,
+            *durable_limits.values(),
         )
     ):
         parser.error("worker_monitor_threshold_invalid")
@@ -163,6 +194,14 @@ def main() -> None:
         or backlog["active_cycles_past_deadline"] > args.max_past_deadline_cycles
         or backlog["oldest_queued_email_seconds"] > args.max_oldest_email_seconds
     )
+    breached = [metric for metric, limit in durable_limits.items() if backlog[metric] > limit]
+    if durable_limits:
+        print(f"durable_jobs_thresholds={'unhealthy' if breached else 'healthy'}")
+        if breached:
+            print(f"durable_jobs_threshold_breaches={','.join(breached)}")
+    else:
+        print("durable_jobs_thresholds=not_configured")
+    unhealthy = unhealthy or bool(breached)
     if not args.database_only:
         units = {
             "contribution_timer": "uvse-contribution-workers.timer",
@@ -172,8 +211,12 @@ def main() -> None:
         for name, state in states.items():
             print(f"{name}={state}")
         unhealthy = unhealthy or any(state != "active" for state in states.values())
-    print("durable_jobs_runtime=reference_only")
-    print("status_scope=legacy_contribution_and_email_workers")
+    print("durable_jobs_runtime=not_checked")
+    print(
+        "status_scope=database_backlog"
+        if args.database_only
+        else "status_scope=backlog_and_legacy_timers"
+    )
     print(f"status={'unhealthy' if unhealthy else 'healthy'}")
     if unhealthy:
         raise SystemExit(1)

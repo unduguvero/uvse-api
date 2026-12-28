@@ -13,6 +13,19 @@ _KYC_UPLOAD = re.compile(
 _PROFILE_AVATAR_UPLOAD = re.compile(
     r"/api/v1/(?:onboarding/(?:client|admin)|client|admin)/profile/avatar"
 )
+_COLLECTIVE_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/client/grow/collective-goals/[^/]+/business-plans(?:/[^/]+/installments)?/evidence"
+)
+_MATCHING_CLAIM_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/client/grow/programs/[^/]+/matching-milestones/[^/]+/evidence"
+)
+_WELFARE_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/admin/finance/groups/[^/]+/welfare-fund-proposals/[^/]+/fund/use-cases/evidence"
+)
+_CAPITAL_EVIDENCE_UPLOAD = re.compile(
+    r"/api/v1/admin/finance/share-capital/issuers/[^/]+/evidence/"
+    r"(?:redemption_funding|dividend_accounts|dividend_resolution|dividend_withholding)/[^/]+"
+)
 _MAX_BUFFERED_PRIVATE_UPLOADS = 4
 
 
@@ -25,7 +38,13 @@ class RequestBodyLimitMiddleware:
         if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
             await self.app(scope, receive, send)
             return
-        is_private_upload = bool(
+        streams_evidence = scope["method"] == "POST" and bool(
+            _COLLECTIVE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _MATCHING_CLAIM_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _WELFARE_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+            or _CAPITAL_EVIDENCE_UPLOAD.fullmatch(scope["path"])
+        )
+        is_private_upload = streams_evidence or bool(
             _KYC_UPLOAD.fullmatch(scope["path"]) or _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"])
         )
         if is_private_upload and self._buffered_private_uploads >= _MAX_BUFFERED_PRIVATE_UPLOADS:
@@ -34,13 +53,17 @@ class RequestBodyLimitMiddleware:
         if is_private_upload:
             self._buffered_private_uploads += 1
 
-        if _KYC_UPLOAD.fullmatch(scope["path"]):
-            limit = 10 * 1024 * 1024
-        elif _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"]):
-            limit = 4 * 1024 * 1024 + 64 * 1024
-        else:
-            limit = 65536
         try:
+            # This raw upload authorizes before consuming its own bounded body.
+            if streams_evidence:
+                await self.app(scope, receive, send)
+                return
+            if _KYC_UPLOAD.fullmatch(scope["path"]):
+                limit = 10 * 1024 * 1024
+            elif _PROFILE_AVATAR_UPLOAD.fullmatch(scope["path"]):
+                limit = 4 * 1024 * 1024 + 64 * 1024
+            else:
+                limit = 65536
             chunks: list[bytes] = []
             size = 0
             try:

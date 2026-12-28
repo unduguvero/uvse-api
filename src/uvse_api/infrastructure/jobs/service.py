@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, true
+from sqlalchemy import ColumnElement, and_, func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -141,6 +141,8 @@ def claim_jobs(
     lease_seconds: int = 60,
     max_attempts: int = 10,
     job_type: str | None = None,
+    order_by: tuple[ColumnElement[datetime] | ColumnElement[UUID], ...] = (),
+    eligible_when: ColumnElement[bool] | None = None,
 ) -> list[JobLease]:
     """Claim due jobs without waiting behind another worker's row locks."""
     require_transaction(session)
@@ -150,16 +152,20 @@ def claim_jobs(
     worker_id = identifier(worker_id, limit=96)
     if job_type is not None:
         job_type = identifier(job_type, limit=96)
+    elif order_by or eligible_when is not None:
+        raise ValueError("Custom job selection requires a specific job type")
     rows = session.scalars(
         select(DurableJob)
         .where(
             DurableJob.job_type == job_type if job_type is not None else true(),
+            DurableJob.scheduled_at <= clock,
+            eligible_when if eligible_when is not None else true(),
             or_(
                 and_(DurableJob.status == "pending", DurableJob.next_attempt_at <= clock),
                 and_(DurableJob.status == "leased", DurableJob.leased_until <= clock),
             ),
         )
-        .order_by(DurableJob.priority.desc(), DurableJob.next_attempt_at, DurableJob.id)
+        .order_by(*order_by, DurableJob.priority.desc(), DurableJob.next_attempt_at, DurableJob.id)
         .limit(limit)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
@@ -330,6 +336,23 @@ def heartbeat_job(
     return True
 
 
+def defer_job(session: Session, lease: JobLease) -> bool:
+    """Return a live lease without charging a claim when its subject is suspended."""
+    require_transaction(session)
+    locked = _locked_lease(session, lease, None)
+    if locked is None:
+        return False
+    job, _ = locked
+    job.status = "pending"
+    job.attempts -= 1
+    job.lease_token = None
+    job.lease_owner = None
+    job.leased_until = None
+    job.heartbeat_at = None
+    session.flush()
+    return True
+
+
 def retry_job(
     session: Session,
     lease: JobLease,
@@ -345,7 +368,7 @@ def retry_job(
     backoff_base_seconds: int = 5,
     max_backoff_seconds: int = 3600,
 ) -> bool:
-    """Return a fenced lease to the queue using persisted attempts and bounded delay."""
+    """Delay a retryable lease or dead-letter a permanent or exhausted failure."""
     require_transaction(session)
     if (
         not 1 <= max_attempts <= 100
@@ -358,7 +381,11 @@ def retry_job(
     if locked is None:
         return False
     job, clock = locked
-    job.status = "dead_letter" if job.attempts >= max_attempts else "pending"
+    job.status = (
+        "dead_letter"
+        if error_code == "permanent_rejection" or job.attempts >= max_attempts
+        else "pending"
+    )
     if job.status == "pending":
         exponent = min(job.attempts - 1, 30)
         delay = min(max_backoff_seconds, backoff_base_seconds * (2**exponent))

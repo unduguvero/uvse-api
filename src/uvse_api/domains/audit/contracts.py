@@ -6,6 +6,7 @@ from uuid import UUID
 from uvse_api.domains.audit.records.service import (
     append_audit,
     audit_matches_resource,
+    find_successful_audit,
     get_audit_reference,
 )
 
@@ -28,5 +29,6 @@ __all__ = [
     "AuditReference",
     "append_audit",
     "audit_matches_resource",
+    "find_successful_audit",
     "get_audit_reference",
 ]

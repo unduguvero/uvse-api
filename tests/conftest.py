@@ -8,8 +8,10 @@ from secrets import token_hex
 
 import pytest
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
@@ -78,6 +80,14 @@ def migration_head() -> str:
     if head is None:
         raise RuntimeError("Finance API migrations have no current head")
     return head
+
+
+def downgrade_migration_step(connection: Connection, revision_id: str) -> None:
+    """Exercise an older guard in a disposable transaction without bypassing it in Alembic."""
+    revision = ScriptDirectory.from_config(migration_config()).get_revision(revision_id)
+    assert revision is not None
+    with Operations.context(MigrationContext.configure(connection)):
+        revision.module.downgrade()
 
 
 def _worker_id(config: pytest.Config) -> str:

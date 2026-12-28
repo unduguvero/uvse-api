@@ -27,10 +27,13 @@ from uvse_api.domains.iam.contracts import (
     SessionPurpose,
 )
 from uvse_api.domains.organizations.contracts import (
+    PLATFORM_PERMISSIONS,
+    ROLE_PERMISSIONS,
     AssignmentSnapshot,
     EnrollmentPlacementSnapshot,
     ExecutiveAppointmentSnapshot,
     ExecutiveOffice,
+    FoundationAdminIdentityEligibility,
     InvitationPlacementAuthority,
     MemberIdentityEligibility,
     MembershipSnapshot,
@@ -85,8 +88,20 @@ class OrganizationArchiveBlocked(ValueError):
         self.blockers = blockers
 
 
+class OrganizationRestoreBlocked(ValueError):
+    """A safe restore is blocked by unresolved hierarchy or lifecycle state."""
+
+    def __init__(self, blockers: list[str]) -> None:
+        super().__init__("organization_restore_blocked")
+        self.blockers = blockers
+
+
 class AssignmentRevisionConflict(ValueError):
     """The caller's staff assignment revision is stale."""
+
+
+class LastFoundationAdminConflict(ValueError):
+    """The operation would remove the last currently eligible Foundation Admin."""
 
 
 class AssignmentRoleChangeConflict(ValueError):
@@ -366,6 +381,83 @@ def _required_scope(session: Session, organization_id: UUID) -> OrganizationScop
     return scope
 
 
+def lock_assignment_foundation_changes(session: Session, assignment_id: UUID) -> UUID | None:
+    """Serialize staff changes by source Foundation before they lock assignment rows."""
+    require_transaction(session)
+    organization_id = session.scalar(
+        select(AdminAssignment.organization_id).where(AdminAssignment.id == assignment_id)
+    )
+    if organization_id is None:
+        return None
+    scope = _scope(session, organization_id)
+    if scope is None:
+        return None
+    lock_key = f"uvse.foundation_assignment_change:{scope.foundation_id}"
+    # A transaction advisory lock avoids upgrading the Foundation's shared
+    # hierarchy lock after session or assignment rows have already been read.
+    session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+    return scope.foundation_id
+
+
+def _guard_last_foundation_admin(
+    session: Session,
+    *,
+    row: AdminAssignment,
+    scope: OrganizationScope,
+    now: datetime,
+    identity_eligibility: FoundationAdminIdentityEligibility | None,
+) -> None:
+    if (
+        row.role != ScopedRole.FOUNDATION_ADMIN.value
+        or scope.kind is not OrganizationKind.FOUNDATION
+        or row.state != "active"
+        or row.starts_at > now
+        or (row.expires_at is not None and row.expires_at <= now)
+    ):
+        return
+    if identity_eligibility is None:
+        raise OrganizationInvalid("foundation_admin_eligibility_unavailable")
+    eligible_assignment_count = 0
+    target_is_eligible = False
+    candidates = session.execute(
+        select(AdminAssignment.id, AdminAssignment.user_id)
+        .join(Organization, Organization.id == AdminAssignment.organization_id)
+        .where(
+            AdminAssignment.organization_id == scope.foundation_id,
+            AdminAssignment.scope_kind == OrganizationKind.FOUNDATION.value,
+            AdminAssignment.role == ScopedRole.FOUNDATION_ADMIN.value,
+            AdminAssignment.state == "active",
+            AdminAssignment.starts_at <= now,
+            or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+            Organization.kind == OrganizationKind.FOUNDATION.value,
+            Organization.state == "active",
+        )
+    )
+    for assignment_id, user_id in candidates:
+        if not identity_eligibility.is_active_identity(user_id, now=now):
+            continue
+        eligible_assignment_count += 1
+        target_is_eligible = target_is_eligible or assignment_id == row.id
+        if eligible_assignment_count > 1:
+            return
+    if target_is_eligible:
+        raise LastFoundationAdminConflict("last_foundation_admin_required")
+
+
+def _required_restore_parent_scope(
+    session: Session,
+    parent_id: UUID,
+    expected_parent_kind: OrganizationKind,
+) -> OrganizationScope:
+    try:
+        scope = _required_scope(session, parent_id)
+    except OrganizationInvalid as error:
+        raise OrganizationRestoreBlocked(["inactive_ancestor_organizations"]) from error
+    if scope.kind != expected_parent_kind:
+        raise OrganizationInvalid("Organization parent is unavailable")
+    return scope
+
+
 def _effects(
     session: Session,
     *,
@@ -629,6 +721,124 @@ def archive_organization(
     return row
 
 
+def restore_organization(
+    session: Session,
+    *,
+    actor: AuthenticatedActor,
+    authorizer: AuthorizationBackend,
+    request_id: UUID,
+    organization_id: UUID,
+    expected_version: int,
+) -> Organization:
+    """Restore one archived organization under its current archive authority."""
+    require_transaction(session)
+    row = session.scalar(
+        select(Organization)
+        .where(Organization.id == organization_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.state != "inactive":
+        raise OrganizationInvalid("Inactive organization is unavailable")
+
+    kind = OrganizationKind(row.kind)
+    authorization_action = f"organizations.archive.{kind}"
+    expected_parent_kind = _PARENT_KINDS[kind]
+    parent_id: UUID | None = None
+    if expected_parent_kind is None:
+        if row.parent_id is not None or row.parent_kind is not None:
+            raise OrganizationInvalid("Foundation hierarchy is unavailable")
+        if authorization_action not in PLATFORM_PERMISSIONS or any(
+            authorization_action in permissions for permissions in ROLE_PERMISSIONS.values()
+        ):
+            raise OrganizationDenied("Foundation archive authority is not platform-only")
+        # Platform grants are checked globally through the same current-grant
+        # path used by workspace bootstrap and root organization operations.
+        _authorize(session, actor, authorizer, "organizations.create", None)
+        scope_id = row.id
+    else:
+        if row.parent_id is None or row.parent_kind != expected_parent_kind.value:
+            raise OrganizationInvalid("Organization hierarchy is unavailable")
+        parent_id = row.parent_id
+        parent_scope = _required_restore_parent_scope(session, parent_id, expected_parent_kind)
+        _authorize(session, actor, authorizer, authorization_action, parent_scope)
+        scope_id = row.id
+
+    if row.version != expected_version:
+        raise OrganizationRevisionConflict("organization_revision_conflict")
+
+    organization_ids = _descendant_ids(session, row.id)
+    descendants = organization_ids[1:]
+    now = _clock(session)
+    blockers: list[str] = []
+    if (
+        session.scalar(
+            select(AdminAssignment.id)
+            .where(
+                AdminAssignment.organization_id.in_(organization_ids),
+                AdminAssignment.state.in_(("pending", "active")),
+                or_(AdminAssignment.expires_at.is_(None), AdminAssignment.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("unresolved_staff_assignments")
+    if (
+        session.scalar(
+            select(Membership.id)
+            .where(
+                Membership.cbo_id.in_(organization_ids) | Membership.group_id.in_(organization_ids),
+                Membership.state.in_(("pending", "active")),
+                or_(Membership.expires_at.is_(None), Membership.expires_at > now),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        blockers.append("unresolved_memberships")
+    active_descendant = (
+        session.scalar(
+            select(Organization.id)
+            .where(Organization.id.in_(descendants), Organization.state == "active")
+            .limit(1)
+        )
+        if descendants
+        else None
+    )
+    if active_descendant is not None:
+        blockers.append("active_descendant_organizations")
+    if blockers:
+        raise OrganizationRestoreBlocked(blockers)
+
+    # Revalidate the selected authority after hierarchy reads and lock waits.
+    if parent_id is None:
+        _authorize(session, actor, authorizer, "organizations.create", None)
+    else:
+        if expected_parent_kind is None:
+            raise OrganizationInvalid("Organization parent is unavailable")
+        current_parent_scope = _required_restore_parent_scope(
+            session, parent_id, expected_parent_kind
+        )
+        _authorize(session, actor, authorizer, authorization_action, current_parent_scope)
+    row.state = "active"
+    row.version += 1
+    session.flush()
+    _effects(
+        session,
+        actor=actor,
+        request_id=request_id,
+        action=f"organizations.restore.{kind}",
+        event_type="organization.restored",
+        resource_type="organization",
+        resource_id=row.id,
+        scope_id=scope_id,
+        state=row.state,
+        version=row.version,
+    )
+    return row
+
+
 def _validity(starts_at: datetime | None, expires_at: datetime | None) -> None:
     if starts_at is not None:
         _aware(starts_at)
@@ -749,8 +959,10 @@ def revoke_assignment(
     request_id: UUID,
     assignment_id: UUID,
     expected_version: int,
+    identity_eligibility: FoundationAdminIdentityEligibility | None = None,
 ) -> AdminAssignment:
     require_transaction(session)
+    locked_foundation_id = lock_assignment_foundation_changes(session, assignment_id)
     row = session.scalar(
         select(AdminAssignment)
         .where(AdminAssignment.id == assignment_id)
@@ -762,12 +974,21 @@ def revoke_assignment(
     if row.user_id == actor.user_id:
         raise OrganizationDenied("An administrator cannot revoke their current assignment")
     scope = _required_scope(session, row.organization_id)
+    if locked_foundation_id is not None and scope.foundation_id != locked_foundation_id:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
     action = f"assignments.revoke.{row.role}"
     _authorize(session, actor, authorizer, action, scope)
     if row.version != expected_version:
         raise AssignmentRevisionConflict("assignment_revision_conflict")
     if row.state != "revoked":
-        clock = _clock(session)  # Sample before changing state: queries may autoflush.
+        clock = _clock(session)
+        _guard_last_foundation_admin(
+            session,
+            row=row,
+            scope=scope,
+            now=clock,
+            identity_eligibility=identity_eligibility,
+        )
         row.state = "revoked"
         row.revoked_at = clock
         row.version += 1
@@ -804,8 +1025,10 @@ def change_assignment_role(
     expected_version: int,
     organization_id: UUID,
     role: ScopedRole,
+    identity_eligibility: FoundationAdminIdentityEligibility | None = None,
 ) -> AssignmentRoleChangeResult:
     require_transaction(session)
+    locked_foundation_id = lock_assignment_foundation_changes(session, assignment_id)
     row = session.scalar(
         select(AdminAssignment)
         .where(AdminAssignment.id == assignment_id)
@@ -816,6 +1039,8 @@ def change_assignment_role(
         raise OrganizationDenied("Assignment is unavailable to this administrator")
 
     source_scope = _required_scope(session, row.organization_id)
+    if locked_foundation_id is not None and source_scope.foundation_id != locked_foundation_id:
+        raise AssignmentRevisionConflict("assignment_revision_conflict")
     destination_scope = _required_scope(session, organization_id)
     source_role = ScopedRole(row.role)
     destination_role = ScopedRole(role)
@@ -841,6 +1066,13 @@ def change_assignment_role(
         raise OrganizationInvalid("assignment_role_scope_invalid")
     if row.organization_id == organization_id and row.role == destination_role.value:
         raise OrganizationInvalid("assignment_change_noop")
+    _guard_last_foundation_admin(
+        session,
+        row=row,
+        scope=source_scope,
+        now=clock,
+        identity_eligibility=identity_eligibility,
+    )
 
     next_version = row.version + 1
     try:

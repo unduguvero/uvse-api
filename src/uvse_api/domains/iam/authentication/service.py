@@ -17,7 +17,7 @@ from uvse_api.domains.iam.authentication.contracts import (
     ProvedLogin,
 )
 from uvse_api.domains.iam.authentication.models import LoginChallenge
-from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.contracts import Audience, SessionPurpose
 from uvse_api.domains.iam.credentials.service import verify_identity_password
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.identities.service import normalize_email
@@ -30,8 +30,20 @@ from uvse_api.infrastructure.security.proofs import ProofProtector
 
 
 class LoginChallengeService:
-    def __init__(self, session: Session, protector: ProofProtector) -> None:
+    def __init__(
+        self,
+        session: Session,
+        protector: ProofProtector,
+        *,
+        former_member_allowed: Callable[[UUID], bool] | None = None,
+    ) -> None:
         self.session, self.protector = session, protector
+        self.former_member_allowed = former_member_allowed
+        self.purpose = (
+            SessionPurpose.FORMER_MEMBER
+            if former_member_allowed is not None
+            else SessionPurpose.BUSINESS
+        )
 
     def _identity(self, user_id: UUID) -> Identity | None:
         return self.session.scalar(
@@ -49,14 +61,16 @@ class LoginChallengeService:
             .execution_options(populate_existing=True)
         )
 
-    @staticmethod
-    def _active(identity: Identity | None, clock: datetime) -> bool:
-        return (
-            identity is not None
-            and identity.status == "active"
-            and identity.activated_at is not None
-            and identity.activated_at <= clock
-        )
+    def _eligible(self, identity: Identity | None, clock: datetime, audience: Audience) -> bool:
+        if identity is None or identity.activated_at is None or identity.activated_at > clock:
+            return False
+        if self.former_member_allowed is not None:
+            return (
+                audience == Audience.CLIENT
+                and identity.status == "closed"
+                and self.former_member_allowed(identity.id)
+            )
+        return identity.status == "active"
 
     def _effects(
         self, row: LoginChallenge, action: str, request_id: UUID, *, success: bool = True
@@ -70,6 +84,9 @@ class LoginChallengeService:
             resource_id=row.id,
             request_id=request_id,
             outcome="success" if success else "denied",
+            details={"purpose": self.purpose.value}
+            if self.purpose == SessionPurpose.FORMER_MEMBER
+            else None,
         )
         enqueue(
             self.session,
@@ -95,14 +112,19 @@ class LoginChallengeService:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        verified_id = verify_identity_password(self.session, email=email, password=password)
+        verified_id = verify_identity_password(
+            self.session,
+            email=email,
+            password=password,
+            closed_identity=self.purpose == SessionPurpose.FORMER_MEMBER,
+        )
         if identity is None or verified_id != identity.id:
             return None
         version = identity.security_version
         factor = self._factor(identity.id)
         clock = _clock(self.session)
         if (
-            not self._active(identity, clock)
+            not self._eligible(identity, clock, audience)
             or factor is None
             or factor.state != "verified"
             or factor.verified_at is None
@@ -118,6 +140,7 @@ class LoginChallengeService:
                 factor_revision=factor.revision,
                 security_version=version,
                 audience=audience.value,
+                purpose=self.purpose.value,
                 status="pending",
                 attempts=0,
                 token_digest=self.protector.digest(secret, "login-token"),
@@ -146,8 +169,8 @@ class LoginChallengeService:
         factor = self._factor(user_id)
         return identity, row, factor
 
-    @staticmethod
     def _valid(
+        self,
         identity: Identity | None,
         row: LoginChallenge | None,
         factor: MfaFactor | None,
@@ -162,7 +185,8 @@ class LoginChallengeService:
             identity is not None
             and row is not None
             and factor is not None
-            and LoginChallengeService._active(identity, clock)
+            and row.purpose == self.purpose
+            and self._eligible(identity, clock, audience)
             and row.user_id == identity.id == factor.user_id
             and row.token_digest == digest
             and row.audience == audience.value
@@ -206,7 +230,7 @@ class LoginChallengeService:
         return identity, row, factor
 
     @staticmethod
-    def _binding(row: LoginChallenge) -> tuple[UUID, UUID, int, int, str, datetime, datetime]:
+    def _binding(row: LoginChallenge) -> tuple[UUID, UUID, int, int, str, datetime, datetime, str]:
         return (
             row.user_id,
             row.factor_id,
@@ -215,12 +239,13 @@ class LoginChallengeService:
             row.audience,
             row.created_at,
             row.expires_at,
+            row.purpose,
         )
 
     def _fence(
         self,
         challenge_id: UUID,
-        binding: tuple[UUID, UUID, int, int, str, datetime, datetime],
+        binding: tuple[UUID, UUID, int, int, str, datetime, datetime, str],
         *,
         digest: str,
         status: str,
@@ -318,6 +343,7 @@ class LoginChallengeService:
             row.factor_revision,
             row.verified_at,
             row.expires_at,
+            self.purpose,
         )
 
     def consume[T](
@@ -356,6 +382,7 @@ class LoginChallengeService:
             row.factor_revision,
             verified_at,
             row.expires_at,
+            self.purpose,
         )
         with self.session.begin_nested():
             self._fence(

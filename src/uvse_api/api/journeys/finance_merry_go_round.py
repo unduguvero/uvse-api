@@ -9,8 +9,8 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, aliased
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
@@ -18,8 +18,16 @@ from uvse_api.api.journeys.finance_contribution_programs import (
     _admin_scope,
     _amount,
     _business_member,
+    _latest_cycle,
     _notify,
     _now,
+)
+from uvse_api.api.journeys.finance_merry_go_round_enrollment_service import (
+    MGR_MAX_TARGET_MINOR,
+    MGR_ROSTER_CAPACITY,
+    current_rotation_cursor,
+    departed_member_ids,
+    has_other_active_rotation,
 )
 from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.transport import JourneyError, command, execute
@@ -33,6 +41,11 @@ from uvse_api.domains.finance.contribution_programs.models import (
     ContributionProgram,
 )
 from uvse_api.domains.finance.contribution_programs.service import ensure_branch_escrow
+from uvse_api.domains.finance.contributions.service import MERRY_GO_ROUND_MIN_SPLIT_MINOR
+from uvse_api.domains.finance.merry_go_round.discipline import (
+    rotation_discipline_exclusions,
+    try_lock_discipline_roster,
+)
 from uvse_api.domains.finance.merry_go_round.models import MerryGoRoundRecipient, MerryGoRoundRound
 from uvse_api.domains.finance.merry_go_round.order import (
     MERRY_GO_ROUND_ORDERING_ALGORITHM,
@@ -41,11 +54,24 @@ from uvse_api.domains.finance.merry_go_round.order import (
 from uvse_api.domains.finance.merry_go_round.order import (
     generate_merry_go_round_order as _generate_merry_go_round_order,
 )
+from uvse_api.domains.finance.merry_go_round.rotation_terms import effective_rotation_terms
+from uvse_api.domains.finance.merry_go_round.service import (
+    current_merry_go_round_cycle,
+    has_unsettled_turns,
+    is_unfunded_missed_turn,
+    latest_rotation_is_complete,
+    merry_go_round_cycle_applies_to_member,
+    rotation_is_settled_for_exit,
+)
 from uvse_api.domains.iam.contracts import Audience
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.notifications.contracts import NotificationEvent
 from uvse_api.domains.notifications.inbox.service import NotificationInboxService
-from uvse_api.domains.organizations.contracts import ExecutiveOffice, OrganizationKind
+from uvse_api.domains.organizations.contracts import (
+    ExecutiveOffice,
+    MembershipSnapshot,
+    OrganizationKind,
+)
 from uvse_api.domains.organizations.models import Membership
 from uvse_api.infrastructure.idempotency.service import (
     IdempotencyConflict,
@@ -69,25 +95,18 @@ def generate_merry_go_round_order(membership_ids: list[UUID]) -> list[UUID]:
 def _ensure_no_other_active_rotation(
     session: Session, *, member_identity_ids: list[UUID], program_id: UUID
 ) -> None:
-    active_program_id = session.scalar(
-        select(MerryGoRoundRecipient.program_id)
-        .join(ContributionProgram, ContributionProgram.id == MerryGoRoundRecipient.program_id)
-        .where(
-            MerryGoRoundRecipient.identity_id.in_(member_identity_ids),
-            ContributionProgram.id != program_id,
-            ContributionProgram.program_type == "merry_go_round",
-            ContributionProgram.state.in_(("approved", "active", "paused")),
-        )
-        .limit(1)
-    )
-    if active_program_id is not None:
+    if has_other_active_rotation(
+        session, member_identity_ids=member_identity_ids, program_id=program_id
+    ):
         raise JourneyError("merry_go_round_active_rotation_conflict", 409)
 
 
 class MerryGoRoundApproval(Contract):
     expected_program_version: int = Field(ge=1)
     per_member_minor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,14}$")]
-    participant_membership_ids: Annotated[list[UUID], Field(min_length=2, max_length=100)]
+    participant_membership_ids: Annotated[
+        list[UUID], Field(min_length=2, max_length=MGR_ROSTER_CAPACITY)
+    ]
 
     @model_validator(mode="after")
     def unique_members(self) -> Self:
@@ -259,8 +278,10 @@ def approve_merry_go_round(
                 if program.proposed_due_at <= now:
                     raise JourneyError("merry_go_round_deadline_invalid", 409)
                 per_member_minor = _amount(body.per_member_minor)
+                if per_member_minor < MERRY_GO_ROUND_MIN_SPLIT_MINOR:
+                    raise JourneyError("merry_go_round_amount_below_minimum", 422)
                 target_minor = per_member_minor * len(body.participant_membership_ids)
-                if target_minor > 9_000_000_000_000_000:
+                if target_minor > MGR_MAX_TARGET_MINOR:
                     raise JourneyError("merry_go_round_target_invalid", 422)
 
                 memberships = list(
@@ -384,6 +405,15 @@ def approve_merry_go_round(
                     authority=workflow.organizations,
                     branch_organization_id=branch_id,
                 )
+                if not try_lock_discipline_roster(session, scope.organization_id):
+                    raise JourneyError("mgr_discipline_roster_busy", 409)
+                if rotation_discipline_exclusions(
+                    session,
+                    group_id=scope.organization_id,
+                    program_id=program.id,
+                    rotation_number=1,
+                ).intersection(participant_identity_ids):
+                    raise JourneyError("merry_go_round_participant_unavailable", 409)
                 program.proposed_target_minor = per_member_minor
                 program.approved_by = actor.user_id
                 program.approved_at = now
@@ -555,12 +585,22 @@ def get_client_merry_go_round(
                     ContributionParticipation.identity_id == actor.user_id,
                 )
             )
-            cycle = session.scalar(
-                select(ContributionCycle)
-                .where(ContributionCycle.program_id == program.id)
-                .order_by(ContributionCycle.cycle_number.desc())
-                .limit(1)
+            current_cycle = current_merry_go_round_cycle(
+                session, program=program, membership_id=membership.id, identity_id=actor.user_id
             )
+            cycle = current_cycle or _latest_cycle(session, program.id)
+            if (
+                current_cycle is None
+                and cycle is not None
+                and not merry_go_round_cycle_applies_to_member(
+                    session,
+                    cycle_id=cycle.id,
+                    membership_id=membership.id,
+                    identity_id=actor.user_id,
+                )
+            ):
+                cycle = None
+                participation = None
             round_row = (
                 session.scalar(
                     select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle.id)
@@ -621,10 +661,20 @@ def get_client_merry_go_round(
                 and remaining_minor is not None
                 and remaining_minor > 0
             )
+            effective = (
+                effective_rotation_terms(
+                    session, program_id=program.id, rotation=recipient.rotation_number
+                )
+                if recipient is not None
+                else None
+            )
             return MerryGoRoundClientStatus(
                 program_id=program.id,
                 title=program.title,
-                recurrence=cast(Literal["weekly", "monthly"], program.recurrence),
+                recurrence=cast(
+                    Literal["weekly", "monthly"],
+                    effective[0].recurrence if effective is not None else program.recurrence,
+                ),
                 program_state=program.state,
                 program_version=program.version,
                 participation_state=participation.state if participation is not None else None,
@@ -793,10 +843,16 @@ def get_admin_merry_go_round(
                         ),
                     )
                 )
+            effective = effective_rotation_terms(
+                session, program_id=program.id, rotation=rotation_number
+            )
             return MerryGoRoundAdminStatus(
                 program_id=program.id,
                 title=program.title,
-                recurrence=cast(Literal["weekly", "monthly"], program.recurrence),
+                recurrence=cast(
+                    Literal["weekly", "monthly"],
+                    effective[0].recurrence if effective is not None else program.recurrence,
+                ),
                 program_state=program.state,
                 program_version=program.version,
                 cycle_number=cycle.cycle_number if cycle is not None else None,
@@ -924,8 +980,38 @@ def _merry_go_round_cycle_page(
     program_id: UUID,
     before_cycle_number: int | None,
     limit: int,
+    member_scope: MembershipSnapshot | None = None,
 ) -> tuple[list[ContributionCycle], bool, int | None]:
     statement = select(ContributionCycle).where(ContributionCycle.program_id == program_id)
+    if member_scope is not None:
+        turn_recipient = aliased(MerryGoRoundRecipient)
+        roster_member = aliased(MerryGoRoundRecipient)
+        member_was_in_rotation = (
+            select(MerryGoRoundRound.id)
+            .join(
+                turn_recipient,
+                and_(
+                    turn_recipient.id == MerryGoRoundRound.recipient_id,
+                    turn_recipient.program_id == MerryGoRoundRound.program_id,
+                ),
+            )
+            .join(
+                roster_member,
+                and_(
+                    roster_member.program_id == turn_recipient.program_id,
+                    roster_member.rotation_number == turn_recipient.rotation_number,
+                ),
+            )
+            .where(
+                MerryGoRoundRound.cycle_id == ContributionCycle.id,
+                MerryGoRoundRound.program_id == program_id,
+                roster_member.membership_id == member_scope.id,
+                roster_member.identity_id == member_scope.user_id,
+            )
+            .correlate(ContributionCycle)
+            .exists()
+        )
+        statement = statement.where(member_was_in_rotation)
     if before_cycle_number is not None:
         statement = statement.where(ContributionCycle.cycle_number < before_cycle_number)
     rows = list(
@@ -1040,29 +1126,33 @@ def list_client_merry_go_round_cycles(
                 program_id=program.id,
                 before_cycle_number=before_cycle_number,
                 limit=limit,
+                member_scope=membership,
             )
             rows = _merry_go_round_history_rows(session, cycles)
-            items = [
-                MerryGoRoundClientCycleStatement(
-                    cycle=_merry_go_round_cycle_summary(cycle, rows),
-                    participant=_merry_go_round_participant_statement(
-                        cycle=cycle,
-                        member=next(
-                            (
-                                sequence_member
-                                for sequence_member in _rotation_roster_for_cycle(cycle, rows)
-                                if sequence_member.identity_id == actor.user_id
-                                and sequence_member.membership_id == membership.id
-                            ),
-                            member,
-                        ),
-                        participation_id=participation.id,
-                        rows=rows,
-                        now=now,
+            items = []
+            for cycle in cycles:
+                cycle_member = next(
+                    (
+                        row
+                        for row in _rotation_roster_for_cycle(cycle, rows)
+                        if row.identity_id == actor.user_id and row.membership_id == membership.id
                     ),
+                    None,
                 )
-                for cycle in cycles
-            ]
+                if cycle_member is None:
+                    raise JourneyError("merry_go_round_cycle_roster_unavailable", 503)
+                items.append(
+                    MerryGoRoundClientCycleStatement(
+                        cycle=_merry_go_round_cycle_summary(cycle, rows),
+                        participant=_merry_go_round_participant_statement(
+                            cycle=cycle,
+                            member=cycle_member,
+                            participation_id=participation.id,
+                            rows=rows,
+                            now=now,
+                        ),
+                    )
+                )
             return MerryGoRoundClientHistoryPage(
                 program_id=program.id,
                 items=items,
@@ -1111,16 +1201,10 @@ def list_admin_merry_go_round_cycles(
                 limit=limit,
             )
             rows = _merry_go_round_history_rows(session, cycles)
-            base_roster = list(
-                session.scalars(
-                    select(MerryGoRoundRecipient)
-                    .where(
-                        MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == 1,
-                    )
-                    .order_by(MerryGoRoundRecipient.position)
-                )
-            )
+            cycle_rosters = {cycle.id: _rotation_roster_for_cycle(cycle, rows) for cycle in cycles}
+            roster_identities = {
+                member.identity_id for roster in cycle_rosters.values() for member in roster
+            }
             participations = {
                 row.identity_id: row
                 for row in (
@@ -1128,12 +1212,10 @@ def list_admin_merry_go_round_cycles(
                         select(ContributionParticipation).where(
                             ContributionParticipation.program_id == program.id,
                             ContributionParticipation.target_type == "member",
-                            ContributionParticipation.identity_id.in_(
-                                [member.identity_id for member in base_roster]
-                            ),
+                            ContributionParticipation.identity_id.in_(roster_identities),
                         )
                     )
-                    if base_roster
+                    if roster_identities
                     else []
                 )
             }
@@ -1153,7 +1235,7 @@ def list_admin_merry_go_round_cycles(
                             rows=rows,
                             now=now,
                         )
-                        for member in _rotation_roster_for_cycle(cycle, rows)
+                        for member in cycle_rosters[cycle.id]
                     ],
                 )
                 for cycle in cycles
@@ -1174,18 +1256,11 @@ def _notify_roster(
     workflow: CompletionWorkflow,
     *,
     program: ContributionProgram,
+    recipient_ids: list[UUID],
     audit_id: UUID,
     notice_kind: str,
 ) -> None:
-    recipients = list(
-        workflow.session.scalars(
-            select(MerryGoRoundRecipient.identity_id)
-            .where(MerryGoRoundRecipient.program_id == program.id)
-            .distinct()
-            .order_by(MerryGoRoundRecipient.identity_id)
-        )
-    )
-    for recipient_id in recipients:
+    for recipient_id in recipient_ids:
         identity = workflow.session.get(Identity, recipient_id, populate_existing=True)
         if identity is None or identity.status != "active":
             continue
@@ -1244,7 +1319,11 @@ def _merry_go_round_lifecycle(
                     .with_for_update()
                     .execution_options(populate_existing=True)
                 )
-                if latest_cycle is None or latest_cycle.state not in {"completed", "cancelled"}:
+                if latest_cycle is None or latest_cycle.state not in {
+                    "completed",
+                    "cancelled",
+                    "expired",
+                }:
                     raise JourneyError("merry_go_round_cycle_not_terminal", 409)
                 latest_round = session.scalar(
                     select(MerryGoRoundRound)
@@ -1254,41 +1333,29 @@ def _merry_go_round_lifecycle(
                 )
                 if latest_round is None or latest_round.state not in {"completed", "cancelled"}:
                     raise JourneyError("merry_go_round_round_not_terminal", 409)
-                roster_size = session.scalar(
-                    select(func.count())
-                    .select_from(MerryGoRoundRecipient)
-                    .where(
-                        MerryGoRoundRecipient.program_id == program.id,
-                        MerryGoRoundRecipient.rotation_number == 1,
-                    )
-                )
-                completed_rounds = session.scalar(
-                    select(func.count())
-                    .select_from(MerryGoRoundRound)
-                    .where(
-                        MerryGoRoundRound.program_id == program.id,
-                        MerryGoRoundRound.state == "completed",
-                    )
-                )
-                if roster_size is None or roster_size <= 0:
-                    raise JourneyError("merry_go_round_roster_unavailable", 409)
-                at_rotation_boundary = (
-                    completed_rounds is not None
-                    and completed_rounds > 0
-                    and completed_rounds % roster_size == 0
-                )
-                if latest_round.state == "completed" and not at_rotation_boundary:
+                if latest_cycle.state == "expired" and not is_unfunded_missed_turn(
+                    session, cycle=latest_cycle, round_row=latest_round
+                ):
+                    raise JourneyError("merry_go_round_settlement_pending", 409)
+                if action == "stop" and has_unsettled_turns(session, program_id=program.id):
+                    raise JourneyError("merry_go_round_settlement_pending", 409)
+                if latest_round.state == "completed" and not latest_rotation_is_complete(
+                    session, program_id=program.id
+                ):
                     raise JourneyError("merry_go_round_rotation_incomplete", 409)
 
+                rotation = current_rotation_cursor(session, program.id)
+                next_rotation = rotation.number + int(rotation.next_recipient is None)
+                ineligible = departed_member_ids(
+                    session, program_id=program.id, before_rotation=next_rotation
+                )
+                member_identity_ids = [
+                    member.identity_id
+                    for member in rotation.roster
+                    if member.identity_id not in ineligible
+                ]
                 if action == "restart":
-                    member_identity_ids = list(
-                        session.scalars(
-                            select(MerryGoRoundRecipient.identity_id)
-                            .where(MerryGoRoundRecipient.program_id == program.id)
-                            .distinct()
-                        )
-                    )
-                    locked_identity_ids = list(
+                    locked_identity_ids = set(
                         session.scalars(
                             select(Identity.id)
                             .where(
@@ -1299,7 +1366,29 @@ def _merry_go_round_lifecycle(
                             .with_for_update()
                         )
                     )
-                    if set(locked_identity_ids) != set(member_identity_ids):
+                    if rotation.next_recipient is None and not try_lock_discipline_roster(
+                        session, scope.organization_id
+                    ):
+                        raise JourneyError("mgr_discipline_roster_busy", 409)
+                    ineligible.update(
+                        rotation_discipline_exclusions(
+                            session,
+                            group_id=scope.organization_id,
+                            program_id=program.id,
+                            rotation_number=next_rotation,
+                        )
+                    )
+                    member_identity_ids = [
+                        identity_id
+                        for identity_id in member_identity_ids
+                        if identity_id not in ineligible
+                    ]
+                    if len(member_identity_ids) < 2 and (
+                        not ineligible
+                        or not rotation_is_settled_for_exit(session, program_id=program.id)
+                    ):
+                        raise JourneyError("merry_go_round_roster_unavailable", 409)
+                    if not set(member_identity_ids).issubset(locked_identity_ids):
                         raise JourneyError("merry_go_round_participant_unavailable", 409)
                     _ensure_no_other_active_rotation(
                         session,
@@ -1336,6 +1425,7 @@ def _merry_go_round_lifecycle(
                 _notify_roster(
                     workflow,
                     program=program,
+                    recipient_ids=member_identity_ids,
                     audit_id=audit.id,
                     notice_kind=f"finance.contribution.merry_go_round_{verb}",
                 )

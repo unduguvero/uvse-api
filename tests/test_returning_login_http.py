@@ -360,6 +360,109 @@ def test_workspace_switch_requires_fresh_totp_and_replaces_exact_business_sessio
     )
     assert old_refresh.status_code == 403
 
+    # Prove an unconsumed, fully MFA-proved login cannot become a replacement
+    # business session after the identity closes.
+    pending_challenge = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": "admin",
+        },
+    )
+    assert pending_challenge.status_code == 200, pending_challenge.text
+    pending_proof = setup.client.post(
+        "/api/v1/auth/login/totp",
+        json={
+            "audience": "admin",
+            "challenge_token": pending_challenge.json()["challenge_token"],
+            "code": fresh_totp(pg_engine, secret),
+        },
+    )
+    assert pending_proof.status_code == 200, pending_proof.text
+    pending_context = pending_proof.json()["preview"]["contexts"][0]["reference"]
+
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from uvse_api.domains.iam.identities.models import Identity
+    from uvse_api.domains.iam.sessions.models import IdentitySession
+
+    with Session(pg_engine) as session:
+        existing_business_sessions = session.scalar(
+            select(func.count())
+            .select_from(IdentitySession)
+            .join(Identity, Identity.id == IdentitySession.user_id)
+            .where(Identity.email == "new@example.com", IdentitySession.purpose == "business")
+        )
+        assert existing_business_sessions is not None
+
+    with Session(pg_engine) as session, session.begin():
+        identity = session.scalars(
+            select(Identity).where(Identity.email == "new@example.com").with_for_update()
+        ).one()
+        identity.status = "closed"
+        identity.security_version += 1
+        closed_identity_id = identity.id
+
+    closed_session = setup.client.get(
+        "/api/v1/auth/session?audience=admin",
+        headers={"Authorization": f"Bearer {new['access_token']}"},
+    )
+    assert closed_session.status_code == 401
+    closed_refresh = setup.client.post(
+        "/api/v1/auth/refresh",
+        json={"audience": "admin", "refresh_token": new["refresh_token"]},
+    )
+    assert closed_refresh.status_code == 403
+    switch = setup.client.post(
+        "/api/v1/auth/workspaces/switch",
+        headers={"Authorization": f"Bearer {new['access_token']}"},
+        json={
+            "audience": "admin",
+            "context": {"kind": "admin_assignment", "id": str(target_id)},
+            "code": fresh_totp(pg_engine, secret),
+        },
+    )
+    assert switch.status_code == 401
+    first_completion = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": "admin",
+            "proof_token": pending_proof.json()["proof_token"],
+            "context": pending_context,
+        },
+    )
+    assert first_completion.status_code == 403
+    replay_completion = setup.client.post(
+        "/api/v1/auth/login/complete",
+        json={
+            "audience": "admin",
+            "proof_token": pending_proof.json()["proof_token"],
+            "context": pending_context,
+        },
+    )
+    assert replay_completion.status_code == 403
+    new_login = setup.client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "new@example.com",
+            "password": "correct private password 123",
+            "audience": "admin",
+        },
+    )
+    assert new_login.status_code == 403
+    with Session(pg_engine) as session:
+        business_session_count = session.scalar(
+            select(func.count())
+            .select_from(IdentitySession)
+            .where(
+                IdentitySession.user_id == closed_identity_id,
+                IdentitySession.purpose == "business",
+            )
+        )
+        assert business_session_count == existing_business_sessions
+
 
 def test_workspace_switch_rejects_cross_audience_and_foreign_contexts(
     setup: Setup, pg_engine: Engine

@@ -16,9 +16,20 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance_provider_correction_evidence import (
+    doubled_withdrawal_lines,
+    record_evidence,
+    reversal_terms,
+)
+from uvse_api.api.journeys.finance_provider_correction_evidence import (
+    enabled as corrections_enabled,
+)
 from uvse_api.api.journeys.transport import JourneyError, execute
+from uvse_api.core.config import Settings
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.member_exit.models import MemberExitCompletion
+from uvse_api.domains.finance.reconciliation.models import FinanceProviderCorrection
 from uvse_api.domains.finance.requests.models import (
     FinancePayoutIntent,
     FinancePayoutReversalEvent,
@@ -179,7 +190,12 @@ def _owned_withdrawal(
 
 
 def _eligible(
-    withdrawal: FinanceRequest, payout: FinancePayoutIntent, wallet: FinanceWallet
+    session: Session,
+    withdrawal: FinanceRequest,
+    payout: FinancePayoutIntent,
+    wallet: FinanceWallet,
+    *,
+    settings: Settings | None,
 ) -> bool:
     return (
         withdrawal.operation == "withdrawal"
@@ -197,6 +213,22 @@ def _eligible(
         and wallet.identity_id == withdrawal.requester_id
         and wallet.organization_id is None
         and wallet.purpose == "personal"
+        # Both creation paths hold the payout lock until commit.
+        and session.scalar(
+            select(FinanceProviderCorrection.id)
+            .where(
+                FinanceProviderCorrection.payout_intent_id == payout.id,
+                FinanceProviderCorrection.kind == "duplicate_internal_posting",
+            )
+            .limit(1)
+        )
+        is None
+        # Inside the sandbox, prove the immutable doubled posting even before a case exists.
+        and (
+            settings is None
+            or not corrections_enabled(settings)
+            or doubled_withdrawal_lines(session, withdrawal, wallet) is None
+        )
     )
 
 
@@ -229,7 +261,10 @@ def read_reversal_eligibility(
             return ReversalEligibilityView(
                 eligible=False, reason="already_requested", reversal=_view(reversal)
             )
-        eligible = _eligible(withdrawal, payout, wallet) and wallet.state == "active"
+        eligible = (
+            _eligible(session, withdrawal, payout, wallet, settings=workflow.settings)
+            and wallet.state == "active"
+        )
         return ReversalEligibilityView(
             eligible=eligible,
             reason="ready" if eligible else "not_eligible",
@@ -262,6 +297,8 @@ def create_reversal(
             if owned is None:
                 raise JourneyError("finance_withdrawal_unavailable", 404)
             withdrawal, payout, wallet = owned
+            # A voluntary exit can win while this request waits for the wallet.
+            workflow.actor(Audience.CLIENT, business=True)
             existing = current.scalar(
                 select(FinancePayoutReversalIntent).where(
                     FinancePayoutReversalIntent.payout_intent_id == payout.id
@@ -269,7 +306,10 @@ def create_reversal(
             )
             if existing is not None:
                 raise JourneyError("finance_withdrawal_reversal_already_requested", 409)
-            if not _eligible(withdrawal, payout, wallet) or wallet.state != "active":
+            if (
+                not _eligible(current, withdrawal, payout, wallet, settings=workflow.settings)
+                or wallet.state != "active"
+            ):
                 raise JourneyError("finance_withdrawal_reversal_not_eligible", 409)
             try:
                 provider = configured_daraja_sandbox_provider(workflow.settings)
@@ -435,7 +475,11 @@ def _record_dispatch_acceptance(
 
 
 def dispatch_next_reversal(
-    sessions: sessionmaker[Session], provider: ReversalProvider, protector: ProofProtector
+    sessions: sessionmaker[Session],
+    provider: ReversalProvider,
+    protector: ProofProtector,
+    *,
+    settings: Settings | None = None,
 ) -> UUID | None:
     """Dispatch one reversal exactly once; ambiguous external outcomes are never retried."""
     with sessions() as session, session.begin():
@@ -456,6 +500,11 @@ def dispatch_next_reversal(
                 FinancePayoutIntent.state == "settled",
                 FinanceRequest.state == "posted",
                 FinanceWallet.state == "active",
+                ~select(MemberExitCompletion.case_id)
+                .where(
+                    MemberExitCompletion.wallet_id == FinancePayoutReversalIntent.source_wallet_id
+                )
+                .exists(),
             )
             .order_by(FinancePayoutReversalIntent.created_at, FinancePayoutReversalIntent.id)
             .with_for_update(skip_locked=True, of=FinancePayoutReversalIntent)
@@ -484,7 +533,20 @@ def dispatch_next_reversal(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if wallet is None or not _eligible(withdrawal, payout, wallet) or wallet.state != "active":
+        if (
+            session.scalar(
+                select(MemberExitCompletion.case_id).where(
+                    MemberExitCompletion.wallet_id == intent.source_wallet_id
+                )
+            )
+            is not None
+        ):
+            return None
+        if (
+            wallet is None
+            or not _eligible(session, withdrawal, payout, wallet, settings=settings)
+            or wallet.state != "active"
+        ):
             raise RuntimeError("finance_reversal_snapshot_invalid")
         callback_context = f"{_REVERSAL_CALLBACK_CONTEXT}:{intent.id}"
         callback_token = protector.open(intent.callback_token_ciphertext, callback_context)
@@ -539,6 +601,41 @@ def dispatch_next_reversal(
     return reversal_id
 
 
+def post_verified_reversal(
+    session: Session,
+    protector: ProofProtector,
+    *,
+    intent: FinancePayoutReversalIntent,
+    provider_receipt_id: str,
+    now: datetime,
+    audit_id: UUID,
+    lines: tuple[JournalLine, ...],
+) -> UUID:
+    batch_id = post_journal(
+        session,
+        source_type="finance.withdrawal.reversal",
+        source_id=intent.id,
+        audit_record_id=audit_id,
+        lines=lines,
+    )
+    intent.state = "settled"
+    intent.provider_receipt_id = provider_receipt_id
+    intent.settled_audit_id = audit_id
+    intent.journal_batch_id = batch_id
+    intent.settled_at = now
+    intent.failure_code = None
+    intent.revision += 1
+    session.flush()
+    _notify_member(
+        session,
+        protector,
+        intent=intent,
+        audit_id=audit_id,
+        notice_kind="finance.withdrawal.reversal.completed",
+    )
+    return batch_id
+
+
 def record_reversal_callback(
     session: Session,
     *,
@@ -548,6 +645,7 @@ def record_reversal_callback(
     result: ReversalCallbackResult | None,
     timed_out: bool,
     request_id: UUID,
+    govern_correction: bool = False,
 ) -> None:
     """Persist a capability callback and credit only an exact successful reversal."""
     intent_id = session.scalar(
@@ -639,10 +737,19 @@ def record_reversal_callback(
         return
 
     successful = result is not None and result.result_type == 0 and result.result_code == 0
+    correlation_established = bool(intent.originator_conversation_id and intent.conversation_id)
+    ordinary_early_success = (
+        govern_correction
+        and event_kind == "result"
+        and successful
+        and intent.state == "dispatching"
+        and intent.originator_conversation_id is None
+        and intent.conversation_id is None
+    )
     correlation_matches = False
     if result is not None:
         if intent.originator_conversation_id is None and intent.conversation_id is None:
-            if intent.state in {"dispatching", "needs_reconciliation"}:
+            if not govern_correction and intent.state in {"dispatching", "needs_reconciliation"}:
                 intent.originator_conversation_id = result.originator_conversation_id
                 intent.conversation_id = result.conversation_id
                 intent.revision += 1
@@ -663,21 +770,88 @@ def record_reversal_callback(
                 FinancePayoutReversalIntent.id != intent.id,
             )
         )
+    if govern_correction and receipt_owner is None and result is not None:
+        receipt_owner = session.scalar(
+            select(FinancePayoutReversalEvent.reversal_intent_id)
+            .where(
+                FinancePayoutReversalEvent.provider_key == intent.provider_key,
+                FinancePayoutReversalEvent.provider_receipt_id == result.reversal_receipt_id,
+                FinancePayoutReversalEvent.outcome_code == "verified_pending_approval",
+                FinancePayoutReversalEvent.reversal_intent_id != intent.id,
+            )
+            .limit(1)
+        )
     callback_matches = (
         result is not None
-        and correlation_matches
+        and (correlation_matches or ordinary_early_success)
+        and payout.provider_receipt_id is not None
         and result.original_transaction_id == payout.provider_receipt_id
         and result.amount_minor == withdrawal.amount_minor
         and result.reversal_receipt_id is not None
         and receipt_owner is None
         and wallet.state == "active"
     )
+    if govern_correction and intent.state in {"needs_reconciliation", "failed"} and successful:
+        if result is None or not callback_matches or not correlation_established:
+            # A first callback can supply dispatch correlation for the normal flow.
+            # A correction requires the previously established correlation.
+            callback_matches = False
+        else:
+            prior_receipt = session.scalar(
+                select(FinancePayoutReversalEvent.provider_receipt_id)
+                .where(
+                    FinancePayoutReversalEvent.reversal_intent_id == intent.id,
+                    FinancePayoutReversalEvent.outcome_code == "verified_pending_approval",
+                )
+                .limit(1)
+            )
+            if prior_receipt == result.reversal_receipt_id:
+                return
+            event_audit = append_audit(
+                session,
+                actor_type="system",
+                action="finance.withdrawal.reversal.provider_event",
+                resource_type="finance_payout_reversal",
+                resource_id=intent.id,
+                request_id=request_id,
+                outcome="success",
+                details={
+                    "purpose": "mpesa_withdrawal_reversal",
+                    "state": "verified_pending_approval",
+                },
+            )
+            intent.revision += 1
+            intent.state = "needs_reconciliation"
+            event = FinancePayoutReversalEvent(
+                reversal_intent_id=intent.id,
+                event_digest=event_digest,
+                body_digest=body_digest,
+                event_kind=event_kind,
+                outcome_code="verified_pending_approval",
+                provider_receipt_id=result.reversal_receipt_id,
+                audit_record_id=event_audit.id,
+            )
+            session.add(event)
+            session.flush()
+            if prior_receipt is None:
+                terms = reversal_terms(session, payout, withdrawal, wallet, intent, event)
+                if terms is not None:
+                    record_evidence(
+                        session, payout, terms, source_id=intent.id, request_id=request_id
+                    )
+            return
     if (
         successful
         and result is not None
         and callback_matches
+        and result.reversal_receipt_id is not None
         and intent.state in _REVERSAL_SETTLEABLE_STATES
     ):
+        # Before dispatch acceptance arrives, persist correlation only at the
+        # ordinary settlement edge, after all exact success checks have passed.
+        if ordinary_early_success:
+            intent.originator_conversation_id = result.originator_conversation_id
+            intent.conversation_id = result.conversation_id
         audit = append_audit(
             session,
             actor_type="system",
@@ -708,20 +882,6 @@ def record_reversal_callback(
         ]
         if intent.platform_fee_minor:
             lines.append(JournalLine(fee_income, "debit", intent.platform_fee_minor))
-        batch_id = post_journal(
-            session,
-            source_type="finance.withdrawal.reversal",
-            source_id=intent.id,
-            audit_record_id=audit.id,
-            lines=tuple(lines),
-        )
-        intent.state = "settled"
-        intent.provider_receipt_id = result.reversal_receipt_id
-        intent.settled_audit_id = audit.id
-        intent.journal_batch_id = batch_id
-        intent.settled_at = now
-        intent.failure_code = None
-        intent.revision += 1
         session.add(
             FinancePayoutReversalEvent(
                 reversal_intent_id=intent.id,
@@ -733,13 +893,14 @@ def record_reversal_callback(
                 audit_record_id=audit.id,
             )
         )
-        session.flush()
-        _notify_member(
+        post_verified_reversal(
             session,
             protector,
             intent=intent,
+            provider_receipt_id=result.reversal_receipt_id,
+            now=now,
             audit_id=audit.id,
-            notice_kind="finance.withdrawal.reversal.completed",
+            lines=tuple(lines),
         )
         return
 

@@ -246,6 +246,13 @@ class NormalizedProviderStatementRecord:
     amount_minor: int
     currency: str
     occurred_at: datetime
+    provider_charge_minor: int | None = None
+    provider_charge_source: str | None = None
+
+    def charge_fields(self) -> list[list[int | str]]:
+        if self.provider_charge_minor is None or self.provider_charge_source is None:
+            return []
+        return [[self.provider_charge_minor, self.provider_charge_source]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +350,7 @@ def _normalized_statement_digest(record: NormalizedProviderStatementRecord) -> s
         record.amount_minor,
         record.currency,
         record.occurred_at.isoformat(timespec="microseconds"),
+        *record.charge_fields(),
     ]
     return hashlib.sha256(
         b"uvse.finance.provider_statement.normalized.v1\0"
@@ -392,6 +400,16 @@ def _validate_provider_statement(
             raise ValueError("finance_provider_statement_amount_invalid")
         if not _STATEMENT_CURRENCY.fullmatch(record.currency):
             raise ValueError("finance_provider_statement_currency_invalid")
+        if record.provider_charge_minor is not None or record.provider_charge_source is not None:
+            if (
+                record.record_kind != "payout"
+                or record.direction != "debit"
+                or record.currency != "KES"
+                or record.provider_charge_source != "b2c_clearing"
+                or type(record.provider_charge_minor) is not int
+                or not 1 <= record.provider_charge_minor <= MAX_MINOR_UNITS
+            ):
+                raise ValueError("finance_provider_statement_payout_charge_invalid")
         if record.occurred_at.tzinfo is None or record.occurred_at.utcoffset() is None:
             raise ValueError("finance_provider_statement_time_invalid")
 
@@ -483,6 +501,8 @@ def import_provider_statement(
                     direction=record.direction,
                     amount_minor=record.amount_minor,
                     currency=record.currency,
+                    provider_charge_minor=record.provider_charge_minor,
+                    provider_charge_source=record.provider_charge_source,
                     occurred_at=record.occurred_at,
                     normalized_sha256=_normalized_statement_digest(record),
                 )

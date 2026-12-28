@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import SecretStr
 
-from uvse_api.domains.iam.contracts import Audience
+from uvse_api.domains.iam.contracts import Audience, SessionPurpose
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,3 +33,4 @@ class ProvedLogin:
     factor_revision: int
     verified_at: datetime
     expires_at: datetime
+    purpose: SessionPurpose = SessionPurpose.BUSINESS

@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, case, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -15,11 +15,12 @@ from uvse_api.domains.finance.ledger.models import (
     FinanceJournalEntry,
 )
 from uvse_api.domains.finance.ledger.service import JournalLine, post_journal
-from uvse_api.domains.finance.money import MAX_MINOR_UNITS
-from uvse_api.domains.finance.policies.debit_limits import (
-    authorize_wallet_debit,
-    lock_wallet_debit_admission,
+from uvse_api.domains.finance.merry_go_round.savings_application_models import (
+    SAVINGS_RECOVERY_PAYMENT_SOURCE,
+    SAVINGS_RECOVERY_REFUND_SOURCE,
 )
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
 from uvse_api.domains.finance.savings.models import (
     PERSONAL_SAVINGS_FUNDING_SOURCE,
     PERSONAL_SAVINGS_WITHDRAWAL_SOURCE,
@@ -32,6 +33,16 @@ from uvse_api.infrastructure.database.transactions import require_transaction
 
 type SavingsState = Literal["not_opened", "active", "frozen", "closed"]
 type SavingsMovement = Literal["funding", "withdrawal"]
+type SavingsReceiptMovement = Literal[
+    "funding", "withdrawal", "mgr_recovery", "mgr_recovery_refund"
+]
+
+_RECEIPT_MOVEMENT: dict[str, SavingsReceiptMovement] = {
+    PERSONAL_SAVINGS_FUNDING_SOURCE: "funding",
+    PERSONAL_SAVINGS_WITHDRAWAL_SOURCE: "withdrawal",
+    SAVINGS_RECOVERY_PAYMENT_SOURCE: "mgr_recovery",
+    SAVINGS_RECOVERY_REFUND_SOURCE: "mgr_recovery_refund",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +56,21 @@ class PersonalSavingsReceipt:
     journal_batch_id: UUID
     amount_minor: int
     posted_at: datetime
-    movement: SavingsMovement
+    movement: SavingsReceiptMovement
+
+
+def _movements() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    entry, batch = FinanceJournalEntry, FinanceJournalBatch
+    exact_recovery = func.uvse_mgr_savings_additional_movement_proven(entry.id).is_(True)
+    credit = (entry.direction == "credit") & or_(
+        batch.source_type == PERSONAL_SAVINGS_FUNDING_SOURCE,
+        (batch.source_type == SAVINGS_RECOVERY_REFUND_SOURCE) & exact_recovery,
+    )
+    debit = (entry.direction == "debit") & or_(
+        batch.source_type == PERSONAL_SAVINGS_WITHDRAWAL_SOURCE,
+        (batch.source_type == SAVINGS_RECOVERY_PAYMENT_SOURCE) & exact_recovery,
+    )
+    return credit, debit
 
 
 def _personal_account(
@@ -82,12 +107,7 @@ def _position(
 
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
-    funding = and_(
-        entry.direction == "credit", batch.source_type == PERSONAL_SAVINGS_FUNDING_SOURCE
-    )
-    withdrawal = and_(
-        entry.direction == "debit", batch.source_type == PERSONAL_SAVINGS_WITHDRAWAL_SOURCE
-    )
+    funding, withdrawal = _movements()
     principal, unknown = session.execute(
         select(
             func.coalesce(
@@ -124,17 +144,13 @@ def read_personal_savings_statement(
         return position, ()
     entry = FinanceJournalEntry
     batch = FinanceJournalBatch
+    funding, withdrawal = _movements()
     statement = (
         select(batch.id, entry.amount_minor, batch.posted_at, batch.source_type)
         .join(entry, entry.journal_batch_id == batch.id)
         .where(
             entry.account_id == account.ledger_account_id,
-            or_(
-                (entry.direction == "credit")
-                & (batch.source_type == PERSONAL_SAVINGS_FUNDING_SOURCE),
-                (entry.direction == "debit")
-                & (batch.source_type == PERSONAL_SAVINGS_WITHDRAWAL_SOURCE),
-            ),
+            or_(funding, withdrawal),
         )
     )
     if before is not None:
@@ -149,7 +165,7 @@ def read_personal_savings_statement(
             batch_id,
             amount,
             posted_at,
-            "funding" if source_type == PERSONAL_SAVINGS_FUNDING_SOURCE else "withdrawal",
+            _RECEIPT_MOVEMENT[source_type],
         )
         for batch_id, amount, posted_at, source_type in rows
     )
@@ -159,34 +175,20 @@ def move_personal_savings(
     session: Session,
     *,
     membership: MembershipSnapshot,
+    wallet: FinanceWallet,
     amount_minor: int,
     movement: SavingsMovement,
     environment: str,
     request_id: UUID,
 ) -> tuple[PersonalSavingsPosition, PersonalSavingsReceipt]:
+    """Move principal using the member wallet locked by the caller."""
     require_transaction(session)
     if environment not in {"staging", "test"}:
         raise ValueError("finance_personal_savings_sandbox_unavailable")
     if type(amount_minor) is not int or not 0 < amount_minor <= MAX_MINOR_UNITS:
         raise ValueError("finance_personal_savings_amount_invalid")
     owner = membership.user_id
-    wallet_id = session.scalar(
-        select(FinanceWallet.id).where(
-            FinanceWallet.identity_id == owner,
-            FinanceWallet.purpose == "personal",
-            FinanceWallet.state == "active",
-        )
-    )
-    if wallet_id is None:
-        raise ValueError("finance_wallet_unavailable")
-    lock_wallet_debit_admission(session, wallet_id)
-    wallet = session.scalar(
-        select(FinanceWallet)
-        .where(FinanceWallet.id == wallet_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if wallet is None or wallet.state != "active" or wallet.currency != "KES":
+    if not wallet.is_active_personal_for(owner):
         raise ValueError("finance_wallet_unavailable")
     funding = movement == "funding"
     account = (

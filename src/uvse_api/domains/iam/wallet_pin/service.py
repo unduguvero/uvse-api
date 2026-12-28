@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -27,6 +28,7 @@ from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof, Recovery
 from uvse_api.domains.iam.mfa.service import MfaService
 from uvse_api.domains.iam.onboarding.subject import lock_onboarding_subject
 from uvse_api.domains.iam.profiles.service import read_profile
+from uvse_api.domains.iam.sessions.former_member import require_recent_former_member_totp
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.iam.sessions.service import _clock, live_session, matches_actor
 from uvse_api.domains.iam.wallet_pin.contracts import PinSnapshot
@@ -138,7 +140,7 @@ class PinService:
 
     def _effects(
         self,
-        actor: AuthenticatedActor,
+        user_id: UUID,
         action: str,
         request_id: UUID,
         *,
@@ -147,10 +149,10 @@ class PinService:
         audit = append_audit(
             self.session,
             actor_type="user",
-            actor_id=actor.user_id,
+            actor_id=user_id,
             action=action,
             resource_type="wallet_pin",
-            resource_id=actor.user_id,
+            resource_id=user_id,
             request_id=request_id,
             outcome="success" if success else "denied",
         )
@@ -159,7 +161,7 @@ class PinService:
             audit=audit,
             event_type=action,
             resource_type="wallet_pin",
-            resource_id=actor.user_id,
+            resource_id=user_id,
         )
 
     def snapshot(self, user_id: UUID) -> PinSnapshot:
@@ -185,17 +187,31 @@ class PinService:
         *,
         security: bool = False,
     ) -> bool:
+        def recheck() -> None:
+            self._subject(actor)
+            if security:
+                self._security(actor)
+
+        return self._attempt_proved(actor.user_id, row, pin, request_id, recheck=recheck)
+
+    def _attempt_proved(
+        self,
+        user_id: UUID,
+        row: WalletPin,
+        pin: str,
+        request_id: UUID,
+        *,
+        recheck: Callable[[], None],
+    ) -> bool:
         clock = _clock(self.session)  # Always sample after the row lock.
         if row.locked_until is not None and row.locked_until > clock:
             return False
         # Malformed guesses still use bounded hash work and count against the same limit.
         candidate = pin if re.fullmatch(r"[0-9]{6}", pin) else "invalid"
         correct = verify_password(
-            row.password_hash, self._digest(actor.user_id, candidate, row.pepper_version)
+            row.password_hash, self._digest(user_id, candidate, row.pepper_version)
         )
-        self._subject(actor)
-        if security:
-            self._security(actor)
+        recheck()
         clock = _clock(self.session)
         with self.session.begin_nested():
             if row.locked_until is not None:
@@ -213,10 +229,8 @@ class PinService:
                     "wallet_pin.locked" if row.locked_until else "wallet_pin.verification_failed"
                 )
             self.session.flush()
-            self._effects(actor, action, request_id, success=correct)
-            self._subject(actor)
-            if security:
-                self._security(actor)
+            self._effects(user_id, action, request_id, success=correct)
+            recheck()
         return correct
 
     def create(
@@ -251,7 +265,7 @@ class PinService:
                 )
             )
             self.session.flush()
-            self._effects(actor, "wallet_pin.created", request_id)
+            self._effects(actor.user_id, "wallet_pin.created", request_id)
             self._security(actor)
         return self.snapshot(actor.user_id)
 
@@ -260,6 +274,24 @@ class PinService:
         row = self._row(actor.user_id)
         self._subject(actor)
         return self._attempt(actor, row, pin, request_id) if row is not None else False
+
+    def verify_former_member_late_payout(
+        self, record: IdentitySession, *, pin: str, request_id: UUID
+    ) -> bool:
+        """Use the same secret and lockout only in the restricted late-credit request."""
+
+        def recheck() -> None:
+            require_recent_former_member_totp(
+                self.session, session_id=record.id, user_id=record.user_id
+            )
+
+        recheck()
+        row = self._row(record.user_id)
+        return (
+            self._attempt_proved(record.user_id, row, pin, request_id, recheck=recheck)
+            if row is not None
+            else False
+        )
 
     def _business(self, actor: AuthenticatedActor) -> Identity:
         if actor.purpose != SessionPurpose.BUSINESS:
@@ -347,7 +379,7 @@ class PinService:
         identity.security_version += 1
         record.security_version = identity.security_version
         self.session.flush()
-        self._effects(actor, action, request_id)
+        self._effects(actor.user_id, action, request_id)
         # The acting bearer survives; prior proofs and other bearers are stale.
         self.validate_replacement_proof(actor, fence)
 
@@ -393,7 +425,7 @@ class PinService:
         ):
             self._security(actor)
             with self.session.begin_nested():
-                self._effects(actor, "wallet_pin.reset_denied", request_id, success=False)
+                self._effects(actor.user_id, "wallet_pin.reset_denied", request_id, success=False)
                 self._security(actor)
             return False
         with self.session.begin_nested():

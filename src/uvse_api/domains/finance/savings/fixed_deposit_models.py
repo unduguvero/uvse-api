@@ -81,3 +81,62 @@ class FinanceFixedDeposit(Base):
     funded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     matures_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     matured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FinanceFixedDepositRollover(Base):
+    """One explicit and revocable instruction for a specific funded term."""
+
+    __tablename__ = "uvse_finance_fixed_deposit_rollover"
+    __table_args__ = (
+        CheckConstraint("offer_digest ~ '^[a-f0-9]{64}$'", name="offer_digest"),
+        CheckConstraint("terms_digest ~ '^[a-f0-9]{64}$'", name="terms_digest"),
+        CheckConstraint("policy_version > 0 AND term_days > 0", name="terms"),
+        CheckConstraint("annual_rate_basis_points BETWEEN 0 AND 10000", name="rate"),
+        CheckConstraint(
+            "principal_minor > 0 AND interest_minor >= 0 AND "
+            "interest_minor <= 9223372036854775807 - principal_minor",
+            name="amounts",
+        ),
+        CheckConstraint(
+            "(outcome IS NULL AND resolved_at IS NULL AND resolution_audit_id IS NULL "
+            " AND renewed_deposit_id IS NULL AND reason IS NULL) OR "
+            "(outcome IS NOT NULL AND resolved_at IS NOT NULL AND resolved_at >= authorized_at "
+            " AND resolution_audit_id IS NOT NULL AND ("
+            "    (outcome = 'revoked' AND renewed_deposit_id IS NULL AND reason IS NULL) OR "
+            "    (outcome = 'rolled_over' AND renewed_deposit_id IS NOT NULL AND reason IS NULL) OR "
+            "    (outcome = 'wallet' AND renewed_deposit_id IS NULL AND reason IS NOT NULL "
+            "      AND reason IN ('terms_changed','scope_changed','eligibility_restricted',"
+            "                     'eligibility_unavailable'))))",
+            name="resolution",
+        ),
+    )
+
+    deposit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_fixed_deposit.id", ondelete="RESTRICT"), primary_key=True
+    )
+    organization_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
+    branch_organization_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_organization.id", ondelete="RESTRICT")
+    )
+    authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    authorization_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+    offer_digest: Mapped[str] = mapped_column(String(64))
+    terms_digest: Mapped[str] = mapped_column(String(64))
+    principal_minor: Mapped[int] = mapped_column(BigInteger)
+    interest_minor: Mapped[int] = mapped_column(BigInteger)
+    policy_version: Mapped[int]
+    term_days: Mapped[int]
+    annual_rate_basis_points: Mapped[int]
+    outcome: Mapped[str | None] = mapped_column(String(16))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT"), unique=True
+    )
+    renewed_deposit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_fixed_deposit.id", ondelete="RESTRICT"), unique=True
+    )
+    reason: Mapped[str | None] = mapped_column(String(32))

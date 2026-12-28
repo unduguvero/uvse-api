@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
@@ -98,10 +98,25 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             return operation()
     except JourneyError as error:
         return error_response(request, error)
+    except DBAPIError as error:
+        if (
+            getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+            != "membership_owner_admission"
+        ):
+            raise
+        state = getattr(error.orig, "sqlstate", None)
+        if state == "55P03":
+            return error_response(
+                request, JourneyError("membership_owner_busy", 409, retry_after=1)
+            )
+        if state == "23514":
+            return error_response(request, JourneyError("membership_owner_unavailable", 409))
+        raise
     except PermissionError:
         return error_response(request, JourneyError("access_denied", 403))
     except ValueError as error:
         known = {
+            "finance_collective_goal_residual_settlement_required": 409,
             "legal_unavailable": 503,
             "legal_outdated": 409,
             "consent_required": 422,
@@ -162,6 +177,7 @@ def command[T](request: Request, session: Session, operation: Callable[[], T]) -
             "finance_goal_withdrawal_timezone_changed": 409,
             "finance_goal_withdrawal_quota_unavailable": 409,
             "finance_goal_withdrawal_quota_mismatch": 409,
+            "merry_go_round_superseded_settlement_required": 409,
             "verification_cooldown": 429,
         }
         code = str(error)

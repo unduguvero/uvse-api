@@ -40,6 +40,7 @@ from uvse_api.domains.organizations.service import (
     ExecutiveAppointmentRevisionConflict,
     GroupPlacementRevisionConflict,
     GroupTransferBlocked,
+    LastFoundationAdminConflict,
     MembershipLifecycleConflict,
     MembershipRevisionConflict,
     OrganizationInvalid,
@@ -49,6 +50,7 @@ from uvse_api.domains.organizations.service import (
     decide_group_placement_request,
     decide_pending_membership,
     demote_executive,
+    lock_assignment_foundation_changes,
     reactivate_membership,
     request_group_transfer,
     revoke_assignment,
@@ -212,6 +214,7 @@ class AdminPeopleMemberView(Contract):
     membership_id: UUID
     display_name: str
     cbo_id: UUID
+    cbo_name: str
     group_id: UUID | None
     organization_name: str
     state: Literal["pending", "active", "suspended", "revoked"]
@@ -293,6 +296,27 @@ class SqlMemberIdentityEligibility:
                 Identity.activated_at <= now,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return identity_id is not None
+
+
+class SqlFoundationAdminIdentityEligibility:
+    """Read active Admin identity status through IAM-owned persistence."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def is_active_identity(self, user_id: UUID, *, now: datetime) -> bool:
+        identity_id = self.session.scalar(
+            select(Identity.id)
+            .where(
+                Identity.id == user_id,
+                Identity.status == "active",
+                Identity.activated_at.is_not(None),
+                Identity.activated_at <= now,
+            )
+            .with_for_update(read=True)
             .execution_options(populate_existing=True)
         )
         return identity_id is not None
@@ -852,9 +876,10 @@ def revoke_staff(
         workflow = CompletionWorkflow(session, request)
         actor = workflow.actor(Audience.ADMIN, business=True)
         workflow.budget("admin_staff_revoke", str(actor.user_id), limit=30)
-        workflow.session_view(actor)
 
         def revoke() -> AdminStaffStateView:
+            lock_assignment_foundation_changes(session, assignment_id)
+            workflow.session_view(actor)
             target = session.scalar(
                 select(AdminAssignment)
                 .where(AdminAssignment.id == assignment_id)
@@ -892,7 +917,10 @@ def revoke_staff(
                         request_id=workflow.request_id,
                         assignment_id=assignment_id,
                         expected_version=body.expected_version,
+                        identity_eligibility=SqlFoundationAdminIdentityEligibility(session),
                     )
+                except LastFoundationAdminConflict as error:
+                    raise JourneyError("last_foundation_admin_required", 409) from error
                 except AssignmentRevisionConflict as error:
                     raise JourneyError("assignment_revision_conflict", 409) from error
                 if row.version > body.expected_version:
@@ -956,6 +984,7 @@ def change_staff_role(
         workflow.budget("admin_staff_role_change", str(actor.user_id), limit=30)
 
         def change() -> AdminStaffStateView:
+            lock_assignment_foundation_changes(session, assignment_id)
             selected = workflow.session_view(actor)
             target = session.scalar(
                 select(AdminAssignment)
@@ -1008,9 +1037,12 @@ def change_staff_role(
                         expected_version=body.expected_version,
                         organization_id=body.organization_id,
                         role=body.role,
+                        identity_eligibility=SqlFoundationAdminIdentityEligibility(session),
                     )
                 except AssignmentRevisionConflict as error:
                     raise JourneyError("assignment_revision_conflict", 409) from error
+                except LastFoundationAdminConflict as error:
+                    raise JourneyError("last_foundation_admin_required", 409) from error
                 except AssignmentRoleChangeConflict as error:
                     raise JourneyError("assignment_conflict", 409) from error
                 except ValueError as error:
@@ -1121,8 +1153,9 @@ def admin_people(
                 ):
                     raise JourneyError("community_cursor_invalid", 422)
 
+            cbo = aliased(Organization, name="people_cbo")
             statement = (
-                select(Membership, Profile, Organization.name, ExecutiveAppointment)
+                select(Membership, Profile, Organization.name, cbo.name, ExecutiveAppointment)
                 .select_from(Membership)
                 .outerjoin(Profile, Profile.user_id == Membership.user_id)
                 .outerjoin(
@@ -1137,6 +1170,7 @@ def admin_people(
                     Organization,
                     Organization.id == func.coalesce(Membership.group_id, Membership.cbo_id),
                 )
+                .join(cbo, cbo.id == Membership.cbo_id)
                 .where(
                     (Membership.cbo_id.in_(allowed_ids)) | (Membership.group_id.in_(allowed_ids))
                 )
@@ -1171,7 +1205,7 @@ def admin_people(
                 statement = statement.where(Membership.id > cursor)
             rows = list(session.execute(statement))
             memberships: list[AdminPeopleMemberView] = []
-            for membership, profile, organization_name, appointment in rows[:limit]:
+            for membership, profile, organization_name, cbo_name, appointment in rows[:limit]:
                 display_name = (
                     " ".join(
                         part
@@ -1189,6 +1223,7 @@ def admin_people(
                         membership_id=membership.id,
                         display_name=display_name,
                         cbo_id=membership.cbo_id,
+                        cbo_name=cbo_name,
                         group_id=membership.group_id,
                         organization_name=organization_name,
                         state=_membership_directory_state(membership.state),

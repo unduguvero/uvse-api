@@ -126,6 +126,13 @@ class PersistedAuthorizationBackend:
                 record.platform_grant_id, actor, clock
             ):
                 return False
+            if action.startswith("support.case."):
+                return (
+                    action in {"support.case.read", "support.case.reply", "support.case.status"}
+                    and resource.resource_type == "support_case"
+                    and resource.organization_id is None
+                    and resource.tenant_id is None
+                )
             if scope is not None:
                 return True
             return (

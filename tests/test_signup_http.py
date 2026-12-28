@@ -8781,6 +8781,7 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         claimed_at = session.scalar(select(func.clock_timestamp()))
         assert claimed_at is not None
         expired_claim_time = claimed_at - timedelta(minutes=2)
+        job.scheduled_at = expired_claim_time - timedelta(seconds=1)
         job.next_attempt_at = expired_claim_time - timedelta(seconds=1)
         leases = claim_jobs(
             session,
@@ -8834,7 +8835,7 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         assert (
             prior_job is not None
             and prior_job.status == "pending"
-            and prior_job.last_error_code == "permanent_rejection"
+            and prior_job.last_error_code == "dependency_unavailable"
         )
         participant_balance = session.get(FinanceWalletBalance, wallet_ids[participant_id])
         assert participant_balance is not None and participant_balance.posted_minor == 25_000
@@ -8973,6 +8974,30 @@ def test_merry_go_round_cycle_schedule_is_not_blocked_by_prior_pending_payout(
         assert third_cycle is not None and third_cycle.state == "completed"
         assert third_round is not None and third_round.state == "completed"
         assert prior_payout is not None and prior_payout.state == "pending_approval"
+        program = session.get(ContributionProgram, program_id)
+        assert program is not None and program.state == "active"
+
+    # Model a separate pause while rotation one's first payout is still pending.
+    with Session(pg_engine) as session, session.begin():
+        program = session.get(ContributionProgram, program_id)
+        assert program is not None
+        program.state = "paused"
+        paused_version = program.version
+
+    stop = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/stop",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={"expected_program_version": paused_version},
+    )
+    assert stop.status_code == 409, stop.text
+    assert stop.json()["error"]["code"] == "merry_go_round_settlement_pending"
+    with Session(pg_engine) as session:
+        program = session.get(ContributionProgram, program_id)
+        prior_payout = session.get(ContributionPayout, previous_payout_id)
+        assert (
+            program is not None and program.state == "paused" and program.version == paused_version
+        )
+        assert prior_payout is not None and prior_payout.state == "pending_approval"
 
 
 def test_group_executive_can_propose_a_rotation_scheme(
@@ -8983,11 +9008,13 @@ def test_group_executive_can_propose_a_rotation_scheme(
         activate_scheduled_cycles,
         prepare_recurring_cycles,
     )
+    from uvse_api.api.journeys.finance_group_penalties import materialize_group_penalty_assessments
     from uvse_api.domains.audit.records.models import AuditRecord
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.compliance.contracts import AcceptedLegalReference, get_legal_policy
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
+        ContributionCycleParticipation,
         ContributionEscrowAccount,
         ContributionParticipation,
         ContributionPaymentAllocation,
@@ -8999,6 +9026,7 @@ def test_group_executive_can_propose_a_rotation_scheme(
     from uvse_api.domains.finance.contribution_programs.service import (
         _require_merry_go_round_recipient_obligation,
     )
+    from uvse_api.domains.finance.contributions.models import FinanceGroupPenaltyAssessment
     from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
     from uvse_api.domains.finance.merry_go_round.models import (
@@ -10210,6 +10238,7 @@ def test_group_executive_can_propose_a_rotation_scheme(
         refunded_payer_balance = session.get(FinanceWalletBalance, executive_wallet_id)
         refunded_joiner_balance = session.get(FinanceWalletBalance, joiner_wallet_id)
         assert cancelled_round is not None and cancelled_round.state == "cancelled"
+        cancelled_recipient_id = cancelled_round.recipient_id
         assert all(record is not None and record.state == "posted" for record in refund_records)
         assert {
             (record.destination_wallet_id, record.amount_minor)
@@ -10261,6 +10290,8 @@ def test_group_executive_can_propose_a_rotation_scheme(
         retry_recipient = session.get(MerryGoRoundRecipient, scheduled_round.recipient_id)
         assert retry_recipient is not None
         assert retry_recipient.membership_id == executive_membership_id
+        assert retry_recipient.id == cancelled_recipient_id and retry_recipient.rotation_number == 1
+        assert prepare_recurring_cycles(session, protector=setup.crypto, now=now, limit=10) == 0
 
     schedule_next = setup.client.post(
         f"/api/v1/admin/grow/contribution-cycles/{next_cycle_id}/schedule",
@@ -10286,15 +10317,138 @@ def test_group_executive_can_propose_a_rotation_scheme(
         )
         assert active_cycle is not None and active_cycle.state == "active"
         assert active_round is not None and active_round.state == "collecting"
+        assert (
+            prepare_recurring_cycles(
+                session, protector=setup.crypto, now=next_cycle_starts_at, limit=10
+            )
+            == 1
+        )
+        missed_cycle = session.scalars(
+            select(ContributionCycle).where(
+                ContributionCycle.program_id == active_cycle.program_id,
+                ContributionCycle.cycle_number == 3,
+            )
+        ).one()
+        missed_round = session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == missed_cycle.id)
+        ).one()
+        missed_cycle_id = missed_cycle.id
+        missed_due = missed_cycle.due_at
+        missed_recipient_id = missed_round.recipient_id
+        missed_program_id = missed_cycle.program_id
+
+    schedule_missed = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{missed_cycle_id}/schedule",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert schedule_missed.status_code == 200, schedule_missed.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(session, protector=setup.crypto, now=missed_due, limit=10)
+            == 1
+        )
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        program = session.get(ContributionProgram, missed_program_id)
+        assert missed is not None and missed.state == "expired" and missed.collected_minor == 0
+        assert program is not None and program.state == "paused"
+        paused_version = program.version
+
+    missed_restart_headers = {**group_admin, "Idempotency-Key": token_urlsafe(24)}
+    restart_missed = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{missed_program_id}/restart",
+        headers=missed_restart_headers,
+        json={"expected_program_version": paused_version},
+    )
+    assert restart_missed.status_code == 200, restart_missed.text
+    replay_missed = setup.client.post(
+        f"/api/v1/admin/grow/merry-go-rounds/{missed_program_id}/restart",
+        headers=missed_restart_headers,
+        json={"expected_program_version": paused_version},
+    )
+    assert replay_missed.status_code == 200, replay_missed.text
+    assert replay_missed.json() == restart_missed.json()
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            prepare_recurring_cycles(session, protector=setup.crypto, now=missed_due, limit=10) == 1
+        )
+        retried_round = session.scalars(
+            select(MerryGoRoundRound).where(
+                MerryGoRoundRound.program_id == missed_program_id,
+                MerryGoRoundRound.round_number == 4,
+            )
+        ).one()
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        previous = session.get(ContributionCycle, next_cycle_id)
+        retried_cycle = session.get(ContributionCycle, retried_round.cycle_id)
+        assert retried_cycle is not None and retried_cycle.starts_at is not None
+        retried_cycle_id, retried_start = retried_cycle.id, retried_cycle.starts_at
+        assert retried_round.recipient_id == missed_recipient_id
+        assert retried_round.state == "scheduled"
+        assert missed is not None and missed.state == "expired"
+        assert previous is not None and previous.state == "active"
+
+    scheduled_retry = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{retried_cycle_id}/schedule",
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={},
+    )
+    assert scheduled_retry.status_code == 200, scheduled_retry.text
+    with Session(pg_engine) as session, session.begin():
+        assert (
+            activate_scheduled_cycles(session, protector=setup.crypto, now=retried_start, limit=10)
+            == 1
+        )
+        recovered = session.get(ContributionCycle, retried_cycle_id)
+        recovered_round = session.scalars(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == retried_cycle_id)
+        ).one()
+        missed = session.get(ContributionCycle, missed_cycle_id)
+        previous = session.get(ContributionCycle, next_cycle_id)
+        assert recovered is not None and recovered.state == "active"
+        assert recovered_round.state == "collecting"
+        assert missed is not None and missed.state == "expired"
+        assert previous is not None and previous.state == "active"
+
+        # A declined extension can expire a cycle whose actual collection window opened.
+        previous.state = "expired"
+        session.flush()
+        materialize_group_penalty_assessments(
+            session, now=missed_due + timedelta(seconds=1), limit=50
+        )
+        assessed_cycle_ids = set(
+            session.scalars(
+                select(ContributionCycleParticipation.cycle_id)
+                .join(FinanceGroupPenaltyAssessment)
+                .where(
+                    ContributionCycleParticipation.cycle_id.in_((next_cycle_id, missed_cycle_id))
+                )
+            )
+        )
+        assert assessed_cycle_ids == {next_cycle_id}
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("recipient_wallet_state", ["closed", "active"])
+@pytest.mark.parametrize(
+    ("recipient_wallet_state", "assigned_minor", "expected_split"),
+    (
+        ("closed", 5_000, (2_500, 1_250, 1_250)),
+        ("active", 5_000, (2_500, 1_250, 1_250)),
+        ("active", 5_001, (2_501, 1_250, 1_250)),
+        ("active", 5_002, (2_501, 1_250, 1_251)),
+        ("active", 5_003, (2_501, 1_251, 1_251)),
+    ),
+)
 def test_merry_go_round_durable_auto_payout_and_wallet_review(
-    setup: Setup, pg_engine: Engine, recipient_wallet_state: str
+    setup: Setup,
+    pg_engine: Engine,
+    recipient_wallet_state: str,
+    assigned_minor: int,
+    expected_split: tuple[int, int, int],
 ) -> None:
     from sqlalchemy.exc import IntegrityError
 
+    from uvse_api.domains.audit.records.models import AuditRecord
     from uvse_api.domains.audit.records.service import append_audit
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
@@ -10303,6 +10457,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
         ContributionPaymentAllocation,
         ContributionPayout,
         ContributionProgram,
+        MerryGoRoundObligationAllocation,
     )
     from uvse_api.domains.finance.contribution_programs.service import (
         ensure_branch_escrow,
@@ -10318,6 +10473,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
     from uvse_api.domains.organizations.service import SqlOrganizationAuthority
     from uvse_api.infrastructure.outbox.models import OutboxEvent
 
+    expected_payout = 2 * expected_split[2]
     group_owner, group_owner_assignment_id = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -10425,9 +10581,9 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_id=uuid4(),
             audit_record_id=funding_audit.id,
             lines=(
-                JournalLine(cash_account_id, "debit", 10_000),
-                JournalLine(payer_wallet.ledger_account_id, "credit", 5_000),
-                JournalLine(recipient_wallet.ledger_account_id, "credit", 5_000),
+                JournalLine(cash_account_id, "debit", 2 * assigned_minor),
+                JournalLine(payer_wallet.ledger_account_id, "credit", assigned_minor),
+                JournalLine(recipient_wallet.ledger_account_id, "credit", assigned_minor),
             ),
         )
         escrow = ensure_branch_escrow(
@@ -10446,7 +10602,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             beneficiary_type="member",
             beneficiary_identity_id=recipient_id,
             recurrence="monthly",
-            proposed_target_minor=10_000,
+            proposed_target_minor=2 * assigned_minor,
             proposed_due_at=now + timedelta(days=14),
             state="proposed",
             version=1,
@@ -10459,7 +10615,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             program_id=program.id,
             cycle_number=1,
             program_version=program.version,
-            target_minor=10_000,
+            target_minor=2 * assigned_minor,
             collected_minor=0,
             state="active",
             escrow_account_id=escrow.id,
@@ -10471,7 +10627,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             target_type="member",
             identity_id=payer_id,
             state="approved",
-            assigned_minor=5_000,
+            assigned_minor=assigned_minor,
             approved_by=group_owner_id,
             approved_at=now,
         )
@@ -10480,7 +10636,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             target_type="member",
             identity_id=recipient_id,
             state="approved",
-            assigned_minor=5_000,
+            assigned_minor=assigned_minor,
             approved_by=group_owner_id,
             approved_at=now,
         )
@@ -10508,13 +10664,13 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
                 participation_id=participation.id,
-                assigned_minor=5_000,
+                assigned_minor=assigned_minor,
                 state="enrolled",
             ),
             ContributionCycleParticipation(
                 cycle_id=cycle.id,
                 participation_id=recipient_participation.id,
-                assigned_minor=5_000,
+                assigned_minor=assigned_minor,
                 state="enrolled",
             ),
         ]
@@ -10533,7 +10689,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_wallet_id=payer_wallet.id,
             participation_id=participation.id,
             cycle_id=cycle.id,
-            amount_minor=5_000,
+            amount_minor=assigned_minor,
             idempotency_key=uuid4(),
             request_id=uuid4(),
             authority=SqlOrganizationAuthority(session),
@@ -10544,11 +10700,27 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             source_wallet_id=recipient_wallet.id,
             participation_id=recipient_participation.id,
             cycle_id=cycle.id,
-            amount_minor=5_000,
+            amount_minor=assigned_minor,
             idempotency_key=uuid4(),
             request_id=uuid4(),
             authority=SqlOrganizationAuthority(session),
         )
+        allocations = list(
+            session.scalars(
+                select(MerryGoRoundObligationAllocation).where(
+                    MerryGoRoundObligationAllocation.cycle_id == cycle.id
+                )
+            )
+        )
+        assert len(allocations) == 2
+        assert {
+            (row.share_capital_minor, row.cbo_savings_minor, row.cycle_pot_minor)
+            for row in allocations
+        } == {expected_split}
+        for allocation in allocations:
+            audit = session.get(AuditRecord, allocation.audit_record_id)
+            assert audit is not None
+            assert audit.details["rounding_policy"] == "largest_remainder_pot_tiebreak_v1"
         recipient_wallet.state = recipient_wallet_state
         cycle_id = cycle.id
         payment_id = payment.id
@@ -10631,14 +10803,45 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
                 )
             )
             assert payout is not None and payout.state == "posted"
-            assert payout.amount_minor == 2_500
+            assert payout.amount_minor == expected_payout
             assert payout.branch_approved_by is None and payout.owner_approved_by is None
             assert payout.journal_batch_id is not None
             assert cycle is not None and cycle.state == "completed"
             assert round_row is not None and round_row.state == "completed"
             assert job is not None and job.status == "completed"
             recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
-            assert recipient_balance is not None and recipient_balance.posted_minor == 2_500
+            assert (
+                recipient_balance is not None and recipient_balance.posted_minor == expected_payout
+            )
+        from conftest import downgrade_migration_step, migration_config, migration_head
+        from sqlalchemy.exc import DBAPIError
+
+        from alembic import command
+
+        with (
+            pytest.raises(
+                RuntimeError, match="Group penalty policy decisions and sealed rotations"
+            ),
+            pg_engine.begin() as connection,
+        ):
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0102_mgr_rotation_enrollment")
+        with pg_engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+                migration_head()
+            )
+        if assigned_minor % 4:
+            with (
+                pytest.raises(DBAPIError, match="cannot downgrade posted MGR rounded allocations"),
+                pg_engine.begin() as connection,
+            ):
+                downgrade_migration_step(connection, "0103_mgr_cent_rounding")
+        else:
+            with pg_engine.connect() as connection:
+                with connection.begin() as transaction:
+                    downgrade_migration_step(connection, "0103_mgr_cent_rounding")
+                    transaction.rollback()
         assert (
             dispatch_merry_go_round_payout_jobs(
                 pg_engine, setup.crypto, worker_id="test.merry-go-round-replay"
@@ -10688,7 +10891,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
             select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == cycle_id)
         )
         assert payout is not None and payout.state == "held_for_review"
-        assert payout.amount_minor == 2_500
+        assert payout.amount_minor == expected_payout
         assert payout.destination_wallet_id is None
         assert payout.branch_approved_by is None and payout.owner_approved_by is None
         assert payout.journal_batch_id is None
@@ -10697,7 +10900,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
                 payout.state = "pending_approval"
                 session.flush()
         assert cycle is not None and cycle.state == "release_pending"
-        assert cycle.collected_minor == 10_000
+        assert cycle.collected_minor == 2 * assigned_minor
         assert round_row is not None and round_row.state == "release_pending"
         assert session.get(ContributionPaymentAllocation, payment_id) is not None
         assert session.get(ContributionPaymentAllocation, recipient_payment_id) is not None
@@ -10835,7 +11038,7 @@ def test_merry_go_round_durable_auto_payout_and_wallet_review(
         assert round_row is not None and round_row.state == "completed"
         assert recipient_wallet_id is not None
         recipient_balance = session.get(FinanceWalletBalance, recipient_wallet_id)
-        assert recipient_balance is not None and recipient_balance.posted_minor == 2_500
+        assert recipient_balance is not None and recipient_balance.posted_minor == expected_payout
 
 
 @pytest.mark.postgres
@@ -11066,14 +11269,15 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
         ContributionCycle,
         ContributionCycleParticipation,
         ContributionParticipation,
-        ContributionPaymentAllocation,
         ContributionProgram,
     )
     from uvse_api.domains.finance.contribution_programs.service import (
-        ensure_branch_escrow,
+        WalletCollectionPayment,
+        ensure_collective_goal_escrow,
         post_contribution_payment,
     )
     from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+    from uvse_api.domains.finance.policies.debit_limits import authorize_wallet_debit
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.organizations.service import SqlOrganizationAuthority
 
@@ -11140,9 +11344,6 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             session, other_member_id, other_member_token, "other-statement-member@example.test"
         )
         authority = SqlOrganizationAuthority(session)
-        escrow = ensure_branch_escrow(
-            session, authority=authority, branch_organization_id=setup.branch_id
-        )
         wallet = ensure_personal_wallet(session, identity_id=member_id)
         program = ContributionProgram(
             owner_type="organization",
@@ -11154,10 +11355,13 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             title="Group school fees",
             beneficiary_type="organization",
             beneficiary_organization_id=setup.group_id,
-            state="active",
+            state="proposed",
             version=1,
         )
         session.add(program)
+        session.flush()
+        escrow = ensure_collective_goal_escrow(session, authority=authority, program=program)
+        program.state = "active"
         session.flush()
         participation = ContributionParticipation(
             id=UUID(int=4001),
@@ -11233,6 +11437,20 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
                 JournalLine(wallet.ledger_account_id, "credit", 800),
             ),
         )
+
+        def admit_payment(
+            payment: WalletCollectionPayment, amount: int
+        ) -> tuple[UUID | None, datetime]:
+            clock: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+            policy = authorize_wallet_debit(
+                session,
+                source=payment.wallet,
+                total_debit_minor=amount,
+                environment="test",
+                admitted_at=clock,
+            )
+            return policy, clock
+
         post_contribution_payment(
             session,
             payer_identity_id=member_id,
@@ -11242,6 +11460,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             amount_minor=500,
             idempotency_key=uuid4(),
             request_id=uuid4(),
+            authority=authority,
+            admit_collective_goal=admit_payment,
         )
         post_contribution_payment(
             session,
@@ -11252,14 +11472,10 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
             amount_minor=300,
             idempotency_key=uuid4(),
             request_id=uuid4(),
+            authority=authority,
+            admit_collective_goal=admit_payment,
         )
-        refunded_payment = session.scalar(
-            select(ContributionPaymentAllocation).where(
-                ContributionPaymentAllocation.cycle_id == cycles[1].id
-            )
-        )
-        assert refunded_payment is not None
-        refunded_payment.refunded_minor = 100
+        refund_cycle_id = cycles[1].id
         cycles[0].state = "completed"
         cycles[0].due_at = now - timedelta(days=2)
         cycles[1].state = "expired"
@@ -11293,8 +11509,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert second.status_code == 200, second.text
     assert second.json()["items"][0]["cycle"]["cycle_number"] == 2
     assert second.json()["items"][0]["participant"]["paid_minor"] == "300"
-    assert second.json()["items"][0]["participant"]["refunded_minor"] == "100"
-    assert second.json()["items"][0]["participant"]["remaining_minor"] == "300"
+    assert second.json()["items"][0]["participant"]["refunded_minor"] == "0"
+    assert second.json()["items"][0]["participant"]["remaining_minor"] == "200"
     assert second.json()["items"][0]["participant"]["is_overdue"] is True
     third = setup.client.get(
         client_path,
@@ -11315,6 +11531,38 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
         ).status_code
         == 422
     )
+
+    admin_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+        email="statement-group-leader@example.test",
+    )
+    branch_headers, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=setup.branch_id,
+        kind="branch",
+        email="statement-branch-custodian@example.test",
+    )
+    refund_request = setup.client.post(
+        f"/api/v1/admin/grow/contribution-cycles/{refund_cycle_id}/refunds",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert refund_request.status_code == 200, refund_request.text
+    [refund] = refund_request.json()
+    refund_path = f"/api/v1/admin/grow/contribution-refunds/{refund['record_id']}/approve"
+    owner_approval = setup.client.post(
+        f"{refund_path}/owner_admin",
+        headers={**admin_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert owner_approval.status_code == 200, owner_approval.text
+    posted = setup.client.post(
+        f"{refund_path}/branch_custodian",
+        headers={**branch_headers, "Idempotency-Key": token_urlsafe(24)},
+    )
+    assert posted.status_code == 200 and posted.json()["state"] == "posted", posted.text
 
     client_payments_path = f"/api/v1/client/grow/contribution-programs/{program_id}/payments"
     client_payments = setup.client.get(
@@ -11343,15 +11591,8 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert {
         (row["amount_minor"], row["refunded_minor"], row["net_paid_minor"])
         for row in [first_payment, *client_payments_next.json()["items"]]
-    } == {("500", "0", "500"), ("300", "100", "200")}
+    } == {("500", "0", "500"), ("300", "300", "0")}
 
-    admin_headers, _ = kyc_reviewer(
-        pg_engine,
-        role="group_leader",
-        organization_id=setup.group_id,
-        kind="group",
-        email="statement-group-leader@example.test",
-    )
     admin_path = f"/api/v1/admin/grow/contribution-programs/{program_id}/cycles"
     admin_history = setup.client.get(
         admin_path, params={"limit": 2, "participant_limit": 1}, headers=admin_headers
@@ -11361,7 +11602,7 @@ def test_contribution_statements_and_payment_history_are_paginated_and_scope_bou
     assert admin_history.json()["items"][1]["participants"][0]["membership_id"] == str(
         membership_id
     )
-    assert admin_history.json()["items"][1]["participants"][0]["is_overdue"] is True
+    assert admin_history.json()["items"][1]["participants"][0]["is_overdue"] is False
     assert admin_history.json()["items"][1]["participants_has_more"] is True
     next_participant_id = admin_history.json()["items"][1]["next_before_participation_id"]
     assert next_participant_id == str(UUID(int=4001))
@@ -11641,6 +11882,21 @@ def test_member_direct_share_purchase_posts_full_approved_capital_allocation(
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=100_000)
 
+    test_settings = application.get_settings()
+    for environment in ("production", "staging"):
+        hosted_settings = test_settings.model_copy(
+            update={"environment": environment, "database_url": "postgresql+psycopg://db/uvse"},
+        )
+        with monkeypatch.context() as hosted:
+            hosted.setattr(application, "get_settings", lambda: hosted_settings)
+            blocked = setup.client.post(
+                "/api/v1/client/finance/share-capital/purchases",
+                headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+                json={"units": 1, "wallet_pin": "123456"},
+            )
+        assert blocked.status_code == 503, blocked.text
+        assert blocked.json()["error"]["code"] == "finance_share_capital_sandbox_unavailable"
+
     key = token_urlsafe(24)
     response = setup.client.post(
         "/api/v1/client/finance/share-capital/purchases",
@@ -11802,18 +12058,23 @@ def test_member_direct_share_purchase_posts_full_approved_capital_allocation(
 
 
 @pytest.mark.postgres
-def test_concurrent_share_capital_purchases_cannot_overdraw_member_wallet(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("publish_limit", [False, True], ids=["balance", "shared-limit"])
+def test_concurrent_share_capital_purchases_respect_wallet_admission(
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, publish_limit: bool
 ) -> None:
     import hmac
     from concurrent.futures import ThreadPoolExecutor
 
     from uvse_api.api.journeys import finance_requests
+    from uvse_api.domains.finance.ledger.models import FinanceJournalBatch
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+    from uvse_api.domains.finance.share_capital.models import FinanceShareCapitalPurchase
     from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
     from uvse_api.domains.finance.wallets.service import ensure_personal_wallet
     from uvse_api.domains.iam.credentials.passwords import hash_password
     from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
+    from uvse_api.infrastructure.outbox.models import OutboxEvent
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     headers, member_id, _membership_id = _seed_contribution_client_member(
@@ -11871,24 +12132,103 @@ def test_concurrent_share_capital_purchases_cannot_overdraw_member_wallet(
         )
         wallet = ensure_personal_wallet(session, identity_id=member_id)
         wallet_id = wallet.id
+    initial_minor = 100_000 if publish_limit else 50_000
+    policy_id: UUID | None = None
     with Session(pg_engine) as session, session.begin():
-        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=50_000)
+        _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=initial_minor)
+        if publish_limit:
+            audit_id = session.execute(
+                select(AuditRecord.id).where(
+                    AuditRecord.action == "finance.test.wallet_funded",
+                    AuditRecord.resource_id == wallet_id,
+                )
+            ).scalar_one()
+            policy = FinanceDebitLimitPolicy(
+                version=1,
+                time_zone="Africa/Nairobi",
+                member_transaction_minor=50_000,
+                member_daily_minor=50_001,
+                member_monthly_minor=100_000,
+                organization_transaction_minor=100_000,
+                organization_daily_minor=100_000,
+                organization_monthly_minor=100_000,
+                created_audit_id=audit_id,
+            )
+            session.add(policy)
+            session.flush()
+            policy.published_at = session.execute(select(func.clock_timestamp())).scalar_one()
+            policy.published_audit_id = audit_id
+            policy_id = policy.id
 
-    def purchase(key: str):
+    def purchase(key: str, units: int = 1):
         return setup.client.post(
             "/api/v1/client/finance/share-capital/purchases",
             headers={**headers, "Idempotency-Key": key},
-            json={"units": 1, "wallet_pin": "123456"},
+            json={"units": units, "wallet_pin": "123456"},
+        )
+
+    if publish_limit:
+        sandbox_settings = application.get_settings().model_copy(
+            update={
+                "environment": "staging",
+                "database_url": "postgresql+psycopg://postgres:5432/uvse_finance_sandbox",
+            }
+        )
+        monkeypatch.setattr(application, "get_settings", lambda: sandbox_settings)
+        above_transaction = purchase(token_urlsafe(24), units=2)
+        assert above_transaction.status_code == 409, above_transaction.text
+        assert (
+            above_transaction.json()["error"]["code"] == "finance_debit_transaction_limit_exceeded"
         )
 
     keys = token_urlsafe(24), token_urlsafe(24)
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(purchase, keys))
-    assert sorted(response.status_code for response in responses) == [201, 422]
+    expected_denial = 409 if publish_limit else 422
+    assert sorted(response.status_code for response in responses) == [201, expected_denial]
+    denied = next(response for response in responses if response.status_code == expected_denial)
+    assert denied.json()["error"]["code"] == (
+        "finance_debit_daily_limit_exceeded"
+        if publish_limit
+        else "finance_insufficient_available_funds"
+    )
+    if publish_limit:
+        success_index = next(
+            index for index, response in enumerate(responses) if response.is_success
+        )
+        replay = purchase(keys[success_index])
+        assert replay.status_code == 201, replay.text
+        assert replay.json() == responses[success_index].json()
+
+        inside_limit = setup.client.post(
+            "/api/v1/client/finance/personal-savings/funding",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"amount_minor": 1, "wallet_pin": "123456"},
+        )
+        assert inside_limit.status_code == 201, inside_limit.text
+        above_limit = setup.client.post(
+            "/api/v1/client/finance/personal-savings/funding",
+            headers={**headers, "Idempotency-Key": token_urlsafe(24)},
+            json={"amount_minor": 1, "wallet_pin": "123456"},
+        )
+        assert above_limit.status_code == 409, above_limit.text
+        assert above_limit.json()["error"]["code"] == "finance_debit_daily_limit_exceeded"
     with Session(pg_engine) as session:
         balance = session.get(FinanceWalletBalance, wallet_id)
-        assert balance is not None and balance.posted_minor == 0
-        assert session.scalar(text("SELECT count(*) FROM uvse_finance_share_capital_purchase")) == 1
+        assert balance is not None and (balance.posted_minor, balance.held_minor) == (
+            initial_minor - 50_000 - int(publish_limit),
+            0,
+        )
+        posted = session.execute(select(FinanceShareCapitalPurchase)).scalar_one()
+        journal = session.get(FinanceJournalBatch, posted.journal_batch_id)
+        assert journal is not None and journal.posted_at == posted.created_at
+        audit = session.get(AuditRecord, posted.created_audit_id)
+        assert audit is not None and audit.details["source_wallet_id"] == str(wallet_id)
+        assert audit.details.get("debit_limit_policy_id") == (str(policy_id) if policy_id else None)
+        event = session.execute(
+            select(OutboxEvent).where(OutboxEvent.event_type == audit.action)
+        ).scalar_one()
+        assert (event.audit_record_id, event.resource_id) == (audit.id, posted.id)
 
 
 @pytest.mark.postgres
@@ -11930,8 +12270,9 @@ def test_share_capital_aggregate_reports_exact_scopes_without_double_counting(
                 session,
                 membership=membership,
                 branch_organization_id=setup.branch_id,
-                source_wallet=wallet,
+                source_wallet_id=wallet.id,
                 units=1,
+                environment="test",
                 actor_identity_id=member_id,
                 request_id=uuid4(),
             )
@@ -12134,8 +12475,9 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
             session,
             membership=old_membership,
             branch_organization_id=old_branch_id,
-            source_wallet=wallet,
+            source_wallet_id=wallet.id,
             units=1,
+            environment="test",
             actor_identity_id=member_id,
             request_id=uuid4(),
         )
@@ -12143,8 +12485,9 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
             session,
             membership=moved_membership,
             branch_organization_id=moved_branch_id,
-            source_wallet=wallet,
+            source_wallet_id=wallet.id,
             units=2,
+            environment="test",
             actor_identity_id=member_id,
             request_id=uuid4(),
         )
@@ -12192,6 +12535,148 @@ def test_member_share_capital_history_preserves_positions_after_branch_change(
     )
     assert other_member_history.status_code == 200, other_member_history.text
     assert other_member_history.json() == {"items": []}
+
+    inventory = setup.client.get("/api/v1/client/finance/exit-inventory", headers=member_headers)
+    assert inventory.status_code == 200, inventory.text
+    inventory_body = inventory.json()
+    assert sorted(
+        item["branch_organization_id"] for item in inventory_body["share_capital_history"]
+    ) == sorted([str(old_branch_id), str(moved_branch_id)])
+    assert inventory_body["coverage"]["inventory_only"] is True
+    assert any(
+        "successor claims" in item for item in inventory_body["coverage"]["not_assessed_sources"]
+    )
+
+
+@pytest.mark.postgres
+def test_finance_exit_inventory_is_self_scoped_and_does_not_create_wallet(
+    setup: Setup, pg_engine: Engine
+) -> None:
+    from uvse_api.domains.finance.wallets.models import FinanceWallet
+
+    member_headers, member_id, membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="revoked-exit-inventory-member@example.test"
+    )
+    _other_headers, other_member_id, _other_membership_id = _seed_contribution_client_member(
+        setup, pg_engine, email="exit-inventory-other-member@example.test"
+    )
+    with Session(pg_engine) as session, session.begin():
+        _fund_synthetic_personal_wallet(session, identity_id=other_member_id, amount_minor=77_777)
+        revoked_at = session.scalar(select(func.clock_timestamp()))
+        assert revoked_at is not None
+        membership = session.get(Membership, membership_id)
+        assert membership is not None
+        membership.state = "revoked"
+        membership.revoked_at = revoked_at
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceWallet)
+                .where(FinanceWallet.identity_id == member_id)
+            )
+            == 0
+        )
+
+    inventory = setup.client.get("/api/v1/client/finance/exit-inventory", headers=member_headers)
+    assert inventory.status_code == 200, inventory.text
+    body = inventory.json()
+    assert body["personal_wallet"] is None
+    assert body["personal_savings"] == {"state": "not_opened", "principal_minor": "0"}
+    assert body["share_capital_history"] == []
+    assert "77777" not in inventory.text
+    assert str(other_member_id) not in inventory.text
+
+    with Session(pg_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(FinanceWallet)
+                .where(FinanceWallet.identity_id == member_id)
+            )
+            == 0
+        )
+
+
+def _publish_synthetic_goal_debit_limits(
+    session: Session,
+    *,
+    transaction_minor: int = 100_000,
+    daily_minor: int = 200_000,
+    monthly_minor: int = 500_000,
+) -> UUID:
+    from uvse_api.domains.audit.records.service import append_audit
+    from uvse_api.domains.finance.policies.models import FinanceDebitLimitPolicy
+
+    now = session.execute(select(func.clock_timestamp())).scalar_one()
+    version = session.scalar(select(func.max(FinanceDebitLimitPolicy.version))) or 0
+    audit = append_audit(
+        session,
+        actor_type="system",
+        action="test.finance.personal_goal.debit_policy_published",
+        resource_type="finance_debit_limit_policy",
+        request_id=uuid4(),
+        outcome="success",
+    )
+    policy = FinanceDebitLimitPolicy(
+        version=version + 1,
+        time_zone="Africa/Nairobi",
+        member_transaction_minor=transaction_minor,
+        member_daily_minor=daily_minor,
+        member_monthly_minor=monthly_minor,
+        organization_transaction_minor=transaction_minor,
+        organization_daily_minor=daily_minor,
+        organization_monthly_minor=monthly_minor,
+        created_audit_id=audit.id,
+        published_audit_id=audit.id,
+        created_at=now,
+        published_at=now,
+    )
+    session.add(policy)
+    session.flush()
+    return policy.id
+
+
+def _prepare_synthetic_goal_payment(
+    engine: Engine, headers: dict[str, str], member_id: UUID
+) -> None:
+    import hmac
+
+    from test_finance_lending_api import _add_recent_totp_proof
+
+    from uvse_api.domains.finance.policies.debit_limits import active_debit_limit_policy
+    from uvse_api.domains.iam.credentials.passwords import hash_password
+    from uvse_api.domains.iam.mfa.models import MfaSessionProof
+    from uvse_api.domains.iam.wallet_pin.models import WalletPin
+
+    with Session(engine) as session, session.begin():
+        token_digest = hashlib.sha256(
+            headers["Authorization"].partition(" ")[2].encode()
+        ).hexdigest()
+        login = session.scalars(
+            select(IdentitySession).where(
+                IdentitySession.token_digest == token_digest, IdentitySession.user_id == member_id
+            )
+        ).one()
+        has_proof = session.get(MfaSessionProof, login.id) is not None
+        if session.get(WalletPin, member_id) is None:
+            pin = hmac.new(
+                b"p" * 64,
+                b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456",
+                hashlib.sha256,
+            ).hexdigest()
+            session.add(
+                WalletPin(
+                    user_id=member_id,
+                    password_hash=hash_password(pin),
+                    pepper_version="v1",
+                    revision=1,
+                    failed_attempts=0,
+                )
+            )
+        if active_debit_limit_policy(session) is None:
+            _publish_synthetic_goal_debit_limits(session)
+    if not has_proof:
+        _add_recent_totp_proof(engine, headers)
 
 
 def _create_active_personal_goal(
@@ -12391,7 +12876,11 @@ def _withdraw_three_times_from_separate_goal(
     other_payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{other_cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(other_participation_id), "amount_minor": "1000"},
+        json={
+            "participation_id": str(other_participation_id),
+            "amount_minor": "1000",
+            "wallet_pin": "123456",
+        },
     )
     assert other_payment.status_code == 201, other_payment.text
     with Session(pg_engine) as session, session.begin():
@@ -12419,6 +12908,7 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, limit_reached_at: str
 ) -> None:
     from uvse_api.api.journeys import finance_contribution_programs as contribution_routes
+    from uvse_api.api.journeys import finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCloseoutRequest,
         ContributionCycle,
@@ -12429,6 +12919,7 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
     from uvse_api.domains.finance.ledger.models import FinanceJournalEntry
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     monkeypatch.setattr(
         contribution_routes,
         "get_settings",
@@ -12470,10 +12961,15 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
             session, identity_id=member_id, amount_minor=funded_minor
         )
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": "6000"},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "6000",
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     assert payment.json()["collected_minor"] == "6000"
@@ -12680,8 +13176,9 @@ def test_funded_under_target_closeout_refunds_the_exact_source_wallet(
 
 @pytest.mark.postgres
 def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
-    setup: Setup, pg_engine: Engine
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from uvse_api.api.journeys import finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
         ContributionGoalWithdrawal,
@@ -12692,6 +13189,7 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
     from uvse_api.domains.finance.ledger.models import FinanceJournalBatch, FinanceJournalEntry
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
 
+    monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
     member_headers, member_id, _membership_id = _seed_contribution_client_member(
         setup, pg_engine, email="target-met-closeout-member@example.com"
     )
@@ -12722,6 +13220,7 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
             session, identity_id=member_id, amount_minor=target_minor + 1_000
         )
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     retained_minor = 1_000 - _withdraw_three_times_from_separate_goal(
         setup,
         pg_engine,
@@ -12733,7 +13232,11 @@ def test_target_met_completion_closeout_posts_after_distinct_release_approvals(
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": str(target_minor)},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": str(target_minor),
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
     assert payment.json()["collected_minor"] == str(target_minor)
@@ -14328,11 +14831,18 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
     idempotency_key = token_urlsafe(24)
     approval_body = {
         "expected_program_version": proposal.json()["version"],
-        "per_member_minor": "50000",
+        "per_member_minor": "50002",
         "participant_membership_ids": [str(value) for value in input_membership_ids],
     }
     approval_url = f"/api/v1/admin/grow/merry-go-rounds/{proposal.json()['program_id']}/approve"
     approval_headers = {**group_admin, "Idempotency-Key": idempotency_key}
+    invalid_amount = setup.client.post(
+        approval_url,
+        headers={**group_admin, "Idempotency-Key": token_urlsafe(24)},
+        json={**approval_body, "per_member_minor": "2"},
+    )
+    assert invalid_amount.status_code == 422, invalid_amount.text
+    assert invalid_amount.json()["error"]["code"] == "merry_go_round_amount_below_minimum"
     approval = setup.client.post(approval_url, headers=approval_headers, json=approval_body)
     assert approval.status_code == 200, approval.text
     assert approval.json()["participant_membership_ids"] == [str(value) for value in expected_order]
@@ -14357,6 +14867,7 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
             )
         )
         assert cycle is not None and round_row is not None and audit is not None
+        assert cycle.target_minor == 100_004
         assert [row.membership_id for row in recipients] == expected_order
         assert recipients[0].id == round_row.recipient_id
         assert audit.details["ordering_algorithm"] == "secrets_system_random_shuffle_v1"
@@ -14393,18 +14904,26 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
             )
             session.flush()
 
-    from conftest import migration_config
+    from conftest import downgrade_migration_step, migration_config
 
     from alembic import command
 
     with pytest.raises(
         RuntimeError,
-        match="Merry-go-round recipient order protection cannot be safely downgraded",
+        match="MGR installment admission history prevents downgrade",
     ):
         with pg_engine.begin() as connection:
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0067_fin_activation_fee")
+    with (
+        pytest.raises(
+            RuntimeError,
+            match="Merry-go-round recipient order protection cannot be safely downgraded",
+        ),
+        pg_engine.begin() as connection,
+    ):
+        downgrade_migration_step(connection, "0068_mgr_order_immutability")
 
     replay = setup.client.post(approval_url, headers=approval_headers, json=approval_body)
     assert replay.status_code == 200, replay.text
@@ -14478,8 +14997,9 @@ def test_merry_go_round_approval_persists_server_permutation_and_replays_it(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("roster_size", [2, 12])
 def test_merry_go_round_generates_audited_order_for_each_full_rotation(
-    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, roster_size: int
 ) -> None:
     from uvse_api.api.journeys import finance_contribution_recurrence, finance_merry_go_round
     from uvse_api.domains.audit.records.models import AuditRecord
@@ -14497,12 +15017,16 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         email="finance-mgr-new-rotation-executive@example.com",
         group_id=setup.group_id,
     )
-    participant_headers, _, participant_membership_id = _seed_contribution_client_member(
-        setup,
-        pg_engine,
-        email="finance-mgr-new-rotation-participant@example.com",
-        group_id=setup.group_id,
-    )
+    participant_memberships = [
+        _seed_contribution_client_member(
+            setup,
+            pg_engine,
+            email=f"finance-mgr-new-rotation-participant-{number}@example.com",
+            group_id=setup.group_id,
+        )
+        for number in range(roster_size - 1)
+    ]
+    membership_ids = [executive_membership_id, *(row[2] for row in participant_memberships)]
     group_admin, _ = kyc_reviewer(
         pg_engine,
         role="group_leader",
@@ -14541,16 +15065,16 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         },
     )
     assert proposal.status_code == 201, proposal.text
-    participation = setup.client.post(
-        f"/api/v1/client/grow/contribution-programs/{proposal.json()['program_id']}"
-        "/participation/request",
-        headers={**participant_headers, "Idempotency-Key": token_urlsafe(24)},
-    )
-    assert participation.status_code == 201, participation.text
+    for participant_headers, _, _ in participant_memberships:
+        participation = setup.client.post(
+            f"/api/v1/client/grow/contribution-programs/{proposal.json()['program_id']}"
+            "/participation/request",
+            headers={**participant_headers, "Idempotency-Key": token_urlsafe(24)},
+        )
+        assert participation.status_code == 201, participation.text
 
-    initial_order = list(
-        reversed(sorted((executive_membership_id, participant_membership_id), key=str))
-    )
+    sorted_memberships = sorted(membership_ids, key=str)
+    initial_order = list(reversed(sorted_memberships))
     monkeypatch.setattr(
         finance_merry_go_round,
         "generate_merry_go_round_order",
@@ -14562,13 +15086,16 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         json={
             "expected_program_version": proposal.json()["version"],
             "per_member_minor": "50000",
-            "participant_membership_ids": [
-                str(executive_membership_id),
-                str(participant_membership_id),
-            ],
+            "participant_membership_ids": [str(membership_id) for membership_id in membership_ids],
         },
     )
     assert approval.status_code == 200, approval.text
+
+    program_id = UUID(proposal.json()["program_id"])
+    if roster_size == 12:
+        _settle_twelve_member_merry_go_round_turn(
+            pg_engine, setup, program_id, UUID(approval.json()["cycle_id"])
+        )
 
     next_order_calls: list[list[UUID]] = []
 
@@ -14583,67 +15110,85 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         next_order,
         raising=False,
     )
-    program_id = UUID(proposal.json()["program_id"])
     with Session(pg_engine) as session, session.begin():
-        first_cycle = session.get(ContributionCycle, UUID(approval.json()["cycle_id"]))
-        first_round = session.get(MerryGoRoundRound, UUID(approval.json()["round_id"]))
-        assert first_cycle is not None and first_round is not None
-        first_cycle.state = "completed"
-        first_round.state = "completed"
-        now = session.execute(select(func.clock_timestamp())).scalar_one()
-        assert (
-            finance_contribution_recurrence.prepare_recurring_cycles(
-                session, protector=setup.crypto, now=now, limit=10
+        # Drive the scheduler across a whole roster using synthetic completed turns.
+        for position, expected_membership in enumerate(initial_order, start=1):
+            cycle, round_row, recipient = session.execute(
+                select(ContributionCycle, MerryGoRoundRound, MerryGoRoundRecipient)
+                .join(MerryGoRoundRound, MerryGoRoundRound.cycle_id == ContributionCycle.id)
+                .join(
+                    MerryGoRoundRecipient,
+                    MerryGoRoundRecipient.id == MerryGoRoundRound.recipient_id,
+                )
+                .where(
+                    ContributionCycle.program_id == program_id,
+                    ContributionCycle.cycle_number == position,
+                )
+            ).one()
+            assert recipient.rotation_number == 1
+            assert recipient.position == position
+            assert recipient.membership_id == expected_membership
+            cycle.state = "completed"
+            round_row.state = "completed"
+            if position < roster_size:
+                now = session.execute(select(func.clock_timestamp())).scalar_one()
+                assert (
+                    finance_contribution_recurrence.prepare_recurring_cycles(
+                        session, protector=setup.crypto, now=now, limit=10
+                    )
+                    == 1
+                )
+        assert next_order_calls == []
+
+        last_recipient = session.scalars(
+            select(MerryGoRoundRecipient).where(
+                MerryGoRoundRecipient.program_id == program_id,
+                MerryGoRoundRecipient.rotation_number == 1,
+                MerryGoRoundRecipient.position == roster_size,
             )
-            == 1
-        )
-        second_cycle = session.scalar(
-            select(ContributionCycle).where(
-                ContributionCycle.program_id == program_id,
-                ContributionCycle.cycle_number == 2,
-            )
-        )
-        assert second_cycle is not None
-        second_round = session.scalar(
-            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == second_cycle.id)
-        )
-        assert second_round is not None
-        second_recipient = session.get(MerryGoRoundRecipient, second_round.recipient_id)
-        assert second_recipient is not None
-        assert getattr(second_recipient, "rotation_number", 1) == 1
-        assert second_recipient.position == 2
-        second_cycle.state = "completed"
-        second_round.state = "completed"
+        ).one()
 
         now = session.execute(select(func.clock_timestamp())).scalar_one()
+        with pytest.raises(RuntimeError, match="merry_go_round_rotation_sequence_incomplete"):
+            with session.begin_nested():
+                session.add(
+                    MerryGoRoundRecipient(
+                        program_id=program_id,
+                        rotation_number=2,
+                        position=1,
+                        membership_id=last_recipient.membership_id,
+                        identity_id=last_recipient.identity_id,
+                        approved_by=last_recipient.approved_by,
+                        approved_at=now,
+                    )
+                )
+                session.flush()
+                finance_contribution_recurrence.prepare_recurring_cycles(
+                    session, protector=setup.crypto, now=now, limit=10
+                )
         assert (
             finance_contribution_recurrence.prepare_recurring_cycles(
                 session, protector=setup.crypto, now=now, limit=10
             )
             == 1
         )
-        third_cycle = session.scalar(
+        next_cycle = session.scalar(
             select(ContributionCycle).where(
                 ContributionCycle.program_id == program_id,
-                ContributionCycle.cycle_number == 3,
+                ContributionCycle.cycle_number == roster_size + 1,
             )
         )
-        assert third_cycle is not None
-        third_round = session.scalar(
-            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == third_cycle.id)
+        assert next_cycle is not None
+        next_round = session.scalar(
+            select(MerryGoRoundRound).where(MerryGoRoundRound.cycle_id == next_cycle.id)
         )
-        assert third_round is not None
-        third_recipient = session.get(MerryGoRoundRecipient, third_round.recipient_id)
-        assert third_recipient is not None
-        assert getattr(third_recipient, "rotation_number", 0) == 2
-        assert third_recipient.position == 1
-        assert (
-            third_recipient.membership_id
-            == sorted((executive_membership_id, participant_membership_id), key=str)[0]
-        )
-        assert next_order_calls == [
-            sorted((executive_membership_id, participant_membership_id), key=str)
-        ]
+        assert next_round is not None
+        next_recipient = session.get(MerryGoRoundRecipient, next_round.recipient_id)
+        assert next_recipient is not None
+        assert next_recipient.rotation_number == 2
+        assert next_recipient.position == 1
+        assert next_recipient.membership_id == sorted_memberships[0]
+        assert next_order_calls == [sorted_memberships]
         sequence_rows = list(
             session.scalars(
                 select(MerryGoRoundRecipient)
@@ -14661,9 +15206,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
             )
             == 0
         )
-        assert next_order_calls == [
-            sorted((executive_membership_id, participant_membership_id), key=str)
-        ]
+        assert next_order_calls == [sorted_memberships]
         sequence_audit = session.scalar(
             select(AuditRecord).where(
                 AuditRecord.action == "finance.contribution.merry_go_round_sequence_generated",
@@ -14679,7 +15222,7 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         assert sequence_audit.details["ordered_membership_sequence_sha256"] == (
             membership_order_digest(next_order_calls[0])
         )
-        third_round_id = third_round.id
+        next_round_id = next_round.id
         different_recipient_id = sequence_rows[1].id
         late_insert_values = (
             program_id,
@@ -14707,12 +15250,12 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         with Session(pg_engine) as session, session.begin():
             session.execute(
                 update(MerryGoRoundRound)
-                .where(MerryGoRoundRound.id == third_round_id)
+                .where(MerryGoRoundRound.id == next_round_id)
                 .values(recipient_id=different_recipient_id)
             )
 
     client_history = setup.client.get(
-        f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles",
+        f"/api/v1/client/grow/merry-go-rounds/{program_id}/cycles?limit=20",
         headers=executive_headers,
     )
     assert client_history.status_code == 200, client_history.text
@@ -14722,10 +15265,13 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
     }
     assert client_positions[1] == initial_order.index(executive_membership_id) + 1
     assert client_positions[2] == initial_order.index(executive_membership_id) + 1
-    assert client_positions[3] == next_order_calls[0].index(executive_membership_id) + 1
+    assert len(client_positions) == roster_size + 1
+    assert (
+        client_positions[roster_size + 1] == next_order_calls[0].index(executive_membership_id) + 1
+    )
 
     admin_history = setup.client.get(
-        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/cycles",
+        f"/api/v1/admin/grow/merry-go-rounds/{program_id}/cycles?limit=20",
         headers=group_admin,
     )
     assert admin_history.status_code == 200, admin_history.text
@@ -14740,9 +15286,95 @@ def test_merry_go_round_generates_audited_order_for_each_full_rotation(
         == initial_order.index(executive_membership_id) + 1
     )
     assert (
-        admin_positions[3][str(executive_membership_id)]
+        admin_positions[roster_size + 1][str(executive_membership_id)]
         == next_order_calls[0].index(executive_membership_id) + 1
     )
+
+
+def _settle_twelve_member_merry_go_round_turn(
+    pg_engine: Engine, setup: Setup, program_id: UUID, cycle_id: UUID
+) -> None:
+    from uvse_api.api.journeys.finance_merry_go_round_payout_worker import (
+        dispatch_merry_go_round_payout_jobs,
+    )
+    from uvse_api.domains.finance.contribution_programs.models import (
+        ContributionParticipation,
+        ContributionPayout,
+        MerryGoRoundObligationAllocation,
+    )
+    from uvse_api.domains.finance.contribution_programs.service import post_contribution_payment
+    from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
+    from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+
+    with Session(pg_engine) as session, session.begin():
+        participants = list(
+            session.scalars(
+                select(ContributionParticipation)
+                .where(ContributionParticipation.program_id == program_id)
+                .order_by(ContributionParticipation.id)
+            )
+        )
+        assert len(participants) == 12
+        for position, participant in enumerate(participants):
+            assert participant.identity_id is not None
+            wallet_id = _fund_synthetic_personal_wallet(
+                session, identity_id=participant.identity_id, amount_minor=50_000
+            )
+            amounts = (12_500, 37_500) if position == 0 else (50_000,)
+            for amount in amounts:
+                post_contribution_payment(
+                    session,
+                    payer_identity_id=participant.identity_id,
+                    source_wallet_id=wallet_id,
+                    participation_id=participant.id,
+                    cycle_id=cycle_id,
+                    amount_minor=amount,
+                    idempotency_key=uuid4(),
+                    request_id=uuid4(),
+                    authority=SqlOrganizationAuthority(session),
+                )
+                if amount == 12_500:
+                    assert (
+                        session.scalar(
+                            select(MerryGoRoundObligationAllocation.id).where(
+                                MerryGoRoundObligationAllocation.cycle_id == cycle_id
+                            )
+                        )
+                        is None
+                    )
+
+    assert (
+        dispatch_merry_go_round_payout_jobs(
+            pg_engine, setup.crypto, worker_id="test.mgr.twelve-member-payout"
+        )
+        == 1
+    )
+    assert (
+        dispatch_merry_go_round_payout_jobs(
+            pg_engine, setup.crypto, worker_id="test.mgr.twelve-member-replay"
+        )
+        == 0
+    )
+    with Session(pg_engine) as session:
+        allocations = list(
+            session.scalars(
+                select(MerryGoRoundObligationAllocation).where(
+                    MerryGoRoundObligationAllocation.cycle_id == cycle_id
+                )
+            )
+        )
+        assert len(allocations) == 12
+        assert len({row.cycle_pot_account_id for row in allocations}) == 1
+        assert sum(row.share_capital_minor for row in allocations) == 300_000
+        assert sum(row.cbo_savings_minor for row in allocations) == 150_000
+        assert sum(row.cycle_pot_minor for row in allocations) == 150_000
+        payout = session.scalars(
+            select(ContributionPayout).where(ContributionPayout.cycle_id == cycle_id)
+        ).one()
+        assert payout.state == "posted" and payout.amount_minor == 150_000
+        assert payout.destination_wallet_id is not None
+        balance = session.get(FinanceWalletBalance, payout.destination_wallet_id)
+        assert balance is not None and balance.posted_minor == 150_000
 
 
 def test_merry_go_round_order_uses_system_random_and_ignores_input_order(
@@ -14889,8 +15521,6 @@ def test_concurrent_merry_go_round_approvals_cannot_overlap_members(
 def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_once(
     setup: Setup, pg_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import hmac
-
     from uvse_api.api.journeys import finance_contribution_programs, finance_requests
     from uvse_api.domains.finance.contribution_programs.models import (
         ContributionCycle,
@@ -14898,8 +15528,7 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
         ContributionGoalWithdrawalQuota,
     )
     from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
-    from uvse_api.domains.iam.credentials.passwords import hash_password
-    from uvse_api.domains.iam.mfa.models import MfaFactor, MfaSessionProof
+    from uvse_api.domains.iam.mfa.models import MfaSessionProof
     from uvse_api.domains.iam.wallet_pin.models import WalletPin
 
     monkeypatch.setattr(finance_requests, "get_settings", application.get_settings)
@@ -14923,12 +15552,23 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     with Session(pg_engine) as session, session.begin():
         _fund_synthetic_personal_wallet(session, identity_id=member_id, amount_minor=10_000)
 
+    _prepare_synthetic_goal_payment(pg_engine, member_headers, member_id)
     payment = setup.client.post(
         f"/api/v1/client/grow/contribution-cycles/{cycle_id}/payments",
         headers={**member_headers, "Idempotency-Key": token_urlsafe(24)},
-        json={"participation_id": str(participation_id), "amount_minor": "6000"},
+        json={
+            "participation_id": str(participation_id),
+            "amount_minor": "6000",
+            "wallet_pin": "123456",
+        },
     )
     assert payment.status_code == 201, payment.text
+
+    with Session(pg_engine) as session, session.begin():
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == member_id)
+        ).one()
+        proof.verified_at -= timedelta(seconds=301)
 
     withdrawal_headers = {**member_headers, "Idempotency-Key": token_urlsafe(24)}
     withdrawal_url = f"/api/v1/client/grow/contribution-cycles/{cycle_id}/withdrawals"
@@ -14948,50 +15588,10 @@ def test_personal_goal_withdrawal_http_fails_closed_without_timezone_then_posts_
     assert wrong_audience.status_code in {401, 403}
 
     with Session(pg_engine) as session, session.begin():
-        now = session.scalar(select(func.clock_timestamp()))
-        identity_session = session.scalar(
-            select(IdentitySession).where(IdentitySession.user_id == member_id)
-        )
-        assert now is not None and identity_session is not None
-        factor = MfaFactor(
-            user_id=member_id,
-            enrollment_session_id=identity_session.id,
-            state="verified",
-            sealed_secret="test-encrypted-secret",
-            created_at=now - timedelta(hours=1),
-            expires_at=now + timedelta(hours=1),
-            verified_at=now,
-            last_counter=1,
-            revision=1,
-        )
-        session.add(factor)
-        session.flush()
-        session.add(
-            MfaSessionProof(
-                session_id=identity_session.id,
-                user_id=member_id,
-                factor_id=factor.id,
-                factor_revision=1,
-                security_version=identity_session.security_version,
-                audience="client",
-                method="totp",
-                verified_at=now,
-            )
-        )
-        pin_digest = hmac.new(
-            b"p" * 64,
-            b"uvse.wallet-pin.v1\0" + member_id.bytes + b"\0" + b"123456",
-            hashlib.sha256,
-        ).hexdigest()
-        session.add(
-            WalletPin(
-                user_id=member_id,
-                password_hash=hash_password(pin_digest),
-                pepper_version="v1",
-                revision=1,
-                failed_attempts=0,
-            )
-        )
+        proof = session.scalars(
+            select(MfaSessionProof).where(MfaSessionProof.user_id == member_id)
+        ).one()
+        proof.verified_at = session.execute(select(func.clock_timestamp())).scalar_one()
     invalid_pin = setup.client.post(
         withdrawal_url, headers=withdrawal_headers, json={**body, "wallet_pin": "654321"}
     )

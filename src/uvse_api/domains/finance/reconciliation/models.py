@@ -15,6 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from uvse_api.infrastructure.database.base import Base
@@ -114,6 +115,13 @@ class FinanceProviderStatementLine(Base):
         CheckConstraint("direction IN ('debit','credit')", name="direction"),
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="currency"),
+        CheckConstraint(
+            "(provider_charge_minor IS NULL AND provider_charge_source IS NULL) OR "
+            "(provider_charge_minor IS NOT NULL AND provider_charge_minor > 0 "
+            "AND provider_charge_source IS NOT NULL AND provider_charge_source = 'b2c_clearing' "
+            "AND record_kind = 'payout' AND direction = 'debit' AND currency = 'KES')",
+            name="payout_charge",
+        ),
         CheckConstraint("normalized_sha256 ~ '^[a-f0-9]{64}$'", name="normalized_sha256"),
         UniqueConstraint("batch_id", "source_line_number", name="uq_finance_statement_batch_line"),
         Index("ix_finance_statement_line_reference", "provider_reference"),
@@ -129,10 +137,39 @@ class FinanceProviderStatementLine(Base):
     direction: Mapped[str] = mapped_column(String(8))
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3))
+    provider_charge_minor: Mapped[int | None] = mapped_column(BigInteger)
+    provider_charge_source: Mapped[str | None] = mapped_column(String(24))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     normalized_sha256: Mapped[str] = mapped_column(String(64))
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class FinanceProviderPayoutCostPosting(Base):
+    """One independent platform expense anchored to the original payout and statement."""
+
+    __tablename__ = "uvse_finance_provider_payout_cost_posting"
+    __table_args__ = (
+        UniqueConstraint("statement_line_id", name="uq_finance_provider_payout_cost_line"),
+        UniqueConstraint("journal_batch_id", name="uq_finance_provider_payout_cost_journal"),
+        UniqueConstraint("audit_record_id", name="uq_finance_provider_payout_cost_audit"),
+    )
+
+    payout_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_intent.id", ondelete="RESTRICT"), primary_key=True
+    )
+    statement_line_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_provider_statement_line.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    audit_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    reviewer_session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_session.id", ondelete="RESTRICT")
     )
 
 
@@ -339,3 +376,103 @@ class FinanceProviderStatementCase(Base):
     audit_record_id: Mapped[UUID] = mapped_column(
         ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
     )
+
+
+class FinanceProviderCorrection(Base):
+    """One exact sandbox correction candidate with retained callback evidence."""
+
+    __tablename__ = "uvse_finance_provider_correction"
+    __table_args__ = (
+        CheckConstraint(
+            "(kind = 'payout_reversal' AND reversal_event_id IS NOT NULL "
+            "AND reversal_intent_id IS NOT NULL AND status_event_id IS NULL "
+            "AND status_query_id IS NULL AND duplicate_original_journal_id IS NULL "
+            "AND duplicate_success_event_id IS NULL) OR "
+            "(kind = 'terminal_failure_hold_release' AND reversal_event_id IS NULL "
+            "AND reversal_intent_id IS NULL AND status_event_id IS NOT NULL "
+            "AND status_query_id IS NOT NULL AND duplicate_original_journal_id IS NULL "
+            "AND duplicate_success_event_id IS NULL) OR "
+            "(kind = 'duplicate_internal_posting' AND reversal_event_id IS NULL "
+            "AND reversal_intent_id IS NULL AND status_event_id IS NULL "
+            "AND status_query_id IS NULL AND duplicate_original_journal_id IS NOT NULL "
+            "AND duplicate_success_event_id IS NOT NULL)",
+            name="evidence",
+        ),
+        CheckConstraint(
+            "(state = 'ready' AND version = 1 AND proposal_audit_id IS NULL "
+            "AND proposal_grant_id IS NULL AND decision_audit_id IS NULL AND journal_batch_id IS NULL) OR "
+            "(state = 'proposed' AND version = 2 AND proposal_audit_id IS NOT NULL "
+            "AND proposal_grant_id IS NOT NULL AND decision_audit_id IS NULL AND journal_batch_id IS NULL) OR "
+            "(state IN ('applied','rejected') AND version = 3 "
+            "AND proposal_audit_id IS NOT NULL AND proposal_grant_id IS NOT NULL AND decision_audit_id IS NOT NULL "
+            "AND ((journal_batch_id IS NOT NULL) = "
+            "(state = 'applied' AND kind IN ('payout_reversal','duplicate_internal_posting'))))",
+            name="state",
+        ),
+        CheckConstraint("terms_sha256 ~ '^[a-f0-9]{64}$'", name="terms_digest"),
+        UniqueConstraint("reversal_event_id", name="uq_finance_provider_correction_reversal_event"),
+        UniqueConstraint("status_event_id", name="uq_finance_provider_correction_status_event"),
+        UniqueConstraint(
+            "duplicate_original_journal_id", name="uq_finance_provider_correction_duplicate_journal"
+        ),
+        Index(
+            "uq_finance_provider_correction_applied",
+            "kind",
+            "payout_intent_id",
+            unique=True,
+            postgresql_where="state = 'applied'",
+        ),
+        Index("ix_finance_provider_correction_created", "created_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    payout_intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_finance_payout_intent.id", ondelete="RESTRICT")
+    )
+    reversal_intent_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_payout_reversal_intent.id", ondelete="RESTRICT")
+    )
+    reversal_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_payout_reversal_event.id", ondelete="RESTRICT")
+    )
+    status_query_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_status_query.id", ondelete="RESTRICT")
+    )
+    status_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_provider_event.id", ondelete="RESTRICT")
+    )
+    duplicate_original_journal_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_journal_batch.id",
+            name="fk_finance_correction_duplicate_journal",
+            ondelete="RESTRICT",
+        )
+    )
+    duplicate_success_event_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_provider_event.id",
+            name="fk_finance_correction_duplicate_event",
+            ondelete="RESTRICT",
+        )
+    )
+    evidence_audit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    proposal_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    proposal_grant_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_platform_grant.id", ondelete="RESTRICT")
+    )
+    decision_audit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_audit_record.id", ondelete="RESTRICT")
+    )
+    journal_batch_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("uvse_finance_journal_batch.id", ondelete="RESTRICT")
+    )
+    kind: Mapped[str] = mapped_column(String(40))
+    state: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer)
+    terms: Mapped[dict[str, object]] = mapped_column(JSONB)
+    terms_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

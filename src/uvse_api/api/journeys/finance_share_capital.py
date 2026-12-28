@@ -13,7 +13,11 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_restrictions import (
+    admit_member_wallet_movement,
+    revalidate_member_movement_scope,
+)
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.share_capital.models import SHARE_UNIT_PRICE_MINOR
@@ -24,7 +28,6 @@ from uvse_api.domains.finance.share_capital.service import (
     read_member_share_capital_history,
     read_share_capital_aggregate,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 from uvse_api.domains.organizations.contracts import (
     MembershipSnapshot,
@@ -91,12 +94,14 @@ class ShareCapitalHistoryView(Contract):
     items: list[ShareCapitalPositionView]
 
 
-def _branch_id(workflow: RequestWorkflow, membership: MembershipSnapshot) -> UUID:
-    scope = workflow.organizations.scope(membership.cbo_id, lock=True)
+def _branch_id(
+    workflow: RequestWorkflow, membership: MembershipSnapshot, *, lock: bool = True
+) -> UUID:
+    scope = workflow.organizations.scope(membership.cbo_id, lock=lock)
     if scope is None or scope.kind != OrganizationKind.CBO or len(scope.ancestry) < 2:
         raise JourneyError("finance_share_capital_scope_unavailable", 503)
     branch_id = scope.ancestry[1]
-    branch = workflow.organizations.scope(branch_id, lock=True)
+    branch = workflow.organizations.scope(branch_id, lock=lock)
     if (
         branch is None
         or branch.kind != OrganizationKind.BRANCH
@@ -118,14 +123,20 @@ def _position_view(branch_id: UUID, position: ShareCapitalPosition) -> ShareCapi
 
 
 def _raise_purchase_error(error: ValueError) -> NoReturn:
+    status_by_code = {
+        "finance_insufficient_available_funds": 422,
+        "finance_wallet_unavailable": 409,
+        "finance_share_capital_reconciliation_required": 503,
+        "finance_share_capital_sandbox_unavailable": 503,
+        "finance_debit_limit_policy_unavailable": 503,
+        "finance_debit_transaction_limit_exceeded": 409,
+        "finance_debit_daily_limit_exceeded": 409,
+        "finance_debit_monthly_limit_exceeded": 409,
+    }
     code = str(error)
-    if code == "finance_insufficient_available_funds":
-        raise JourneyError(code, 422) from None
-    if code == "finance_share_capital_purchase_invalid":
+    if code not in status_by_code:
         raise JourneyError("finance_share_capital_state_unavailable", 503) from None
-    if code == "finance_share_capital_reconciliation_required":
-        raise JourneyError(code, 503) from None
-    raise JourneyError("finance_share_capital_state_unavailable", 503) from None
+    raise JourneyError(code, status_by_code[code]) from None
 
 
 @router.get("/client/finance/share-capital", response_model=ShareCapitalPositionView)
@@ -315,6 +326,9 @@ def purchase_client_share_capital(
     def run(session: Session) -> ShareCapitalPurchaseView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.CLIENT, business=True)
+        settings = workflow.settings
+        if settings.environment != "test" and not is_local_sandbox(settings):
+            raise JourneyError("finance_share_capital_sandbox_unavailable", 503)
         workflow.budget("finance_share_capital_purchase", str(actor.user_id), limit=5)
 
         def purchase() -> ShareCapitalPurchaseView | JSONResponse:
@@ -327,45 +341,25 @@ def purchase_client_share_capital(
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
                 raise JourneyError("finance_clock_unavailable", 503)
-            membership = _selected_member_scope(workflow, actor, now, lock=True)
-            branch_id = _branch_id(workflow, membership)
-            wallet = session.scalar(
-                select(FinanceWallet)
-                .where(
-                    FinanceWallet.identity_id == actor.user_id,
-                    FinanceWallet.purpose == "personal",
-                    FinanceWallet.state == "active",
-                    FinanceWallet.currency == "KES",
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if wallet is None:
-                raise JourneyError("finance_wallet_unavailable", 409)
+            membership = _selected_member_scope(workflow, actor, now)
+            branch_id = _branch_id(workflow, membership, lock=False)
 
-            def persist(_current: Session) -> StoredResult:
-                eligibility = member_eligibility_for_membership(
-                    workflow, membership, now=now, lock=True
-                )
-                if eligibility.status.restricted:
-                    raise JourneyError(
-                        "finance_member_restricted",
-                        403,
-                        blockers=list(eligibility.status.pending_requirements),
-                    )
+            def persist(current: Session) -> StoredResult:
+                wallet, eligibility = admit_member_wallet_movement(workflow, actor, membership)
                 try:
                     result = purchase_share_capital(
-                        session,
-                        membership=membership,
-                        branch_organization_id=branch_id,
-                        source_wallet=wallet,
+                        current,
+                        membership=eligibility.membership,
+                        branch_organization_id=eligibility.branch_organization_id,
+                        source_wallet_id=wallet.id,
                         units=body.units,
+                        environment=settings.environment,
                         actor_identity_id=actor.user_id,
                         request_id=workflow.request_id,
                     )
                     position = read_member_share_capital(
-                        session,
-                        branch_organization_id=branch_id,
+                        current,
+                        branch_organization_id=eligibility.branch_organization_id,
                         member_identity_id=actor.user_id,
                     )
                 except ValueError as error:
@@ -390,6 +384,7 @@ def purchase_client_share_capital(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            revalidate_member_movement_scope(workflow, actor, membership)
             return ShareCapitalPurchaseView.model_validate(stored.body)
 
         return command(request, session, purchase)
