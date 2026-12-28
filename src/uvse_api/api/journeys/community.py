@@ -214,6 +214,7 @@ class AdminPeopleMemberView(Contract):
     membership_id: UUID
     display_name: str
     cbo_id: UUID
+    cbo_name: str
     group_id: UUID | None
     organization_name: str
     state: Literal["pending", "active", "suspended", "revoked"]
@@ -1152,8 +1153,9 @@ def admin_people(
                 ):
                     raise JourneyError("community_cursor_invalid", 422)
 
+            cbo = aliased(Organization, name="people_cbo")
             statement = (
-                select(Membership, Profile, Organization.name, ExecutiveAppointment)
+                select(Membership, Profile, Organization.name, cbo.name, ExecutiveAppointment)
                 .select_from(Membership)
                 .outerjoin(Profile, Profile.user_id == Membership.user_id)
                 .outerjoin(
@@ -1168,6 +1170,7 @@ def admin_people(
                     Organization,
                     Organization.id == func.coalesce(Membership.group_id, Membership.cbo_id),
                 )
+                .join(cbo, cbo.id == Membership.cbo_id)
                 .where(
                     (Membership.cbo_id.in_(allowed_ids)) | (Membership.group_id.in_(allowed_ids))
                 )
@@ -1202,7 +1205,7 @@ def admin_people(
                 statement = statement.where(Membership.id > cursor)
             rows = list(session.execute(statement))
             memberships: list[AdminPeopleMemberView] = []
-            for membership, profile, organization_name, appointment in rows[:limit]:
+            for membership, profile, organization_name, cbo_name, appointment in rows[:limit]:
                 display_name = (
                     " ".join(
                         part
@@ -1220,6 +1223,7 @@ def admin_people(
                         membership_id=membership.id,
                         display_name=display_name,
                         cbo_id=membership.cbo_id,
+                        cbo_name=cbo_name,
                         group_id=membership.group_id,
                         organization_name=organization_name,
                         state=_membership_directory_state(membership.state),

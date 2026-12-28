@@ -502,6 +502,7 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
         "membership_id": str(membership_id),
         "display_name": "Nia Member",
         "cbo_id": str(setup.cbo_id),
+        "cbo_name": "Cbo",
         "group_id": str(setup.group_id),
         "organization_name": "Group",
         "state": "active",
@@ -514,6 +515,100 @@ def test_admin_people_directory_and_membership_end_are_scoped_and_revision_check
     }
     assert "community-person@example.com" not in page.text
     assert "+254712345678" not in page.text
+
+    with Session(pg_engine) as session, session.begin():
+        direct_person = Identity(
+            email="community-direct-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        sibling_person = Identity(
+            email="community-sibling-person@example.com",
+            status="active",
+            security_version=1,
+            activated_at=now,
+        )
+        sibling_group = Organization(
+            kind="group",
+            name="Private Sibling Group Name",
+            parent_id=setup.cbo_id,
+            parent_kind="cbo",
+        )
+        session.add_all([direct_person, sibling_person, sibling_group])
+        session.flush()
+        direct_membership = Membership(
+            user_id=direct_person.id,
+            cbo_id=setup.cbo_id,
+            group_id=None,
+            group_parent_id=None,
+            state="active",
+            starts_at=now,
+        )
+        sibling_membership = Membership(
+            user_id=sibling_person.id,
+            cbo_id=setup.cbo_id,
+            group_id=sibling_group.id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=now,
+        )
+        session.add_all([direct_membership, sibling_membership])
+        session.flush()
+        direct_membership_id = direct_membership.id
+        sibling_membership_id = sibling_membership.id
+        sibling_group_id = sibling_group.id
+
+    all_members = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert all_members.status_code == 200, all_members.text
+    by_id = {item["membership_id"]: item for item in all_members.json()["memberships"]}
+    direct_member = by_id[str(direct_membership_id)]
+    assert direct_member["cbo_id"] == str(setup.cbo_id)
+    assert direct_member["cbo_name"] == "Cbo"
+    assert direct_member["group_id"] is None
+    assert direct_member["organization_name"] == "Cbo"
+    sibling_member = by_id[str(sibling_membership_id)]
+    assert sibling_member["cbo_name"] == "Cbo"
+    assert sibling_member["organization_name"] == "Private Sibling Group Name"
+
+    with Session(pg_engine) as session, session.begin():
+        cbo = session.get(Organization, setup.cbo_id)
+        assert cbo is not None
+        cbo.name = "Renamed CBO"
+
+    renamed = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.cbo_id)},
+        headers=setup.admin_headers,
+    )
+    assert renamed.status_code == 200, renamed.text
+    renamed_by_id = {item["membership_id"]: item for item in renamed.json()["memberships"]}
+    assert renamed_by_id[str(membership_id)]["organization_name"] == "Group"
+    assert renamed_by_id[str(membership_id)]["cbo_name"] == "Renamed CBO"
+    assert renamed_by_id[str(direct_membership_id)]["organization_name"] == "Renamed CBO"
+    assert renamed_by_id[str(direct_membership_id)]["cbo_name"] == "Renamed CBO"
+
+    group_leader_headers = scoped_admin_headers(
+        setup, pg_engine, role="group_leader", organization_id=setup.group_id
+    )
+    group_members = setup.client.get(
+        "/api/v1/admin/community/people",
+        params={"organization_id": str(setup.group_id)},
+        headers=group_leader_headers,
+    )
+    assert group_members.status_code == 200, group_members.text
+    group_items = group_members.json()["memberships"]
+    assert [item["membership_id"] for item in group_items] == [str(membership_id)]
+    assert group_items[0]["cbo_name"] == "Renamed CBO"
+    assert group_items[0]["organization_name"] == "Group"
+    assert str(direct_membership_id) not in group_members.text
+    assert str(sibling_membership_id) not in group_members.text
+    assert str(sibling_group_id) not in group_members.text
+    assert "Private Sibling Group Name" not in group_members.text
 
     filtered = setup.client.get(
         "/api/v1/admin/community/people",
