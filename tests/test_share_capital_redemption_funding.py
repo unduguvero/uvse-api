@@ -567,6 +567,10 @@ def test_branch_reparent_keeps_pending_redemption_private_and_hold_intact(
     _add_recent_totp_proof(pg_engine, new_reviewer)
     assert setup.client.get(case.evidence_url, headers=new_reviewer).status_code == 404
     assert setup.client.get(case.evidence_url, headers=fixture.branch).status_code == 404
+    issuer_detail = f"{fixture.admin}/{case.quote_id}/issuer"
+    for actor in (new_reviewer, fixture.branch, fixture.foundation):
+        issuer_response = setup.client.get(issuer_detail, headers=actor)
+        assert issuer_response.status_code == 404, issuer_response.text
     for actor in (new_reviewer, fixture.branch):
         history = setup.client.get(fixture.admin, headers=actor)
         assert history.status_code == 200 and history.json()["items"] == [], history.text
