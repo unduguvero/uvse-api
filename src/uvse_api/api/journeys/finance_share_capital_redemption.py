@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, JsonValue, SecretStr, StrictBool, StrictInt
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -113,6 +113,15 @@ class RedemptionQuoteView(Contract):
 
 class RedemptionHistory(Contract):
     items: list[RedemptionQuoteView]
+    next_after: UUID | None
+
+
+class MemberRedemptionQuoteView(RedemptionQuoteView):
+    issuer_name: str
+
+
+class MemberRedemptionHistory(Contract):
+    items: list[MemberRedemptionQuoteView]
     next_after: UUID | None
 
 
@@ -278,6 +287,16 @@ def _view(session: Session, quote: FinanceShareCapitalRedemptionQuote) -> Redemp
     )
 
 
+def _member_view(
+    session: Session, quote: FinanceShareCapitalRedemptionQuote
+) -> MemberRedemptionQuoteView:
+    view = _view(session, quote)
+    issuer_name = session.scalar(select(Organization.name).where(Organization.id == view.issuer_id))
+    if issuer_name is None:
+        raise JourneyError("capital_redemption_unavailable", 404)
+    return MemberRedemptionQuoteView(**view.model_dump(), issuer_name=issuer_name)
+
+
 def _lock_governance(
     workflow: CompletionWorkflow, quote: FinanceShareCapitalRedemptionQuote, actor_id: UUID
 ) -> dict[RedemptionLane, FinanceShareCapitalRedemptionDecision]:
@@ -385,20 +404,20 @@ def _record_decision(
     session.flush()
 
 
-@router.post(_CLIENT, response_model=RedemptionQuoteView, status_code=201)
+@router.post(_CLIENT, response_model=MemberRedemptionQuoteView, status_code=201)
 def quote_capital_redemption(
     body: RedemptionQuoteRequest,
     key: IdempotencyKey,
     request: Request,
     response: Response,
-) -> RedemptionQuoteView | JSONResponse:
+) -> MemberRedemptionQuoteView | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
 
-    def run(session: Session) -> RedemptionQuoteView | JSONResponse:
+    def run(session: Session) -> MemberRedemptionQuoteView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = _actor(workflow, Audience.CLIENT)
 
-        def create() -> RedemptionQuoteView:
+        def create() -> MemberRedemptionQuoteView:
             def save(current: Session) -> StoredResult:
                 preflight = active_redemption_terms(
                     current,
@@ -503,41 +522,97 @@ def quote_capital_redemption(
                 }:
                     raise JourneyError(str(error), 409) from None
                 raise
-            return _view(session, _quote(session, result, holder_id=actor.user_id))
+            return _member_view(session, _quote(session, result, holder_id=actor.user_id))
 
         return command(request, session, create)
 
     return execute(request, run)
 
 
-@router.get(_CLIENT + "/{quote_id}", response_model=RedemptionQuoteView)
+@router.get(_CLIENT, response_model=MemberRedemptionHistory)
+def list_own_capital_redemptions(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+    after: UUID | None = None,
+) -> MemberRedemptionHistory | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> MemberRedemptionHistory | JSONResponse:
+        workflow = RequestWorkflow(session, request)
+        actor = _actor(workflow, Audience.CLIENT)
+
+        def read() -> MemberRedemptionHistory:
+            query = select(FinanceShareCapitalRedemptionQuote).where(
+                FinanceShareCapitalRedemptionQuote.holder_id == actor.user_id
+            )
+            cursor = None
+            if after is not None:
+                cursor = session.scalar(
+                    select(FinanceShareCapitalRedemptionQuote).where(
+                        FinanceShareCapitalRedemptionQuote.id == after,
+                        FinanceShareCapitalRedemptionQuote.holder_id == actor.user_id,
+                    )
+                )
+                if cursor is None:
+                    raise JourneyError("capital_redemption_unavailable", 404)
+                query = query.where(
+                    tuple_(
+                        FinanceShareCapitalRedemptionQuote.opened_at,
+                        FinanceShareCapitalRedemptionQuote.id,
+                    )
+                    < tuple_(cursor.opened_at, cursor.id)
+                )
+            quotes = session.scalars(
+                query.order_by(
+                    FinanceShareCapitalRedemptionQuote.opened_at.desc(),
+                    FinanceShareCapitalRedemptionQuote.id.desc(),
+                ).limit(limit + 1)
+            ).all()
+            items = [_member_view(session, quote) for quote in quotes[:limit]]
+            return MemberRedemptionHistory(
+                items=items,
+                next_after=items[-1].quote_id if len(quotes) > limit else None,
+            )
+
+        return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.get(_CLIENT + "/{quote_id}", response_model=MemberRedemptionQuoteView)
 def read_own_capital_redemption(
-    quote_id: UUID, request: Request
-) -> RedemptionQuoteView | JSONResponse:
-    def run(session: Session) -> RedemptionQuoteView | JSONResponse:
+    quote_id: UUID, request: Request, response: Response
+) -> MemberRedemptionQuoteView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> MemberRedemptionQuoteView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = _actor(workflow, Audience.CLIENT)
         return command(
             request,
             session,
-            lambda: _view(session, _quote(session, quote_id, holder_id=actor.user_id)),
+            lambda: _member_view(session, _quote(session, quote_id, holder_id=actor.user_id)),
         )
 
     return execute(request, run)
 
 
-@router.post(_CLIENT + "/{quote_id}/accept", response_model=RedemptionQuoteView)
+@router.post(_CLIENT + "/{quote_id}/accept", response_model=MemberRedemptionQuoteView)
 def accept_capital_redemption(
     quote_id: UUID,
     body: RedemptionAcceptanceRequest,
     key: IdempotencyKey,
     request: Request,
-) -> RedemptionQuoteView | JSONResponse:
-    def run(session: Session) -> RedemptionQuoteView | JSONResponse:
+    response: Response,
+) -> MemberRedemptionQuoteView | JSONResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def run(session: Session) -> MemberRedemptionQuoteView | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = _actor(workflow, Audience.CLIENT)
 
-        def accept() -> RedemptionQuoteView | JSONResponse:
+        def accept() -> MemberRedemptionQuoteView | JSONResponse:
             quote = _quote(session, quote_id, holder_id=actor.user_id)
             if not body.confirm_redemption or body.quote_sha256 != quote.quote_sha256:
                 raise JourneyError("capital_redemption_exact_confirmation_required", 409)
@@ -591,7 +666,7 @@ def accept_capital_redemption(
             except DBAPIError as error:
                 _known_conflicts(error)
                 raise
-            return _view(session, _quote(session, result, holder_id=actor.user_id))
+            return _member_view(session, _quote(session, result, holder_id=actor.user_id))
 
         return command(request, session, accept)
 

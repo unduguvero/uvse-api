@@ -357,6 +357,13 @@ def test_par_redemption_posts_exact_dedicated_budget_and_retirement_once(
         f"{_CLIENT}/{case.quote_id}", headers=recovery_case.actor[0]
     ).json()
     assert member_view["state"] == "settled" and member_view["net_minor"] == "100000"
+    with Session(pg_engine) as session:
+        issuer_name = session.get_one(Organization, fixture.funder_id).name
+    assert member_view["issuer_name"] == issuer_name
+    member_history = setup.client.get(_CLIENT, headers=recovery_case.actor[0], params={"limit": 1})
+    assert member_history.status_code == 200, member_history.text
+    assert member_history.json()["next_after"] is None
+    assert member_history.json()["items"] == [member_view]
     with Session(pg_engine) as session, session.begin():
         assert initial_journals is not None
         assert (

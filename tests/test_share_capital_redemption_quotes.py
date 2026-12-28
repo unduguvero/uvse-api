@@ -183,6 +183,26 @@ def test_member_and_independent_approvals_reserve_only_exact_capital_without_pos
     assert detail["gross_minor"] == detail["net_minor"] == "100000"
     assert detail["deductions_minor"] == "0"
     assert detail["lots"] == [{"purchase_id": str(deal.purchase_id), "units": 2}]
+    with Session(pg_engine) as session:
+        issuer_name = session.get_one(Organization, deal.funder_id).name
+    assert detail["issuer_name"] == issuer_name
+    history = setup.client.get(_CLIENT, headers=holder, params={"limit": 1})
+    assert history.status_code == 200, history.text
+    assert history.headers["cache-control"] == "no-store"
+    assert history.json() == {"items": [detail], "next_after": None}
+    end_of_history = setup.client.get(
+        _CLIENT, headers=holder, params={"limit": 1, "after": str(quote_id)}
+    )
+    assert end_of_history.status_code == 200, end_of_history.text
+    assert end_of_history.json() == {"items": [], "next_after": None}
+    detail_read = setup.client.get(endpoint, headers=holder)
+    assert detail_read.headers["cache-control"] == "no-store"
+    assert detail_read.json() == detail
+    foreign_cursor = setup.client.get(
+        _CLIENT, headers=recovery_case.other[0], params={"after": str(quote_id)}
+    )
+    assert foreign_cursor.status_code == 404
+    assert foreign_cursor.json()["error"]["code"] == "capital_redemption_unavailable"
     assert (
         setup.client.post(_CLIENT, headers=quote_key, json=_quote_body(deal.custody_id, 2)).json()
         == detail
@@ -216,6 +236,8 @@ def test_member_and_independent_approvals_reserve_only_exact_capital_without_pos
     assert accepted.status_code == 200 and accepted.json()["state"] == "branch_review", (
         accepted.text
     )
+    assert accepted.headers["cache-control"] == "no-store"
+    assert accepted.json()["issuer_name"] == issuer_name
     assert (
         setup.client.post(f"{endpoint}/accept", headers=accept_key, json=_confirm(digest)).json()
         == accepted.json()
@@ -251,9 +273,13 @@ def test_member_and_independent_approvals_reserve_only_exact_capital_without_pos
         setup.client.post(foundation, headers=final_key, json=_approve(digest)).json()
         == confirmed.json()
     )
-    assert setup.client.get(deal.admin, headers=deal.foundation).json()["items"] == [
-        confirmed.json()
-    ]
+    admin_history = setup.client.get(deal.admin, headers=deal.foundation).json()
+    assert admin_history["items"] == [confirmed.json()]
+    assert "issuer_name" not in admin_history["items"][0]
+    member_history = setup.client.get(_CLIENT, headers=holder, params={"limit": 1})
+    assert member_history.status_code == 200, member_history.text
+    assert member_history.json()["items"] == [confirmed.json() | {"issuer_name": issuer_name}]
+    assert member_history.json()["next_after"] is None
     with Session(pg_engine) as session, session.begin():
         assert (
             session.scalar(select(func.count()).select_from(FinanceJournalBatch))
