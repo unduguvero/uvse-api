@@ -2709,7 +2709,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
           "function": "save",
-          "line": 456,
+          "line": 475,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -4966,7 +4966,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
       "function": "_record_decision",
-      "line": 353,
+      "line": 372,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
