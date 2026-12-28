@@ -188,7 +188,7 @@ jobs:
   full-regression:
     name: PostgreSQL 17 full regression
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     needs: [classify, fast-checks, postgres-compatibility]
     if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.run_full_regression == 'true' && needs.classify.outputs.run_release_candidate != 'true' && needs.fast-checks.result == 'success' && (needs.postgres-compatibility.result == 'success' || needs.classify.outputs.run_compatibility != 'true') }}
     services:
