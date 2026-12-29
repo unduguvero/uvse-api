@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance_grow_matching_budgets import _admission_clock, _approval_policy
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
 from uvse_api.api.journeys.finance_share_capital_evidence_storage import (
     CaseDocumentRef,
     CaseEvidenceScope,
@@ -27,11 +26,13 @@ from uvse_api.api.journeys.finance_share_capital_redemption import (
     IdempotencyKey,
     _actor,
     _clock,
+    _holder_eligibility,
     _known_conflicts,
     _once,
     _quote,
     _require_admin_scope,
     _require_bound_custody,
+    _require_current_holder,
 )
 from uvse_api.api.journeys.transport import JourneyError, command, execute
 from uvse_api.domains.audit.contracts import append_audit
@@ -295,6 +296,7 @@ def _funding_record(
         or quote.net_minor > MAX_MINOR_UNITS // 2
     ):
         raise JourneyError("capital_redemption_funding_unavailable", 409)
+    _require_existing_eligible_redemption(workflow, quote)
     if session.scalar(select(func.uvse_succession_redemption_clear(quote.id))) is not True:
         raise JourneyError("capital_redemption_asset_unavailable", 409)
     require_bound_material(
@@ -325,6 +327,7 @@ def _funding_record(
     if position.posted_minor - position.held_minor < quote.net_minor + floor:
         raise JourneyError("capital_redemption_issuer_unencumbered_funds_required", 409)
     now = _admission_clock(workflow)
+    _require_current_holder(session, quote, now)
     policy, required = _approval_policy(session, at=now, amount=quote.net_minor)
     if required > 2:
         raise JourneyError("capital_redemption_funding_additional_authority_required", 409)
@@ -538,6 +541,7 @@ def review_redemption_funding(
                     if _state(current, intent, votes) != state:
                         raise JourneyError("capital_redemption_funding_review_unavailable", 409)
                     if body.decision == "approved":
+                        _require_existing_eligible_redemption(workflow, quote)
                         refs = (
                             CaseDocumentRef(
                                 "redemption_funding", intent.evidence_id, intent.evidence_sha256
@@ -616,20 +620,14 @@ def review_redemption_funding(
 def _require_existing_eligible_redemption(
     workflow: RequestWorkflow,
     quote: FinanceShareCapitalRedemptionQuote,
-    now: datetime,
 ) -> None:
-    membership = workflow.organizations.membership(
-        quote.membership_id, quote.holder_id, now=now, lock=True
-    )
-    scope = workflow.organizations.scope(quote.branch_id, lock=True)
-    if membership is None or scope is None or membership.scope.foundation_id != scope.foundation_id:
-        raise JourneyError("capital_redemption_holder_review_required", 409)
-    state = member_eligibility_for_membership(workflow, membership, now=None, lock=True).status
+    state = _holder_eligibility(workflow, quote).status
     if state.restricted:
         authorization = redemption_decisions(workflow.session, quote.id).get("foundation")
         if (
             state.effective_at is None
             or authorization is None
+            or authorization.disposition != "approved"
             or authorization.decided_at >= state.effective_at
         ):
             raise JourneyError("capital_redemption_holder_review_required", 409)
@@ -684,7 +682,7 @@ def _post(
         require_review_delivery(
             session, refs, vote.reviewer_id, vote.assignment_id, vote.session_id
         )
-    _require_existing_eligible_redemption(workflow, quote, now)
+    _require_existing_eligible_redemption(workflow, quote)
     issuer = _require_wallet(session, terms.issuer_id)
     holder = session.get(FinanceWallet, quote.wallet_id, populate_existing=True)
     capital_id = session.scalar(
@@ -737,6 +735,7 @@ def _post(
         raise JourneyError("capital_redemption_reserve_unavailable", 409)
     issuer_before, held_before = balances[issuer.id].posted_minor, balances[issuer.id].held_minor
     now = _admission_clock(workflow)
+    _require_current_holder(session, quote, now)
     policy, required = _approval_policy(session, at=now, amount=intent.amount_minor)
     if policy.id != intent.approval_policy_id or required > 2 or now >= intent.expires_at:
         raise JourneyError("capital_redemption_funding_approval_stale", 409)

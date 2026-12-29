@@ -1,10 +1,12 @@
 """Scoped organization changes preserve lifecycle and audit invariants."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
@@ -12,6 +14,7 @@ from test_signup_http import setup as setup
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.savings.service import ensure_organization_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.iam.identities.models import Identity
@@ -572,6 +575,148 @@ def test_archive_is_blocked_while_an_organization_wallet_has_funds(setup: Setup,
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "organization_archive_blocked"
+    assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
+    with Session(pg_engine) as session:
+        group = session.get(Organization, setup.group_id)
+        assert group is not None and group.state == "active" and group.version == 1
+
+
+def _fund_dedicated_savings_for_archive_check(
+    session: Session, organization_id: UUID
+) -> tuple[UUID, UUID, UUID]:
+    savings = ensure_organization_savings_account(
+        session, authority=SqlOrganizationAuthority(session), organization_id=organization_id
+    )
+    sandbox_cash_id = ensure_account(
+        session,
+        code=f"test:organization-archive-savings:{organization_id}",
+        name="Synthetic organization savings funding source",
+        account_type="asset",
+        normal_side="debit",
+    )
+    funding_audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.test.organization_savings_funded",
+        resource_type="finance_savings_account",
+        resource_id=savings.id,
+        scope_id=organization_id,
+        request_id=uuid4(),
+        outcome="success",
+    )
+    post_journal(
+        session,
+        source_type="test.organization_archive_savings_funding",
+        source_id=uuid4(),
+        audit_record_id=funding_audit.id,
+        lines=(
+            JournalLine(account_id=sandbox_cash_id, direction="debit", amount_minor=7_500),
+            JournalLine(
+                account_id=savings.ledger_account_id, direction="credit", amount_minor=7_500
+            ),
+        ),
+    )
+    return savings.id, savings.ledger_account_id, sandbox_cash_id
+
+
+def test_archive_waits_for_the_dedicated_organization_savings_balance_to_clear(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert scope is not None
+        general_wallet = ensure_organization_wallet(session, scope=scope)
+        projection = session.get(FinanceWalletBalance, general_wallet.id)
+        assert projection is not None and projection.posted_minor == projection.held_minor == 0
+        savings_id, savings_account_id, sandbox_cash_id = _fund_dedicated_savings_for_archive_check(
+            session, setup.group_id
+        )
+
+    path = f"/api/v1/admin/organizations/{setup.group_id}/archive"
+    refused = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-savings-funded"},
+        json={"expected_version": 1},
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
+    with Session(pg_engine) as session, session.begin():
+        group = session.get(Organization, setup.group_id)
+        assert group is not None and group.state == "active" and group.version == 1
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.resource_id == setup.group_id,
+                    AuditRecord.action == "organizations.archive.group",
+                    AuditRecord.outcome == "success",
+                )
+            )
+            is None
+        )
+        settlement_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.organization_savings_cleared",
+            resource_type="finance_savings_account",
+            resource_id=savings_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.organization_archive_savings_clearance",
+            source_id=uuid4(),
+            audit_record_id=settlement_audit.id,
+            lines=(
+                JournalLine(account_id=savings_account_id, direction="debit", amount_minor=7_500),
+                JournalLine(account_id=sandbox_cash_id, direction="credit", amount_minor=7_500),
+            ),
+        )
+
+    archived = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-savings-cleared"},
+        json={"expected_version": 1},
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["state"] == "inactive" and archived.json()["version"] == 2
+
+
+def test_archive_observes_a_savings_credit_committed_by_an_in_flight_writer(
+    setup: Setup, pg_engine
+) -> None:
+    path = f"/api/v1/admin/organizations/{setup.group_id}/archive"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            _fund_dedicated_savings_for_archive_check(session, setup.group_id)
+            funding_backend = session.scalar(text("SELECT pg_backend_pid()"))
+            attempt = executor.submit(
+                setup.client.post,
+                path,
+                headers={
+                    **setup.admin_headers,
+                    "Idempotency-Key": "organization-archive-savings-in-flight",
+                },
+                json={"expected_version": 1},
+            )
+            blocker_query = text(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND :funding_backend = ANY (pg_blocking_pids(pid)))"
+            )
+            deadline = monotonic() + 10
+            waiting = False
+            with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as monitor:
+                while not attempt.done() and monotonic() < deadline:
+                    if monitor.scalar(blocker_query, {"funding_backend": funding_backend}):
+                        waiting = True
+                        break
+                    sleep(0.05)
+        response = attempt.result(timeout=10)
+
+    assert waiting, "Archive did not wait for the in-flight savings writer"
+    assert response.status_code == 409, response.text
     assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
     with Session(pg_engine) as session:
         group = session.get(Organization, setup.group_id)
