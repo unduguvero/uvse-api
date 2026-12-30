@@ -12,7 +12,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "change_assignment_role",
-          "line": 1106,
+          "line": 1110,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'admin_assignment'",
@@ -2688,7 +2688,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_funding_record",
-          "line": 372,
+          "line": 375,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2709,7 +2709,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
           "function": "save",
-          "line": 475,
+          "line": 525,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -2730,7 +2730,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 764,
+          "line": 763,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -2750,7 +2750,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
           "function": "_post",
-          "line": 789,
+          "line": 788,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -3751,7 +3751,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 1175,
+          "line": 1179,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3769,7 +3769,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "request_group_transfer",
-          "line": 1794,
+          "line": 1798,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -3902,7 +3902,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1978,
+          "line": 1982,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -3922,7 +3922,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1890,
+          "line": 1894,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -3933,7 +3933,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 2019,
+          "line": 2023,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -4083,7 +4083,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2253,
+          "line": 2257,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -4966,7 +4966,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
       "function": "_record_decision",
-      "line": 372,
+      "line": 422,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
@@ -4978,7 +4978,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
       "function": "save",
-      "line": 556,
+      "line": 560,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
@@ -5290,7 +5290,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "_effects",
-      "line": 474,
+      "line": 475,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "resource_type",
@@ -5302,7 +5302,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "decide_group_placement_request",
-      "line": 1663,
+      "line": 1667,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'group_placement_request'",
