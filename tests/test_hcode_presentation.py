@@ -52,6 +52,112 @@ def test_presentation_does_not_use_a_url_from_a_stalled_migration_child(
     child.close.assert_called_once_with()
 
 
+def test_presentation_times_out_and_reaps_a_child_that_never_sends(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    validated_url = runpy.run_path(str(entrypoint))["validated_database_url"]
+    receive, send = MagicMock(), MagicMock()
+    receive.poll.return_value = False
+    child = Mock(exitcode=None)
+    child.is_alive.side_effect = [True, False]
+    context = Mock()
+    context.Pipe.return_value = receive, send
+    context.Process.return_value = child
+    monkeypatch.setitem(validated_url.__globals__, "get_context", Mock(return_value=context))
+    monkeypatch.setitem(validated_url.__globals__, "DATABASE_STARTUP_TIMEOUT_SECONDS", 1)
+    monotonic = Mock(side_effect=[100, 100.8, 101.2])
+    monkeypatch.setitem(validated_url.__globals__, "time", Mock(monotonic=monotonic))
+
+    assert validated_url() is None
+
+    receive.poll.assert_called_once_with(pytest.approx(0.2))
+    child.terminate.assert_called_once_with()
+    assert child.join.call_args_list == [call(timeout=6)]
+    child.close.assert_called_once_with()
+    assert capsys.readouterr().err == "presentation database startup timed out\n"
+
+
+def test_presentation_accepts_database_url_after_successful_child_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    validated_url = runpy.run_path(str(entrypoint))["validated_database_url"]
+    expected_url = "postgresql+psycopg://demo:synthetic@postgres-stage:5432/uvse_staging"
+    receive, send = MagicMock(), MagicMock()
+    receive.poll.return_value = True
+    receive.recv.return_value = expected_url
+    child = Mock(exitcode=0, is_alive=Mock(return_value=False))
+    context = Mock()
+    context.Pipe.return_value = receive, send
+    context.Process.return_value = child
+    monkeypatch.setitem(validated_url.__globals__, "get_context", Mock(return_value=context))
+    monkeypatch.setitem(validated_url.__globals__, "DATABASE_STARTUP_TIMEOUT_SECONDS", 1)
+    monkeypatch.setitem(validated_url.__globals__, "time", Mock(monotonic=Mock(return_value=100)))
+
+    assert validated_url() == expected_url
+
+    child.join.assert_called_once_with(timeout=1)
+    child.terminate.assert_not_called()
+    child.close.assert_called_once_with()
+
+
+def test_presentation_does_not_accept_database_url_at_startup_deadline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    validated_url = runpy.run_path(str(entrypoint))["validated_database_url"]
+    receive, send = MagicMock(), MagicMock()
+    receive.poll.return_value = True
+    receive.recv.return_value = (
+        "postgresql+psycopg://demo:synthetic@postgres-stage:5432/uvse_staging"
+    )
+    child = Mock(exitcode=0, is_alive=Mock(return_value=False))
+    context = Mock()
+    context.Pipe.return_value = receive, send
+    context.Process.return_value = child
+    monkeypatch.setitem(validated_url.__globals__, "get_context", Mock(return_value=context))
+    monkeypatch.setitem(validated_url.__globals__, "DATABASE_STARTUP_TIMEOUT_SECONDS", 1)
+    monotonic = Mock(side_effect=[100, 100.8, 100.81, 101])
+    monkeypatch.setitem(validated_url.__globals__, "time", Mock(monotonic=monotonic))
+
+    assert validated_url() is None
+
+    child.join.assert_called_once_with(timeout=pytest.approx(0.19))
+    child.close.assert_called_once_with()
+    child.terminate.assert_not_called()
+    assert capsys.readouterr().err == "presentation database startup timed out\n"
+
+
+def test_presentation_does_not_accept_database_url_after_shutdown(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entrypoint = Path(__file__).resolve().parents[1] / "uvse-hcode-presentation.py"
+    validated_url = runpy.run_path(str(entrypoint))["validated_database_url"]
+    receive, send = MagicMock(), MagicMock()
+    receive.poll.return_value = True
+    receive.recv.return_value = (
+        "postgresql+psycopg://demo:synthetic@postgres-stage:5432/uvse_staging"
+    )
+    child = Mock(exitcode=0, is_alive=Mock(return_value=False))
+    context = Mock()
+    context.Pipe.return_value = receive, send
+    context.Process.return_value = child
+    monkeypatch.setitem(validated_url.__globals__, "get_context", Mock(return_value=context))
+    monkeypatch.setitem(validated_url.__globals__, "DATABASE_STARTUP_TIMEOUT_SECONDS", 1)
+    monkeypatch.setitem(validated_url.__globals__, "time", Mock(monotonic=Mock(return_value=100)))
+    monkeypatch.setitem(
+        validated_url.__globals__, "halt", Mock(is_set=Mock(side_effect=[False, True]))
+    )
+
+    assert validated_url() is None
+
+    child.join.assert_not_called()
+    child.close.assert_called_once_with()
+    child.terminate.assert_not_called()
+    assert capsys.readouterr().err == ""
+
+
 @pytest.fixture
 def binding(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     for name, value in {

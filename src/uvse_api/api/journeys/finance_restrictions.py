@@ -22,7 +22,11 @@ from uvse_api.domains.finance.policies.eligibility import (
 )
 from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.iam.contracts import Audience, AuthenticatedActor
-from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
+from uvse_api.domains.organizations.contracts import (
+    MembershipSnapshot,
+    OrganizationKind,
+    OrganizationScope,
+)
 
 BlockerCode = Literal["kyc", "activation_fee"]
 NextStepCode = Literal["complete_kyc", "pay_activation_fee"]
@@ -40,6 +44,7 @@ class SelectedMemberEligibility:
     branch_organization_id: UUID
     membership: MembershipSnapshot
     status: MemberEligibilityStatus
+    evaluated_at: datetime
 
 
 class MemberFinanceEligibilityResponse(Contract):
@@ -67,6 +72,23 @@ def selected_member_eligibility(
     return member_eligibility_for_membership(workflow, membership, now=now, lock=lock)
 
 
+def member_finance_branch_scope(
+    workflow: CompletionWorkflow, membership: MembershipSnapshot, *, lock: bool = False
+) -> OrganizationScope:
+    """Resolve the current policy Branch from the member's validated CBO."""
+    cbo_scope = workflow.organizations.scope(membership.cbo_id, lock=lock)
+    if cbo_scope is None or cbo_scope.kind != OrganizationKind.CBO or len(cbo_scope.ancestry) < 2:
+        raise JourneyError("finance_eligibility_scope_unavailable", 503)
+    branch_scope = workflow.organizations.scope(cbo_scope.ancestry[1], lock=lock)
+    if (
+        branch_scope is None
+        or branch_scope.kind != OrganizationKind.BRANCH
+        or branch_scope.foundation_id != cbo_scope.foundation_id
+    ):
+        raise JourneyError("finance_eligibility_scope_unavailable", 503)
+    return branch_scope
+
+
 def member_eligibility_for_membership(
     workflow: CompletionWorkflow,
     membership: MembershipSnapshot,
@@ -75,17 +97,7 @@ def member_eligibility_for_membership(
     lock: bool = False,
 ) -> SelectedMemberEligibility:
     """Evaluate one already-authorized membership without changing actor capacity."""
-    cbo_scope = workflow.organizations.scope(membership.cbo_id, lock=lock)
-    if cbo_scope is None or cbo_scope.kind != OrganizationKind.CBO or len(cbo_scope.ancestry) < 2:
-        raise JourneyError("finance_eligibility_scope_unavailable", 503)
-    branch_id = cbo_scope.ancestry[1]
-    branch_scope = workflow.organizations.scope(branch_id, lock=lock)
-    if (
-        branch_scope is None
-        or branch_scope.kind != OrganizationKind.BRANCH
-        or branch_scope.foundation_id != cbo_scope.foundation_id
-    ):
-        raise JourneyError("finance_eligibility_scope_unavailable", 503)
+    branch_id = member_finance_branch_scope(workflow, membership, lock=lock).organization_id
     try:
         kyc = get_kyc_snapshot(workflow.session, membership.user_id, lock=lock)
         if now is None:
@@ -107,7 +119,7 @@ def member_eligibility_for_membership(
         )
     except ValueError:
         raise JourneyError("finance_eligibility_state_unavailable", 503) from None
-    return SelectedMemberEligibility(branch_id, membership, status)
+    return SelectedMemberEligibility(branch_id, membership, status, now)
 
 
 def revalidate_member_movement_scope(

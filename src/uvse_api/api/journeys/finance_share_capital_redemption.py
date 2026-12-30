@@ -14,10 +14,12 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
+from uvse_api.api.journeys.finance import _selected_member_scope
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
 from uvse_api.api.journeys.finance_restrictions import (
     SelectedMemberEligibility,
-    selected_member_eligibility,
+    member_eligibility_for_membership,
+    member_finance_branch_scope,
 )
 from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.finance_share_capital_issuer_terms import Digest, _selected_custody
@@ -143,11 +145,12 @@ def _member(
     workflow: CompletionWorkflow, actor: AuthenticatedActor, quote_branch_id: UUID
 ) -> SelectedMemberEligibility:
     session = workflow.session
-    prospective = selected_member_eligibility(workflow, actor, now=_clock(session))
+    prospective = _selected_member_scope(workflow, actor, _clock(session))
     scope = workflow.organizations.scope(quote_branch_id)
-    if scope is None or prospective.membership.scope.foundation_id != scope.foundation_id:
+    if scope is None or prospective.scope.foundation_id != scope.foundation_id:
         raise JourneyError("capital_redemption_unavailable", 404)
-    branch_ids = {quote_branch_id, prospective.branch_organization_id}
+    member_branch_id = member_finance_branch_scope(workflow, prospective).organization_id
+    branch_ids = {quote_branch_id, member_branch_id}
     locked = set(
         session.scalars(
             select(Organization.id)
@@ -158,14 +161,60 @@ def _member(
     )
     if locked != branch_ids:
         raise JourneyError("capital_redemption_unavailable", 404)
-    selected = selected_member_eligibility(workflow, actor, now=_clock(session), lock=True)
-    if selected.membership != prospective.membership:
+    membership = _selected_member_scope(workflow, actor, _clock(session), lock=True)
+    if membership != prospective:
+        raise JourneyError("capital_redemption_member_scope_changed", 409)
+    selected = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
+    if selected.branch_organization_id != member_branch_id:
         raise JourneyError("capital_redemption_member_scope_changed", 409)
     if selected.status.restricted:
         raise JourneyError(
             "finance_member_restricted", 403, blockers=list(selected.status.pending_requirements)
         )
     return selected
+
+
+def _require_current_holder(
+    session: Session, quote: FinanceShareCapitalRedemptionQuote, now: datetime
+) -> None:
+    if (
+        session.scalar(
+            select(
+                func.uvse_capital_redemption_holder_current(
+                    quote.holder_id, quote.membership_id, quote.branch_id, now
+                )
+            )
+        )
+        is not True
+    ):
+        raise JourneyError("capital_redemption_holder_review_required", 409)
+
+
+def _holder_eligibility(
+    workflow: CompletionWorkflow, quote: FinanceShareCapitalRedemptionQuote
+) -> SelectedMemberEligibility:
+    session = workflow.session
+    membership = workflow.organizations.membership(
+        quote.membership_id, quote.holder_id, now=_clock(session), lock=True
+    )
+    scope = workflow.organizations.scope(quote.branch_id, lock=True)
+    if membership is None or scope is None or membership.scope.foundation_id != scope.foundation_id:
+        raise JourneyError("capital_redemption_holder_review_required", 409)
+    member_branch_id = member_finance_branch_scope(workflow, membership).organization_id
+    if member_branch_id != quote.branch_id:
+        # Acquire the current policy Branch without waiting while custody is locked.
+        locked = session.scalar(
+            select(Organization.id)
+            .where(Organization.id == member_branch_id)
+            .with_for_update(nowait=True)
+        )
+        if locked is None:
+            raise JourneyError("capital_redemption_holder_review_required", 409)
+    eligibility = member_eligibility_for_membership(workflow, membership, now=None, lock=True)
+    if eligibility.branch_organization_id != member_branch_id:
+        raise JourneyError("capital_redemption_holder_review_required", 409)
+    _require_current_holder(session, quote, eligibility.evaluated_at)
+    return eligibility
 
 
 def _original_wallet(session: Session, holder_id: UUID) -> FinanceWallet:
@@ -357,6 +406,7 @@ def _record_decision(
     *,
     lane: RedemptionLane,
     disposition: RedemptionDecision,
+    decided_at: datetime,
     assignment_id: UUID | None = None,
     pin_audit_id: UUID | None = None,
 ) -> None:
@@ -398,7 +448,7 @@ def _record_decision(
             quote_sha256=quote.quote_sha256,
             pin_audit_id=pin_audit_id,
             audit_id=audit.id,
-            decided_at=_clock(session),
+            decided_at=decided_at,
         )
     )
     session.flush()
@@ -430,7 +480,7 @@ def quote_capital_redemption(
                 current.execute(select(func.uvse_capital_redemption_lock(preflight.id)))
                 workflow.person_links.lock_identities((actor.user_id,))
                 holder = _member(workflow, actor, body.custody_branch_id)
-                now = _clock(current)
+                now = holder.evaluated_at
                 terms = active_redemption_terms(
                     current, branch_id=body.custody_branch_id, class_code=body.class_code, now=now
                 )
@@ -639,7 +689,7 @@ def accept_capital_redemption(
                     member = _member(workflow, actor, quote.branch_id)
                     if (
                         member.membership.id != quote.membership_id
-                        or redemption_state(quote, decisions, _clock(current)) != "quoted"
+                        or redemption_state(quote, decisions, member.evaluated_at) != "quoted"
                     ):
                         raise JourneyError("capital_redemption_acceptance_unavailable", 409)
                     _record_decision(
@@ -648,6 +698,7 @@ def accept_capital_redemption(
                         quote,
                         lane="holder",
                         disposition="accepted",
+                        decided_at=member.evaluated_at,
                         pin_audit_id=pin_audit_id,
                     )
                     return StoredResult(200, {"quote_id": str(quote.id)})
@@ -756,14 +807,22 @@ def review_capital_redemption(
 
                 def save(current: Session) -> StoredResult:
                     expected = "branch_review" if side == "branch" else "foundation_review"
-                    if redemption_state(quote, decisions, _clock(current)) != expected:
+                    decided_at = _clock(current)
+                    if redemption_state(quote, decisions, decided_at) != expected:
                         raise JourneyError("capital_redemption_review_unavailable", 409)
+                    if body.decision == "approved":
+                        eligibility = _holder_eligibility(workflow, quote)
+                        if eligibility.status.restricted:
+                            raise JourneyError("capital_redemption_holder_review_required", 409)
+                        # Use the same post-lock clock for policy and durable approval evidence.
+                        decided_at = eligibility.evaluated_at
                     _record_decision(
                         workflow,
                         actor,
                         quote,
                         lane=side,
                         disposition=body.decision,
+                        decided_at=decided_at,
                         assignment_id=authority.id,
                     )
                     return StoredResult(200, {"quote_id": str(quote.id)})

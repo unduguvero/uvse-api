@@ -60,6 +60,32 @@ def _organization_ledger_code(scope: OrganizationScope, purpose: str) -> str:
     return f"finance:savings:{purpose}:{scope.organization_id}"
 
 
+def organization_savings_clear_for_archive(
+    session: Session, *, organization_ids: list[UUID]
+) -> bool:
+    """Keep organizations with a booked savings or reserve balance available for settlement."""
+    outstanding = session.scalar(
+        select(FinanceSavingsAccount.id)
+        .join(
+            FinanceJournalEntry,
+            FinanceJournalEntry.account_id == FinanceSavingsAccount.ledger_account_id,
+        )
+        .where(FinanceSavingsAccount.owner_organization_id.in_(organization_ids))
+        .group_by(FinanceSavingsAccount.id)
+        .having(
+            func.sum(
+                case(
+                    (FinanceJournalEntry.direction == "credit", FinanceJournalEntry.amount_minor),
+                    else_=-FinanceJournalEntry.amount_minor,
+                )
+            )
+            != 0
+        )
+        .limit(1)
+    )
+    return outstanding is None
+
+
 def read_organization_savings_statement(
     session: Session, *, scope: OrganizationScope, before: UUID | None, limit: int
 ) -> OrganizationSavingsStatement:
