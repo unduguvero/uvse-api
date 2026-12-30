@@ -46,9 +46,44 @@ class NotificationEvent:
     resource_type: str
     resource_id: UUID
     organization_id: UUID | None = None
+    maximum_minor: int | None = None
+
+
+MGR_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.recovery_notice"
+MGR_SAVINGS_RECOVERY_NOTICE_KIND = "finance.contribution.mgr.savings_recovery_notice"
+MGR_DISCIPLINE_NOTICE_KIND = "finance.contribution.mgr.discipline_notice"
 
 
 NOTIFICATION_COPY: dict[str, NotificationCopy] = {
+    "support.case.updated": NotificationCopy(
+        "system",
+        "Support case updated",
+        "An update is available in your support case. Sign in to review it.",
+        "action_required",
+    ),
+    "community.membership_transfer.requested": NotificationCopy(
+        "organization",
+        "Membership move requested",
+        "A member requested a move between communities. Open the case to review your approval.",
+        "action_required",
+    ),
+    "community.membership_transfer.approved": NotificationCopy(
+        "organization",
+        "Membership move approved",
+        "Your membership has moved. Sign in and choose the new community to continue.",
+    ),
+    "community.membership_transfer.rejected": NotificationCopy(
+        "organization",
+        "Membership move declined",
+        "Your membership move was declined. Open your request to see its status.",
+        "action_required",
+    ),
+    "community.membership_transfer.cancelled": NotificationCopy(
+        "organization",
+        "Membership move cancelled",
+        "Your membership move was cancelled.",
+        "info",
+    ),
     "community.assignment.role_changed": NotificationCopy(
         "organization",
         "Workspace access updated",
@@ -93,6 +128,30 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "organization",
         "Group transfer declined",
         "Your membership remains in the source Group.",
+        "action_required",
+    ),
+    MGR_DISCIPLINE_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Merry-go-round participation review",
+        "Your Group may review your future merry-go-round participation after you respond or seven calendar days after this notice becomes available. Review the case in Grow.",
+        "action_required",
+    ),
+    MGR_SAVINGS_RECOVERY_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Review personal savings recovery",
+        "Your ordinary personal savings are the source. The maximum is KES {maximum}. A separate mandate is required. Recovery can start no sooner than 24 hours after this notice is available.",
+        "action_required",
+    ),
+    MGR_RECOVERY_NOTICE_KIND: NotificationCopy(
+        "finance",
+        "Overdue merry-go-round contribution",
+        "Your contribution deadline has passed. Review the outstanding amount and any own-wallet recovery authorization. An authorized attempt may begin at least 24 hours after this notice becomes available.",
+        "action_required",
+    ),
+    "finance.contribution.mgr.rotation_terms_acceptance": NotificationCopy(
+        "finance",
+        "Review next-rotation terms",
+        "Your Group approved updated contribution terms for the next merry-go-round rotation. Review the amount and frequency before accepting.",
         "action_required",
     ),
     "finance.contribution.program_submitted": NotificationCopy(
@@ -214,6 +273,11 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "Your contribution closeout request was declined. Review the program in Grow.",
         "action_required",
     ),
+    "finance.collective_residual.posted": NotificationCopy(
+        "finance",
+        "Collective goal refund posted",
+        "Your share of the cancelled goal's remaining funds returned to your original wallet. Review the credit in Finance.",
+    ),
     "finance.cbo_subscription.obligation_due": NotificationCopy(
         "finance",
         "CBO subscription obligation due",
@@ -320,6 +384,11 @@ NOTIFICATION_COPY: dict[str, NotificationCopy] = {
         "finance",
         "Contribution received",
         "Your contribution payment was posted and applied to its obligation.",
+    ),
+    "finance.savings.fixed_deposit_matured": NotificationCopy(
+        "finance",
+        "Fixed deposit matured",
+        "Your fixed deposit term has ended. Open savings to see how it was settled.",
     ),
     "finance.contribution.goal_withdrawal_posted": NotificationCopy(
         "finance",

@@ -36,7 +36,7 @@ def main() -> None:
         sessions = sessionmaker(get_engine(), expire_on_commit=False)
         dispatched = 0
         for _ in range(args.limit):
-            if dispatch_next_reversal(sessions, provider, protector) is None:
+            if dispatch_next_reversal(sessions, provider, protector, settings=settings) is None:
                 break
             dispatched += 1
     except (SQLAlchemyError, ValueError, RuntimeError):

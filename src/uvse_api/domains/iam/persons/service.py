@@ -15,7 +15,7 @@ class SqlPersonLinkAuthority(PersonLinkAuthority):
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def lock_identities(self, identity_ids: Iterable[UUID]) -> None:
+    def lock_identities(self, identity_ids: Iterable[UUID], *, nowait: bool = False) -> None:
         ordered_ids = tuple(sorted(set(identity_ids)))
         if not ordered_ids:
             return
@@ -24,7 +24,7 @@ class SqlPersonLinkAuthority(PersonLinkAuthority):
                 select(Identity.id)
                 .where(Identity.id.in_(ordered_ids))
                 .order_by(Identity.id)
-                .with_for_update()
+                .with_for_update(nowait=nowait)
             )
         )
         if locked_ids != ordered_ids:

@@ -26,9 +26,11 @@ from uvse_api.domains.organizations.contracts import OrganizationKind
 from uvse_api.domains.organizations.models import Organization
 from uvse_api.domains.organizations.service import (
     OrganizationArchiveBlocked,
+    OrganizationRestoreBlocked,
     OrganizationRevisionConflict,
     archive_organization,
     create_organization,
+    restore_organization,
     update_organization,
 )
 from uvse_api.infrastructure.idempotency.service import StoredResult, execute_once
@@ -68,6 +70,10 @@ class OrganizationUpdateRequest(Contract):
 
 
 class OrganizationArchiveRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class OrganizationRestoreRequest(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1)]
 
 
@@ -118,6 +124,59 @@ def _workspace(request: Request, audience: Audience) -> WorkspaceView | JSONResp
             )
 
         return command(request, session, read)
+
+    return execute(request, run)
+
+
+@router.post(
+    "/admin/organizations/{organization_id}/restore",
+    response_model=OrganizationView,
+    responses={409: {"model": ErrorResponse}},
+)
+def restore_org(
+    organization_id: UUID,
+    body: OrganizationRestoreRequest,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+) -> OrganizationView | JSONResponse:
+    def run(session: Session) -> OrganizationView | JSONResponse:
+        w = CompletionWorkflow(session, request)
+        actor = w.actor(Audience.ADMIN, business=True)
+        w.budget("organizations_restore", str(actor.user_id), limit=30)
+        w.session_view(actor)
+
+        def change() -> OrganizationView:
+            def mutate(_session: Session) -> StoredResult:
+                try:
+                    row = restore_organization(
+                        session,
+                        actor=actor,
+                        authorizer=w.authorizer,
+                        request_id=w.request_id,
+                        organization_id=organization_id,
+                        expected_version=body.expected_version,
+                    )
+                except OrganizationRestoreBlocked as error:
+                    raise JourneyError(
+                        "organization_restore_blocked", 409, blockers=error.blockers
+                    ) from error
+                except OrganizationRevisionConflict as error:
+                    raise JourneyError("organization_revision_conflict", 409) from error
+                return StoredResult(
+                    200, OrganizationView.model_validate(row).model_dump(mode="json")
+                )
+
+            result = execute_once(
+                session,
+                principal_id=actor.user_id,
+                operation="organizations.restore",
+                key=idempotency_key,
+                payload={"organization_id": str(organization_id), **body.model_dump(mode="json")},
+                command=mutate,
+            )
+            return OrganizationView.model_validate(result.body)
+
+        return command(request, session, change)
 
     return execute(request, run)
 

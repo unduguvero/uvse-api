@@ -6,6 +6,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.errors import FeatureNotSupported
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -458,17 +459,27 @@ def test_journal_is_append_only_and_reconciliation_detects_projection_drift(pg_e
             select(FinanceJournalEntry.id).where(FinanceJournalEntry.journal_batch_id == batch_id)
         )
 
+    with pg_engine.connect() as connection, pytest.raises(DBAPIError) as restricted:
+        connection.execute(text("TRUNCATE uvse_finance_journal_entry"))
+    cause = restricted.value.orig
+    assert isinstance(cause, FeatureNotSupported)
+    assert cause.diag.message_detail == (
+        'Table "uvse_finance_exit_payout_case" references "uvse_finance_journal_entry".'
+    )
+
     for statement, parameters in (
         (
             "UPDATE uvse_finance_journal_entry SET amount_minor=amount_minor+1 WHERE id=:id",
             {"id": entry_id},
         ),
         ("DELETE FROM uvse_finance_journal_batch WHERE id=:id", {"id": batch_id}),
-        ("TRUNCATE uvse_finance_journal_entry", {}),
+        ("TRUNCATE uvse_finance_journal_entry CASCADE", {}),
     ):
-        with pytest.raises(DBAPIError, match="append-only"):
-            with pg_engine.begin() as connection:
-                connection.execute(text(statement), parameters)
+        with (
+            pg_engine.connect() as connection,
+            pytest.raises(DBAPIError, match="finance journal is append-only"),
+        ):
+            connection.execute(text(statement), parameters)
 
 
 @pytest.mark.postgres

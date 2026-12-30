@@ -109,6 +109,12 @@ class MemberIdentityEligibility(Protocol):
     def is_active_client_member(self, user_id: UUID, *, now: datetime) -> bool: ...
 
 
+class FoundationAdminIdentityEligibility(Protocol):
+    """Check active Admin identity status through the owning IAM boundary."""
+
+    def is_active_identity(self, user_id: UUID, *, now: datetime) -> bool: ...
+
+
 _SCOPED_READ = frozenset({"organizations.read", "assignments.read", "memberships.read"})
 _MEMBER_MANAGEMENT = frozenset({"memberships.manage", "invitations.create"})
 _MEMBERSHIP_LIFECYCLE = frozenset(
@@ -175,7 +181,13 @@ ROLE_PERMISSIONS: dict[ScopedRole, frozenset[str]] = {
     | _FINANCE_CONTRIBUTIONS
     | _FINANCE_ELIGIBILITY
     | _FINANCE_GROW_CATALOGUE
-    | frozenset({"finance.branch.transfer", "finance.subscription_payment.approve"})
+    | frozenset(
+        {
+            "finance.branch.transfer",
+            "finance.subscription_payment.approve",
+            "finance.emergency_review.manage",
+        }
+    )
     | _RECOVERY_REVIEW
     | _ORGANIZATION_CREATE[ScopedRole.BRANCH_ADMIN]
     | _ORGANIZATION_UPDATE[ScopedRole.BRANCH_ADMIN]
@@ -227,6 +239,9 @@ PLATFORM_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.value
         "platform.grants.manage",
         "finance.policy.manage",
         "finance.provider_statement.manage",
+        "support.case.read",
+        "support.case.reply",
+        "support.case.status",
     }
 )
 

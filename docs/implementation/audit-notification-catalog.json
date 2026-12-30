@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
   "status": "source_inventory_complete_policy_review_in_progress",
-  "literal_action_count": 130,
-  "literal_call_site_count": 146,
-  "dynamic_call_site_count": 39,
+  "literal_action_count": 211,
+  "literal_call_site_count": 235,
+  "dynamic_call_site_count": 74,
   "recipient_channel_policy_complete": false,
   "entries": [
     {
@@ -12,7 +12,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "change_assignment_role",
-          "line": 874,
+          "line": 1110,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'admin_assignment'",
@@ -55,7 +55,7 @@
         {
           "source": "src/uvse_api/api/journeys/kyc.py",
           "function": "download",
-          "line": 605,
+          "line": 635,
           "actor_type": "'user'",
           "actor_id": "a.user_id",
           "resource_type": "'kyc_asset'",
@@ -74,8 +74,8 @@
       "call_sites": [
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
-          "function": "confirm",
-          "line": 288,
+          "function": "_confirm",
+          "line": 480,
           "actor_type": "'user'",
           "actor_id": "identity.id",
           "resource_type": "'identity'",
@@ -95,7 +95,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "_audit",
-          "line": 316,
+          "line": 508,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'password_reset_challenge'",
@@ -116,7 +116,7 @@
         {
           "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
           "function": "start",
-          "line": 131,
+          "line": 137,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'password_reset_challenge'",
@@ -358,6 +358,48 @@
       "recipient_channel_policy": "internal_outbox_only_no_recipient_resolution"
     },
     {
+      "action": "finance.capital.evidence_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_evidence_storage.py",
+          "function": "record_delivery",
+          "line": 236,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.custody_branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_share_capital_dividend_review.py::test_scoped_dividend_review_and_owner_receipt_discovery",
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "Only the current exact issuer maker and authorized independent case reviewers can use the scoped private evidence routes. Audit stores opaque references, purpose, digest and assignment. File bytes, file names and external notifications are excluded."
+    },
+    {
+      "action": "finance.capital.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_evidence_storage.py",
+          "function": "store_case_document",
+          "line": 158,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "RESOURCE",
+          "resource_id": "evidence_id",
+          "scope_id": "scope.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_share_capital_dividend_review.py::test_scoped_dividend_review_and_owner_receipt_discovery",
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "Only the current exact issuer maker and authorized independent case reviewers can use the scoped private evidence routes. Audit stores opaque references, purpose, digest and assignment. File bytes, file names and external notifications are excluded."
+    },
+    {
       "action": "finance.cbo_subscription.obligation_created",
       "call_sites": [
         {
@@ -383,7 +425,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
           "function": "cancel_subscription_funding",
-          "line": 502,
+          "line": 522,
           "actor_type": "'user'",
           "actor_id": "requester_id",
           "resource_type": "'finance_cbo_subscription_payment'",
@@ -404,7 +446,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
           "function": "request_subscription_funding",
-          "line": 239,
+          "line": 240,
           "actor_type": "'user'",
           "actor_id": "requester_id",
           "resource_type": "'finance_cbo_subscription_payment'",
@@ -425,7 +467,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
           "function": "_settle_subscription",
-          "line": 331,
+          "line": 332,
           "actor_type": "'user'",
           "actor_id": "reviewer_id",
           "resource_type": "'finance_cbo_subscription_obligation'",
@@ -466,7 +508,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "create_cbo_subscription_policy_draft",
-          "line": 264,
+          "line": 274,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_cbo_subscription_policy'",
@@ -486,7 +528,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "publish_cbo_subscription_policy",
-          "line": 328,
+          "line": 339,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_cbo_subscription_policy'",
@@ -501,12 +543,72 @@
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
     },
     {
+      "action": "finance.collective_goal.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_collective_goal_evidence.py",
+          "function": "read",
+          "line": 345,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'collective_goal_evidence'",
+          "resource_id": "reference_id",
+          "scope_id": "scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_collective_goal_evidence.py::test_collective_plan_custody_verifies_bytes_owner_and_current_oversight"
+      ],
+      "recipient_channel_policy": "A current authorized reviewer can privately retrieve the exact pledged evidence with recent MFA. The successful access records immutable audit evidence and sends no notification."
+    },
+    {
+      "action": "finance.collective_goal.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_collective_goal_evidence_storage.py",
+          "function": "store_evidence",
+          "line": 162,
+          "actor_type": "'user'",
+          "actor_id": "owner.user_id",
+          "resource_type": "'collective_goal_evidence'",
+          "resource_id": "reference_id",
+          "scope_id": "scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_collective_goal_evidence.py::test_collective_plan_custody_verifies_bytes_owner_and_current_oversight"
+      ],
+      "recipient_channel_policy": "A current eligible executive privately uploads a validated image. The uploader receives a reference and the action is audited without image bytes or digest in audit details. No notification is sent."
+    },
+    {
+      "action": "finance.collective_installment.posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_collective_goal_settlements.py",
+          "function": "persist",
+          "line": 267,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_collective_installment'",
+          "resource_id": "row.id",
+          "scope_id": "authority.plan.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_collective_installment_settlement.py::test_exact_approved_installments_settle_once_and_reconcile"
+      ],
+      "recipient_channel_policy": "The exact reviewing Group Leader or CBO Admin receives the settlement receipt. The atomic audit and internal outbox bind the active grant, approved terms and exact journal. Scoped installment details show the receipt. The command invokes no provider or email."
+    },
+    {
       "action": "finance.contribution.cancelled_unfunded",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2117,
+          "line": 2944,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -524,7 +626,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 4662,
+          "line": 5465,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_closeout_request'",
@@ -545,7 +647,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "activate_scheduled_cycles",
-          "line": 585,
+          "line": 815,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -563,7 +665,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5059,
+          "line": 5903,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -581,7 +683,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 458,
+          "line": 672,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle'",
@@ -601,7 +703,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 5243,
+          "line": 6102,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_cycle'",
@@ -619,7 +721,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "reconcile",
-          "line": 4173,
+          "line": 4963,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_cycle'",
@@ -637,7 +739,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 4300,
+          "line": 5087,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'contribution_extension_request'",
@@ -652,14 +754,52 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.contribution.goal_continued",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_goal_continuation.py",
+          "function": "_update_terms",
+          "line": 318,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'contribution_goal_continuation'",
+          "resource_id": "continuation_id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_goal_continuation.py::test_owner_extends_and_rolls_completed_balance_into_revised_target"
+      ],
+      "recipient_channel_policy": "The authenticated owner receives the exact acceptance receipt. The same transaction records the scoped audit and internal outbox without sending email."
+    },
+    {
+      "action": "finance.contribution.goal_tranche_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_goal_tranches.py",
+          "function": "_open_tranche",
+          "line": 169,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'contribution_goal_tranche'",
+          "resource_id": "tranche_id",
+          "scope_id": "new_scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "finance.contribution.goal_withdrawal_posted",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
-          "function": "request_personal_goal_withdrawal",
-          "line": 681,
+          "function": "_post_goal_withdrawal",
+          "line": 1140,
           "actor_type": "'user'",
-          "actor_id": "member_identity_id",
+          "actor_id": "actor_id",
           "resource_type": "'contribution_goal_withdrawal'",
           "resource_id": "withdrawal_id",
           "scope_id": "program.scope_organization_id",
@@ -695,7 +835,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
           "function": "persist",
-          "line": 443,
+          "line": 473,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_merry_go_round_round'",
@@ -713,9 +853,9 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_allocate_merry_go_round_obligation",
-          "line": 877,
-          "actor_type": "'user'",
-          "actor_id": "participation.identity_id",
+          "line": 1342,
+          "actor_type": "'system' if automated else 'user'",
+          "actor_id": "None if automated else participation.identity_id",
           "resource_type": "'contribution_cycle'",
           "resource_id": "cycle.id",
           "scope_id": "program.scope_organization_id",
@@ -733,7 +873,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 295,
+          "line": 494,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -746,12 +886,32 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.contribution.merry_go_round_roster_below_minimum",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
+          "function": "_close_underfilled_rotation",
+          "line": 233,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_contribution_program'",
+          "resource_id": "program.id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_merry_go_round_voluntary_exit.py::test_voluntary_exit_takes_effect_after_the_last_settled_turn"
+      ],
+      "recipient_channel_policy": "Same-transaction internal outbox and audit record the new program state and revision. No notice is addressed to an unrelated Group."
+    },
+    {
       "action": "finance.contribution.merry_go_round_sequence_generated",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
           "function": "prepare_recurring_cycles",
-          "line": 374,
+          "line": 591,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_program'",
@@ -766,6 +926,126 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.contribution.merry_go_round_voluntary_exit",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment.py",
+          "function": "persist",
+          "line": 440,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_merry_go_round_exit'",
+          "resource_id": "exit_id",
+          "scope_id": "program.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_merry_go_round_voluntary_exit.py::test_voluntary_exit_takes_effect_after_the_last_settled_turn"
+      ],
+      "recipient_channel_policy": "The authenticated member receives the exact idempotent receipt; the same transaction stores the scoped audit event and internal outbox."
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_agreement_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "deliver",
+          "line": 764,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "The original member receives the exact written agreement in the private Client response after recent MFA. The action records one delivery audit per commitment and session. No message leaves the Client response."
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_assent",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "assent",
+          "line": 841,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_proposed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "_propose",
+          "line": 477,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "commitment_id",
+          "scope_id": "facts.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_repaid",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_repayment.py",
+          "function": "_pay_installment",
+          "line": 351,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CBO_GUARANTEE_REPAYMENT_RESOURCE",
+          "resource_id": "terms.id",
+          "scope_id": "terms.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_repayment.py::test_owner_repays_agreed_installments_once_with_private_exact_journal"
+      ],
+      "recipient_channel_policy": "Original debtor reads the private Client repayment receipt. Reference-only outbox, with no external delivery."
+    },
+    {
+      "action": "finance.contribution.mgr.cbo_guarantee_voted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantees.py",
+          "function": "vote",
+          "line": 694,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'mgr_cbo_guarantee_commitment'",
+          "resource_id": "row.id",
+          "scope_id": "row.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_cbo_guarantee_terms.py::test_cbo_guarantee_terms_require_all_three_independent_incumbents_then_original_member"
+      ],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "finance.contribution.mgr.penalty_assessed",
       "test_references": [
         "tests/test_finance_group_penalties.py::test_group_penalty_assesses_only_the_unpaid_enrolled_member_in_the_cycle"
@@ -775,7 +1055,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalties.py",
           "function": "materialize_group_penalty_assessments",
-          "line": 150,
+          "line": 271,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -795,7 +1075,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_group_penalty_payments.py",
           "function": "pay_group_penalty",
-          "line": 147,
+          "line": 176,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_contribution_cycle_participation'",
@@ -804,6 +1084,62 @@
           "outcome": "'success'"
         }
       ]
+    },
+    {
+      "action": "finance.contribution.mgr.recovery_attempted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/merry_go_round/recovery_attempt.py",
+          "function": "execute_recovery_attempt",
+          "line": 360,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "ATTEMPT_RESOURCE",
+          "resource_id": "notice.obligation_id",
+          "scope_id": "notice.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.savings_recovery_applied",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_savings_recovery_worker.py",
+          "function": "_apply",
+          "line": 303,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "_RESOURCE",
+          "resource_id": "notice.obligation_id",
+          "scope_id": "notice.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.contribution.mgr.savings_recovery_notice",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_mgr_savings_recovery.py",
+          "function": "persist",
+          "line": 365,
+          "actor_type": "'user'",
+          "actor_id": "notice.member_id",
+          "resource_type": "SAVINGS_NOTICE_RESOURCE",
+          "resource_id": "notice.id",
+          "scope_id": "notice.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_mgr_savings_recovery.py::test_mgr_savings_notice_is_private_and_mandate_has_a_separate_24_hour_grace"
+      ],
+      "recipient_channel_policy": "The exact Client member receives the private in-app notice with the ordinary personal savings source and maximum. Organization audit reads omit the notice and mandate. No email or provider operation is called."
     },
     {
       "action": "finance.contribution.obligation.cancelled",
@@ -847,7 +1183,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2366,
+          "line": 2463,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -867,7 +1203,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2682,
+          "line": 2779,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -885,7 +1221,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 2475,
+          "line": 2572,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -903,7 +1239,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1375,
+          "line": 1472,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -921,7 +1257,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "persist",
-          "line": 1260,
+          "line": 1357,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_participation'",
@@ -939,7 +1275,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1235,
+          "line": 1278,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_payment'",
@@ -957,9 +1293,9 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "post_contribution_payment",
-          "line": 382,
-          "actor_type": "'user'",
-          "actor_id": "payer_identity_id",
+          "line": 730,
+          "actor_type": "'system' if automated else 'user'",
+          "actor_id": "None if automated else payer_identity_id",
           "resource_type": "'contribution_cycle'",
           "resource_id": "cycle.id",
           "scope_id": "program.scope_organization_id",
@@ -977,7 +1313,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "_record_merry_go_round_payout_hold",
-          "line": 106,
+          "line": 169,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -998,7 +1334,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "auto_post_merry_go_round_payout",
-          "line": 1579,
+          "line": 2354,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'contribution_cycle'",
@@ -1018,7 +1354,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_payout",
-          "line": 1731,
+          "line": 2510,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1036,7 +1372,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 3127,
+          "line": 3301,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1054,7 +1390,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "decide",
-          "line": 3214,
+          "line": 3392,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1074,7 +1410,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
           "function": "run",
-          "line": 2935,
+          "line": 3095,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_contribution_program'",
@@ -1092,7 +1428,7 @@
         {
           "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
           "function": "request_contribution_refunds",
-          "line": 2146,
+          "line": 2973,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'contribution_cycle'",
@@ -1110,7 +1446,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_record_early_stk_callback",
-          "line": 670,
+          "line": 687,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -1125,12 +1461,33 @@
       "recipient_channel_policy": "Verified: immutable audit and outbox only; normalized callback facts wait for acceptance, with no recipient notice."
     },
     {
+      "action": "finance.deposit.failed",
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_closed_wallet_denies_new_stk_without_rewriting_past_provider_attempts",
+        "tests/test_finance_deposit_callbacks.py::test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wallet_settlement"
+      ],
+      "recipient_channel_policy": "This literal action records a terminal pre-dispatch denial for a proven closed wallet or owner before any provider attempt. The transition writes immutable system audit without publishing an inbox, email or outbox event. A provider failure after dispatch uses the separate notification path.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_deposits.py",
+          "function": "dispatch_stk_deposit",
+          "line": 277,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_deposit'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'failure'"
+        }
+      ]
+    },
+    {
       "action": "finance.deposit.reconciliation_required",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_deposits.py",
           "function": "recover_stale_stk_deposits",
-          "line": 319,
+          "line": 394,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_deposit'",
@@ -1139,8 +1496,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "Verified: affected Client receives same-transaction inbox and queued email notices through finance.deposit.reconciliation; audit and outbox are retained."
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+      ],
+      "recipient_channel_policy": "The affected Client receives same-transaction inbox and queued email notices through finance.deposit.reconciliation. The immutable audit and queued delivery evidence are retained."
     },
     {
       "action": "finance.deposit.requested",
@@ -1148,7 +1507,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_deposits.py",
           "function": "create",
-          "line": 399,
+          "line": 493,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1157,8 +1516,11 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_finance_deposit_callbacks.py::test_stk_creation_rechecks_owner_after_authentication",
+        "tests/test_finance_deposit_callbacks.py::test_stk_creation_contention_is_retryable_with_the_same_key"
+      ],
+      "recipient_channel_policy": "The authenticated wallet owner receives their private request response. This audit accompanies creation of the intent. A separate dispatch transition notifies the Client when the provider accepts the request."
     },
     {
       "action": "finance.eligibility_policy.draft.created",
@@ -1166,7 +1528,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "create_eligibility_policy_draft",
-          "line": 96,
+          "line": 97,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_eligibility_policy'",
@@ -1186,7 +1548,7 @@
         {
           "source": "src/uvse_api/domains/finance/policies/service.py",
           "function": "publish_eligibility_policy",
-          "line": 158,
+          "line": 159,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_eligibility_policy'",
@@ -1201,12 +1563,292 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.emergency_review.opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_emergency_review.py",
+          "function": "create",
+          "line": 271,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_emergency_review'",
+          "resource_id": "request_id",
+          "scope_id": "scope.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_emergency_review.py::test_exact_emergency_priority_only_orders_the_scoped_normal_queue"
+      ],
+      "recipient_channel_policy": "The private emergency review is visible to the original requester and eligible independent Branch Admins. The general audit feed and normal payment queue omit its reason. No message is emitted."
+    },
+    {
+      "action": "finance.grow.contribution_installment_due",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_contribution_schedule_worker.py",
+          "function": "_record_installment",
+          "line": 293,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_obligation'",
+          "resource_id": "obligation_id",
+          "scope_id": "program_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_due_grow_occurrence_is_recorded_once_and_never_debits_the_wallet"
+      ],
+      "recipient_channel_policy": "The sandbox records the scheduled contribution with an internal audit and outbox reference. The authenticated mandate owner can read its exact due occurrence. No wallet debit or email is triggered."
+    },
+    {
+      "action": "finance.grow.contribution_schedule_unsupported",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_contribution_schedule_worker.py",
+          "function": "_initialize_schedules",
+          "line": 78,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_schedule'",
+          "resource_id": "owner.id",
+          "scope_id": "owner.program_id",
+          "outcome": "'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_legacy_unsupported_schedules_are_retained_without_starving_due_work"
+      ],
+      "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
+      "action": "finance.grow.matching.budget_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "_post_budget_funding",
+          "line": 614,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The exact sponsor receives a receipt for the balanced general-wallet debit and dedicated matching budget credit. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "review",
+          "line": 722,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "An independently authorized same-sponsor approver acts on the exact intent. Funds post only after the configured approval count. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "expire_matching_budget_intent",
+          "line": 232,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The local expiry worker releases the exact overdue hold. The scoped audit preserves the previous intent without movement. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_funding_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "persist",
+          "line": 479,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget_intent'",
+          "resource_id": "intent_id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The sponsor requester receives a scoped exact funding intent. Only a reservation on the canonical general wallet is created. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.budget_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_budgets.py",
+          "function": "open_budget",
+          "line": 376,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_budget'",
+          "resource_id": "budget_id",
+          "scope_id": "grant.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_budget_http.py::test_sponsor_budget_posts_only_after_independent_general_wallet_approval"
+      ],
+      "recipient_channel_policy": "The exact sponsor receives a scoped budget receipt. The empty dedicated restricted account carries no automatic pledge or payout. No external notification is sent."
+    },
+    {
+      "action": "finance.grow.matching.claim_evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_files.py",
+          "function": "store_claim_file",
+          "line": 117,
+          "actor_type": "'user'",
+          "actor_id": "scope.subject_id",
+          "resource_type": "'finance_grow_matching_claim_file'",
+          "resource_id": "evidence_id",
+          "scope_id": "scope.review_cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "The enrolled Client member submits private evidence to the selected milestone. Immutable upload custody is recorded without an external notification."
+    },
+    {
+      "action": "finance.grow.matching.claim_submitted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "persist",
+          "line": 610,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim_id",
+          "scope_id": "member.cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "Only the enrolled Client and the exact eligible CBO verifier can read this private claim. General audit reads omit the resource. No notice, charge or payment is triggered."
+    },
+    {
+      "action": "finance.grow.matching.claim_verified",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "verify",
+          "line": 1165,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "row.id",
+          "scope_id": "row.review_cbo_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "A current independent Admin of the claimant’s CBO records exact accepted expenditure evidence. General audit reads omit the case. Verification makes no payment or budget transfer."
+    },
+    {
+      "action": "finance.grow.matching.grant_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
+          "function": "approve",
+          "line": 460,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
+      ],
+      "recipient_channel_policy": "A current independent Admin of the sponsoring Branch or Foundation reserves the exact eligible amount from funded matching custody. The audit is bound to the private claim and no money moves at approval."
+    },
+    {
+      "action": "finance.grow.matching.grant_paid",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching_grants.py",
+          "function": "settle",
+          "line": 617,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_claim'",
+          "resource_id": "claim.id",
+          "scope_id": "budget.sponsor_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_grant_http.py::test_matching_grant_uses_funded_sponsor_budget_after_exact_cbo_verification"
+      ],
+      "recipient_channel_policy": "The same authorized sponsor Admin executes the approved case in the local sandbox. One exact balanced journal credits the named member’s own wallet and leaves wallet restrictions intact. The claimant can retrieve their private receipt."
+    },
+    {
+      "action": "finance.grow.matching.milestone_approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+          "function": "approve",
+          "line": 363,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_grow_matching_milestone'",
+          "resource_id": "milestone_id",
+          "scope_id": "sponsor.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_matching_evidence.py::test_matching_milestone_and_independent_cbo_evidence_are_private_and_make_no_payment"
+      ],
+      "recipient_channel_policy": "A current Admin of the publishing Branch or Foundation receives the exact versioned milestone receipt. The audit retains the scope and digest without private member evidence."
+    },
+    {
       "action": "finance.grow.program_catalogue.draft_created",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "_create_version",
-          "line": 34,
+          "line": 43,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1226,7 +1868,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "publish_grow_program_version",
-          "line": 194,
+          "line": 207,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_version'",
@@ -1246,7 +1888,7 @@
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "submit_grow_program_proposal",
-          "line": 581,
+          "line": 667,
           "actor_type": "'user'",
           "actor_id": "proposer_identity_id",
           "resource_type": "'finance_grow_program_proposal'",
@@ -1261,12 +1903,52 @@
       "recipient_channel_policy": "Transactional outbox and audit evidence are recorded; the approved package does not define a proposal notification recipient or delivery channel."
     },
     {
+      "action": "finance.grow.program_savings_custody_provisioned",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/programs/savings_funding.py",
+          "function": "provision_grow_savings_custody",
+          "line": 114,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_savings_custody'",
+          "resource_id": "program_id",
+          "scope_id": "program_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_program_savings_funding.py::test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_shared_caps"
+      ],
+      "recipient_channel_policy": "reference_only_no_external_delivery"
+    },
+    {
+      "action": "finance.grow.program_savings_funding_decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/programs/savings_funding.py",
+          "function": "record_grow_savings_outcome",
+          "line": 176,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_grow_contribution_obligation'",
+          "resource_id": "obligation.id",
+          "scope_id": "mandate.program_id",
+          "outcome": "'success' if outcome == 'posted' else 'failure'"
+        }
+      ],
+      "test_references": [
+        "tests/test_grow_program_savings_funding.py::test_sandbox_grow_savings_posts_once_after_technical_retry_and_counts_in_shared_caps"
+      ],
+      "recipient_channel_policy": "client_owner_in_app_receipt_after_success"
+    },
+    {
       "action": "finance.grow.program_terms.accepted",
       "call_sites": [
         {
           "source": "src/uvse_api/domains/finance/programs/service.py",
           "function": "accept_grow_program_terms",
-          "line": 791,
+          "line": 891,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_grow_program_terms_acceptance'",
@@ -1279,6 +1961,69 @@
         "tests/test_grow_program_catalogue_http.py::test_grow_terms_acceptance_binds_member_to_exact_immutable_version"
       ],
       "recipient_channel_policy": "Consent is recorded for the member; no separate notification recipient or delivery channel is defined."
+    },
+    {
+      "action": "finance.investment.disclosure.approved",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_publication",
+          "line": 119,
+          "actor_type": "'user'",
+          "actor_id": "reviewer_id",
+          "resource_type": "'finance_investment_opportunity_version'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
+    },
+    {
+      "action": "finance.investment.disclosure.drafted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_draft",
+          "line": 68,
+          "actor_type": "'user'",
+          "actor_id": "draft.drafter_id",
+          "resource_type": "'finance_investment_opportunity_draft'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
+    },
+    {
+      "action": "finance.investment.provider_authorization.recorded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/investments/governance.py",
+          "function": "record_investment_publication",
+          "line": 101,
+          "actor_type": "'user'",
+          "actor_id": "reviewer_id",
+          "resource_type": "'finance_investment_opportunity_version'",
+          "resource_id": "draft.id",
+          "scope_id": "opportunity.scope_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_investment_disclosure_governance.py::test_investment_publication_requires_exact_independent_same_sponsor_review",
+        "tests/test_investment_disclosure_governance.py::test_competing_investment_drafts_share_one_publication_revision"
+      ],
+      "recipient_channel_policy": "Exact sponsoring organization audit contains machine references and digests only. Draft disclosures remain visible to governing sponsor Admins; an independent same-sponsor review publishes the approved member-facing fields. No email, member inbox or provider call is made."
     },
     {
       "action": "finance.loan.application.draft.created",
@@ -1382,12 +2127,114 @@
       ]
     },
     {
+      "action": "finance.member_exit.failure_retained",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "Private system audit retains only the exact terms digest. The original hold stays active pending operator decisions.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+          "function": "record_verified_late_credit_failure",
+          "line": 128,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",
+          "resource_id": "intent_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.payout_settled",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "The original wallet owner can read the private ledger receipt through restricted former-member sign-in. The transaction records a scope-free audit and internal event. No external notification is sent.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_settlement.py",
+          "function": "settle_verified_late_credit_payout",
+          "line": 222,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_RESOURCE",
+          "resource_id": "case.id",
+          "scope_id": "None",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.payout_transitioned",
+      "test_references": [
+        "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+      ],
+      "recipient_channel_policy": "This operational audit retains the case reference, revision, previous and resulting state, and machine reason. This evidence stays in the internal audit trail.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_late_credit_settlement.py",
+          "function": "_audit_transition",
+          "line": 59,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "LATE_PAYOUT_RESOURCE",
+          "resource_id": "intent.exit_payout_case_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.receipts_read",
+      "test_references": [
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts",
+        "tests/test_finance_former_member_receipts.py::test_no_wallet_receipt_read_is_audited"
+      ],
+      "recipient_channel_policy": "Private audit of the restricted former member's receipt read, including an empty result. Records only the count under the retained exit case. The authorized member receives the private HTTP response. No inbox, email or outbox event is issued.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "receipt_page",
+          "line": 243,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_member_exit_case'",
+          "resource_id": "case_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.member_exit.transfer_dispute_read",
+      "test_references": [
+        "tests/test_finance_former_member_disputes.py::test_former_member_can_read_only_own_dispute_filed_before_exit",
+        "tests/test_finance_former_member_disputes.py::test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money"
+      ],
+      "recipient_channel_policy": "Private audit of the owning former member's authorized dispute read. Records only the generic state. The authorized member receives the private HTTP response. No inbox, email or outbox event is issued.",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "read",
+          "line": 420,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
       "action": "finance.policy.draft.created",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1590,
+          "line": 1751,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1398,7 +2245,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "create_policy",
-          "line": 1685,
+          "line": 1846,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1427,7 +2274,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "publish_policy",
-          "line": 1804,
+          "line": 1965,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_policy'",
@@ -1451,12 +2298,55 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.provider_correction.evidence_recorded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_correction_evidence.py",
+          "function": "record_evidence",
+          "line": 614,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "RESOURCE",
+          "resource_id": "correction_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_corrections.py::test_verified_reversal_requires_exact_terms_and_independent_active_review",
+        "tests/test_finance_duplicate_withdrawal_corrections.py::test_duplicate_withdrawal_requires_independent_approval_and_restores_one_copy"
+      ],
+      "recipient_channel_policy": "Operator-only evidence and audit for a validated sandbox callback awaiting independent review."
+    },
+    {
+      "action": "finance.provider_payout_cost.posted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_payout_costs.py",
+          "function": "persist",
+          "line": 375,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "line.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_posts_one_independent_expense_with_unchanged_customer_debit",
+        "tests/test_finance_provider_payout_costs.py::test_provider_payout_cost_requires_exact_original_journal_after_reconciliation",
+        "tests/test_finance_provider_payout_costs.py::test_provider_actual_charge_survives_full_customer_reversal_in_either_order"
+      ],
+      "recipient_channel_policy": "Verified: independent Platform review writes immutable audit and a durable internal event. No member notification or provider call."
+    },
+    {
       "action": "finance.provider_statement.imported",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
           "function": "persist",
-          "line": 279,
+          "line": 481,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement'",
@@ -1491,12 +2381,32 @@
       "recipient_channel_policy": "Transactional audit/outbox evidence; recipient and delivery-channel policy remains incomplete."
     },
     {
+      "action": "finance.provider_statement.redriven",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_provider_statements.py",
+          "function": "persist",
+          "line": 323,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_provider_statement'",
+          "resource_id": "batch_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_provider_statement_authority.py::test_provider_statement_redrive_is_audited_scoped_and_fenced"
+      ],
+      "recipient_channel_policy": "The selected platform reconciliation operator receives the sandbox retry receipt. The command records previous attempt and lease state without sending member notifications or applying ledger corrections."
+    },
+    {
       "action": "finance.provider_statement_case.changed",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_provider_cases.py",
           "function": "mutate",
-          "line": 240,
+          "line": 242,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_provider_statement_case'",
@@ -1516,7 +2426,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 960,
+          "line": 1121,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1527,7 +2437,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1243,
+          "line": 1404,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1538,7 +2448,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1850,
+          "line": 1893,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1556,7 +2466,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_invalidate_quote",
-          "line": 1297,
+          "line": 1458,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_quote'",
@@ -1576,7 +2486,7 @@
         {
           "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
           "function": "fund_fixed_deposit",
-          "line": 83,
+          "line": 106,
           "actor_type": "'user'",
           "actor_id": "membership.user_id",
           "resource_type": "'finance_fixed_deposit'",
@@ -1596,19 +2506,123 @@
         {
           "source": "src/uvse_api/domains/finance/savings/fixed_deposits.py",
           "function": "settle_fixed_deposit_maturity",
-          "line": 212,
+          "line": 279,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_fixed_deposit'",
           "resource_id": "deposit.id",
-          "scope_id": null,
+          "scope_id": "pending_rollover.organization_id if pending_rollover is not None and renewed_id is not None else None",
           "outcome": "'success'"
         }
       ],
       "test_references": [
         "tests/test_finance_fixed_deposits.py::test_fixed_deposit_preserves_locked_terms_and_settles_the_original_wallet_once"
       ],
-      "recipient_channel_policy": "review_required"
+      "recipient_channel_policy": "The fixed-deposit worker writes one Client inbox item for the original deposit owner. The notice, ledger settlement and fenced job completion commit together and share the exact maturity audit. The in-app text contains no amount or destination."
+    },
+    {
+      "action": "finance.savings.fixed_deposit_rollover_authorized",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+          "function": "authorize_rollover",
+          "line": 93,
+          "actor_type": "'user'",
+          "actor_id": "membership.user_id",
+          "resource_type": "'finance_fixed_deposit'",
+          "resource_id": "deposit.id",
+          "scope_id": "membership.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_fixed_deposit_rollover.py::test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term",
+        "tests/test_finance_fixed_deposit_rollover.py::test_unavailable_rollover_credits_original_wallet_without_a_child"
+      ],
+      "recipient_channel_policy": "The authenticated owner authorizes the term under recent MFA and Wallet PIN. The transaction saves audit evidence and a reference outbox event. The scoped owner reads the durable result."
+    },
+    {
+      "action": "finance.savings.organization.member_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_funding.py",
+          "function": "persist",
+          "line": 248,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "MEMBER_CONTRIBUTION_RESOURCE",
+          "resource_id": "contribution_id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_member_funding.py::test_member_funds_exact_group_or_legacy_cbo_liability_and_retains_private_receipt"
+      ],
+      "recipient_channel_policy": "The payer receives a private Client receipt and inbox notice. The owning Group or CBO statement masks the payer. Audit, journal, receipt and reference-only outbox commit together."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_ended",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/savings/organization_wallet_funding.py",
+          "function": "terminate_wallet_funding",
+          "line": 36,
+          "actor_type": "'system' if actor_id is None else 'user'",
+          "actor_id": "actor_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "request.id",
+          "scope_id": "request.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_org_wallet_savings_policy_drift_and_expiry_release_reservations",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "Cancellation, rejection or expiry retains the exact audit, releases the source reservation and writes a private requester inbox notice. The reference-only outbox commits with the terminal result."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 491,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row_id",
+          "scope_id": "organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "The scoped executive receives the exact request receipt and a private Client inbox notice. Independent source reviewers receive scoped Admin inbox notices. The audit and reference-only outbox link the terms, approval policy and source reservation."
+    },
+    {
+      "action": "finance.savings.organization.wallet_movement_reviewed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+          "function": "persist",
+          "line": 821,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "FUNDING_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "row.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits",
+        "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+      ],
+      "recipient_channel_policy": "Current independent source reviewers can decide. Review evidence and the internal outbox commit together."
     },
     {
       "action": "finance.share_capital.direct_purchase_posted",
@@ -1616,7 +2630,7 @@
         {
           "source": "src/uvse_api/domains/finance/share_capital/service.py",
           "function": "purchase_share_capital",
-          "line": 321,
+          "line": 365,
           "actor_type": "'user'",
           "actor_id": "actor_identity_id",
           "resource_type": "'finance_share_capital_purchase'",
@@ -1631,14 +2645,266 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.share_capital.dividend_preview_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_preview.py",
+          "function": "read",
+          "line": 317,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'share_capital_dividend_preview'",
+          "resource_id": "body.declaration_id",
+          "scope_id": "branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.share_capital.redemption_funding_expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_expiry.py",
+          "function": "expire_share_capital_redemption_funding",
+          "line": 58,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "intent.quote_id",
+          "scope_id": "branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_expiry_releases_only_its_exact_issuer_funding_hold"
+      ],
+      "recipient_channel_policy": "The dedicated sandbox worker records the scoped hold expiry. The holder can see that their quote expired. No external notification is issued."
+    },
+    {
+      "action": "finance.share_capital.redemption_funding_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_funding_record",
+          "line": 375,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once",
+        "tests/test_share_capital_redemption_funding.py::test_branch_reparent_keeps_pending_redemption_private_and_hold_intact"
+      ],
+      "recipient_channel_policy": "Private audit for the exact custody organization and legal issuer. This request reserves the issuer's funds and creates no external notification."
+    },
+    {
+      "action": "finance.share_capital.redemption_quoted",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
+          "function": "save",
+          "line": 525,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_quotes.py::test_member_and_independent_approvals_reserve_only_exact_capital_without_posting",
+        "tests/test_share_capital_redemption_quotes.py::test_competing_quotes_and_rejection_release_only_their_lot_reservations"
+      ],
+      "recipient_channel_policy": "An exact scoped audit and private receipt record the lot reservation. No external notification or payment is issued."
+    },
+    {
+      "action": "finance.share_capital.redemption_reserve_funded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_post",
+          "line": 763,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "The exact issuer custody staff can inspect the scoped, sandbox-only reserve funding. No external payment or notification is issued."
+    },
+    {
+      "action": "finance.share_capital.redemption_settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+          "function": "_post",
+          "line": 788,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+          "resource_id": "quote.id",
+          "scope_id": "quote.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_share_capital_redemption_funding.py::test_par_redemption_posts_exact_dedicated_budget_and_retirement_once"
+      ],
+      "recipient_channel_policy": "The holder can read their private redemption receipt. Exact issuer custody staff can inspect the sandbox settlement. No external payment or notification is issued."
+    },
+    {
+      "action": "finance.transfer.dispute_compensated",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_settlement.py",
+          "function": "settle",
+          "line": 352,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": "proof.scope_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "finance.transfer.dispute_opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_former_member_receipts.py",
+          "function": "create",
+          "line": 603,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_disputes.py",
+          "function": "create",
+          "line": 148,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_former_member_disputes.py::test_former_member_files_exact_pre_exit_transfer_dispute_without_moving_money",
+        "tests/test_finance_transfer_dispute_review.py::test_dispute_discovery_is_paged_and_scoped_to_original_parties_and_current_reviewer"
+      ],
+      "recipient_channel_policy": "The claimant receives a private response and eligible reviewers discover the retained case through the existing scoped queue. The former-member intake binds the request to restricted session and exit-case evidence in the audit. Intake creates no inbox, email or outbox event."
+    },
+    {
+      "action": "finance.transfer.dispute_recipient_decided",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "decide",
+          "line": 763,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.transfer.dispute_recipient_revoked",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "revoke",
+          "line": 821,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
+      "action": "finance.transfer.dispute_reviewed",
+      "test_references": [
+        "tests/test_finance_transfer_dispute_review.py::test_exact_dispute_scope_and_revocable_original_recipient_consent"
+      ],
+      "recipient_channel_policy": "review_required",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_transfer_dispute_review.py",
+          "function": "decide",
+          "line": 640,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_transfer_dispute'",
+          "resource_id": "dispute_id",
+          "scope_id": "facts.scope_id",
+          "outcome": "'success'"
+        }
+      ]
+    },
+    {
       "action": "finance.transfer.expired",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_request_expiry.py",
           "function": "expire_pending_finance_requests",
-          "line": 43,
+          "line": 49,
           "actor_type": "'system'",
           "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "_expire_pending_requests",
+          "line": 510,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_requests.py",
+          "function": "decide",
+          "line": 3066,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
           "resource_id": "row.id",
           "scope_id": "row.source_organization_id",
@@ -1654,7 +2920,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "_post_internal_transfer",
-          "line": 831,
+          "line": 867,
           "actor_type": "'user'",
           "actor_id": "actor_id",
           "resource_type": "'finance_request'",
@@ -1674,7 +2940,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1895,
+          "line": 1938,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -1695,7 +2961,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 722,
+          "line": 978,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_wallet'",
@@ -1713,7 +2979,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 264,
+          "line": 425,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1724,7 +2990,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "read",
-          "line": 313,
+          "line": 474,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1735,7 +3001,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_command",
-          "line": 750,
+          "line": 911,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1746,7 +3012,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance.py",
           "function": "_quote_allocations_command",
-          "line": 1090,
+          "line": 1251,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1757,7 +3023,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "read",
-          "line": 1455,
+          "line": 1498,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1768,7 +3034,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_authorized",
-          "line": 1806,
+          "line": 1849,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_wallet'",
@@ -1783,12 +3049,275 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.wallet.statement_exported",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance.py",
+          "function": "read",
+          "line": 370,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_wallet'",
+          "resource_id": "wallet.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_wallet_statement_export.py::test_wallet_statement_exports_only_the_selected_owner_and_exact_period"
+      ],
+      "recipient_channel_policy": "Only the selected Client wallet owner gets an uncached CSV. The scoped audit retains the wallet and count of exported journal entries. No notification is sent."
+    },
+    {
+      "action": "finance.welfare.fund.closed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/domains/finance/welfare/custody.py",
+          "function": "close_expired_welfare_funds",
+          "line": 71,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_welfare_fund'",
+          "resource_id": "fund.proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_custody.py::test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance"
+      ],
+      "recipient_channel_policy": "The sandbox worker records a deadline closure and leaves the full residual in the restricted liability. The exact authorized Group Leader can retrieve the resulting fund state. No member notification or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.fund.contributed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_contributions.py",
+          "function": "persist",
+          "line": 340,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_contribution'",
+          "resource_id": "contribution_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_contributions.py::test_welfare_wallet_contribution_uses_exact_disclosure_and_preserves_own_receipt"
+      ],
+      "recipient_channel_policy": "Only the paying member receives a receipt after current scope, recent MFA and Wallet PIN checks. An exact debit and equal dedicated fund credit share the same audit and journal. General staff audit queries exclude the contribution evidence. No external notification is sent."
+    },
+    {
+      "action": "finance.welfare.fund.opened",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "operate",
+          "line": 921,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_custody.py::test_welfare_deadline_seals_fund_and_preserves_ring_fenced_balance"
+      ],
+      "recipient_channel_policy": "The authenticated Group Leader receives the custody view after recent TOTP. The immutable audit records the fund identifier and Group without beneficiary evidence. No money moves at opening."
+    },
+    {
+      "action": "finance.welfare.fund.proposed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "persist",
+          "line": 755,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund_proposal'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "The selected Group Leader receives the private proposal receipt after recent TOTP. The general audit record identifies the proposal and submitting actor without the beneficiary or evidence details. No member notice or payment is triggered."
+    },
+    {
+      "action": "finance.welfare.proposal.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_funds.py",
+          "function": "read",
+          "line": 630,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_fund_proposal'",
+          "resource_id": "proposal_id",
+          "scope_id": "group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "Only the original submitting Group Leader under the current exact assignment can read the image with recent TOTP. The response is private and no-store. The audit identifies the proposal and assignment. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.proposal.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_proposal_evidence.py",
+          "function": "save_proposal_evidence",
+          "line": 102,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_proposal_evidence'",
+          "resource_id": "evidence_id",
+          "scope_id": "leader.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_funds.py::test_private_group_welfare_proposal_binds_exact_beneficiary_and_disclosed_terms"
+      ],
+      "recipient_channel_policy": "The authenticated Group Leader receives a private digest-bound upload receipt after recent TOTP. Evidence is encrypted and bound to the exact proposal terms and current assignment. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.decided",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
+          "function": "operate",
+          "line": 861,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record.id",
+          "scope_id": "proposal.cbo_id if side == 'cbo' else proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_every_payout_requires_two_independent_exact_approvals",
+        "tests/test_finance_welfare_uses.py::test_welfare_reservation_serializes_and_linked_reviewers_cannot_fill_both_roles"
+      ],
+      "recipient_channel_policy": "The selected CBO or Branch Admin receives their private decision receipt. The immutable audit binds the exact terms, approval side and assignment. Both independent approvals are required. No disbursement or email is triggered."
+    },
+    {
+      "action": "finance.welfare.use.evidence_delivered",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence_storage.py",
+          "function": "record_evidence_delivery",
+          "line": 201,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "case.id",
+          "scope_id": "proposal.cbo_id if side == 'cbo' else proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.evidence_read",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence.py",
+          "function": "read",
+          "line": 170,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "case.id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.evidence_uploaded",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_evidence_storage.py",
+          "function": "store_evidence",
+          "line": 98,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_evidence'",
+          "resource_id": "evidence_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_evidence_binds_request_scope_and_same_session_review"
+      ],
+      "recipient_channel_policy": "Private audit record only. No notification is queued."
+    },
+    {
+      "action": "finance.welfare.use.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_uses.py",
+          "function": "persist",
+          "line": 682,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record_id",
+          "scope_id": "proposal.group_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_uses.py::test_welfare_every_payout_requires_two_independent_exact_approvals",
+        "tests/test_finance_welfare_uses.py::test_welfare_closed_balance_requires_disclosed_residual_case_and_both_decisions"
+      ],
+      "recipient_channel_policy": "Exact Group Leader creates a private case against the restricted liability. The audit binds the case and assignment and is excluded from general staff audit reads. No notification or money movement is triggered."
+    },
+    {
+      "action": "finance.welfare.use.settled",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_welfare_settlements.py",
+          "function": "persist",
+          "line": 236,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'finance_welfare_use_case'",
+          "resource_id": "record.id",
+          "scope_id": "proposal.branch_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_welfare_settlements.py::test_posted_welfare_amount_counts_once_and_target_stays_met",
+        "tests/test_finance_welfare_settlements.py::test_lapsed_ordinary_case_cannot_spend_disclosed_closed_residual"
+      ],
+      "recipient_channel_policy": "The exact approving Branch Admin receives an uncached settlement receipt. The same transaction stores the case-bound audit, balanced wallet journal and internal outbox event. The case remains excluded from generic audit reads. No provider or email is called."
+    },
+    {
       "action": "finance.withdrawal.dispatch_started",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_payout",
-          "line": 246,
+          "line": 427,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1801,12 +3330,33 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "finance.withdrawal.expired",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/finance_request_expiry.py",
+          "function": "expire_due_withdrawals",
+          "line": 245,
+          "actor_type": "'user' if audit_actor_id is not None else 'system'",
+          "actor_id": "audit_actor_id",
+          "resource_type": "'finance_request'",
+          "resource_id": "row.id",
+          "scope_id": "row.source_organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_finance_withdrawal_expiry.py::test_expiry_ends_never_dispatched_withdrawal_and_releases_only_its_hold",
+        "tests/test_finance_withdrawal_expiry.py::test_pending_withdrawal_expiry_uses_the_same_proof_in_worker_and_http"
+      ],
+      "recipient_channel_policy": "The original requester receives a private inbox notice and queued email. Both share the system audit for expiration before provider dispatch."
+    },
+    {
       "action": "finance.withdrawal.late_provider_event",
       "call_sites": [
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 740,
+          "line": 996,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1824,7 +3374,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 664,
+          "line": 920,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1842,7 +3392,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "record_payout_timeout",
-          "line": 996,
+          "line": 1271,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1860,7 +3410,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 767,
+          "line": 1023,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1878,7 +3428,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 783,
+          "line": 1039,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1889,7 +3439,7 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 1007,
+          "line": 1071,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -1907,7 +3457,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "dispatch_next_reversal",
-          "line": 500,
+          "line": 562,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -1927,13 +3477,24 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 618,
+          "line": 716,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
           "resource_id": "intent.id",
           "scope_id": null,
           "outcome": "'failure'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/finance_reversals.py",
+          "function": "record_reversal_callback",
+          "line": 810,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "intent.id",
+          "scope_id": null,
+          "outcome": "'success'"
         }
       ],
       "test_references": [
@@ -1947,7 +3508,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "_record_dispatch_acceptance",
-          "line": 407,
+          "line": 447,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -1967,7 +3528,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "create",
-          "line": 285,
+          "line": 325,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_payout_reversal'",
@@ -1985,9 +3546,20 @@
       "action": "finance.withdrawal.reversal.settled",
       "call_sites": [
         {
+          "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
+          "function": "_apply",
+          "line": 410,
+          "actor_type": "'system'",
+          "actor_id": null,
+          "resource_type": "'finance_payout_reversal'",
+          "resource_id": "source.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/api/journeys/finance_reversals.py",
           "function": "record_reversal_callback",
-          "line": 681,
+          "line": 855,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_payout_reversal'",
@@ -2007,7 +3579,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "settle_verified_payout",
-          "line": 884,
+          "line": 1159,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -2025,13 +3597,13 @@
         {
           "source": "src/uvse_api/api/journeys/payment_callbacks.py",
           "function": "_persist_status_event",
-          "line": 887,
+          "line": 927,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
           "resource_id": "row.id",
           "scope_id": "row.source_organization_id",
-          "outcome": "'failure' if normalized_state in {'query_unavailable', 'unknown'} else 'success'"
+          "outcome": "'failure' if normalized_state in {'query_unavailable', 'unknown', 'result_mismatch'} else 'success'"
         }
       ],
       "test_references": [],
@@ -2043,7 +3615,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 504,
+          "line": 685,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -2061,7 +3633,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2683,
+          "line": 2794,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2072,7 +3644,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_requests.py",
           "function": "create_query",
-          "line": 2827,
+          "line": 2938,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'finance_request'",
@@ -2092,7 +3664,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "dispatch_next_status_query",
-          "line": 361,
+          "line": 542,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -2110,7 +3682,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_failure",
-          "line": 434,
+          "line": 615,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -2121,7 +3693,7 @@
         {
           "source": "src/uvse_api/api/journeys/finance_payouts.py",
           "function": "_record_status_query_acceptance",
-          "line": 488,
+          "line": 669,
           "actor_type": "'system'",
           "actor_id": null,
           "resource_type": "'finance_request'",
@@ -2179,7 +3751,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "revoke_membership",
-          "line": 943,
+          "line": 1179,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -2197,7 +3769,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "request_group_transfer",
-          "line": 1562,
+          "line": 1798,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'group_placement_request'",
@@ -2217,7 +3789,7 @@
         {
           "source": "src/uvse_api/domains/iam/identities/service.py",
           "function": "create_identity",
-          "line": 48,
+          "line": 79,
           "actor_type": "actor_type",
           "actor_id": "actor_id",
           "resource_type": "'identity'",
@@ -2312,7 +3884,7 @@
         {
           "source": "src/uvse_api/domains/iam/identities/service.py",
           "function": "restrict_identity_by_operator",
-          "line": 94,
+          "line": 125,
           "actor_type": "'operator'",
           "actor_id": "operator_id",
           "resource_type": "'identity'",
@@ -2330,7 +3902,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1746,
+          "line": 1982,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'group_placement_request'",
@@ -2350,7 +3922,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "enroll",
-          "line": 1658,
+          "line": 1894,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -2361,7 +3933,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "accept_existing",
-          "line": 1787,
+          "line": 2023,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'membership'",
@@ -2432,6 +4004,60 @@
       "recipient_channel_policy": "review_required"
     },
     {
+      "action": "membership_transfer.requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_open_move",
+          "line": 397,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "move_id",
+          "scope_id": "old_scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "membership_transfer.review_requested",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_notify_reviewers",
+          "line": 330,
+          "actor_type": "'user'",
+          "actor_id": "row.member_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "scope",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "membership_transfer.reviewed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+          "function": "_decide",
+          "line": 585,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "_RESOURCE",
+          "resource_id": "row.id",
+          "scope_id": "assignment.scope.organization_id",
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [],
+      "recipient_channel_policy": "review_required"
+    },
+    {
       "action": "onboarding.completed",
       "call_sites": [
         {
@@ -2457,7 +4083,7 @@
         {
           "source": "src/uvse_api/domains/organizations/service.py",
           "function": "activate",
-          "line": 2021,
+          "line": 2257,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "placement_type",
@@ -2563,9 +4189,20 @@
       "action": "sessions.created",
       "call_sites": [
         {
+          "source": "src/uvse_api/domains/iam/sessions/former_member.py",
+          "function": "issue_former_member_session",
+          "line": 69,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/domains/iam/sessions/service.py",
           "function": "issue_onboarding_session",
-          "line": 146,
+          "line": 147,
           "actor_type": "'user'",
           "actor_id": "user_id",
           "resource_type": "'session'",
@@ -2574,8 +4211,10 @@
           "outcome": "'success'"
         }
       ],
-      "test_references": [],
-      "recipient_channel_policy": "review_required"
+      "test_references": [
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
+      ],
+      "recipient_channel_policy": "The restricted former-member path records a private session audit and reference-only outbox event. It does not queue an inbox or email notice. Other session paths remain under policy review."
     },
     {
       "action": "sessions.initial_issued",
@@ -2624,9 +4263,20 @@
       "action": "sessions.revoked",
       "call_sites": [
         {
+          "source": "src/uvse_api/domains/iam/sessions/former_member.py",
+          "function": "revoke_former_member_session",
+          "line": 179,
+          "actor_type": "'user'",
+          "actor_id": "record.user_id",
+          "resource_type": "'session'",
+          "resource_id": "record.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
           "source": "src/uvse_api/domains/iam/sessions/service.py",
           "function": "revoke_own_session",
-          "line": 272,
+          "line": 273,
           "actor_type": "'user'",
           "actor_id": "actor.user_id",
           "resource_type": "'session'",
@@ -2636,9 +4286,10 @@
         }
       ],
       "test_references": [
-        "tests/test_session_management.py::test_historical_revoked_target_with_unmarked_family_closes_once_without_deleting_lineage"
+        "tests/test_session_management.py::test_historical_revoked_target_with_unmarked_family_closes_once_without_deleting_lineage",
+        "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
       ],
-      "recipient_channel_policy": "review_required"
+      "recipient_channel_policy": "The restricted former-member path records a private session audit and reference-only outbox event. It does not queue an inbox or email notice. Other session paths remain under policy review."
     },
     {
       "action": "sessions.signed_in",
@@ -2698,13 +4349,96 @@
       ],
       "test_references": [],
       "recipient_channel_policy": "review_required"
+    },
+    {
+      "action": "support.case.created",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 472,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: owner-only Client case; encrypted subject and body; metadata-only immutable audit; no external delivery"
+    },
+    {
+      "action": "support.case.message_added",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 644,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        },
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 837,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: encrypted message; metadata-only immutable audit; support replies produce a static owner-only in-app notice, never email"
+    },
+    {
+      "action": "support.case.status_changed",
+      "call_sites": [
+        {
+          "source": "src/uvse_api/api/journeys/support.py",
+          "function": "persist",
+          "line": 929,
+          "actor_type": "'user'",
+          "actor_id": "actor.user_id",
+          "resource_type": "'support_case'",
+          "resource_id": "row.id",
+          "scope_id": null,
+          "outcome": "'success'"
+        }
+      ],
+      "test_references": [
+        "tests/test_support_cases.py::test_client_owned_case_support_queue_private_reply_and_history"
+      ],
+      "recipient_channel_policy": "verified: metadata-only immutable audit; status updates produce a static owner-only in-app notice, never email"
     }
   ],
   "dynamic_call_sites": [
     {
+      "source": "src/uvse_api/api/journeys/community_membership_transfer.py",
+      "function": "_event",
+      "line": 490,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.source_cbo_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_cbo_subscription_funding.py",
       "function": "decide_subscription_funding",
-      "line": 443,
+      "line": 458,
       "actor_type": "'user'",
       "actor_id": "reviewer_id",
       "resource_type": "'finance_cbo_subscription_payment'",
@@ -2726,6 +4460,42 @@
       "action_expression": "notice_kind"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_installment_service.py",
+      "function": "audit_installment",
+      "line": 283,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "plan.organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.collective_installment.requested' if decision == 'requested' else 'finance.collective_installment.reviewed'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_plan_service.py",
+      "function": "audit_plan",
+      "line": 280,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "PLAN_RESOURCE",
+      "resource_id": "plan.id",
+      "scope_id": "plan.organization_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.collective_goal.plan_proposed' if outcome == 'proposed' else 'finance.collective_goal.plan_voted'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_residual.py",
+      "function": "_audit",
+      "line": 515,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "context.closeout.id",
+      "scope_id": "context.scope.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_contribution_cycle_reminders.py",
       "function": "dispatch_contribution_cycle_reminders",
       "line": 511,
@@ -2740,7 +4510,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "persist",
-      "line": 1149,
+      "line": 1246,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_participation'",
@@ -2752,7 +4522,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "persist",
-      "line": 1485,
+      "line": 1582,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_participation'",
@@ -2764,7 +4534,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "run",
-      "line": 4473,
+      "line": 5259,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'contribution_extension_request'",
@@ -2776,7 +4546,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_programs.py",
       "function": "run",
-      "line": 4811,
+      "line": 5645,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'contribution_closeout_request'",
@@ -2788,7 +4558,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_contribution_recurrence.py",
       "function": "activate_scheduled_cycles",
-      "line": 664,
+      "line": 894,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_contribution_cycle'",
@@ -2824,7 +4594,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_deposits.py",
       "function": "_transition_after_dispatch",
-      "line": 179,
+      "line": 186,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",
@@ -2834,9 +4604,105 @@
       "action_expression": "action"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_emergency_review.py",
+      "function": "decide",
+      "line": 455,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "'finance_emergency_review'",
+      "resource_id": "request_id",
+      "scope_id": "scope.branch_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.emergency_review.approved' if body.decision == 'approved' else 'finance.emergency_review.declined'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
+      "function": "_audit",
+      "line": 364,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "LATE_PAYOUT_RESOURCE",
+      "resource_id": "case_id",
+      "scope_id": "None",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_group_penalty_policy.py",
+      "function": "_audit",
+      "line": 343,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "proposal.id",
+      "scope_id": "proposal.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{_AUDIT}.{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_group_penalty_waivers.py",
+      "function": "_record_audit",
+      "line": 359,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "decision.id",
+      "scope_id": "decision.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.contribution.mgr.{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
+      "function": "_record_effect",
+      "line": 164,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "_RESOURCE",
+      "resource_id": "mandate_id",
+      "scope_id": "program_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_grow_matching.py",
+      "function": "read",
+      "line": 1053,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CLAIM_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.review_cbo_id",
+      "outcome": "'success'",
+      "action_expression": "CBO_EVIDENCE_READ if grant else 'finance.grow.matching.own_claim_evidence_read'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+      "function": "decide_late_credit_failure_release",
+      "line": 226,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "LATE_PAYOUT_FAILURE_RESOURCE",
+      "resource_id": "intent_id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_member_exit.py",
+      "function": "_audit",
+      "line": 338,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "MEMBER_EXIT_RESOURCE",
+      "resource_id": "case_id",
+      "scope_id": "None",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_merry_go_round.py",
       "function": "persist",
-      "line": 1313,
+      "line": 1402,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_contribution_program'",
@@ -2846,9 +4712,117 @@
       "action_expression": "f'finance.contribution.merry_go_round_{verb}'"
     },
     {
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
+      "function": "audit_enrollment",
+      "line": 334,
+      "actor_type": "'user' if actor_id is not None else 'system'",
+      "actor_id": "actor_id",
+      "resource_type": "ENROLLMENT_RESOURCE",
+      "resource_id": "enrollment.id",
+      "scope_id": "group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{ENROLLMENT_ACTION}.{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round_terms_service.py",
+      "function": "write_terms_audit",
+      "line": 98,
+      "actor_type": "'user' if actor_id is not None else 'system'",
+      "actor_id": "actor_id",
+      "resource_type": "TERMS_RESOURCE",
+      "resource_id": "proposal.id",
+      "scope_id": "proposal.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{TERMS_ACTION}.{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_cbo_guarantee_use.py",
+      "function": "post",
+      "line": 384,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CBO_GUARANTEE_USE_RESOURCE",
+      "resource_id": "commitment_id",
+      "scope_id": "terms.cbo_id",
+      "outcome": "'success'",
+      "action_expression": "CBO_GUARANTEE_USE_ACTION"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_discipline.py",
+      "function": "_record",
+      "line": 453,
+      "actor_type": "'user'",
+      "actor_id": "context.actor.user_id",
+      "resource_type": "DISCIPLINE_RESOURCE",
+      "resource_id": "context.case.id",
+      "scope_id": "context.case.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{_AUDIT}.{event}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_discipline_worker.py",
+      "function": "publish_discipline_notice",
+      "line": 63,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "DISCIPLINE_RESOURCE",
+      "resource_id": "case.id",
+      "scope_id": "case.group_id",
+      "outcome": "'success'",
+      "action_expression": "MGR_DISCIPLINE_NOTICE_KIND"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_recovery.py",
+      "function": "_audit",
+      "line": 342,
+      "actor_type": "'user'",
+      "actor_id": "context.actor.user_id",
+      "resource_type": "MANDATE_RESOURCE",
+      "resource_id": "mandate.id",
+      "scope_id": "context.notice.group_id",
+      "outcome": "'success'",
+      "action_expression": "f'{_OPERATION}_{action}'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_recovery_notice_worker.py",
+      "function": "publish_recovery_notice",
+      "line": 58,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "NOTICE_RESOURCE",
+      "resource_id": "obligation_id",
+      "scope_id": "obligation.group_id",
+      "outcome": "'success'",
+      "action_expression": "MGR_RECOVERY_NOTICE_KIND"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_mgr_savings_recovery.py",
+      "function": "_audit_mandate",
+      "line": 456,
+      "actor_type": "'user'",
+      "actor_id": "context.actor.user_id",
+      "resource_type": "SAVINGS_MANDATE_RESOURCE",
+      "resource_id": "mandate.id",
+      "scope_id": "notice.group_id",
+      "outcome": "'success'",
+      "action_expression": "SAVINGS_MANDATE_REVOKED if revoke else SAVINGS_MANDATE_AUTHORIZED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+      "function": "_post_wallet_movement",
+      "line": 714,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "FUNDING_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.organization_id",
+      "outcome": "'success'",
+      "action_expression": "journal_source"
+    },
+    {
       "source": "src/uvse_api/api/journeys/finance_payouts.py",
       "function": "_failure_transition",
-      "line": 112,
+      "line": 117,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_request'",
@@ -2858,21 +4832,21 @@
       "action_expression": "'finance.withdrawal.reconciliation_required' if ambiguous else 'finance.withdrawal.failed'"
     },
     {
-      "source": "src/uvse_api/api/journeys/finance_requests.py",
-      "function": "_expire_pending_requests",
-      "line": 487,
-      "actor_type": "'system'",
-      "actor_id": null,
-      "resource_type": "'finance_request'",
-      "resource_id": "row.id",
-      "scope_id": "row.source_organization_id",
+      "source": "src/uvse_api/api/journeys/finance_provider_corrections.py",
+      "function": "_change",
+      "line": 544,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "RESOURCE",
+      "resource_id": "correction.id",
+      "scope_id": null,
       "outcome": "'success'",
-      "action_expression": "f'finance.{operation_label}.expired'"
+      "action_expression": "audit_action"
     },
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "create_authorized",
-      "line": 1098,
+      "line": 1136,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2884,19 +4858,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "decide",
-      "line": 2942,
-      "actor_type": "'user'",
-      "actor_id": "actor.user_id",
-      "resource_type": "'finance_request'",
-      "resource_id": "row.id",
-      "scope_id": "row.source_organization_id",
-      "outcome": "'success'",
-      "action_expression": "f'finance.{operation_label}.expired'"
-    },
-    {
-      "source": "src/uvse_api/api/journeys/finance_requests.py",
-      "function": "decide",
-      "line": 3015,
+      "line": 3135,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2908,7 +4870,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_requests.py",
       "function": "cancel",
-      "line": 3223,
+      "line": 3343,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'finance_request'",
@@ -2920,7 +4882,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "_record_dispatch_failure",
-      "line": 357,
+      "line": 397,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -2932,7 +4894,7 @@
     {
       "source": "src/uvse_api/api/journeys/finance_reversals.py",
       "function": "record_reversal_callback",
-      "line": 761,
+      "line": 922,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_payout_reversal'",
@@ -2940,6 +4902,102 @@
       "scope_id": null,
       "outcome": "'failure'",
       "action_expression": "'finance.withdrawal.reversal.failed' if next_state == 'failed' else 'finance.withdrawal.reversal.reconciliation_required'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_declarations.py",
+      "function": "persist",
+      "line": 344,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
+      "resource_id": "body.declaration_id",
+      "scope_id": "branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_DIVIDEND_DRAFTED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
+      "function": "_fund",
+      "line": 335,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_DIVIDEND_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "terms.custody_branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_DIVIDEND_FUNDED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_dividend_settlement.py",
+      "function": "_pay",
+      "line": 505,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_DIVIDEND_PAYMENT_RESOURCE",
+      "resource_id": "due.id",
+      "scope_id": "terms.custody_branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_DIVIDEND_PAID"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_issuance.py",
+      "function": "_record",
+      "line": 130,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_ISSUANCE_RESOURCE",
+      "resource_id": "source.purchase.id",
+      "scope_id": "source.policy.custody_branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_ISSUANCE_CONFIRMED if confirmed else CAPITAL_ISSUANCE_PROPOSED"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_issuer_terms.py",
+      "function": "_record",
+      "line": 236,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_POLICY_DRAFT_RESOURCE",
+      "resource_id": "terms_id",
+      "scope_id": "branch_id",
+      "outcome": "'success'",
+      "action_expression": "CAPITAL_POLICY_APPROVAL_ACTION if approved else CAPITAL_POLICY_DRAFT_ACTION"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_redemption.py",
+      "function": "_record_decision",
+      "line": 422,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_REDEMPTION_RESOURCE",
+      "resource_id": "quote.id",
+      "scope_id": "quote.branch_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.share_capital.redemption_accepted' if lane == 'holder' else 'finance.share_capital.redemption_rejected' if disposition == 'rejected' else 'finance.share_capital.redemption_approved'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_share_capital_redemption_funding.py",
+      "function": "save",
+      "line": 560,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "CAPITAL_REDEMPTION_FUNDING_RESOURCE",
+      "resource_id": "quote.id",
+      "scope_id": "quote.branch_id",
+      "outcome": "'success'",
+      "action_expression": "'finance.share_capital.redemption_funding_approved' if body.decision == 'approved' else 'finance.share_capital.redemption_funding_rejected'"
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_succession.py",
+      "function": "_audit",
+      "line": 198,
+      "actor_type": "'user'",
+      "actor_id": "actor.user_id",
+      "resource_type": "SUCCESSION_RESOURCE",
+      "resource_id": "claim.id",
+      "scope_id": "claim.branch_id",
+      "outcome": "'success'",
+      "action_expression": "action"
     },
     {
       "source": "src/uvse_api/api/journeys/identity_links.py",
@@ -2956,7 +5014,7 @@
     {
       "source": "src/uvse_api/api/journeys/payment_callbacks.py",
       "function": "_apply_stk_callback",
-      "line": 526,
+      "line": 543,
       "actor_type": "'system'",
       "actor_id": null,
       "resource_type": "'finance_deposit'",
@@ -2968,7 +5026,7 @@
     {
       "source": "src/uvse_api/domains/compliance/kyc/service.py",
       "function": "_record",
-      "line": 326,
+      "line": 329,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'kyc_asset' if asset_id else 'kyc_case'",
@@ -2978,9 +5036,21 @@
       "action_expression": "action"
     },
     {
+      "source": "src/uvse_api/domains/finance/contribution_programs/goal_exceptions.py",
+      "function": "_record_case_audit",
+      "line": 209,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "GOAL_EXCEPTION_RESOURCE",
+      "resource_id": "case.id",
+      "scope_id": "case.branch_id",
+      "outcome": "'success'",
+      "action_expression": "f'finance.contribution.goal_exception_{action}'"
+    },
+    {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_payout",
-      "line": 1966,
+      "line": 2760,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -2992,7 +5062,7 @@
     {
       "source": "src/uvse_api/domains/finance/contribution_programs/service.py",
       "function": "approve_contribution_refund",
-      "line": 2302,
+      "line": 3240,
       "actor_type": "'user'",
       "actor_id": "approver_id",
       "resource_type": "'contribution_cycle'",
@@ -3002,9 +5072,57 @@
       "action_expression": "'finance.contribution.refund_posted' if complete else 'finance.contribution.refund_approved'"
     },
     {
+      "source": "src/uvse_api/domains/finance/merry_go_round/collection.py",
+      "function": "authorize_mandate",
+      "line": 279,
+      "actor_type": "'user'",
+      "actor_id": "quote.identity_id",
+      "resource_type": "MANDATE_RESOURCE",
+      "resource_id": "quote.obligation_id",
+      "scope_id": "quote.group_id",
+      "outcome": "'success'",
+      "action_expression": "AUTHORIZED"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/merry_go_round/collection.py",
+      "function": "revoke_mandate",
+      "line": 352,
+      "actor_type": "'user'",
+      "actor_id": "row.identity_id",
+      "resource_type": "MANDATE_RESOURCE",
+      "resource_id": "row.id",
+      "scope_id": "row.group_id",
+      "outcome": "'success'",
+      "action_expression": "REVOKED"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/merry_go_round/collection.py",
+      "function": "_resolve_collection",
+      "line": 553,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "MANDATE_RESOURCE",
+      "resource_id": "mandate.id",
+      "scope_id": "mandate.group_id",
+      "outcome": "'success'",
+      "action_expression": "RESOLVED"
+    },
+    {
+      "source": "src/uvse_api/domains/finance/merry_go_round/reversal.py",
+      "function": "_record_event",
+      "line": 197,
+      "actor_type": "'user'",
+      "actor_id": "actor_id",
+      "resource_type": "'merry_go_round_reversal'",
+      "resource_id": "case_id",
+      "scope_id": "group_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "_audit_grow_enrollment",
-      "line": 283,
+      "line": 320,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_enrollment'",
@@ -3016,7 +5134,7 @@
     {
       "source": "src/uvse_api/domains/finance/programs/service.py",
       "function": "decide_grow_program_proposal",
-      "line": 708,
+      "line": 806,
       "actor_type": "'user'",
       "actor_id": "actor_id",
       "resource_type": "'finance_grow_program_proposal'",
@@ -3026,9 +5144,21 @@
       "action_expression": "f'finance.grow.program_proposal.{next_state}'"
     },
     {
+      "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+      "function": "resolve_rollover",
+      "line": 242,
+      "actor_type": "'user' if actor_id is not None else 'system'",
+      "actor_id": "actor_id",
+      "resource_type": "'finance_fixed_deposit'",
+      "resource_id": "rollover.deposit_id",
+      "scope_id": "rollover.organization_id",
+      "outcome": "'success'",
+      "action_expression": "action"
+    },
+    {
       "source": "src/uvse_api/domains/finance/savings/personal.py",
       "function": "move_personal_savings",
-      "line": 223,
+      "line": 225,
       "actor_type": "'user'",
       "actor_id": "owner",
       "resource_type": "'finance_savings_account'",
@@ -3040,7 +5170,7 @@
     {
       "source": "src/uvse_api/domains/iam/authentication/service.py",
       "function": "_effects",
-      "line": 64,
+      "line": 78,
       "actor_type": "'user'",
       "actor_id": "row.user_id",
       "resource_type": "'login_challenge'",
@@ -3048,6 +5178,18 @@
       "scope_id": null,
       "outcome": "'success' if success else 'denied'",
       "action_expression": "action"
+    },
+    {
+      "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
+      "function": "start_former_member",
+      "line": 255,
+      "actor_type": "'system'",
+      "actor_id": null,
+      "resource_type": "'password_reset_challenge'",
+      "resource_id": "challenge_id",
+      "scope_id": null,
+      "outcome": "'success'",
+      "action_expression": "_FORMER_MEMBER_RESET_REQUESTED"
     },
     {
       "source": "src/uvse_api/domains/iam/invitations/service.py",
@@ -3124,11 +5266,11 @@
     {
       "source": "src/uvse_api/domains/iam/wallet_pin/service.py",
       "function": "_effects",
-      "line": 147,
+      "line": 149,
       "actor_type": "'user'",
-      "actor_id": "actor.user_id",
+      "actor_id": "user_id",
       "resource_type": "'wallet_pin'",
-      "resource_id": "actor.user_id",
+      "resource_id": "user_id",
       "scope_id": null,
       "outcome": "'success' if success else 'denied'",
       "action_expression": "action"
@@ -3148,7 +5290,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "_effects",
-      "line": 382,
+      "line": 475,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "resource_type",
@@ -3160,7 +5302,7 @@
     {
       "source": "src/uvse_api/domains/organizations/service.py",
       "function": "decide_group_placement_request",
-      "line": 1431,
+      "line": 1667,
       "actor_type": "'user'",
       "actor_id": "actor.user_id",
       "resource_type": "'group_placement_request'",
@@ -3168,6 +5310,261 @@
       "scope_id": "row.group_id",
       "outcome": "'success'",
       "action_expression": "action_name"
+    }
+  ],
+  "dynamic_action_policies": [
+    {
+      "action_family": "finance.grow.program_contribution_mandate.{authorized,revoked}",
+      "source": "src/uvse_api/api/journeys/finance_grow_contribution_mandates.py",
+      "function": "_record_effect",
+      "recipient_channel_policy": "The authenticated owner receives the private mandate receipt. Authorization and revocation append scoped audit and reference-only outbox evidence without sending email or moving funds.",
+      "test_references": [
+        "tests/test_grow_contribution_mandates.py::test_recurring_mandate_requires_accepted_terms_own_wallet_and_explicit_proof"
+      ]
+    },
+    {
+      "action_family": "finance.contribution.merry_go_round.enrollment.{requested,approved,declined,applied,stale}",
+      "source": "src/uvse_api/api/journeys/finance_merry_go_round_enrollment_service.py",
+      "function": "audit_enrollment",
+      "recipient_channel_policy": "The command records same-transaction audit and reference-only outbox evidence. Client reads are member-owned, and the review queue is scoped to that Group Leader. The existing cycle-prepared and cycle-started notices cover materialized participation.",
+      "test_references": [
+        "tests/test_merry_go_round_enrollment.py::test_enrollment_seals_only_into_next_rotation_with_durable_consent",
+        "tests/test_merry_go_round_enrollment.py::test_two_approved_queues_cannot_commit_one_member_to_two_rotations"
+      ]
+    },
+    {
+      "action_family": "finance.savings.fixed_deposit_rollover_{revoked,wallet,applied}",
+      "source": "src/uvse_api/domains/finance/savings/fixed_deposit_rollover.py",
+      "function": "resolve_rollover",
+      "recipient_channel_policy": "The owner revokes the instruction. The sandbox maturity worker resolves any remaining instruction. Both write audit evidence and a reference outbox event in the same transaction. The scoped owner reads the durable result.",
+      "test_references": [
+        "tests/test_finance_fixed_deposit_rollover.py::test_explicit_rollover_preserves_original_wallet_and_creates_one_new_term",
+        "tests/test_finance_fixed_deposit_rollover.py::test_unavailable_rollover_credits_original_wallet_without_a_child"
+      ]
+    },
+    {
+      "action_family": "finance.contribution.mgr.discipline.{response,group_approved,group_refused,cbo_confirmed,cbo_refused}",
+      "source": "src/uvse_api/api/journeys/finance_mgr_discipline.py",
+      "function": "_record",
+      "recipient_channel_policy": "Private case decisions are visible only to the authenticated subject or currently authorized case reviewers. General audit listings exclude subject-case relationships.",
+      "test_references": [
+        "tests/test_finance_mgr_discipline.py::test_private_response_and_unanimous_independent_future_exclusion"
+      ]
+    },
+    {
+      "action_family": "finance.contribution.mgr.discipline_notice",
+      "source": "src/uvse_api/api/journeys/finance_mgr_discipline_worker.py",
+      "function": "publish_discipline_notice",
+      "recipient_channel_policy": "The exact member receives a private in-app notice. A later transaction observes its committed visibility. No email is generated.",
+      "test_references": [
+        "tests/test_finance_mgr_discipline.py::test_notice_immutability_deadline_refusal_and_evidence_downgrade_guard"
+      ]
+    },
+    {
+      "action_family": "finance.collective_installment.{requested,reviewed}",
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_installment_service.py",
+      "function": "audit_installment",
+      "recipient_channel_policy": "The exact requester and eligible scoped financial reviewer can use private receipt and queue routes. Audit records contain installment references; no ledger movement or email is generated.",
+      "test_references": [
+        "tests/test_finance_collective_goal_installments.py::test_collective_installments_reserve_and_review_exact_evidence_with_no_custody"
+      ]
+    },
+    {
+      "action_family": "organizations.restore.{foundation,branch,cbo,group}",
+      "source": "src/uvse_api/domains/organizations/service.py",
+      "function": "restore_organization",
+      "recipient_channel_policy": "The exact restored organization receives same-transaction immutable audit and reference-only outbox evidence. The command changes only that organization, never activates descendants or assignments, and remains blocked while unexpired pending or active assignments or memberships could regain authority.",
+      "test_references": [
+        "tests/test_organization_admin_http.py::test_group_restore_uses_active_cbo_authority_and_replays_exact_revision",
+        "tests/test_organization_admin_http.py::test_restore_waits_for_active_ancestors_and_never_restores_descendants",
+        "tests/test_organization_admin_http.py::test_platform_grant_restores_foundation_but_scoped_admin_cannot"
+      ]
+    },
+    {
+      "action_family": "finance.collective_residual.{proposed,office_approved,posted}",
+      "source": "src/uvse_api/api/journeys/finance_collective_goal_residual.py",
+      "function": "_audit",
+      "recipient_channel_policy": "Proposal, executive approval and settlement write audit and reference outbox evidence. Only credited original payers receive the private in-app settlement notice, and it has no email delivery.",
+      "test_references": [
+        "tests/test_finance_collective_goal_residual.py::test_collective_residual_requires_exact_quorum_and_returns_to_original_payers"
+      ]
+    }
+  ],
+  "dynamic_policy_reviews": [
+    {
+      "source": "src/uvse_api/api/journeys/finance_organization_savings_wallet_funding.py",
+      "function": "_post_wallet_movement",
+      "action_expression": "journal_source",
+      "action_policies": [
+        {
+          "action": "finance.savings.organization.wallet_funded",
+          "test_references": [
+            "tests/test_organization_savings_wallet_funding.py::test_same_organization_wallet_funding_uses_thresholds_holds_and_limits"
+          ],
+          "recipient_channel_policy": "The exact journal, final audit, reference-only outbox and private requester inbox notice commit after independent approval."
+        },
+        {
+          "action": "finance.savings.organization.wallet_withdrawn",
+          "test_references": [
+            "tests/test_organization_savings_wallet_funding.py::test_withdrawal_reserves_proven_ordinary_credits_and_preserves_protected_custody"
+          ],
+          "recipient_channel_policy": "The exact withdrawal journal, final audit, reference-only outbox and private requester inbox notice commit after independent approval. Protected MGR funds remain reserved."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_member_exit.py",
+      "function": "_audit",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.requested",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_exit_review_classifies_current_blockers_without_exposing_assets_or_moving_value"
+          ],
+          "recipient_channel_policy": "The member receives their private case response. The original Branch has scoped review access. A private audit and reference-only outbox event record the request."
+        },
+        {
+          "action": "finance.member_exit.reviewed",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_exit_review_classifies_current_blockers_without_exposing_assets_or_moving_value"
+          ],
+          "recipient_channel_policy": "The member can read the review results. The same Branch can read its review evidence with blocker details withheld. A private audit and reference-only outbox event record the exact review."
+        },
+        {
+          "action": "finance.member_exit.withdrawn",
+          "test_references": [
+            "tests/test_finance_member_exit.py::test_clear_review_is_immutable_point_in_time_evidence_and_member_can_withdraw"
+          ],
+          "recipient_channel_policy": "The member receives the private withdrawal response. A private audit and reference-only outbox event record the decision."
+        },
+        {
+          "action": "finance.member_exit.completed",
+          "test_references": [
+            "tests/test_finance_member_exit_completion.py::test_exit_completion_revokes_authority_without_moving_funds",
+            "tests/test_finance_former_member_receipts.py::test_former_member_can_read_only_original_wallet_receipts"
+          ],
+          "recipient_channel_policy": "The member receives a private completion receipt and can sign in for private historical receipts. The original Branch can verify completion through the scoped case. Completion records private audit and a reference-only outbox event."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_deposits.py",
+      "function": "_transition_after_dispatch",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.deposit.prompt_sent",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+          ],
+          "recipient_channel_policy": "The deposit owner receives a private Client inbox notice and queued email after provider acceptance."
+        },
+        {
+          "action": "finance.deposit.failed",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_closed_wallet_denies_new_stk_without_rewriting_past_provider_attempts",
+            "tests/test_finance_deposit_callbacks.py::test_closed_owner_terminalizes_only_unclaimed_stk_and_preserves_original_wallet_settlement"
+          ],
+          "recipient_channel_policy": "A definite provider rejection after dispatch queues the deposit owner's Client inbox and email notice. Pre-dispatch closure is a separate audit-only path."
+        },
+        {
+          "action": "finance.deposit.reconciliation_required",
+          "test_references": [
+            "tests/test_finance_deposit_callbacks.py::test_recovery_dispatches_ready_deposits_once_and_holds_stale_dispatches"
+          ],
+          "recipient_channel_policy": "Ambiguous provider evidence preserves the exact request for reconciliation and queues the deposit owner's Client inbox notice and email."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_former_member_payouts.py",
+      "function": "_audit",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.payout_requested",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The former member receives the private case response. The exact original Branch has scoped review access. The request records a private audit and reference-only outbox event without an inbox notice, email or provider command."
+        },
+        {
+          "action": "finance.member_exit.payout_reviewed",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Only the selected independent Branch reviewer can record the decision. The former member can read the decision through the private case route. The decision emits private audit and a reference-only outbox event. Delivery and notices remain outside the review command."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/domains/iam/credentials/reset_service.py",
+      "function": "start_former_member",
+      "action_expression": "_FORMER_MEMBER_RESET_REQUESTED",
+      "action_policies": [
+        {
+          "action": "credential.former_member_password_reset_requested",
+          "recipient_channel_policy": "Encrypted code sent only to the verified contact of a Client with current completed-exit evidence. Public acknowledgement is generic. The immutable marker preserves the exact exit case and restricted reset purpose.",
+          "test_references": [
+            "tests/test_former_member_password_reset.py::test_start_is_generic_and_requires_local_sandbox_and_completed_client_exit",
+            "tests/test_former_member_password_reset.py::test_former_reset_requires_purpose_route_and_preserves_restricted_mfa_login",
+            "tests/test_former_member_password_reset.py::test_reset_transaction_started_before_exit_does_not_issue_or_cancel_a_code",
+            "tests/test_former_member_password_reset.py::test_future_email_verification_cannot_start_or_confirm_former_member_reset",
+            "tests/test_former_member_password_reset.py::test_former_member_reset_rechecks_expiry_after_locking_credential"
+          ]
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/domains/iam/wallet_pin/service.py",
+      "function": "_effects",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "wallet_pin.verified",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The restricted payout command records successful PIN proof in private audit and a reference-only outbox event. The credential is excluded."
+        },
+        {
+          "action": "wallet_pin.verification_failed",
+          "test_references": [
+            "tests/test_wallet_pin.py::test_concurrent_wrong_pin_guesses_share_one_persistent_attempt_budget",
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "The owner receives the bounded command's failed verification response. Private audit and reference-only outbox evidence accompany the shared durable attempt counter."
+        },
+        {
+          "action": "wallet_pin.locked",
+          "test_references": [
+            "tests/test_wallet_pin.py::test_concurrent_wrong_pin_guesses_share_one_persistent_attempt_budget"
+          ],
+          "recipient_channel_policy": "The shared PIN attempt budget records locked status in private audit and a reference-only outbox event. The attempted credential is excluded."
+        }
+      ]
+    },
+    {
+      "source": "src/uvse_api/api/journeys/finance_late_credit_failure.py",
+      "function": "decide_late_credit_failure_release",
+      "action_expression": "action",
+      "action_policies": [
+        {
+          "action": "finance.member_exit.failure_release_proposed",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Private operator decision and internal outbox reference. The hold stays active until independent approval."
+        },
+        {
+          "action": "finance.member_exit.failure_release_approved",
+          "test_references": [
+            "tests/test_finance_former_member_late_payout.py::test_late_payout_request_and_independent_review_retain_exact_evidence"
+          ],
+          "recipient_channel_policy": "Private operator decision and internal outbox reference. The original receipt owner and scoped Branch reviewer can read the final hold-release state."
+        }
+      ]
     }
   ]
 }

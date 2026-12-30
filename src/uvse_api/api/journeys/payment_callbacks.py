@@ -14,6 +14,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
+from uvse_api.api.journeys import finance_provider_correction_evidence as correction_evidence
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract
 from uvse_api.api.journeys.finance_payouts import (
@@ -24,6 +25,7 @@ from uvse_api.api.journeys.finance_payouts import (
     provider_event_digest,
     record_payout_timeout,
     settle_verified_payout,
+    withdrawal_handoff_requires_review,
 )
 from uvse_api.api.journeys.finance_reversals import (
     ReversalCallbackResult,
@@ -109,6 +111,7 @@ class StatusCallbackResult:
     original_conversation_id: str | None
     amount_minor: int | None
     receipt_id: str | None
+    failure_fields_valid: bool
 
 
 def _integer_code(value: int | str) -> int | None:
@@ -206,6 +209,8 @@ def _extract_status_result(payload: MpesaResultEnvelope) -> StatusCallbackResult
     original_originator = values.get("OriginatorConversationID")
     original_conversation = values.get("ConversationID")
     receipt_value = values.get("ReceiptNo")
+    amount_value = values.get("Amount")
+    amount_minor = mpesa_amount_minor(amount_value)
     return StatusCallbackResult(
         query_originator_conversation_id=query_originator,
         query_conversation_id=query_conversation,
@@ -220,8 +225,13 @@ def _extract_status_result(payload: MpesaResultEnvelope) -> StatusCallbackResult
             if isinstance(original_conversation, str)
             else None
         ),
-        amount_minor=mpesa_amount_minor(values.get("Amount")) if "Amount" in values else None,
+        amount_minor=amount_minor,
         receipt_id=_clean_identifier(receipt_value) if isinstance(receipt_value, str) else None,
+        failure_fields_valid=(
+            ("Amount" not in values or (isinstance(amount_value, str) and amount_minor is not None))
+            and "ReceiptNo" not in values
+            and "TransactionID" not in result.model_fields_set
+        ),
     )
 
 
@@ -275,6 +285,8 @@ def _status_event_digest(query_id: UUID, result: StatusCallbackResult) -> str:
         "amount_minor": result.amount_minor,
         "receipt": result.receipt_id,
     }
+    if result.transaction_status == "failed" and not result.failure_fields_valid:
+        canonical["invalid_failure_fields"] = True
     return hashlib.sha256(
         b"uvse.finance.mpesa.status-event.v1\0"
         + json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
@@ -319,6 +331,7 @@ async def mpesa_reversal_callback(
             result=_extract_reversal_result(payload) if payload is not None else None,
             timed_out=event_kind == "timeout",
             request_id=request_id(request),
+            govern_correction=correction_evidence.enabled(workflow.settings),
         )
         return response
 
@@ -360,7 +373,10 @@ async def mpesa_b2c_callback(
             )
         intent = session.scalar(
             select(FinancePayoutIntent)
-            .where(FinancePayoutIntent.callback_token_digest == token_digest)
+            .where(
+                FinancePayoutIntent.callback_token_digest == token_digest,
+                FinancePayoutIntent.request_id.is_not(None),
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -409,6 +425,7 @@ async def mpesa_b2c_callback(
             body_digest=body_digest,
             now=now,
             request_id=request_id(request),
+            govern_correction=correction_evidence.enabled(workflow.settings),
         )
         return response
 
@@ -782,7 +799,8 @@ def _persist_status_event(
     response = Response(_CALLBACK_ACK, status_code=200, media_type="application/json")
     intent_id = session.scalar(
         select(FinancePayoutIntent.id).where(
-            FinancePayoutIntent.callback_token_digest == token_digest
+            FinancePayoutIntent.callback_token_digest == token_digest,
+            FinancePayoutIntent.request_id.is_not(None),
         )
     )
     if intent_id is None:
@@ -836,6 +854,17 @@ def _persist_status_event(
     now = session.scalar(select(func.clock_timestamp()))
     if intent is None or row is None or now is None:
         return response
+    workflow = Workflow(session, request)
+    governed_hold_release = intent.state == "needs_reconciliation" and correction_evidence.enabled(
+        workflow.settings
+    )
+    retain_handoff_hold = withdrawal_handoff_requires_review(session, intent)
+    previously_correlated_query = (
+        result is not None
+        and query.query_originator_conversation_id == result.query_originator_conversation_id
+        and query.query_conversation_id == result.query_conversation_id
+    )
+    retained_status_query = previously_correlated_query and query.state == "processing"
     if result is not None:
         if query.query_originator_conversation_id is None:
             query.query_originator_conversation_id = result.query_originator_conversation_id
@@ -884,6 +913,17 @@ def _persist_status_event(
         ):
             outcome_code = "status_result_mismatch"
             normalized_state = "result_mismatch"
+    invalid_failure_evidence = (
+        result is not None
+        and (governed_hold_release or retain_handoff_hold)
+        and result.result_type == 0
+        and result.result_code == 0
+        and result.transaction_status == "failed"
+        and (not result.failure_fields_valid or result.amount_minor not in {None, row.amount_minor})
+    )
+    if invalid_failure_evidence:
+        outcome_code = "status_result_mismatch"
+        normalized_state = "result_mismatch"
     audit = append_audit(
         session,
         actor_type="system",
@@ -892,7 +932,9 @@ def _persist_status_event(
         resource_id=row.id,
         scope_id=row.source_organization_id,
         request_id=request_id(request),
-        outcome="failure" if normalized_state in {"query_unavailable", "unknown"} else "success",
+        outcome="failure"
+        if normalized_state in {"query_unavailable", "unknown", "result_mismatch"}
+        else "success",
         details={"purpose": "mpesa_withdrawal_status_query", "state": normalized_state},
     )
     completed_status = (
@@ -903,19 +945,41 @@ def _persist_status_event(
         and result.transaction_status == "completed"
         and normalized_state == "completed"
     )
-    if not completed_status:
-        session.add(
-            FinanceProviderEvent(
-                payout_intent_id=intent.id,
-                provider_key=intent.provider_key,
-                event_digest=event_digest,
-                body_digest=body_digest,
-                event_kind=event_kind,
-                outcome_code=outcome_code,
-                provider_receipt_id=result.receipt_id if result else None,
-                audit_record_id=audit.id,
-            )
+    # An authoritative query can identify a possible completion even when
+    # the result omits the original transaction's own fields. Retain only the
+    # contradictory outcome and digests so a later failure cannot release funds.
+    incomplete_completion = (
+        result is not None
+        and (completed_status or previously_correlated_query)
+        and result.result_type == 0
+        and result.result_code == 0
+        and result.transaction_status == "completed"
+        and result.original_originator_conversation_id in {None, intent.originator_conversation_id}
+        and result.original_conversation_id in {None, intent.conversation_id}
+        and (
+            result.original_originator_conversation_id is None
+            or result.original_conversation_id is None
+            or result.amount_minor is None
+            or result.receipt_id is None
         )
+    )
+    event = None
+    if not completed_status or incomplete_completion:
+        event = FinanceProviderEvent(
+            payout_intent_id=intent.id,
+            provider_key=intent.provider_key,
+            event_digest=event_digest,
+            body_digest=body_digest,
+            event_kind=event_kind,
+            outcome_code="status_completion_incomplete" if incomplete_completion else outcome_code,
+            provider_receipt_id=(
+                result.receipt_id
+                if result and not (incomplete_completion or invalid_failure_evidence)
+                else None
+            ),
+            audit_record_id=audit.id,
+        )
+        session.add(event)
     if is_status_timeout or result is None:
         query.state = "needs_reconciliation"
         query.provider_status = normalized_state
@@ -1034,6 +1098,28 @@ def _persist_status_event(
             )
             return response
         if intent.state in {"failed", "cancelled"}:
+            return response
+        if governed_hold_release or retain_handoff_hold:
+            if governed_hold_release and retained_status_query and event is not None:
+                wallet = session.scalar(
+                    select(FinanceWallet)
+                    .where(FinanceWallet.id == row.source_wallet_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                session.flush()
+                if wallet is not None:
+                    terms = correction_evidence.terminal_failure_terms(
+                        session, intent, row, wallet, query, event
+                    )
+                    if terms is not None:
+                        correction_evidence.record_evidence(
+                            session,
+                            intent,
+                            terms,
+                            source_id=query.id,
+                            request_id=request_id(request),
+                        )
             return response
         _failure_transition(
             session,

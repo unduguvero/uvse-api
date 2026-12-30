@@ -87,6 +87,15 @@ class FinanceWallet(Base):
     version: Mapped[int] = mapped_column(default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
+    def is_active_personal_for(self, identity_id: UUID) -> bool:
+        return (
+            self.identity_id == identity_id
+            and self.organization_id is None
+            and self.purpose == "personal"
+            and self.state == "active"
+            and self.currency == "KES"
+        )
+
 
 class FinanceWalletBalance(Base):
     __tablename__ = "uvse_finance_wallet_balance"

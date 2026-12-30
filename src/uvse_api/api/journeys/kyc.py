@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
@@ -235,7 +235,32 @@ class PersistedKycAccess:
         review: bool,
     ) -> bool:
         if subject_id == actor.user_id:
-            return not review and self.owner_scope(actor) == organization_id
+            if review:
+                return False
+            if self.owner_scope(actor) == organization_id:
+                return True
+            if (
+                actor.audience != Audience.CLIENT
+                or actor.purpose != SessionPurpose.BUSINESS
+                or organization_id is None
+            ):
+                return False
+            membership_id = self.session.scalar(
+                select(IdentitySession.membership_id).where(
+                    IdentitySession.id == actor.session_id, IdentitySession.user_id == actor.user_id
+                )
+            )
+            return (
+                membership_id is not None
+                and self.session.scalar(
+                    select(
+                        func.uvse_member_original_scope_branch(
+                            organization_id, None, membership_id, actor.user_id
+                        )
+                    )
+                )
+                is not None
+            )
         if (
             actor.audience != Audience.ADMIN
             or actor.purpose != SessionPurpose.BUSINESS
@@ -353,9 +378,14 @@ def _read(request: Request, audience: Audience, *, onboarding: bool) -> KycView 
 
         def read() -> KycView:
             access = PersistedKycAccess(w)
-            scope = access.owner_scope(actor)
+            access.owner_scope(actor)
             snapshot = get_kyc_snapshot(session, actor.user_id, lock=True)
-            if snapshot.revision and snapshot.organization_id != scope:
+            if snapshot.revision and not access.authorize_access(
+                actor,
+                subject_id=actor.user_id,
+                organization_id=snapshot.organization_id,
+                review=False,
+            ):
                 raise PermissionError("kyc_access_denied")
             access.owner_scope(actor)
             return KycView.model_validate(snapshot)

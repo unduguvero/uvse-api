@@ -11,7 +11,8 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, StrictBool, field_validator, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, literal, or_, select, tuple_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.completion import CompletionWorkflow
@@ -24,7 +25,12 @@ from uvse_api.api.journeys.finance import (
     _require_verified_withdrawal_destination,
     _selected_member_scope,
 )
+from uvse_api.api.journeys.finance_request_expiry import (
+    expire_due_withdrawals,
+    lock_never_dispatched_withdrawal,
+)
 from uvse_api.api.journeys.finance_restrictions import selected_member_eligibility
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.core.config import get_settings
 from uvse_api.domains.audit.contracts import append_audit, get_audit_reference
@@ -47,6 +53,7 @@ from uvse_api.domains.finance.policies.models import (
     FinanceQuote,
     FinanceQuoteAllocation,
 )
+from uvse_api.domains.finance.requests.emergency_review_models import FinanceEmergencyReview
 from uvse_api.domains.finance.requests.models import (
     FinanceApprovalDecision,
     FinancePayoutIntent,
@@ -147,6 +154,7 @@ class FinanceRequestView(Contract):
     created_at: datetime
     expires_at: datetime
     settled_at: datetime | None
+    revision: int | None = None
 
 
 class FinanceRequestAllocationView(Contract):
@@ -158,6 +166,20 @@ class FinanceRequestAllocationView(Contract):
 class FinanceRequestPage(Contract):
     items: list[FinanceRequestView]
     next_cursor: UUID | None
+
+
+class FinanceAdminRequestView(FinanceRequestView):
+    emergency_priority: bool
+
+
+class FinanceAdminRequestPage(Contract):
+    items: list[FinanceAdminRequestView]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            description="Pass this unchanged. Restart from the first page on finance_request_cursor_stale."
+        ),
+    ]
 
 
 class FinanceTransferDestination(Contract):
@@ -387,6 +409,7 @@ def _view(session: Session, row: FinanceRequest) -> FinanceRequestView:
         created_at=row.created_at,
         expires_at=row.expires_at,
         settled_at=row.settled_at,
+        revision=row.revision,
     )
 
 
@@ -468,6 +491,7 @@ def _expire_pending_requests(
     if (requester_id is None) == (organization_id is None) or not 1 <= limit <= 100:
         raise ValueError("finance_expiry_scope_invalid")
     query = select(FinanceRequest).where(
+        FinanceRequest.operation == "internal_transfer",
         FinanceRequest.state == "pending_approval",
         FinanceRequest.expires_at <= now,
     )
@@ -483,11 +507,10 @@ def _expire_pending_requests(
     )
     expired = 0
     for row in rows:
-        operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
         audit = append_audit(
             workflow.session,
             actor_type="system",
-            action=f"finance.{operation_label}.expired",
+            action="finance.transfer.expired",
             resource_type="finance_request",
             resource_id=row.id,
             scope_id=row.source_organization_id,
@@ -502,15 +525,6 @@ def _expire_pending_requests(
         )
         if hold is not None:
             release_hold(workflow.session, hold_id=hold.id, state="expired")
-        if row.operation == "withdrawal":
-            intent = workflow.session.scalar(
-                select(FinancePayoutIntent)
-                .where(FinancePayoutIntent.request_id == row.id)
-                .with_for_update()
-            )
-            if intent is not None and intent.state == "ready":
-                intent.state = "cancelled"
-                intent.revision += 1
         row.state = "expired"
         row.settled_audit_id = audit.id
         row.revision += 1
@@ -518,10 +532,20 @@ def _expire_pending_requests(
         _notify_requester(
             workflow,
             row,
-            notice_kind=f"finance.{operation_label}.expired",
+            notice_kind="finance.transfer.expired",
             audit_id=audit.id,
         )
         expired += 1
+    if expired < limit:
+        expired += expire_due_withdrawals(
+            workflow.session,
+            workflow.protector,
+            now=now,
+            limit=limit - expired,
+            requester_id=requester_id,
+            organization_id=organization_id,
+            audit_request_id=workflow.request_id,
+        )
     return expired
 
 
@@ -784,6 +808,17 @@ def _revalidate_quote(
     return source, destination, scope, appointment
 
 
+def _capture_member_transfer_posting(session: Session, transfer_id: UUID, session_id: UUID) -> None:
+    try:
+        session.execute(
+            select(func.uvse_finance_capture_member_transfer_posting(transfer_id, session_id))
+        )
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise JourneyError("finance_transfer_participant_busy", 409) from None
+        raise
+
+
 def _post_internal_transfer(
     workflow: RequestWorkflow,
     row: FinanceRequest,
@@ -791,6 +826,7 @@ def _post_internal_transfer(
     actor_id: UUID,
     request_id: UUID,
     now: datetime,
+    source_client_session_id: UUID | None = None,
 ) -> UUID:
     legs = list(
         workflow.session.scalars(
@@ -871,6 +907,8 @@ def _post_internal_transfer(
     row.settled_at = now
     row.revision += 1
     workflow.session.flush()
+    if source_client_session_id is not None:
+        _capture_member_transfer_posting(workflow.session, row.id, source_client_session_id)
     notified_ids: set[UUID] = set()
     for destination in destinations:
         if destination is not None and destination.identity_id is not None:
@@ -1226,7 +1264,12 @@ def create_finance_request(
                 if destination is None:
                     raise JourneyError("finance_transfer_destination_invalid", 409)
                 posted_audit = _post_internal_transfer(
-                    workflow, row, actor_id=actor.user_id, request_id=workflow.request_id, now=now
+                    workflow,
+                    row,
+                    actor_id=actor.user_id,
+                    request_id=workflow.request_id,
+                    now=now,
+                    source_client_session_id=actor.session_id,
                 )
                 if contribution_obligation is not None:
                     if row.journal_batch_id is None or destination is None:
@@ -2420,23 +2463,35 @@ def lookup_finance_recipients(
     return execute(request, run)
 
 
-@router.get("/admin/finance/requests", response_model=FinanceRequestPage)
+def _admin_request_cursor(value: str) -> tuple[UUID, bool | None]:
+    rank, separator, marker = value.partition(".")
+    try:
+        if not separator:
+            return UUID(value), None
+        if rank in {"0", "1"}:
+            return UUID(marker), rank == "1"
+    except ValueError:
+        pass
+    raise JourneyError("finance_request_cursor_invalid", 422)
+
+
+@router.get("/admin/finance/requests", response_model=FinanceAdminRequestPage)
 def list_admin_finance_requests(
     request: Request,
     response: Response,
     organization_id: UUID,
-    cursor: UUID | None = None,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
-) -> FinanceRequestPage | JSONResponse:
+) -> FinanceAdminRequestPage | JSONResponse:
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
 
-    def run(session: Session) -> FinanceRequestPage | JSONResponse:
+    def run(session: Session) -> FinanceAdminRequestPage | JSONResponse:
         workflow = RequestWorkflow(session, request)
         actor = workflow.actor(Audience.ADMIN, business=True)
         workflow.budget("finance_request_read", str(actor.user_id), limit=30)
 
-        def read() -> FinanceRequestPage:
+        def read() -> FinanceAdminRequestPage | JSONResponse:
             selected = workflow.session_view(actor)
             now = session.scalar(select(func.clock_timestamp()))
             if now is None:
@@ -2463,28 +2518,84 @@ def list_admin_finance_requests(
                 actor, "finance.organization.request.read", resource
             ):
                 raise JourneyError("finance_request_access_denied", 403)
+            marker_id, marker_priority = (
+                _admin_request_cursor(cursor) if cursor is not None else (None, None)
+            )
             _expire_pending_requests(workflow, now=now, organization_id=organization_id)
-            query = select(FinanceRequest).where(
-                FinanceRequest.source_organization_id == organization_id,
+            queue_now = session.execute(select(func.clock_timestamp())).scalar_one()
+            sandbox = workflow.settings.environment == "test" or is_local_sandbox(workflow.settings)
+            priority = (
+                func.uvse_finance_emergency_priority(FinanceRequest.id, queue_now)
+                if sandbox
+                else literal(False)
+            )
+            pending = (
                 FinanceRequest.state == "pending_approval",
+                FinanceRequest.expires_at > queue_now,
             )
-            if cursor is not None:
-                marker = session.get(FinanceRequest, cursor)
-                if marker is None or marker.source_organization_id != organization_id:
-                    raise JourneyError("finance_request_unavailable", 404)
-                query = query.where(FinanceRequest.created_at < marker.created_at)
-            rows = list(
-                session.scalars(
-                    query.order_by(
-                        FinanceRequest.created_at.desc(), FinanceRequest.id.desc()
-                    ).limit(limit + 1)
+            query = select(FinanceRequest, priority).where(
+                FinanceRequest.source_organization_id == organization_id, *pending
+            )
+            if marker_id is not None:
+                # Older UUIDs did not carry rank. Only an unambiguous ordinary marker can
+                # continue in the sandbox queue using that format.
+                ambiguous_legacy_rank = (
+                    select(FinanceEmergencyReview.request_id)
+                    .where(
+                        FinanceEmergencyReview.request_id == FinanceRequest.id,
+                        FinanceEmergencyReview.decision == "approved",
+                    )
+                    .exists()
+                    if sandbox and marker_priority is None
+                    else literal(False)
                 )
-            )
-            has_more = len(rows) > limit
-            rows = rows[:limit]
-            return FinanceRequestPage(
-                items=[_view(session, row) for row in rows],
-                next_cursor=rows[-1].id if has_more and rows else None,
+                marker = session.execute(
+                    select(
+                        FinanceRequest.created_at, priority, ambiguous_legacy_rank, *pending
+                    ).where(
+                        FinanceRequest.id == marker_id,
+                        FinanceRequest.source_organization_id == organization_id,
+                    )
+                ).one_or_none()
+                if marker is None:
+                    raise JourneyError("finance_request_unavailable", 404)
+                created_at, is_prioritized, ambiguous_rank, is_pending, is_unexpired = marker
+                if (
+                    not is_pending
+                    or not is_unexpired
+                    or bool(ambiguous_rank)
+                    or bool(is_prioritized) != bool(marker_priority)
+                ):
+                    # Preserve any ordinary expirations already processed in this transaction.
+                    return error_response(
+                        request, JourneyError("finance_request_cursor_stale", 409)
+                    )
+                query = query.where(
+                    FinanceRequest.id != marker_id,
+                    tuple_(priority, FinanceRequest.created_at, FinanceRequest.id)
+                    < tuple_(bool(marker_priority), created_at, marker_id),
+                )
+            rows = session.execute(
+                query.order_by(
+                    priority.desc(), FinanceRequest.created_at.desc(), FinanceRequest.id.desc()
+                ).limit(limit + 1)
+            ).all()
+            next_cursor = None
+            if len(rows) > limit:
+                boundary, boundary_priority = rows[limit - 1]
+                # All sandbox markers have the same format regardless of private case history.
+                next_cursor = (
+                    f"{int(bool(boundary_priority))}.{boundary.id}" if sandbox else str(boundary.id)
+                )
+            return FinanceAdminRequestPage(
+                items=[
+                    FinanceAdminRequestView(
+                        **_view(session, row).model_dump(),
+                        emergency_priority=bool(emergency_priority),
+                    )
+                    for row, emergency_priority in rows[:limit]
+                ],
+                next_cursor=next_cursor,
             )
 
         return command(request, session, read)
@@ -2937,13 +3048,26 @@ def decide_finance_request(
                 raise JourneyError("finance_request_access_denied", 403)
             if row.state != "pending_approval":
                 raise JourneyError("finance_request_not_pending", 409)
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
             if row.expires_at <= now:
-                operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
+                if row.operation == "withdrawal":
+                    expired = expire_due_withdrawals(
+                        session,
+                        workflow.protector,
+                        now=now,
+                        limit=1,
+                        withdrawal_id=row.id,
+                        audit_request_id=workflow.request_id,
+                        audit_actor_id=actor.user_id,
+                    )
+                    if not expired:
+                        raise JourneyError("finance_request_not_pending", 409)
+                    return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
                 audit = append_audit(
                     session,
                     actor_type="user",
                     actor_id=actor.user_id,
-                    action=f"finance.{operation_label}.expired",
+                    action="finance.transfer.expired",
                     resource_type="finance_request",
                     resource_id=row.id,
                     scope_id=row.source_organization_id,
@@ -2958,15 +3082,6 @@ def decide_finance_request(
                 )
                 if hold is not None:
                     release_hold(session, hold_id=hold.id, state="expired")
-                if row.operation == "withdrawal":
-                    intent = session.scalar(
-                        select(FinancePayoutIntent)
-                        .where(FinancePayoutIntent.request_id == row.id)
-                        .with_for_update()
-                    )
-                    if intent is not None and intent.state == "ready":
-                        intent.state = "cancelled"
-                        intent.revision += 1
                 row.state = "expired"
                 row.settled_audit_id = audit.id
                 row.revision += 1
@@ -2974,7 +3089,7 @@ def decide_finance_request(
                 _notify_requester(
                     workflow,
                     row,
-                    notice_kind=f"finance.{operation_label}.expired",
+                    notice_kind="finance.transfer.expired",
                     audit_id=audit.id,
                 )
                 return FinanceDecisionView(request=_view(session, row), completed_approvals=0)
@@ -3010,6 +3125,11 @@ def decide_finance_request(
                 for decision in prior_decisions
             ):
                 raise JourneyError("finance_request_duplicate_approver", 409)
+            withdrawal_custody = None
+            if not body.approve and row.operation == "withdrawal":
+                withdrawal_custody = lock_never_dispatched_withdrawal(session, row)
+                if withdrawal_custody is None:
+                    raise JourneyError("finance_request_not_pending", 409)
             decision = "approved" if body.approve else "rejected"
             operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
@@ -3039,14 +3159,22 @@ def decide_finance_request(
             if not body.approve:
                 row.state = "rejected"
                 row.revision += 1
-                hold = session.scalar(
-                    select(FinanceHold).where(
-                        FinanceHold.source_type == "finance.request",
-                        FinanceHold.source_id == row.id,
+                if withdrawal_custody is not None:
+                    intent, hold = withdrawal_custody
+                    if not release_hold(session, hold_id=hold.id):
+                        raise JourneyError("finance_request_not_pending", 409)
+                    intent.state = "cancelled"
+                    intent.settled_audit_id = audit.id
+                    intent.revision += 1
+                else:
+                    transfer_hold = session.scalar(
+                        select(FinanceHold).where(
+                            FinanceHold.source_type == "finance.request",
+                            FinanceHold.source_id == row.id,
+                        )
                     )
-                )
-                if hold is not None:
-                    release_hold(session, hold_id=hold.id)
+                    if transfer_hold is not None:
+                        release_hold(session, hold_id=transfer_hold.id)
                 session.flush()
                 _notify_requester(
                     workflow,
@@ -3202,22 +3330,14 @@ def cancel_finance_request(
             )
             if row is None:
                 raise JourneyError("finance_request_unavailable", 404)
-            intent: FinancePayoutIntent | None = None
+            withdrawal_custody = None
             if row.operation == "withdrawal":
-                intent = session.scalar(
-                    select(FinancePayoutIntent)
-                    .where(FinancePayoutIntent.request_id == row.id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            cancellable = row.state == "pending_approval" or (
-                row.operation == "withdrawal"
-                and row.state == "approved"
-                and intent is not None
-                and intent.state == "ready"
-                and intent.dispatch_attempts == 0
-            )
-            if not cancellable:
+                if row.state not in {"approved", "pending_approval"}:
+                    raise JourneyError("finance_request_not_cancellable", 409)
+                withdrawal_custody = lock_never_dispatched_withdrawal(session, row)
+                if withdrawal_custody is None:
+                    raise JourneyError("finance_request_not_cancellable", 409)
+            elif row.state != "pending_approval":
                 raise JourneyError("finance_request_not_cancellable", 409)
             operation_label = "withdrawal" if row.operation == "withdrawal" else "transfer"
             audit = append_audit(
@@ -3231,16 +3351,22 @@ def cancel_finance_request(
                 request_id=workflow.request_id,
                 outcome="success",
             )
-            hold = session.scalar(
-                select(FinanceHold).where(
-                    FinanceHold.source_type == "finance.request", FinanceHold.source_id == row.id
-                )
-            )
-            if hold is not None:
-                release_hold(session, hold_id=hold.id)
-            if intent is not None and intent.state == "ready":
+            if withdrawal_custody is not None:
+                intent, hold = withdrawal_custody
+                if not release_hold(session, hold_id=hold.id):
+                    raise JourneyError("finance_request_not_cancellable", 409)
                 intent.state = "cancelled"
+                intent.settled_audit_id = audit.id
                 intent.revision += 1
+            else:
+                transfer_hold = session.scalar(
+                    select(FinanceHold).where(
+                        FinanceHold.source_type == "finance.request",
+                        FinanceHold.source_id == row.id,
+                    )
+                )
+                if transfer_hold is not None:
+                    release_hold(session, hold_id=transfer_hold.id)
             row.state = "cancelled"
             row.settled_audit_id = audit.id
             row.revision += 1

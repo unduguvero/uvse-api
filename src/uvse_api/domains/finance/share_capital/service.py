@@ -1,9 +1,10 @@
 """Ledger-backed, member-attributed direct share purchases."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, select
+from sqlalchemy import ColumnElement, case, func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -13,12 +14,20 @@ from uvse_api.domains.finance.contribution_programs.models import (
 )
 from uvse_api.domains.finance.ledger.models import FinanceAccount, FinanceJournalEntry
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.merry_go_round.reversal_models import (
+    MerryGoRoundAllocationReversal,
+    MerryGoRoundReversalCase,
+)
 from uvse_api.domains.finance.money import MAX_MINOR_UNITS
+from uvse_api.domains.finance.policies.debit_limits import (
+    authorize_wallet_debit,
+    lock_member_wallet_for_movement,
+)
 from uvse_api.domains.finance.share_capital.models import (
+    SHARE_CAPITAL_PURCHASE_SOURCE,
     SHARE_UNIT_PRICE_MINOR,
     FinanceShareCapitalPurchase,
 )
-from uvse_api.domains.finance.wallets.models import FinanceWallet
 from uvse_api.domains.organizations.contracts import MembershipSnapshot, OrganizationKind
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
@@ -51,6 +60,28 @@ class ShareCapitalBranchPosition:
     position: ShareCapitalPosition
 
 
+def _unreversed_mgr_allocation() -> ColumnElement[bool]:
+    return (
+        ~select(MerryGoRoundAllocationReversal.allocation_id)
+        .join(
+            MerryGoRoundReversalCase,
+            MerryGoRoundReversalCase.id == MerryGoRoundAllocationReversal.case_id,
+        )
+        .where(
+            MerryGoRoundAllocationReversal.allocation_id == MerryGoRoundObligationAllocation.id,
+            MerryGoRoundReversalCase.state == "posted",
+        )
+        .exists()
+    )
+
+
+def _unretired_direct_capital() -> ColumnElement[int]:
+    return FinanceShareCapitalPurchase.amount_minor - (
+        func.uvse_capital_redeemed_units(FinanceShareCapitalPurchase.id, func.statement_timestamp())
+        * SHARE_UNIT_PRICE_MINOR
+    )
+
+
 def read_share_capital_aggregate(
     session: Session,
     *,
@@ -68,7 +99,7 @@ def read_share_capital_aggregate(
 
     direct_statement = select(
         FinanceShareCapitalPurchase.member_identity_id,
-        func.sum(FinanceShareCapitalPurchase.amount_minor),
+        func.sum(_unretired_direct_capital()),
     ).group_by(FinanceShareCapitalPurchase.member_identity_id)
     if organization_kind is OrganizationKind.BRANCH:
         direct_statement = direct_statement.where(
@@ -92,7 +123,7 @@ def read_share_capital_aggregate(
     mgr_statement = select(
         MerryGoRoundObligationAllocation.member_identity_id,
         func.sum(MerryGoRoundObligationAllocation.share_capital_minor),
-    ).where(mgr_scope_column == organization_id)
+    ).where(mgr_scope_column == organization_id, _unreversed_mgr_allocation())
     if organization_kind is OrganizationKind.GROUP:
         mgr_statement = mgr_statement.join(
             ContributionProgram,
@@ -222,7 +253,7 @@ def read_member_share_capital_history(
     direct_statement = (
         select(
             FinanceShareCapitalPurchase.branch_organization_id,
-            func.sum(FinanceShareCapitalPurchase.amount_minor),
+            func.sum(_unretired_direct_capital()),
         )
         .where(FinanceShareCapitalPurchase.member_identity_id == member_identity_id)
         .group_by(FinanceShareCapitalPurchase.branch_organization_id)
@@ -232,7 +263,10 @@ def read_member_share_capital_history(
             MerryGoRoundObligationAllocation.branch_organization_id,
             func.sum(MerryGoRoundObligationAllocation.share_capital_minor),
         )
-        .where(MerryGoRoundObligationAllocation.member_identity_id == member_identity_id)
+        .where(
+            MerryGoRoundObligationAllocation.member_identity_id == member_identity_id,
+            _unreversed_mgr_allocation(),
+        )
         .group_by(MerryGoRoundObligationAllocation.branch_organization_id)
     )
     account_prefix = "finance:mgr:share:"
@@ -286,30 +320,40 @@ def purchase_share_capital(
     *,
     membership: MembershipSnapshot,
     branch_organization_id: UUID,
-    source_wallet: FinanceWallet,
+    source_wallet_id: UUID,
     units: int,
+    environment: str,
     actor_identity_id: UUID,
     request_id: UUID,
 ) -> FinanceShareCapitalPurchase:
     """Debit a member's own wallet and credit 100% to Branch share capital."""
     require_transaction(session)
+    if environment not in {"staging", "test"}:
+        raise ValueError("finance_share_capital_sandbox_unavailable")
     if (
         type(units) is not int
         or units < 1
         or units * SHARE_UNIT_PRICE_MINOR > MAX_MINOR_UNITS
         or membership.user_id != actor_identity_id
-        or source_wallet.identity_id != actor_identity_id
-        or source_wallet.purpose != "personal"
-        or source_wallet.organization_id is not None
-        or source_wallet.state != "active"
-        or source_wallet.currency != "KES"
         or membership.scope.kind not in {OrganizationKind.CBO, OrganizationKind.GROUP}
         or membership.cbo_id not in membership.scope.ancestry
         or branch_organization_id not in membership.scope.ancestry
     ):
         raise ValueError("finance_share_capital_purchase_invalid")
 
+    source_wallet = lock_member_wallet_for_movement(session, actor_identity_id)
+    if source_wallet.id != source_wallet_id:
+        raise ValueError("finance_wallet_unavailable")
+
     amount_minor = units * SHARE_UNIT_PRICE_MINOR
+    admitted_at: datetime = session.execute(select(func.clock_timestamp())).scalar_one()
+    limit_policy_id = authorize_wallet_debit(
+        session,
+        source=source_wallet,
+        total_debit_minor=amount_minor,
+        environment=environment,
+        admitted_at=admitted_at,
+    )
     purchase_id = uuid4()
     account_id = ensure_account(
         session,
@@ -333,13 +377,20 @@ def purchase_share_capital(
             "units": units,
             "unit_price_minor": SHARE_UNIT_PRICE_MINOR,
             "amount_minor": amount_minor,
+            "source_wallet_id": str(source_wallet.id),
+            **(
+                {"debit_limit_policy_id": str(limit_policy_id)}
+                if limit_policy_id is not None
+                else {}
+            ),
         },
     )
     journal_batch_id = post_journal(
         session,
-        source_type="finance.share_capital.direct_purchase",
+        source_type=SHARE_CAPITAL_PURCHASE_SOURCE,
         source_id=purchase_id,
         audit_record_id=audit.id,
+        posted_at=admitted_at,
         lines=(
             JournalLine(source_wallet.ledger_account_id, "debit", amount_minor),
             JournalLine(account_id, "credit", amount_minor),
@@ -356,6 +407,7 @@ def purchase_share_capital(
         amount_minor=amount_minor,
         journal_batch_id=journal_batch_id,
         created_audit_id=audit.id,
+        created_at=admitted_at,
     )
     session.add(purchase)
     session.flush()

@@ -99,6 +99,11 @@ def _fingerprint(lines: tuple[JournalLine, ...]) -> str:
     ).hexdigest()
 
 
+def journal_fingerprint(lines: tuple[JournalLine, ...]) -> str:
+    """Compute the posting fingerprint for an exact multiset of ledger lines."""
+    return _fingerprint(_canonical_lines(lines))
+
+
 def post_journal(
     session: Session,
     *,

@@ -955,14 +955,19 @@ class InvitationService:
         require_transaction(self.session)
         row = self._locked(invitation.id)
         with self.session.begin_nested():
-            placement = enrollment.enroll(
-                invitation_id=row.id,
-                user_id=user_id,
-                organization_id=row.organization_id,
-                target_role=row.target_role,
-                authority=self,
-                request_id=request_id,
-            )
+            try:
+                placement = enrollment.enroll(
+                    invitation_id=row.id,
+                    user_id=user_id,
+                    organization_id=row.organization_id,
+                    target_role=row.target_role,
+                    authority=self,
+                    request_id=request_id,
+                )
+            except PermissionError:
+                if row.expires_at <= _clock(self.session):
+                    raise InvitationUnavailable("invitation_unavailable") from None
+                raise
             self.email_queue.cancel_email(
                 resource_type="invitation", resource_id=row.id, request_id=request_id
             )

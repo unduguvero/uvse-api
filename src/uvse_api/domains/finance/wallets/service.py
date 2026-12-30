@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from uvse_api.domains.finance.ledger.service import ensure_account
 from uvse_api.domains.finance.wallets.identifiers import new_wallet_account_number
 from uvse_api.domains.finance.wallets.models import FinanceWallet, FinanceWalletBalance
+from uvse_api.domains.iam.contracts import lock_identity_for_personal_wallet_provisioning
 from uvse_api.domains.organizations.contracts import OrganizationKind, OrganizationScope
 from uvse_api.infrastructure.database.transactions import require_transaction
 
@@ -16,6 +17,11 @@ from uvse_api.infrastructure.database.transactions import require_transaction
 def ensure_personal_wallet(session: Session, *, identity_id: UUID) -> FinanceWallet:
     """Create or return the single Client personal wallet for this identity."""
     require_transaction(session)
+    existing = session.scalar(
+        select(FinanceWallet.id).where(FinanceWallet.identity_id == identity_id)
+    )
+    if existing is None:
+        lock_identity_for_personal_wallet_provisioning(session, identity_id=identity_id)
     return _ensure_wallet(
         session,
         identity_id=identity_id,

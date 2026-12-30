@@ -1,7 +1,7 @@
 """Exact KES fee and source-approval policy calculations."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text
@@ -13,6 +13,7 @@ from uvse_api.domains.finance.policies.models import (
     FinanceCboSubscriptionPolicy,
     FinanceEligibilityPolicy,
 )
+from uvse_api.domains.finance.subscriptions.schedule import advance_cbo_subscription_period
 from uvse_api.domains.organizations.contracts import (
     OrganizationAuthority,
     OrganizationKind,
@@ -175,6 +176,15 @@ def publish_eligibility_policy(
     return row
 
 
+def _require_representable_subscription_cadence(effective_at: datetime, period_months: int) -> None:
+    # Posting the first obligation also computes the next due date in the same transaction.
+    try:
+        _require_aware(effective_at)
+        advance_cbo_subscription_period(effective_at.astimezone(UTC), period_months, periods=2)
+    except (OverflowError, ValueError):
+        raise ValueError("finance_cbo_subscription_policy_invalid") from None
+
+
 def create_cbo_subscription_policy_draft(
     session: Session,
     *,
@@ -212,7 +222,7 @@ def create_cbo_subscription_policy_draft(
         or len(rationale.strip()) > 500
     ):
         raise ValueError("finance_cbo_subscription_policy_invalid")
-    _require_aware(effective_at)
+    _require_representable_subscription_cadence(effective_at, period_months)
     current_scope = authority.scope(foundation_scope.organization_id, lock=True)
     if (
         current_scope is None
@@ -325,6 +335,7 @@ def publish_cbo_subscription_policy(
         raise ValueError("finance_clock_unavailable")
     if row.effective_at < now:
         raise ValueError("finance_cbo_subscription_effective_not_future")
+    _require_representable_subscription_cadence(row.effective_at, row.period_months)
     audit = append_audit(
         session,
         actor_type="user",

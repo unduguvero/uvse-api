@@ -256,6 +256,19 @@ def test_retry_backoff_is_persisted_and_exponential_with_a_cap(pg_engine: Engine
 
 
 @pytest.mark.postgres
+def test_claim_respects_schedule_even_when_retry_time_is_earlier(pg_engine: Engine) -> None:
+    with Session(pg_engine) as session, session.begin():
+        job = _enqueue(session)
+        job.next_attempt_at = NOW - timedelta(minutes=1)
+        job_id = job.id
+
+    with Session(pg_engine) as session, session.begin():
+        assert _claim(session, now=NOW - timedelta(microseconds=1)) == []
+        leases = _claim(session, now=NOW)
+        assert [lease.job_id for lease in leases] == [job_id]
+
+
+@pytest.mark.postgres
 def test_exhausted_job_moves_to_dead_letter_and_is_not_claimed_again(
     pg_engine: Engine,
 ) -> None:
@@ -271,7 +284,7 @@ def test_exhausted_job_moves_to_dead_letter_and_is_not_claimed_again(
         assert retry_job(
             session,
             lease,
-            error_code="permanent_rejection",
+            error_code="temporary_unavailable",
             now=NOW,
             max_attempts=1,
         )
@@ -279,6 +292,24 @@ def test_exhausted_job_moves_to_dead_letter_and_is_not_claimed_again(
     with Session(pg_engine) as session, session.begin():
         job = session.get(DurableJob, job_id)
         assert job is not None and job.status == "dead_letter"
+        assert _claim(session, now=NOW + timedelta(days=1)) == []
+
+
+@pytest.mark.postgres
+def test_permanent_rejection_dead_letters_without_exhausting_retries(pg_engine: Engine) -> None:
+    from uvse_api.infrastructure.jobs.models import DurableJob
+    from uvse_api.infrastructure.jobs.service import retry_job
+
+    with Session(pg_engine) as session, session.begin():
+        _enqueue(session)
+        lease = _claim(session, now=NOW)[0]
+        assert retry_job(session, lease, error_code="permanent_rejection", now=NOW)
+        assert not retry_job(session, lease, error_code="dependency_unavailable", now=NOW)
+
+    with Session(pg_engine) as session, session.begin():
+        job = session.get(DurableJob, lease.job_id)
+        assert job is not None and job.status == "dead_letter"
+        assert job.attempts == 1 and job.last_error_code == "permanent_rejection"
         assert _claim(session, now=NOW + timedelta(days=1)) == []
 
 

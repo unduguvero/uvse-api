@@ -17,6 +17,7 @@ from uvse_api.api.journeys.finance_provider_statements import (
     IdempotencyKey,
     ProviderStatementFindingView,
     _require_operator,
+    _retain_operator_authority,
     provider_finding_view,
 )
 from uvse_api.api.journeys.transport import JourneyError, command, execute
@@ -175,6 +176,7 @@ def read_provider_statement_cases(
                 _view(row, batch_id, number, suffix, item, actor.user_id)
                 for row, batch_id, number, suffix, item in rows[:limit]
             ]
+            _retain_operator_authority(workflow, actor)
             return ProviderStatementCasePage(
                 items=items,
                 next_before=items[-1].finding.finding_id if len(rows) > limit else None,
@@ -281,6 +283,7 @@ def change_provider_statement_case(
                 )
             except IdempotencyConflict:
                 raise JourneyError("idempotency_payload_conflict", 409) from None
+            _retain_operator_authority(workflow, actor, write=True)
             return ProviderStatementCaseView.model_validate(stored.body)
 
         return command(request, session, change)

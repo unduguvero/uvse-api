@@ -6,9 +6,10 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.compliance.kyc.contracts import KycSnapshot
+from uvse_api.domains.compliance.kyc.contracts import KycSnapshot, KycStatus
 
 
 class LegalDocumentType(StrEnum):
@@ -85,3 +86,18 @@ def get_kyc_snapshot(session: Session, user_id: UUID, *, lock: bool = False) -> 
     from uvse_api.domains.compliance.kyc.service import read_kyc_snapshot
 
     return read_kyc_snapshot(session, user_id, lock=lock)
+
+
+def kyc_verification_applies(
+    session: Session,
+    snapshot: KycSnapshot,
+    *,
+    user_id: UUID,
+    membership_id: UUID,
+    organization_id: UUID,
+) -> bool:
+    """Reuse a current verified case in the original scope or its governed successor."""
+    return snapshot.status is KycStatus.VERIFIED and (
+        snapshot.organization_id == organization_id
+        or session.scalar(select(func.uvse_member_portable_kyc(membership_id, user_id))) is True
+    )

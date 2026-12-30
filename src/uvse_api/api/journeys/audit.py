@@ -6,13 +6,20 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.application import Workflow
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.transport import command, execute
 from uvse_api.domains.audit.records.models import AuditRecord
+from uvse_api.domains.finance.merry_go_round.discipline_models import DISCIPLINE_RESOURCE
+from uvse_api.domains.finance.merry_go_round.savings_recovery_models import (
+    SAVINGS_MANDATE_RESOURCE,
+    SAVINGS_NOTICE_RESOURCE,
+)
+from uvse_api.domains.finance.requests.emergency_review_models import EMERGENCY_REVIEW_RESOURCE
+from uvse_api.domains.finance.succession.models import SUCCESSION_RESOURCE
 from uvse_api.domains.iam.contracts import Audience, ResourceScope
 
 router = APIRouter(
@@ -88,7 +95,48 @@ def list_audit(
                 raise PermissionError("audit_access_denied")
             rows = session.scalars(
                 select(AuditRecord)
-                .where(AuditRecord.scope_id == scope.organization_id)
+                .where(
+                    AuditRecord.scope_id == scope.organization_id,
+                    AuditRecord.resource_type.not_in(
+                        (
+                            DISCIPLINE_RESOURCE,
+                            EMERGENCY_REVIEW_RESOURCE,
+                            "finance_transfer_dispute",
+                            SAVINGS_NOTICE_RESOURCE,
+                            SAVINGS_MANDATE_RESOURCE,
+                            "mgr_savings_recovery_application",
+                            "mgr_cbo_guarantee_commitment",
+                            "mgr_cbo_guarantee_use",
+                            "mgr_cbo_guarantee_repayment",
+                            "share_capital_dividend_payment",
+                            "finance_grow_matching_claim",
+                            "finance_organization_savings_member_contribution",
+                            "finance_welfare_fund",
+                            "finance_welfare_contribution",
+                            "finance_welfare_fund_proposal",
+                            "finance_welfare_use_case",
+                            "membership_transfer",
+                            SUCCESSION_RESOURCE,
+                        )
+                    ),
+                    or_(
+                        AuditRecord.action != "finance.contribution.payment_posted",
+                        and_(
+                            AuditRecord.details["purpose"]
+                            .as_string()
+                            .is_distinct_from("merry_go_round_savings_recovery"),
+                            AuditRecord.details["purpose"]
+                            .as_string()
+                            .is_distinct_from("merry_go_round_cbo_guarantee"),
+                        ),
+                    ),
+                    or_(
+                        AuditRecord.action != "finance.contribution.mgr_reversal_blocked",
+                        AuditRecord.details["reason_code"]
+                        .as_string()
+                        .is_distinct_from("mgr_cbo_guarantee_repayment_recorded"),
+                    ),
+                )
                 .order_by(AuditRecord.occurred_at.desc(), AuditRecord.id.desc())
                 .limit(limit)
             )

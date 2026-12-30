@@ -1,7 +1,6 @@
 """Caller-transaction operations for the versioned Grow program catalogue."""
 
 from datetime import datetime
-from hashlib import sha256
 from hmac import compare_digest
 from uuid import UUID, uuid4
 
@@ -9,7 +8,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
-from uvse_api.domains.finance.programs.contracts import GrowProgramContent
+from uvse_api.domains.finance.programs.contracts import (
+    GrowProgramContent,
+    evaluate_grow_program_membership_eligibility,
+    grow_program_eligibility_rules_from_storage,
+    grow_program_eligibility_rules_to_storage,
+    grow_program_recurring_from_storage,
+    grow_program_terms_digest,
+)
 from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgram,
     FinanceGrowProgramEnrollment,
@@ -17,6 +23,7 @@ from uvse_api.domains.finance.programs.models import (
     FinanceGrowProgramTermsAcceptance,
     FinanceGrowProgramVersion,
 )
+from uvse_api.domains.organizations.contracts import MembershipSnapshot
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 
@@ -30,6 +37,8 @@ def _create_version(
     actor_id: UUID,
     request_id: UUID,
 ) -> FinanceGrowProgramVersion:
+    if content.recurring_contribution is not None:
+        content.recurring_contribution.require_supported_schedule()
     version_id = uuid4()
     audit = append_audit(
         session,
@@ -51,6 +60,7 @@ def _create_version(
         objective=content.objective,
         sponsor=content.sponsor,
         eligibility=content.eligibility,
+        eligibility_rules=grow_program_eligibility_rules_to_storage(content.eligibility_rules),
         capacity=content.capacity,
         enrollment_mode=content.enrollment_mode,
         enrollment_opens_at=content.enrollment_opens_at,
@@ -59,6 +69,9 @@ def _create_version(
         budget_minor=content.budget_minor,
         benefits=content.benefits,
         terms=content.terms,
+        recurring_contribution=(
+            content.recurring_contribution.storage() if content.recurring_contribution else None
+        ),
         state="draft",
         created_by=actor_id,
         created_audit_id=audit.id,
@@ -256,6 +269,30 @@ def _require_enrollment_window(version: FinanceGrowProgramVersion, now: datetime
         raise ValueError("grow_program_enrollment_closed")
 
 
+def _require_grow_program_member_eligibility(
+    *,
+    program: FinanceGrowProgram,
+    version: FinanceGrowProgramVersion,
+    membership: MembershipSnapshot,
+    expected_membership_id: UUID,
+    expected_identity_id: UUID | None = None,
+) -> None:
+    if membership.id != expected_membership_id or (
+        expected_identity_id is not None and membership.user_id != expected_identity_id
+    ):
+        raise ValueError("grow_program_enrollment_scope_unavailable")
+    try:
+        eligible, _reason = evaluate_grow_program_membership_eligibility(
+            publisher_organization_id=program.publisher_organization_id,
+            membership=membership,
+            stored_rules=version.eligibility_rules,
+        )
+    except ValueError:
+        raise ValueError("grow_program_eligibility_rules_invalid") from None
+    if not eligible:
+        raise ValueError("grow_program_member_not_eligible")
+
+
 def _require_grow_capacity(session: Session, program_id: UUID, capacity: int | None) -> None:
     if capacity is None:
         return
@@ -311,6 +348,7 @@ def enroll_grow_program_member(
     program_id: UUID,
     identity_id: UUID,
     membership_id: UUID,
+    membership: MembershipSnapshot,
     actor_id: UUID,
     request_id: UUID,
 ) -> tuple[FinanceGrowProgram, FinanceGrowProgramVersion, FinanceGrowProgramEnrollment, bool]:
@@ -344,6 +382,13 @@ def enroll_grow_program_member(
             )
             if invitation_version is None:
                 raise ValueError("grow_program_invitation_unavailable")
+            _require_grow_program_member_eligibility(
+                program=program,
+                version=invitation_version,
+                membership=membership,
+                expected_membership_id=membership_id,
+                expected_identity_id=identity_id,
+            )
             _require_enrollment_window(invitation_version, now)
             existing.state = "enrolled"
             existing.enrolled_at = now
@@ -359,6 +404,13 @@ def enroll_grow_program_member(
             return program, invitation_version, existing, True
         raise ValueError("grow_program_enrollment_conflict")
     _require_enrollment_window(version, now)
+    _require_grow_program_member_eligibility(
+        program=program,
+        version=version,
+        membership=membership,
+        expected_membership_id=membership_id,
+        expected_identity_id=identity_id,
+    )
     if version.enrollment_mode == "invitation":
         raise ValueError("grow_program_invitation_required")
     state = "enrolled" if version.enrollment_mode == "open" else "requested"
@@ -402,6 +454,7 @@ def invite_grow_program_member(
     program_id: UUID,
     identity_id: UUID,
     membership_id: UUID,
+    membership: MembershipSnapshot,
     actor_id: UUID,
     request_id: UUID,
 ) -> tuple[FinanceGrowProgram, FinanceGrowProgramVersion, FinanceGrowProgramEnrollment, bool]:
@@ -424,8 +477,31 @@ def invite_grow_program_member(
         if existing.state == "invited":
             if existing.membership_id != membership_id:
                 raise ValueError("grow_program_enrollment_membership_changed")
-            return program, version, existing, False
+            invitation_version = session.scalar(
+                select(FinanceGrowProgramVersion).where(
+                    FinanceGrowProgramVersion.id == existing.version_id,
+                    FinanceGrowProgramVersion.program_id == program.id,
+                    FinanceGrowProgramVersion.state == "published",
+                )
+            )
+            if invitation_version is None:
+                raise ValueError("grow_program_invitation_unavailable")
+            _require_grow_program_member_eligibility(
+                program=program,
+                version=invitation_version,
+                membership=membership,
+                expected_membership_id=membership_id,
+                expected_identity_id=identity_id,
+            )
+            return program, invitation_version, existing, False
         raise ValueError("grow_program_enrollment_conflict")
+    _require_grow_program_member_eligibility(
+        program=program,
+        version=version,
+        membership=membership,
+        expected_membership_id=membership_id,
+        expected_identity_id=identity_id,
+    )
     _require_grow_capacity(session, program.id, version.capacity)
     enrollment = FinanceGrowProgramEnrollment(
         program_id=program.id,
@@ -514,6 +590,7 @@ def decide_grow_program_enrollment(
     *,
     program_id: UUID,
     membership_id: UUID,
+    membership: MembershipSnapshot,
     actor_id: UUID,
     decision: str,
     request_id: UUID,
@@ -538,6 +615,13 @@ def decide_grow_program_enrollment(
     if request_version is None or request_version.enrollment_mode != "approval":
         raise ValueError("grow_program_enrollment_not_decidable")
     if decision == "approve":
+        _require_grow_program_member_eligibility(
+            program=program,
+            version=request_version,
+            membership=membership,
+            expected_membership_id=membership_id,
+            expected_identity_id=enrollment.identity_id,
+        )
         _require_grow_capacity(session, program.id, current_version.capacity)
         enrollment.state = "enrolled"
         enrollment.enrolled_at = now
@@ -577,6 +661,8 @@ def submit_grow_program_proposal(
         raise ValueError("grow_program_proposal_proposer_scope_invalid")
     if publisher_organization_kind not in {"foundation", "branch"}:
         raise ValueError("grow_program_proposal_publisher_scope_invalid")
+    if content.recurring_contribution is not None:
+        content.recurring_contribution.require_supported_schedule()
     proposal_id = uuid4()
     audit = append_audit(
         session,
@@ -606,6 +692,7 @@ def submit_grow_program_proposal(
         objective=content.objective,
         sponsor=content.sponsor,
         eligibility=content.eligibility,
+        eligibility_rules=grow_program_eligibility_rules_to_storage(content.eligibility_rules),
         capacity=content.capacity,
         enrollment_mode=content.enrollment_mode,
         enrollment_opens_at=content.enrollment_opens_at,
@@ -615,6 +702,9 @@ def submit_grow_program_proposal(
         currency="KES",
         benefits=content.benefits,
         terms=content.terms,
+        recurring_contribution=(
+            content.recurring_contribution.storage() if content.recurring_contribution else None
+        ),
         state="submitted",
         state_revision=1,
         created_audit_id=audit.id,
@@ -674,6 +764,11 @@ def decide_grow_program_proposal(
             objective=proposal.objective,
             sponsor=proposal.sponsor,
             eligibility=proposal.eligibility,
+            eligibility_rules=(
+                grow_program_eligibility_rules_from_storage(proposal.eligibility_rules)
+                if proposal.eligibility_rules is not None
+                else None
+            ),
             capacity=proposal.capacity,
             enrollment_mode=proposal.enrollment_mode,
             enrollment_opens_at=proposal.enrollment_opens_at,
@@ -682,6 +777,9 @@ def decide_grow_program_proposal(
             budget_minor=proposal.budget_minor,
             benefits=proposal.benefits,
             terms=proposal.terms,
+            recurring_contribution=grow_program_recurring_from_storage(
+                proposal.recurring_contribution
+            ),
         )
         program, _draft = create_grow_program_draft(
             session,
@@ -775,7 +873,9 @@ def accept_grow_program_terms(
     )
     if version is None:
         raise ValueError("grow_program_terms_version_unavailable")
-    expected_digest = sha256(version.terms.encode("utf-8")).hexdigest()
+    expected_digest = grow_program_terms_digest(
+        version.terms, grow_program_recurring_from_storage(version.recurring_contribution)
+    )
     if not compare_digest(expected_digest, submitted_terms_sha256):
         raise ValueError("grow_program_terms_hash_conflict")
     existing = session.scalar(

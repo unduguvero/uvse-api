@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     String,
@@ -66,9 +67,16 @@ class FinanceJournalBatch(Base):
 
 class FinanceJournalEntry(Base):
     __tablename__ = "uvse_finance_journal_entry"
+    # The trigger-managed exit evidence is absent before migration 0182.
+    # Ordinary journal reads and writes must also work on older schemas.
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         CheckConstraint("line_number > 0", name="line_number"),
         CheckConstraint("direction IN ('debit','credit')", name="direction"),
+        CheckConstraint(
+            "post_exit_case_id IS NULL OR (exit_credit_checked_at IS NOT NULL AND direction = 'credit')",
+            name="exit_credit_origin",
+        ),
         CheckConstraint("amount_minor > 0", name="amount"),
         CheckConstraint("currency = 'KES'", name="currency"),
         UniqueConstraint("journal_batch_id", "line_number", name="uq_uvse_finance_journal_line"),
@@ -90,3 +98,15 @@ class FinanceJournalEntry(Base):
     direction: Mapped[str] = mapped_column(String(8))
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3), default="KES", server_default="KES")
+    exit_credit_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=FetchedValue(), deferred=True
+    )
+    post_exit_case_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "uvse_finance_member_exit_completion.case_id",
+            name="fk_finance_journal_exit_credit_completion",
+            ondelete="RESTRICT",
+        ),
+        server_default=FetchedValue(),
+        deferred=True,
+    )

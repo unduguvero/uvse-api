@@ -13,9 +13,9 @@ real TOTP/recovery acknowledgement, mandatory Wallet PIN, exact summary confirma
 atomic activation and the initial scoped business session/workspace. Phase 5 now adds
 returning password/TOTP login, exact current workspace selection and one-use
 refresh for actual business credential pairs, own-session management, and
-fresh-TOTP workspace switching that replaces the scoped session atomically. Finance, Communications,
-Support and Analytics remain unavailable. See [complete onboarding](docs/architecture/complete-onboarding.md)
-for exact contracts, recovery, key-retention limits and persistence ownership.
+fresh-TOTP workspace switching that replaces the scoped session atomically.
+See [complete onboarding](docs/architecture/complete-onboarding.md) for exact
+contracts, recovery, key-retention limits and persistence ownership.
 
 KYC submissions require a typed National ID or passport number with matching
 private image/PDF evidence. KRA PIN and certificate are optional together for
@@ -45,10 +45,11 @@ Client/Admin logout-all with atomic security-version invalidation.
   Argon2id credentials, permanent first-admin reservation and opaque session storage.
 - Redis and Celery bootstrap, health endpoints, domain import checks, and CI.
 
-The mail dispatcher claims only email events, encrypts recoverable proofs and
-distinguishes local delivery from SMTP provider acceptance. Notification inboxes
-and final-delivery receipts remain future work. See [signup architecture](docs/architecture/invitation-signup.md)
-and the [publication/email runbook](docs/operations/invitation-signup.md).
+The API persists scoped notification inboxes and dispatches email from an
+outbox. Recoverable proofs use encryption. Resend provider acceptance and
+delivery events are recorded separately. Hosted worker and provider delivery
+still require operational acceptance. See the [signup architecture](docs/architecture/invitation-signup.md)
+and [publication and email runbook](docs/operations/invitation-signup.md).
 
 See [foundation storage operations](docs/operations/foundation-storage.md) for
 transaction ownership, replay limits, lease fencing, audit privileges and test isolation.
@@ -76,14 +77,27 @@ The current HTTP surface is:
 
 - `GET /health/live` — process liveness.
 - `GET /health/ready` — PostgreSQL and Redis connectivity; HTTP 503 when unavailable.
-- `GET /api/v1/platform/domains` — planned domain catalog.
+- `GET /api/v1/platform/domains` — source implementation status by domain. A
+  partial domain has implemented routes and outstanding scope. Use the scoped
+  API and environment settings for operation availability.
 - Invitation resolve/register, restricted resume/state/consent/email verification/logout,
   current legal documents and scoped Admin invitation lifecycle/history routes under `/api/v1`.
   See [exact contracts and restrictions](docs/architecture/invitation-signup.md#http-contracts).
 - Profile, KYC/private downloads/scoped review, authenticator/recovery/PIN, summary/confirmation,
   bounded completion recovery, current business session, initial Client/Admin workspaces and
   authorized organization creation. OpenAPI is the authoritative DTO/route contract.
+- Scoped community administration, member and organization wallets, recipient
+  lookup, quotes, requests and approvals, Branch financial eligibility and activation fees.
+- Finance and Grow routes cover contributions, Merry-Go-Round, personal savings,
+  fixed deposits, share capital, program catalogue and enrollment, CBO subscriptions,
+  and payment provider cases and statements. Some mutations are restricted to the
+  dedicated local sandbox. Provider settlement requires separate authorization.
+  Loan catalogue, drafts and guarantee consent are deferred from the Android release.
 - `GET /docs`, `GET /redoc`, and `GET /openapi.json` — API documentation.
+
+See the [router composition](src/uvse_api/api/router.py) for current route owners
+and the [production release decision](docs/implementation/uvse-production-go-no-go.md)
+for the outstanding acceptance gates.
 
 ## Isolated local-production API rehearsal
 
@@ -242,10 +256,9 @@ uv run python scripts/check_architecture.py
 uv run pytest -q
 ```
 
-Pytest uses four bounded `pytest-xdist` workers by default. PostgreSQL tests create
-and drop an isolated schema per test, so those migrations can run concurrently.
-Use `uv run pytest -q -n 0` for serial debugging or pass another worker count with
-`-n N` when tuning local database load.
+The PostgreSQL fixtures create a migrated template per worker and clone a
+disposable database per test. Use `uv run pytest -q -n 2` for bounded parallel
+execution or omit `-n` for serial debugging.
 
 The [development policy](AGENTS.md#python-modernization-and-deprecation-policy)
 keeps Python 3.13 typing, Pydantic v2 and SQLAlchemy 2.x conventions current.

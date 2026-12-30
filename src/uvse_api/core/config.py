@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://127.0.0.1:6379/0"
     finance_calendar_timezone: str | None = None
+    finance_max_open_personal_goals: PositiveInt | None = None
+    finance_sandbox_fixed_deposit_interest_enabled: bool = True
     proof_encryption_key: SecretStr | None = None
     proof_integrity_key: SecretStr | None = None
     private_asset_encryption_key: SecretStr | None = None

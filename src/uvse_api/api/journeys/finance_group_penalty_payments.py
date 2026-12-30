@@ -12,10 +12,18 @@ from sqlalchemy.orm import Session
 
 from uvse_api.api.journeys.contracts import Contract, ErrorResponse
 from uvse_api.api.journeys.finance import _selected_member_scope
+from uvse_api.api.journeys.finance_group_penalties import group_penalty_cycle_has_opened
 from uvse_api.api.journeys.finance_requests import RequestWorkflow
-from uvse_api.api.journeys.finance_restrictions import member_eligibility_for_membership
+from uvse_api.api.journeys.finance_restrictions import revalidate_member_movement_scope
+from uvse_api.api.journeys.finance_sandbox_worker import is_local_sandbox
 from uvse_api.api.journeys.transport import JourneyError, command, error_response, execute
 from uvse_api.domains.audit.contracts import append_audit
+from uvse_api.domains.finance.contribution_programs.models import (
+    ContributionCycle,
+    ContributionCycleParticipation,
+    ContributionProgram,
+)
+from uvse_api.domains.finance.contributions.group_governance_models import FinanceGroupPenaltyWaiver
 from uvse_api.domains.finance.contributions.models import (
     FinanceGroupPenaltyAssessment,
     FinanceGroupPenaltyPayment,
@@ -70,6 +78,7 @@ class GroupPenaltyView(Contract):
     assessed_at: datetime
     journal_batch_id: UUID | None
     paid_at: datetime | None
+    waived_at: datetime | None = None
 
 
 class GroupPenaltyPage(Contract):
@@ -106,7 +115,8 @@ def pay_group_penalty(
     now = _clock(session)
     if assessment.assessed_at > now:
         raise JourneyError("finance_group_penalty_assessment_not_effective", 409)
-    scope = SqlOrganizationAuthority(session).scope(assessment.group_id, lock=True)
+    authority = SqlOrganizationAuthority(session)
+    scope = authority.scope(assessment.group_id, lock=True)
     if (
         scope is None
         or scope.kind is not OrganizationKind.GROUP
@@ -116,6 +126,20 @@ def pay_group_penalty(
     already_paid = session.get(FinanceGroupPenaltyPayment, assessment_id)
     if already_paid is not None:
         return assessment, already_paid
+    if session.get(FinanceGroupPenaltyWaiver, assessment_id) is not None:
+        raise JourneyError("finance_group_penalty_already_waived", 409)
+
+    payable_cycle = session.scalar(
+        select(ContributionCycle.id)
+        .join(ContributionCycleParticipation)
+        .join(ContributionProgram, ContributionProgram.id == ContributionCycle.program_id)
+        .where(
+            ContributionCycleParticipation.id == assessment_id,
+            group_penalty_cycle_has_opened(),
+        )
+    )
+    if payable_cycle is None:
+        raise JourneyError("finance_group_penalty_assessment_not_effective", 409)
 
     source_id = session.scalar(
         select(FinanceWallet.id).where(
@@ -144,6 +168,11 @@ def pay_group_penalty(
     limit_policy_id = authorize_wallet_debit(
         session, source=source, total_debit_minor=assessment.amount_minor, environment=environment
     )
+    current_membership = authority.membership(
+        membership.id, membership.user_id, now=_clock(session), lock=True
+    )
+    if current_membership is None or current_membership.scope.foundation_id != scope.foundation_id:
+        raise JourneyError("finance_group_penalty_scope_denied", 403)
     audit = append_audit(
         session,
         actor_type="user",
@@ -182,7 +211,9 @@ def pay_group_penalty(
 
 
 def _view(
-    assessment: FinanceGroupPenaltyAssessment, receipt: FinanceGroupPenaltyPayment | None
+    assessment: FinanceGroupPenaltyAssessment,
+    receipt: FinanceGroupPenaltyPayment | None,
+    waiver: FinanceGroupPenaltyWaiver | None = None,
 ) -> GroupPenaltyView:
     return GroupPenaltyView(
         assessment_id=assessment.cycle_participation_id,
@@ -194,6 +225,7 @@ def _view(
         assessed_at=assessment.assessed_at,
         journal_batch_id=receipt.journal_batch_id if receipt is not None else None,
         paid_at=receipt.posted_at if receipt is not None else None,
+        waived_at=waiver.waived_at if waiver is not None else None,
     )
 
 
@@ -202,7 +234,10 @@ def _page(
 ) -> GroupPenaltyPage:
     assessment = FinanceGroupPenaltyAssessment
     receipt = FinanceGroupPenaltyPayment
-    statement = select(assessment, receipt).outerjoin(receipt).where(scope)
+    waiver = FinanceGroupPenaltyWaiver
+    statement = (
+        select(assessment, receipt, waiver).outerjoin(receipt).outerjoin(waiver).where(scope)
+    )
     if before is not None:
         anchor = session.scalar(
             select(assessment).where(scope, assessment.cycle_participation_id == before)
@@ -219,7 +254,7 @@ def _page(
         ).limit(limit + 1)
     ).all()
     return GroupPenaltyPage(
-        items=[_view(row, payment) for row, payment in rows[:limit]],
+        items=[_view(row, payment, forgiveness) for row, payment, forgiveness in rows[:limit]],
         next_before=rows[limit - 1][0].cycle_participation_id if len(rows) > limit else None,
     )
 
@@ -295,7 +330,7 @@ def pay_member_group_penalty(
         workflow.budget("finance_group_penalty_payment", str(actor.user_id), limit=5)
 
         def charge() -> GroupPenaltyView | JSONResponse:
-            if workflow.settings.environment not in {"staging", "test"}:
+            if workflow.settings.environment != "test" and not is_local_sandbox(workflow.settings):
                 raise JourneyError("finance_group_penalty_payment_unavailable", 503)
             if not workflow.mfa.require_recent(actor):
                 raise JourneyError("mfa_recent_proof_required", 403)
@@ -305,15 +340,6 @@ def pay_member_group_penalty(
                 return error_response(request, JourneyError("wallet_pin_invalid", 422))
             now = _clock(session)
             membership = _selected_member_scope(workflow, actor, now, lock=True)
-            eligibility = member_eligibility_for_membership(
-                workflow, membership, now=now, lock=True
-            )
-            if eligibility.status.restricted:
-                raise JourneyError(
-                    "finance_member_restricted",
-                    403,
-                    blockers=list(eligibility.status.pending_requirements),
-                )
 
             def persist(current: Session) -> StoredResult:
                 assessment, receipt = pay_group_penalty(
@@ -348,7 +374,18 @@ def pay_member_group_penalty(
                 if code in known:
                     raise JourneyError(code, 409) from None
                 raise JourneyError("finance_group_penalty_payment_unavailable", 503) from None
-            return GroupPenaltyView.model_validate(result.body)
+            receipt = GroupPenaltyView.model_validate(result.body)
+            selected = revalidate_member_movement_scope(workflow, actor, membership)
+            receipt_scope = workflow.organizations.scope(receipt.group_id, lock=True)
+            if (
+                receipt.assessment_id != assessment_id
+                or receipt.member_id != actor.user_id
+                or receipt_scope is None
+                or receipt_scope.kind is not OrganizationKind.GROUP
+                or receipt_scope.foundation_id != selected.scope.foundation_id
+            ):
+                raise JourneyError("finance_group_penalty_scope_denied", 403)
+            return receipt
 
         return command(request, session, charge)
 

@@ -1,10 +1,12 @@
 """Scoped organization changes preserve lifecycle and audit invariants."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from test_signup_http import Setup, kyc_reviewer
 from test_signup_http import setup as setup
@@ -12,14 +14,16 @@ from test_signup_http import setup as setup
 from uvse_api.domains.audit.records.models import AuditRecord
 from uvse_api.domains.audit.records.service import append_audit
 from uvse_api.domains.finance.ledger.service import JournalLine, ensure_account, post_journal
+from uvse_api.domains.finance.savings.service import ensure_organization_savings_account
 from uvse_api.domains.finance.wallets.models import FinanceWalletBalance
 from uvse_api.domains.finance.wallets.service import ensure_organization_wallet
 from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.domains.iam.sessions.models import IdentitySession
 from uvse_api.domains.notifications.delivery.models import EmailDelivery
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
-from uvse_api.domains.organizations.models import AdminAssignment, Organization
+from uvse_api.domains.organizations.models import AdminAssignment, Membership, Organization
 from uvse_api.domains.organizations.service import SqlOrganizationAuthority
+from uvse_api.infrastructure.outbox.models import OutboxEvent
 
 
 def test_admin_updates_organization_with_revision_and_idempotency(setup: Setup, pg_engine) -> None:
@@ -156,6 +160,356 @@ def test_archive_returns_scoped_blockers_and_leaf_archive_is_audited(
         )
 
 
+def test_group_restore_uses_active_cbo_authority_and_replays_exact_revision(
+    setup: Setup, pg_engine
+) -> None:
+    created = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={**setup.admin_headers, "Idempotency-Key": f"restore-group-create-{uuid4().hex}"},
+        json={"kind": "group", "name": "Restorable Group", "parent_id": str(setup.cbo_id)},
+    )
+    assert created.status_code == 201, created.text
+    target_group_id = UUID(created.json()["id"])
+
+    with Session(pg_engine) as session, session.begin():
+        platform_identity = session.scalars(
+            select(Identity).where(Identity.email == "admin@example.com")
+        ).one()
+        clock = datetime.now(UTC)
+        stale_assignment = AdminAssignment(
+            user_id=platform_identity.id,
+            organization_id=target_group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="revoked",
+            starts_at=clock - timedelta(days=2),
+            revoked_at=clock - timedelta(days=1),
+            version=2,
+        )
+        scheduled_assignment = AdminAssignment(
+            user_id=platform_identity.id,
+            organization_id=target_group_id,
+            scope_kind="group",
+            role="group_leader",
+            state="active",
+            starts_at=clock + timedelta(days=1),
+        )
+        member_identity = Identity(
+            email=f"scheduled-{uuid4().hex}@example.test",
+            status="active",
+            security_version=1,
+            activated_at=clock - timedelta(seconds=1),
+        )
+        session.add(member_identity)
+        session.flush()
+        scheduled_membership = Membership(
+            user_id=member_identity.id,
+            cbo_id=setup.cbo_id,
+            cbo_kind="cbo",
+            group_id=target_group_id,
+            group_parent_id=setup.cbo_id,
+            state="active",
+            starts_at=clock + timedelta(days=1),
+        )
+        session.add(stale_assignment)
+        session.add(scheduled_assignment)
+        session.add(scheduled_membership)
+        session.flush()
+        stale_assignment_id = stale_assignment.id
+        scheduled_assignment_id = scheduled_assignment.id
+        scheduled_membership_id = scheduled_membership.id
+
+    cbo_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="cbo_admin",
+        organization_id=setup.cbo_id,
+        kind="cbo",
+    )
+    archived = setup.client.post(
+        f"/api/v1/admin/organizations/{target_group_id}/archive",
+        headers={**setup.admin_headers, "Idempotency-Key": f"restore-archive-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["state"] == "inactive" and archived.json()["version"] == 2
+
+    # Simulate both scheduled grants becoming current while the target is archived.
+    with Session(pg_engine) as session, session.begin():
+        scheduled_assignment = session.get(AdminAssignment, scheduled_assignment_id)
+        scheduled_membership = session.get(Membership, scheduled_membership_id)
+        assert scheduled_assignment is not None and scheduled_membership is not None
+        scheduled_assignment.starts_at = datetime.now(UTC) - timedelta(seconds=1)
+        scheduled_membership.starts_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    group_leader, _ = kyc_reviewer(
+        pg_engine,
+        role="group_leader",
+        organization_id=setup.group_id,
+        kind="group",
+    )
+    wrong_role = setup.client.post(
+        f"/api/v1/admin/organizations/{target_group_id}/restore",
+        headers={**group_leader, "Idempotency-Key": f"restore-wrong-role-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert wrong_role.status_code == 403, wrong_role.text
+
+    path = f"/api/v1/admin/organizations/{target_group_id}/restore"
+    lifecycle_blocked = setup.client.post(
+        path,
+        headers={**cbo_admin, "Idempotency-Key": f"restore-lifecycle-blocked-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert lifecycle_blocked.status_code == 409
+    assert lifecycle_blocked.json()["error"]["code"] == "organization_restore_blocked"
+    assert lifecycle_blocked.json()["error"]["blockers"] == [
+        "unresolved_staff_assignments",
+        "unresolved_memberships",
+    ]
+
+    with Session(pg_engine) as session, session.begin():
+        scheduled_assignment = session.get(AdminAssignment, scheduled_assignment_id)
+        assert scheduled_assignment is not None and scheduled_assignment.state == "active"
+        scheduled_assignment.state = "revoked"
+        scheduled_assignment.revoked_at = datetime.now(UTC)
+        scheduled_assignment.version += 1
+    membership_blocked = setup.client.post(
+        path,
+        headers={**cbo_admin, "Idempotency-Key": f"restore-membership-blocked-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert membership_blocked.status_code == 409
+    assert membership_blocked.json()["error"]["code"] == "organization_restore_blocked"
+    assert membership_blocked.json()["error"]["blockers"] == ["unresolved_memberships"]
+
+    with Session(pg_engine) as session, session.begin():
+        scheduled_membership = session.get(Membership, scheduled_membership_id)
+        assert scheduled_membership is not None and scheduled_membership.state == "active"
+        scheduled_membership.state = "revoked"
+        scheduled_membership.revoked_at = datetime.now(UTC)
+        scheduled_membership.version += 1
+
+    stale = setup.client.post(
+        path,
+        headers={**cbo_admin, "Idempotency-Key": f"restore-stale-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "organization_revision_conflict"
+
+    key = f"organization-restore-{uuid4().hex}"
+    response = setup.client.post(
+        path,
+        headers={**cbo_admin, "Idempotency-Key": key},
+        json={"expected_version": 2},
+    )
+    replay = setup.client.post(
+        path,
+        headers={**cbo_admin, "Idempotency-Key": key},
+        json={"expected_version": 2},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "active" and response.json()["version"] == 3
+    assert replay.status_code == 200 and replay.json() == response.json()
+
+    with Session(pg_engine) as session:
+        assignment = session.get(AdminAssignment, stale_assignment_id)
+        assert assignment is not None and assignment.state == "revoked" and assignment.version == 2
+        scheduled = session.get(AdminAssignment, scheduled_assignment_id)
+        membership = session.get(Membership, scheduled_membership_id)
+        assert scheduled is not None and scheduled.state == "revoked" and scheduled.version == 2
+        assert membership is not None and membership.state == "revoked" and membership.version == 2
+        audit = session.scalars(
+            select(AuditRecord).where(
+                AuditRecord.action == "organizations.restore.group",
+                AuditRecord.resource_id == target_group_id,
+            )
+        ).one()
+        event = session.scalars(
+            select(OutboxEvent).where(
+                OutboxEvent.audit_record_id == audit.id,
+                OutboxEvent.event_type == "organization.restored",
+                OutboxEvent.resource_id == target_group_id,
+            )
+        ).one()
+        assert event.status == "pending"
+
+
+def test_restore_waits_for_active_ancestors_and_never_restores_descendants(
+    setup: Setup, pg_engine
+) -> None:
+    def create(kind: str, parent_id: UUID | None, key: str) -> UUID:
+        response = setup.client.post(
+            "/api/v1/admin/organizations",
+            headers={**setup.admin_headers, "Idempotency-Key": key},
+            json={
+                "kind": kind,
+                "name": f"Restore {kind}",
+                "parent_id": str(parent_id) if parent_id else None,
+            },
+        )
+        assert response.status_code == 201, response.text
+        return UUID(response.json()["id"])
+
+    branch_id = create("branch", setup.foundation_id, f"restore-chain-{uuid4().hex}")
+    cbo_id = create("cbo", branch_id, f"restore-chain-{uuid4().hex}")
+    group_id = create("group", cbo_id, f"restore-chain-{uuid4().hex}")
+    for organization_id, key in (
+        (group_id, f"restore-chain-{uuid4().hex}"),
+        (cbo_id, f"restore-chain-{uuid4().hex}"),
+        (branch_id, f"restore-chain-{uuid4().hex}"),
+    ):
+        response = setup.client.post(
+            f"/api/v1/admin/organizations/{organization_id}/archive",
+            headers={**setup.admin_headers, "Idempotency-Key": key},
+            json={"expected_version": 1},
+        )
+        assert response.status_code == 200, response.text
+
+    for organization_id in (cbo_id, group_id):
+        blocked = setup.client.post(
+            f"/api/v1/admin/organizations/{organization_id}/restore",
+            headers={
+                **setup.admin_headers,
+                "Idempotency-Key": f"restore-parent-inactive-{uuid4().hex}",
+            },
+            json={"expected_version": 2},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "organization_restore_blocked"
+        assert blocked.json()["error"]["blockers"] == ["inactive_ancestor_organizations"]
+
+    foundation_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    branch_restore = setup.client.post(
+        f"/api/v1/admin/organizations/{branch_id}/restore",
+        headers={**foundation_admin, "Idempotency-Key": f"restore-branch-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert branch_restore.status_code == 200, branch_restore.text
+
+    with Session(pg_engine) as session, session.begin():
+        group = session.get(Organization, group_id)
+        assert group is not None
+        group.state = "active"
+    active_descendant = setup.client.post(
+        f"/api/v1/admin/organizations/{cbo_id}/restore",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"restore-active-descendant-{uuid4().hex}",
+        },
+        json={"expected_version": 2},
+    )
+    assert active_descendant.status_code == 409
+    assert active_descendant.json()["error"]["code"] == "organization_restore_blocked"
+    assert active_descendant.json()["error"]["blockers"] == ["active_descendant_organizations"]
+    with Session(pg_engine) as session, session.begin():
+        group = session.get(Organization, group_id)
+        assert group is not None
+        group.state = "inactive"
+
+    branch_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="branch_admin",
+        organization_id=branch_id,
+        kind="branch",
+    )
+    cbo_restore = setup.client.post(
+        f"/api/v1/admin/organizations/{cbo_id}/restore",
+        headers={**branch_admin, "Idempotency-Key": f"restore-cbo-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert cbo_restore.status_code == 200, cbo_restore.text
+
+    with Session(pg_engine) as session:
+        branch = session.get(Organization, branch_id)
+        cbo = session.get(Organization, cbo_id)
+        group = session.get(Organization, group_id)
+        assert branch is not None and (branch.state, branch.version) == ("active", 3)
+        assert cbo is not None and (cbo.state, cbo.version) == ("active", 3)
+        assert group is not None and (group.state, group.version) == ("inactive", 2)
+
+    cbo_admin, _ = kyc_reviewer(pg_engine, role="cbo_admin", organization_id=cbo_id, kind="cbo")
+    group_restore = setup.client.post(
+        f"/api/v1/admin/organizations/{group_id}/restore",
+        headers={**cbo_admin, "Idempotency-Key": f"restore-group-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert group_restore.status_code == 200, group_restore.text
+    assert group_restore.json()["version"] == 3
+
+
+def test_platform_grant_restores_foundation_but_scoped_admin_cannot(
+    setup: Setup, pg_engine
+) -> None:
+    created = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"restore-foundation-create-{uuid4().hex}",
+        },
+        json={"kind": "foundation", "name": "Restorable Foundation"},
+    )
+    assert created.status_code == 201, created.text
+    foundation_id = UUID(created.json()["id"])
+    child = setup.client.post(
+        "/api/v1/admin/organizations",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"restore-foundation-child-{uuid4().hex}",
+        },
+        json={"kind": "branch", "name": "Archived Child Branch", "parent_id": str(foundation_id)},
+    )
+    assert child.status_code == 201, child.text
+    child_id = UUID(child.json()["id"])
+    child_archived = setup.client.post(
+        f"/api/v1/admin/organizations/{child_id}/archive",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"restore-foundation-child-archive-{uuid4().hex}",
+        },
+        json={"expected_version": 1},
+    )
+    assert child_archived.status_code == 200, child_archived.text
+    archived = setup.client.post(
+        f"/api/v1/admin/organizations/{foundation_id}/archive",
+        headers={
+            **setup.admin_headers,
+            "Idempotency-Key": f"restore-foundation-archive-{uuid4().hex}",
+        },
+        json={"expected_version": 1},
+    )
+    assert archived.status_code == 200, archived.text
+
+    scoped_admin, _ = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    denied = setup.client.post(
+        f"/api/v1/admin/organizations/{foundation_id}/restore",
+        headers={**scoped_admin, "Idempotency-Key": f"restore-foundation-denied-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert denied.status_code == 403, denied.text
+
+    restored = setup.client.post(
+        f"/api/v1/admin/organizations/{foundation_id}/restore",
+        headers={**setup.admin_headers, "Idempotency-Key": f"restore-foundation-{uuid4().hex}"},
+        json={"expected_version": 2},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["state"] == "active" and restored.json()["version"] == 3
+    with Session(pg_engine) as session:
+        child_row = session.get(Organization, child_id)
+        assert child_row is not None and (child_row.state, child_row.version) == ("inactive", 2)
+
+
 def test_archive_is_blocked_by_an_unexpired_pending_invitation(setup: Setup) -> None:
     invitation = setup.client.post(
         "/api/v1/admin/invitations",
@@ -221,6 +575,148 @@ def test_archive_is_blocked_while_an_organization_wallet_has_funds(setup: Setup,
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "organization_archive_blocked"
+    assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
+    with Session(pg_engine) as session:
+        group = session.get(Organization, setup.group_id)
+        assert group is not None and group.state == "active" and group.version == 1
+
+
+def _fund_dedicated_savings_for_archive_check(
+    session: Session, organization_id: UUID
+) -> tuple[UUID, UUID, UUID]:
+    savings = ensure_organization_savings_account(
+        session, authority=SqlOrganizationAuthority(session), organization_id=organization_id
+    )
+    sandbox_cash_id = ensure_account(
+        session,
+        code=f"test:organization-archive-savings:{organization_id}",
+        name="Synthetic organization savings funding source",
+        account_type="asset",
+        normal_side="debit",
+    )
+    funding_audit = append_audit(
+        session,
+        actor_type="system",
+        action="finance.test.organization_savings_funded",
+        resource_type="finance_savings_account",
+        resource_id=savings.id,
+        scope_id=organization_id,
+        request_id=uuid4(),
+        outcome="success",
+    )
+    post_journal(
+        session,
+        source_type="test.organization_archive_savings_funding",
+        source_id=uuid4(),
+        audit_record_id=funding_audit.id,
+        lines=(
+            JournalLine(account_id=sandbox_cash_id, direction="debit", amount_minor=7_500),
+            JournalLine(
+                account_id=savings.ledger_account_id, direction="credit", amount_minor=7_500
+            ),
+        ),
+    )
+    return savings.id, savings.ledger_account_id, sandbox_cash_id
+
+
+def test_archive_waits_for_the_dedicated_organization_savings_balance_to_clear(
+    setup: Setup, pg_engine
+) -> None:
+    with Session(pg_engine) as session, session.begin():
+        scope = SqlOrganizationAuthority(session).scope(setup.group_id)
+        assert scope is not None
+        general_wallet = ensure_organization_wallet(session, scope=scope)
+        projection = session.get(FinanceWalletBalance, general_wallet.id)
+        assert projection is not None and projection.posted_minor == projection.held_minor == 0
+        savings_id, savings_account_id, sandbox_cash_id = _fund_dedicated_savings_for_archive_check(
+            session, setup.group_id
+        )
+
+    path = f"/api/v1/admin/organizations/{setup.group_id}/archive"
+    refused = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-savings-funded"},
+        json={"expected_version": 1},
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
+    with Session(pg_engine) as session, session.begin():
+        group = session.get(Organization, setup.group_id)
+        assert group is not None and group.state == "active" and group.version == 1
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.resource_id == setup.group_id,
+                    AuditRecord.action == "organizations.archive.group",
+                    AuditRecord.outcome == "success",
+                )
+            )
+            is None
+        )
+        settlement_audit = append_audit(
+            session,
+            actor_type="system",
+            action="finance.test.organization_savings_cleared",
+            resource_type="finance_savings_account",
+            resource_id=savings_id,
+            scope_id=setup.group_id,
+            request_id=uuid4(),
+            outcome="success",
+        )
+        post_journal(
+            session,
+            source_type="test.organization_archive_savings_clearance",
+            source_id=uuid4(),
+            audit_record_id=settlement_audit.id,
+            lines=(
+                JournalLine(account_id=savings_account_id, direction="debit", amount_minor=7_500),
+                JournalLine(account_id=sandbox_cash_id, direction="credit", amount_minor=7_500),
+            ),
+        )
+
+    archived = setup.client.post(
+        path,
+        headers={**setup.admin_headers, "Idempotency-Key": "organization-archive-savings-cleared"},
+        json={"expected_version": 1},
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["state"] == "inactive" and archived.json()["version"] == 2
+
+
+def test_archive_observes_a_savings_credit_committed_by_an_in_flight_writer(
+    setup: Setup, pg_engine
+) -> None:
+    path = f"/api/v1/admin/organizations/{setup.group_id}/archive"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with Session(pg_engine) as session, session.begin():
+            _fund_dedicated_savings_for_archive_check(session, setup.group_id)
+            funding_backend = session.scalar(text("SELECT pg_backend_pid()"))
+            attempt = executor.submit(
+                setup.client.post,
+                path,
+                headers={
+                    **setup.admin_headers,
+                    "Idempotency-Key": "organization-archive-savings-in-flight",
+                },
+                json={"expected_version": 1},
+            )
+            blocker_query = text(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND :funding_backend = ANY (pg_blocking_pids(pid)))"
+            )
+            deadline = monotonic() + 10
+            waiting = False
+            with pg_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as monitor:
+                while not attempt.done() and monotonic() < deadline:
+                    if monitor.scalar(blocker_query, {"funding_backend": funding_backend}):
+                        waiting = True
+                        break
+                    sleep(0.05)
+        response = attempt.result(timeout=10)
+
+    assert waiting, "Archive did not wait for the in-flight savings writer"
+    assert response.status_code == 409, response.text
     assert response.json()["error"]["blockers"] == ["outstanding_wallet_balance"]
     with Session(pg_engine) as session:
         group = session.get(Organization, setup.group_id)
@@ -498,6 +994,206 @@ def test_staff_role_change_updates_scope_atomically_with_audit_and_idempotency(
             )
         )
         assert len(emails) == 1
+
+
+def test_staff_changes_preserve_a_current_foundation_admin(setup: Setup, pg_engine) -> None:
+    now = datetime.now(UTC)
+    _, sole_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+    )
+    assert sole_admin_id is not None
+
+    # These assignments must not satisfy the safeguard: none currently grants
+    # eligible Foundation Admin authority to an active identity.
+    with Session(pg_engine) as session, session.begin():
+        ineligible: list[AdminAssignment] = []
+        cases = (
+            ("future", "active", "active", now + timedelta(days=1), None, None),
+            ("pending", "active", "pending", now - timedelta(days=1), None, None),
+            (
+                "expired",
+                "active",
+                "active",
+                now - timedelta(days=2),
+                now - timedelta(days=1),
+                None,
+            ),
+            (
+                "revoked",
+                "active",
+                "revoked",
+                now - timedelta(days=2),
+                None,
+                now - timedelta(days=1),
+            ),
+            ("inactive-identity", "suspended", "active", now - timedelta(days=1), None, None),
+        )
+        for suffix, identity_status, assignment_state, starts_at, expires_at, revoked_at in cases:
+            identity = Identity(
+                email=f"last-admin-{suffix}-{uuid4().hex}@example.test",
+                status=identity_status,
+                security_version=1,
+                activated_at=now - timedelta(days=2),
+            )
+            session.add(identity)
+            session.flush()
+            assignment = AdminAssignment(
+                user_id=identity.id,
+                organization_id=setup.foundation_id,
+                scope_kind="foundation",
+                role="foundation_admin",
+                state=assignment_state,
+                starts_at=starts_at,
+                expires_at=expires_at,
+                revoked_at=revoked_at,
+            )
+            session.add(assignment)
+            ineligible.append(assignment)
+        session.flush()
+
+    revoke = setup.client.post(
+        f"/api/v1/admin/community/staff/{sole_admin_id}/revoke",
+        headers={**setup.admin_headers, "Idempotency-Key": f"last-admin-revoke-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+    role_change = setup.client.post(
+        f"/api/v1/admin/community/staff/{sole_admin_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": f"last-admin-change-{uuid4().hex}"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+
+    assert revoke.status_code == 409, revoke.text
+    assert revoke.json()["error"]["code"] == "last_foundation_admin_required"
+    assert role_change.status_code == 409, role_change.text
+    assert role_change.json()["error"]["code"] == "last_foundation_admin_required"
+    with Session(pg_engine) as session:
+        preserved = session.get(AdminAssignment, sole_admin_id)
+        assert preserved is not None
+        assert preserved.role == "foundation_admin" and preserved.state == "active"
+        assert preserved.version == 1
+        assert (
+            session.scalar(
+                select(AuditRecord.id).where(
+                    AuditRecord.resource_id == sole_admin_id,
+                    AuditRecord.action.in_(
+                        ["assignments.revoke.foundation_admin", "assignments.role_changed"]
+                    ),
+                )
+            )
+            is None
+        )
+
+
+def test_foundation_admin_change_allowed_when_another_current_admin_remains(
+    setup: Setup, pg_engine
+) -> None:
+    _, first_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"two-admin-first-{uuid4().hex}@example.com",
+    )
+    _, remaining_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"two-admin-remaining-{uuid4().hex}@example.com",
+    )
+    assert first_admin_id is not None and remaining_admin_id is not None
+
+    changed = setup.client.post(
+        f"/api/v1/admin/community/staff/{first_admin_id}/role-change",
+        headers={**setup.admin_headers, "Idempotency-Key": f"two-admin-change-{uuid4().hex}"},
+        json={
+            "expected_version": 1,
+            "organization_id": str(setup.branch_id),
+            "role": "branch_admin",
+        },
+    )
+    last_revoke = setup.client.post(
+        f"/api/v1/admin/community/staff/{remaining_admin_id}/revoke",
+        headers={**setup.admin_headers, "Idempotency-Key": f"two-admin-revoke-{uuid4().hex}"},
+        json={"expected_version": 1},
+    )
+
+    assert changed.status_code == 200, changed.text
+    assert last_revoke.status_code == 409, last_revoke.text
+    assert last_revoke.json()["error"]["code"] == "last_foundation_admin_required"
+    with Session(pg_engine) as session:
+        demoted = session.get(AdminAssignment, first_admin_id)
+        preserved = session.get(AdminAssignment, remaining_admin_id)
+        assert demoted is not None and demoted.role == "branch_admin"
+        assert preserved is not None
+        assert preserved.role == "foundation_admin" and preserved.state == "active"
+
+
+def test_concurrent_foundation_admin_removals_leave_one_current_admin(
+    setup: Setup, pg_engine
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first_headers, first_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"parallel-first-{uuid4().hex}@example.com",
+    )
+    second_headers, second_admin_id = kyc_reviewer(
+        pg_engine,
+        role="foundation_admin",
+        organization_id=setup.foundation_id,
+        kind="foundation",
+        email=f"parallel-second-{uuid4().hex}@example.com",
+    )
+    assert first_admin_id is not None and second_admin_id is not None
+    start = Barrier(2)
+
+    def revoke(headers: dict[str, str], assignment_id: UUID) -> int:
+        start.wait(timeout=10)
+        response = setup.client.post(
+            f"/api/v1/admin/community/staff/{assignment_id}/revoke",
+            headers={**headers, "Idempotency-Key": f"parallel-admin-revoke-{uuid4().hex}"},
+            json={"expected_version": 1},
+        )
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(revoke, first_headers, second_admin_id)
+        second = workers.submit(revoke, second_headers, first_admin_id)
+        statuses = [first.result(timeout=20), second.result(timeout=20)]
+
+    assert sorted(statuses) == [200, 403]
+    with Session(pg_engine) as session:
+        current_admin_ids = list(
+            session.scalars(
+                select(AdminAssignment.id)
+                .join(Identity, Identity.id == AdminAssignment.user_id)
+                .where(
+                    AdminAssignment.organization_id == setup.foundation_id,
+                    AdminAssignment.role == "foundation_admin",
+                    AdminAssignment.scope_kind == "foundation",
+                    AdminAssignment.state == "active",
+                    AdminAssignment.starts_at <= datetime.now(UTC),
+                    (AdminAssignment.expires_at.is_(None))
+                    | (AdminAssignment.expires_at > datetime.now(UTC)),
+                    Identity.status == "active",
+                    Identity.activated_at.is_not(None),
+                    Identity.activated_at <= datetime.now(UTC),
+                )
+            )
+        )
+        assert len(current_admin_ids) == 1
 
 
 def test_scoped_admin_cannot_change_roles_without_both_assignment_permissions(

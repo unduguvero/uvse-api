@@ -1,5 +1,6 @@
 """Designated CBO subscription funding with independent review and exact settlement."""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
@@ -292,7 +293,7 @@ def _settle_subscription(
     *,
     reviewer_id: UUID,
     request_id: UUID,
-    now: datetime,
+    current_review_time: Callable[[], datetime],
 ) -> None:
     payment = FinanceCboSubscriptionPayment
     held = list(
@@ -349,9 +350,12 @@ def _settle_subscription(
             JournalLine(account_id, "credit", total_minor),
         ),
     )
+    # Ledger account locks can outlast the approval window. Roll back the journal
+    # and provisional holds if the deciding assignment or payment has expired.
+    settled_at = current_review_time()
     for row in held:
         row.state = "settled"
-        row.settled_at = now
+        row.settled_at = settled_at
     session.add(
         FinanceCboSubscriptionReceipt(
             obligation_id=obligation.id,
@@ -359,7 +363,7 @@ def _settle_subscription(
             foundation_subscription_account_id=account_id,
             audit_record_id=audit.id,
             amount_minor=total_minor,
-            posted_at=now,
+            posted_at=settled_at,
         )
     )
     session.flush()
@@ -379,36 +383,46 @@ def decide_subscription_funding(
     if environment == "production":
         raise PermissionError("finance_cbo_subscription_funding_unavailable")
     row, obligation = _payment_and_obligation(session, payment_id, cbo_id)
-    now = _now(session)
     people = SqlPersonLinkAuthority(session)
     people.lock_identities((row.requester_id, reviewer_id))
     organizations = SqlOrganizationAuthority(session)
     scope = _current_scope(organizations, obligation)
-    _active_assignment(
-        session,
-        organizations,
-        assignment_id=assignment_id,
-        user_id=reviewer_id,
-        scope_id=scope.ancestry[1],
-        role=ScopedRole.BRANCH_ADMIN,
-        now=now,
-    )
-    _active_assignment(
-        session,
-        organizations,
-        assignment_id=row.requester_assignment_id,
-        user_id=row.requester_id,
-        scope_id=cbo_id,
-        role=ScopedRole.CBO_ADMIN,
-        now=now,
-    )
+
+    def require_review_assignments(now: datetime) -> None:
+        _active_assignment(
+            session,
+            organizations,
+            assignment_id=assignment_id,
+            user_id=reviewer_id,
+            scope_id=scope.ancestry[1],
+            role=ScopedRole.BRANCH_ADMIN,
+            now=now,
+        )
+        _active_assignment(
+            session,
+            organizations,
+            assignment_id=row.requester_assignment_id,
+            user_id=row.requester_id,
+            scope_id=cbo_id,
+            role=ScopedRole.CBO_ADMIN,
+            now=now,
+        )
+
+    def current_review_time() -> datetime:
+        now = _now(session)
+        if now >= row.expires_at:
+            raise ValueError("finance_cbo_subscription_payment_not_pending")
+        require_review_assignments(now)
+        return now
+
+    require_review_assignments(_now(session))
     if (
         reviewer_id == row.requester_id
         or people.person_key(reviewer_id) == row.requester_person_key
         or people.ever_shared_person(reviewer_id, row.requester_id)
     ):
         raise PermissionError("finance_cbo_subscription_self_approval_denied")
-    if row.state != "pending" or now >= row.expires_at:
+    if row.state != "pending" or _now(session) >= row.expires_at:
         raise ValueError("finance_cbo_subscription_payment_not_pending")
     if session.get(FinanceCboSubscriptionReceipt, obligation.id) is not None:
         raise ValueError("finance_cbo_subscription_already_settled")
@@ -440,6 +454,7 @@ def decide_subscription_funding(
         )
         hold_id = hold.id
 
+    current_review_time()
     audit = append_audit(
         session,
         actor_type="user",
@@ -462,7 +477,12 @@ def decide_subscription_funding(
     session.flush()
     if wallet is not None:
         _settle_subscription(
-            session, obligation, wallet, reviewer_id=reviewer_id, request_id=request_id, now=now
+            session,
+            obligation,
+            wallet,
+            reviewer_id=reviewer_id,
+            request_id=request_id,
+            current_review_time=current_review_time,
         )
     return row
 

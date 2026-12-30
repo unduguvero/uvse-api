@@ -1,12 +1,21 @@
-"""Savings account provisioning over owner-scoped ledger accounts."""
+"""Savings accounts and collective statements on the owner-scoped ledger."""
 
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from uvse_api.domains.finance.ledger.service import ensure_account
+from uvse_api.domains.finance.ledger.models import (
+    FinanceAccount,
+    FinanceJournalBatch,
+    FinanceJournalEntry,
+)
+from uvse_api.domains.finance.ledger.service import JournalDirection, ensure_account
+from uvse_api.domains.finance.money import MAX_MINOR_UNITS
 from uvse_api.domains.finance.savings.models import FinanceSavingsAccount
 from uvse_api.domains.organizations.contracts import (
     OrganizationAuthority,
@@ -15,12 +24,144 @@ from uvse_api.domains.organizations.contracts import (
 )
 from uvse_api.infrastructure.database.transactions import require_transaction
 
-_ORGANIZATION_PURPOSES = {
+type OrganizationSavingsPurpose = Literal[
+    "group_savings", "cbo_savings", "branch_reserve", "foundation_reserve"
+]
+type OrganizationSavingsState = Literal["not_opened", "active", "frozen", "closed"]
+
+_ORGANIZATION_PURPOSES: dict[OrganizationKind, tuple[OrganizationSavingsPurpose, str]] = {
     OrganizationKind.GROUP: ("group_savings", "Group savings"),
     OrganizationKind.CBO: ("cbo_savings", "CBO MGR savings"),
     OrganizationKind.BRANCH: ("branch_reserve", "Branch reserve"),
     OrganizationKind.FOUNDATION: ("foundation_reserve", "Foundation reserve"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class OrganizationSavingsEntry:
+    entry_id: UUID
+    posted_at: datetime
+    direction: JournalDirection
+    amount_minor: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrganizationSavingsStatement:
+    purpose: OrganizationSavingsPurpose
+    state: OrganizationSavingsState
+    posted_minor: int
+    entries: tuple[OrganizationSavingsEntry, ...]
+    next_before: UUID | None
+
+
+def _organization_ledger_code(scope: OrganizationScope, purpose: str) -> str:
+    if scope.kind is OrganizationKind.CBO:
+        return f"finance:mgr:savings:{scope.organization_id}"
+    return f"finance:savings:{purpose}:{scope.organization_id}"
+
+
+def organization_savings_clear_for_archive(
+    session: Session, *, organization_ids: list[UUID]
+) -> bool:
+    """Keep organizations with a booked savings or reserve balance available for settlement."""
+    outstanding = session.scalar(
+        select(FinanceSavingsAccount.id)
+        .join(
+            FinanceJournalEntry,
+            FinanceJournalEntry.account_id == FinanceSavingsAccount.ledger_account_id,
+        )
+        .where(FinanceSavingsAccount.owner_organization_id.in_(organization_ids))
+        .group_by(FinanceSavingsAccount.id)
+        .having(
+            func.sum(
+                case(
+                    (FinanceJournalEntry.direction == "credit", FinanceJournalEntry.amount_minor),
+                    else_=-FinanceJournalEntry.amount_minor,
+                )
+            )
+            != 0
+        )
+        .limit(1)
+    )
+    return outstanding is None
+
+
+def read_organization_savings_statement(
+    session: Session, *, scope: OrganizationScope, before: UUID | None, limit: int
+) -> OrganizationSavingsStatement:
+    """Read booked liability and posted entries, without provisioning an account."""
+    purpose, _ = _ORGANIZATION_PURPOSES[scope.kind]
+    matched = session.execute(
+        select(FinanceSavingsAccount, FinanceAccount)
+        .join(FinanceAccount, FinanceAccount.id == FinanceSavingsAccount.ledger_account_id)
+        .where(
+            FinanceSavingsAccount.owner_type == "organization",
+            FinanceSavingsAccount.owner_organization_id == scope.organization_id,
+            FinanceSavingsAccount.owner_organization_kind == scope.kind.value,
+            FinanceSavingsAccount.purpose == purpose,
+        )
+    ).one_or_none()
+    if matched is None:
+        if before is not None:
+            raise ValueError("finance_organization_savings_cursor_invalid")
+        return OrganizationSavingsStatement(purpose, "not_opened", 0, (), None)
+    account, ledger = matched
+    if (
+        ledger.code != _organization_ledger_code(scope, purpose)
+        or ledger.account_type != "liability"
+        or ledger.normal_side != "credit"
+        or ledger.currency != "KES"
+        or (account.state == "active" and ledger.state != "active")
+    ):
+        raise ValueError("finance_organization_savings_reconciliation_required")
+
+    entry = FinanceJournalEntry
+    batch = FinanceJournalBatch
+    entries = (
+        select(entry.id, batch.posted_at, entry.direction, entry.amount_minor)
+        .join(batch, batch.id == entry.journal_batch_id)
+        .where(entry.account_id == ledger.id)
+    )
+    if before is not None:
+        anchor = session.execute(entries.where(entry.id == before)).one_or_none()
+        if anchor is None:
+            raise ValueError("finance_organization_savings_cursor_invalid")
+        entries = entries.where(tuple_(batch.posted_at, entry.id) < (anchor.posted_at, before))
+    page = entries.order_by(batch.posted_at.desc(), entry.id.desc()).limit(limit + 1).subquery()
+    posted = (
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (entry.direction == "credit", entry.amount_minor), else_=-entry.amount_minor
+                    )
+                ),
+                0,
+            ).label("amount")
+        )
+        .where(entry.account_id == ledger.id)
+        .subquery()
+    )
+    rows = session.execute(
+        select(posted.c.amount, page.c.id, page.c.posted_at, page.c.direction, page.c.amount_minor)
+        .select_from(posted.outerjoin(page, true()))
+        .order_by(page.c.posted_at.desc(), page.c.id.desc())
+    ).all()
+    total = int(rows[0].amount)
+    if not 0 <= total <= MAX_MINOR_UNITS:
+        raise ValueError("finance_organization_savings_reconciliation_required")
+    items = tuple(
+        OrganizationSavingsEntry(row.id, row.posted_at, row.direction, row.amount_minor)
+        for row in rows[:limit]
+        if row.id is not None
+    )
+    return OrganizationSavingsStatement(
+        purpose,
+        cast(OrganizationSavingsState, account.state),
+        total,
+        items,
+        items[-1].entry_id if len(rows) > limit else None,
+    )
 
 
 def ensure_personal_savings_account(
@@ -101,11 +242,7 @@ def _ensure_organization_savings_for_scope(
     if purpose_details is None:
         raise ValueError("finance_savings_organization_owner_required")
     purpose, account_name = purpose_details
-    code = (
-        f"finance:mgr:savings:{scope.organization_id}"
-        if scope.kind is OrganizationKind.CBO
-        else f"finance:savings:{purpose}:{scope.organization_id}"
-    )
+    code = _organization_ledger_code(scope, purpose)
     ledger_account_id = ensure_account(
         session,
         code=code,

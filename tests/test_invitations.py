@@ -559,7 +559,7 @@ def test_expired_invitation_requires_reissue_and_invalid_role_is_rejected(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("command", ["revoke", "accept"])
+@pytest.mark.parametrize("command", ["revoke", "accept", "expired_before_placement"])
 def test_queue_wait_cannot_commit_expired_command(
     pg_engine: Engine,
     invitation_setup: tuple[AuthenticatedActor, tuple[UUID, ...], UUID],
@@ -570,11 +570,24 @@ def test_queue_wait_cannot_commit_expired_command(
     from sqlalchemy import text
 
     class SlowCancel(CapturingQueue):
+        deadline: datetime
+        called = False
+
+        def wait_through_deadline(self) -> None:
+            self.delegate.session.execute(
+                text(
+                    "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM "
+                    "(CAST(:deadline AS timestamptz) - clock_timestamp()))) + 0.02)"
+                ),
+                {"deadline": self.deadline},
+            )
+
         def cancel_email(self, *, resource_type: str, resource_id: UUID, request_id: UUID) -> int:
             result = super().cancel_email(
                 resource_type=resource_type, resource_id=resource_id, request_id=request_id
             )
-            self.delegate.session.execute(text("SELECT pg_sleep(0.6)"))
+            self.called = True
+            self.wait_through_deadline()
             return result
 
     administrator, ids, _ = invitation_setup
@@ -590,11 +603,14 @@ def test_queue_wait_cannot_commit_expired_command(
         )
         delivery_id = invitation.latest_delivery_id
         recipient = user(session, "recipient@example.com")
-        invitations.email_queue = SlowCancel(queue.delegate)
+        slow_queue = SlowCancel(queue.delegate)
+        invitations.email_queue = slow_queue
         if command == "revoke":
             record = session.get(IdentitySession, administrator.session_id)
             assert record is not None
-            record.expires_at = datetime.now(UTC) + timedelta(seconds=0.4)
+            clock = session.execute(select(func.clock_timestamp())).scalar_one()
+            record.expires_at = clock + timedelta(seconds=3)
+            slow_queue.deadline = record.expires_at
             expiring_actor = replace(administrator, expires_at=record.expires_at)
             session.flush()
             with pytest.raises(InvitationDenied):
@@ -603,8 +619,13 @@ def test_queue_wait_cannot_commit_expired_command(
                 )
         else:
             invitations.lock_for_acceptance(proof=queue.proofs[-1], audience=Audience.CLIENT)
-            invitation.expires_at = datetime.now(UTC) + timedelta(seconds=0.4)
+            clock = session.execute(select(func.clock_timestamp())).scalar_one()
+            deadline_delay = 0.05 if command == "expired_before_placement" else 3
+            invitation.expires_at = clock + timedelta(seconds=deadline_delay)
+            slow_queue.deadline = invitation.expires_at
             session.flush()
+            if command == "expired_before_placement":
+                slow_queue.wait_through_deadline()
             with pytest.raises(InvitationUnavailable):
                 invitations.accept(
                     invitation,
@@ -613,6 +634,7 @@ def test_queue_wait_cannot_commit_expired_command(
                     request_id=uuid4(),
                 )
             assert session.scalar(select(func.count()).select_from(Membership)) == 0
+        assert slow_queue.called is (command != "expired_before_placement")
         assert invitation.state == "pending"
         delivery = session.get(EmailDelivery, delivery_id)
         assert delivery is not None and delivery.state == "queued"

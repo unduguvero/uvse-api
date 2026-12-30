@@ -5,6 +5,7 @@ from uuid import UUID
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import append_audit
@@ -12,6 +13,36 @@ from uvse_api.domains.iam.identities.models import Identity
 from uvse_api.infrastructure.database.transactions import require_transaction
 from uvse_api.infrastructure.outbox.service import enqueue
 from uvse_api.infrastructure.safe_data import identifier
+
+
+class WalletOwnerAdmissionError(ValueError):
+    """A new wallet cannot be provisioned for the selected identity."""
+
+
+class WalletOwnerAdmissionBusy(WalletOwnerAdmissionError):
+    """An owner status change is contending with admission."""
+
+
+def lock_wallet_owner_status(session: Session, *, identity_id: UUID) -> str | None:
+    """Hold the current identity status until commit without waiting on a status writer."""
+    require_transaction(session)
+    try:
+        with session.begin_nested():
+            return session.scalar(
+                select(Identity.status)
+                .where(Identity.id == identity_id)
+                .with_for_update(read=True, nowait=True)
+            )
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise WalletOwnerAdmissionBusy("finance_wallet_provisioning_busy") from None
+        raise
+
+
+def lock_identity_for_personal_wallet_provisioning(session: Session, *, identity_id: UUID) -> None:
+    """Fence first wallet creation against closure without waiting behind other scope locks."""
+    if lock_wallet_owner_status(session, identity_id=identity_id) in {None, "closed"}:
+        raise WalletOwnerAdmissionError("finance_wallet_owner_unavailable")
 
 
 def normalize_email(email: str) -> str:

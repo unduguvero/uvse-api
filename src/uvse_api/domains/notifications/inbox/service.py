@@ -5,13 +5,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from uvse_api.domains.audit.contracts import audit_matches_resource, get_audit_reference
 from uvse_api.domains.iam.contracts import AuthenticatedActor
-from uvse_api.domains.notifications.contracts import NOTIFICATION_COPY, NotificationEvent
+from uvse_api.domains.notifications.contracts import (
+    MGR_DISCIPLINE_NOTICE_KIND,
+    MGR_RECOVERY_NOTICE_KIND,
+    MGR_SAVINGS_RECOVERY_NOTICE_KIND,
+    NOTIFICATION_COPY,
+    NotificationEvent,
+)
 from uvse_api.domains.notifications.inbox.models import NotificationInboxItem
 from uvse_api.infrastructure.database.transactions import require_transaction
 
@@ -33,6 +39,40 @@ class NotificationInboxSnapshot:
 class NotificationInboxPage:
     unread_count: int
     items: tuple[NotificationInboxSnapshot, ...]
+
+
+def _owner_filter(actor: AuthenticatedActor) -> tuple[ColumnElement[bool], ...]:
+    return (
+        NotificationInboxItem.recipient_id == actor.user_id,
+        NotificationInboxItem.audience == actor.audience.value,
+        or_(
+            NotificationInboxItem.notice_kind != MGR_DISCIPLINE_NOTICE_KIND,
+            func.uvse_mgr_discipline_notice_visible(
+                NotificationInboxItem.id,
+                actor.user_id,
+                actor.session_id,
+                actor.credential_generation,
+            ),
+        ),
+        or_(
+            NotificationInboxItem.notice_kind != MGR_SAVINGS_RECOVERY_NOTICE_KIND,
+            func.uvse_mgr_savings_notice_visible(
+                NotificationInboxItem.id,
+                actor.user_id,
+                actor.session_id,
+                actor.credential_generation,
+            ),
+        ),
+        or_(
+            NotificationInboxItem.notice_kind != MGR_RECOVERY_NOTICE_KIND,
+            func.uvse_mgr_recovery_notice_visible(
+                NotificationInboxItem.id,
+                actor.user_id,
+                actor.session_id,
+                actor.credential_generation,
+            ),
+        ),
+    )
 
 
 class NotificationInboxService:
@@ -62,6 +102,14 @@ class NotificationInboxService:
             or (require_matching_resource and not resource_matches)
         ):
             raise ValueError("notification_event_invalid")
+        message = content.message
+        if event.notice_kind == MGR_SAVINGS_RECOVERY_NOTICE_KIND:
+            if type(event.maximum_minor) is not int or event.maximum_minor <= 0:
+                raise ValueError("notification_event_invalid")
+            shillings, cents = divmod(event.maximum_minor, 100)
+            message = message.format(maximum=f"{shillings}.{cents:02d}")
+        elif event.maximum_minor is not None:
+            raise ValueError("notification_event_invalid")
         dedupe_key = hashlib.sha256(
             b"uvse.notification.v1\0"
             + event.event_id.bytes
@@ -80,12 +128,22 @@ class NotificationInboxService:
                 notice_kind=event.notice_kind,
                 category=content.category,
                 title=content.title,
-                message=content.message,
+                message=message,
                 severity=content.severity,
                 resource_type=event.resource_type,
                 resource_id=event.resource_id,
                 organization_id=event.organization_id,
                 dedupe_key=dedupe_key,
+                **(
+                    {"created_at": func.clock_timestamp()}
+                    if event.notice_kind
+                    in {
+                        MGR_RECOVERY_NOTICE_KIND,
+                        MGR_DISCIPLINE_NOTICE_KIND,
+                        MGR_SAVINGS_RECOVERY_NOTICE_KIND,
+                    }
+                    else {}
+                ),
             )
             .on_conflict_do_nothing(constraint="uq_uvse_notification_inbox_recipient_dedupe")
             .returning(NotificationInboxItem.id)
@@ -113,10 +171,7 @@ class NotificationInboxService:
         require_transaction(self.session)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("notification_limit_invalid")
-        owner_filter = (
-            NotificationInboxItem.recipient_id == actor.user_id,
-            NotificationInboxItem.audience == actor.audience.value,
-        )
+        owner_filter = _owner_filter(actor)
         unread_count = self.session.scalar(
             select(func.count())
             .select_from(NotificationInboxItem)
@@ -156,8 +211,7 @@ class NotificationInboxService:
             update(NotificationInboxItem)
             .where(
                 NotificationInboxItem.id == notification_id,
-                NotificationInboxItem.recipient_id == actor.user_id,
-                NotificationInboxItem.audience == actor.audience.value,
+                *_owner_filter(actor),
                 NotificationInboxItem.read_at.is_(None),
             )
             .values(read_at=func.clock_timestamp())
@@ -171,8 +225,7 @@ class NotificationInboxService:
         read_at = self.session.scalar(
             select(NotificationInboxItem.read_at).where(
                 NotificationInboxItem.id == notification_id,
-                NotificationInboxItem.recipient_id == actor.user_id,
-                NotificationInboxItem.audience == actor.audience.value,
+                *_owner_filter(actor),
             )
         )
         if not isinstance(read_at, datetime):
@@ -185,8 +238,7 @@ class NotificationInboxService:
         ids = (
             select(NotificationInboxItem.id)
             .where(
-                NotificationInboxItem.recipient_id == actor.user_id,
-                NotificationInboxItem.audience == actor.audience.value,
+                *_owner_filter(actor),
                 NotificationInboxItem.read_at.is_(None),
                 NotificationInboxItem.archived_at.is_(None),
             )
@@ -195,7 +247,7 @@ class NotificationInboxService:
         )
         rows = self.session.scalars(
             update(NotificationInboxItem)
-            .where(NotificationInboxItem.id.in_(ids))
+            .where(NotificationInboxItem.id.in_(ids), *_owner_filter(actor))
             .values(read_at=func.clock_timestamp())
             .returning(NotificationInboxItem.id)
         )
@@ -207,8 +259,7 @@ class NotificationInboxService:
             update(NotificationInboxItem)
             .where(
                 NotificationInboxItem.id == notification_id,
-                NotificationInboxItem.recipient_id == actor.user_id,
-                NotificationInboxItem.audience == actor.audience.value,
+                *_owner_filter(actor),
                 NotificationInboxItem.archived_at.is_(None),
             )
             .values(archived_at=func.clock_timestamp())
@@ -222,8 +273,7 @@ class NotificationInboxService:
         archived_at = self.session.scalar(
             select(NotificationInboxItem.archived_at).where(
                 NotificationInboxItem.id == notification_id,
-                NotificationInboxItem.recipient_id == actor.user_id,
-                NotificationInboxItem.audience == actor.audience.value,
+                *_owner_filter(actor),
             )
         )
         if not isinstance(archived_at, datetime):

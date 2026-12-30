@@ -65,6 +65,7 @@ class NotificationInboxItem(Base):
             "'finance.contribution.extension_approved','finance.contribution.extension_declined',"
             "'finance.contribution.closeout_requested','finance.contribution.closeout_approved',"
             "'finance.contribution.closeout_declined',"
+            "'finance.collective_residual.posted',"
             "'finance.cbo_subscription.obligation_due',"
             "'finance.cbo_subscription.overdue_reminder','finance.cbo_subscription.overdue_escalation',"
             "'identity.link.requested','identity.link.accepted','identity.link.unlink_requested',"
@@ -73,7 +74,9 @@ class NotificationInboxItem(Base):
             "'community.membership.suspended','community.membership.reactivated',"
             "'community.group_transfer.requested','community.group_transfer.approved',"
             "'community.group_transfer.rejected',"
-            "'finance.policy.changed','finance.wallet.frozen')",
+            "'community.membership_transfer.requested','community.membership_transfer.approved',"
+            "'community.membership_transfer.rejected','community.membership_transfer.cancelled',"
+            "'finance.policy.changed','finance.wallet.frozen','finance.savings.fixed_deposit_matured','finance.contribution.mgr.rotation_terms_acceptance','finance.contribution.mgr.recovery_notice','finance.contribution.mgr.discipline_notice','finance.contribution.mgr.savings_recovery_notice','support.case.updated')",
             name="notice_kind",
         ),
         CheckConstraint("read_at IS NULL OR read_at >= created_at", name="read_time"),
